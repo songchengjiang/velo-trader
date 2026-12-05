@@ -1,0 +1,14 @@
+[package]
+name = "engine-dylib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+nautilus-common = { version = "=0.69.0", default-features = false }
+nautilus-core.workspace = true
+nautilus-model.workspace = true
+nautilus-system = { version = "=0.69.0", default-features = false }

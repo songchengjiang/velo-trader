@@ -1,0 +1,83 @@
+# 02 · 本地 CLI 命令与服务输出
+
+**前置：01。** 在 `velo` 中连续输入 DSL 命令，`velod` 在自己的终端逐条输出类型化模拟结果。数值限价使用固定 BTC 永续和 NautilusTrader 模型做离线换算。[阶段地图](README.md)
+
+## 运行路径
+
+在仓库根目录打开两个 PowerShell 窗口。第一个窗口启动 `velod`。
+
+```powershell
+cargo run --locked -p velod
+```
+
+看到 `process_ready` 后，在第二个窗口启动交互 CLI。
+
+```powershell
+cargo run --locked -p velo-cli
+```
+
+在 `velo>` 提示符后逐条输入命令。
+
+```text
+velo> help
+velo> limit buy 500$ at 50000
+velo: ok (simulated) | limit buy 500$ at 50000
+velo> limit sell 500$ at 50000
+velo: ok (simulated) | limit sell 500$ at 50000
+velo> limit buy 500$ at $click
+velo: ok (simulated) | limit buy 500$ at $click
+velo> exit
+```
+
+`help` 直接在 CLI 窗口显示完整命令表。输入 `help chase` 可查追价单的语法和示例，也可在服务尚未启动时通过 `cargo run --locked -p velo-cli -- help` 查看帮助。
+
+收到成功回复后，CLI 在标准输出写一行确认日志，显示模拟状态和原命令。`velod` 在服务终端输出完整的 `command_result`。`result.command` 保存类型化命令，覆盖动作、操作数、条件和上下文依赖。两条数值限价还在 `result.limit` 中输出固定合约、数量 `0.010 BTC`、限价 `50000` 和名义金额 `500.00000000 USDC`。带 `$click` 的限价保留该依赖。解析或换算失败时，服务输出 `command_error`，CLI 将诊断写入标准错误后继续接收下一条命令。输入 `exit`、按 `Ctrl+C` 或发送 EOF 可结束 CLI。
+
+脚本可将命令写在启动参数中，执行一次后退出。单条命令失败时返回非零退出码。
+
+```powershell
+cargo run --locked -p velo-cli -- limit buy '500$' at 50000
+```
+
+当前阶段验证所有已支持动作的解析和模拟输出。行情输入、账户授权、委托派发与持久化受理由后续阶段接入。[命令与会话设计](../design/workspace-runtime.md) · [阶段 05 纸面交易](05-paper-execution.md)
+
+## 买卖命令示例
+
+可在 `velo>` 中直接输入这些示例。`500$` 表示计价金额，`100%` 表示比例。模拟结果保留 `risk`、`reduce`、`if`、`--edge` 和 `$click` 等命令选项与依赖。
+
+| 动作 | 命令示例 |
+| --- | --- |
+| 市价买卖 | `buy risk 500$ stop $click` · `market sell 500$` |
+| 限价 | `limit buy 5000$ at $vwap - 2 * $spread` |
+| 止损 | `stop sell at $entry - 1.5 * $atr(14)` |
+| 分档限价 | `scale buy 10000$ into 10 from -100 to -1.2% cubic 0.25` |
+| 追价 | `chase sell risk @risk_usd stop $click to @chase_bps --edge` |
+| 分散拆单 | `swarm sell 100% into 40 irregular reduce` |
+| 定时拆单 | `twap buy 500$ into 4 over 60` |
+
+## 实施位置
+
+- `crates/velo-command` 定义 DSL、请求及结果类型。IPC 使用当前 OS 用户可访问的 Windows named pipe 或 Unix domain socket，按有界帧传输 UTF-8 消息，在解析前校验长度和协议版本。
+- `apps/cli` 在同一进程中逐行接收命令文本，每条命令在服务回复后继续读入。启动时也可传入一条命令。两端默认使用 `paper`，或都传入 `--environment testnet`。IPC 端点由当前 OS 用户和环境选择，两种环境均执行离线模拟。
+- `apps/velod` 启动离线 NautilusTrader 内核，将每种已支持动作编译成类型化命令并输出模拟结果。输入均为直写数值的简单限价使用固定 BTC 永续补充换算结果。表达式和外部依赖保留在命令中，供后续行情和 VeloUI 复用。
+
+## 可复现验收
+
+| 操作 | 必须观察到的结果 |
+| --- | --- |
+| 在同一个 CLI 中连续输入两条数值限价命令 | CLI 按顺序输出两行带命令的成功日志并继续等待输入，`velod` 终端报告两条带类型化命令与金额换算的模拟结果 |
+| 提交所有受支持的 DSL 动作，包括引用 `$click` 的命令 | 每种动作均输出类型化模拟结果，依赖保留为符号 |
+| 输入不完整或量纲冲突的表达式，再输入合法命令 | CLI 在标准错误显示诊断，然后在标准输出打印合法命令的成功日志。服务处理两条命令，CLI 保持运行 |
+| 在交互 CLI 中输入 `exit`，或通过启动参数提交一条命令 | 交互 CLI 正常退出。单条命令模式输出日志后退出，失败时返回非零退出码 |
+| 服务尚未启动时查询 `help` 和 `help limit` | CLI 显示完整命令表，或显示指定命令的语法和示例 |
+| 离线编译设计 4.3 的按钮与热键 | DSL 保留动作、量纲和能力依赖 |
+| 输入截断帧、超长帧或未知协议版本，再发正常命令 | 异常连接被拒或关闭，服务保持就绪 |
+| 分别指定 `paper` 和 `testnet` | 命令发往对应环境的本地实例 |
+
+```powershell
+cargo build --locked -p velo-cli -p velod
+cargo test --locked -p velod --test step_02
+cargo test --locked -p velo-command
+```
+
+验收记录保留服务终端结果、CLI 确认日志、错误和退出状态。[实施进度](progress.md)

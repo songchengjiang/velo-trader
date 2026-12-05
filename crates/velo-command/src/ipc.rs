@@ -1,0 +1,232 @@
+//! Bounded JSON frames and the current-user local transport.
+
+use std::{env, io};
+
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+#[cfg(unix)]
+#[path = "ipc/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ipc/windows.rs"]
+mod platform;
+
+pub use platform::{LocalClient, LocalConnection, LocalListener, connect};
+
+use crate::protocol::Environment;
+
+pub const FRAME_VERSION: (u16, u16) = (3, 0);
+pub const FRAME_HEADER_BYTES: usize = 8;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub struct Endpoint(String);
+
+impl Endpoint {
+    pub fn for_environment(environment: Environment) -> io::Result<Self> {
+        match env::var("VELO_IPC_NAMESPACE") {
+            Ok(namespace) => Self::with_namespace(environment, &namespace),
+            Err(env::VarError::NotPresent) => Ok(Self(environment.as_str().to_owned())),
+            Err(env::VarError::NotUnicode(_)) => Err(invalid_namespace()),
+        }
+    }
+
+    /// Isolates an IPC endpoint for subprocess tests or another local run.
+    pub fn with_namespace(environment: Environment, namespace: &str) -> io::Result<Self> {
+        if namespace.is_empty()
+            || namespace.len() > 64
+            || !namespace
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch))
+        {
+            return Err(invalid_namespace());
+        }
+        let hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
+        Ok(Self(format!("{environment}-{}", &hash[..16])))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+fn invalid_namespace() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "VELO_IPC_NAMESPACE must contain 1 to 64 ASCII letters, digits, hyphens, or underscores",
+    )
+}
+
+#[derive(Debug, Error)]
+pub enum FrameError {
+    #[error("IPC read or write failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("IPC payload length {length} is outside 1..={MAX_FRAME_BYTES}")]
+    InvalidLength { length: usize },
+    #[error("IPC protocol version {major}.{minor} is not supported")]
+    UnsupportedVersion { major: u16, minor: u16 },
+    #[error("IPC payload is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("IPC payload does not match the JSON message schema")]
+    InvalidMessage(#[source] serde_json::Error),
+}
+
+/// Reads one message. `None` means EOF at a frame boundary.
+pub async fn read_frame<R, T>(stream: &mut R) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut header = [0; FRAME_HEADER_BYTES];
+    if stream.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut header[1..]).await?;
+
+    let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    if !(1..=MAX_FRAME_BYTES).contains(&length) {
+        return Err(FrameError::InvalidLength { length });
+    }
+    let major = u16::from_le_bytes(header[4..6].try_into().unwrap());
+    let minor = u16::from_le_bytes(header[6..8].try_into().unwrap());
+    if major != FRAME_VERSION.0 || minor > FRAME_VERSION.1 {
+        return Err(FrameError::UnsupportedVersion { major, minor });
+    }
+
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await?;
+    let text = std::str::from_utf8(&body).map_err(|_| FrameError::InvalidUtf8)?;
+    serde_json::from_str(text)
+        .map(Some)
+        .map_err(FrameError::InvalidMessage)
+}
+
+pub async fn write_frame<W, T>(stream: &mut W, message: &T) -> Result<(), FrameError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = serde_json::to_vec(message).map_err(FrameError::InvalidMessage)?;
+    let length = body.len();
+    if !(1..=MAX_FRAME_BYTES).contains(&length) {
+        return Err(FrameError::InvalidLength { length });
+    }
+    let mut header = [0; FRAME_HEADER_BYTES];
+    header[..4].copy_from_slice(&(length as u32).to_le_bytes());
+    header[4..6].copy_from_slice(&FRAME_VERSION.0.to_le_bytes());
+    header[6..8].copy_from_slice(&FRAME_VERSION.1.to_le_bytes());
+    stream.write_all(&header).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(length: u32, major: u16, minor: u16) -> [u8; FRAME_HEADER_BYTES] {
+        let mut header = [0; FRAME_HEADER_BYTES];
+        header[..4].copy_from_slice(&length.to_le_bytes());
+        header[4..6].copy_from_slice(&major.to_le_bytes());
+        header[6..].copy_from_slice(&minor.to_le_bytes());
+        header
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reads_frames_and_clean_eof() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        for message in ["first", "second"] {
+            write_frame(&mut writer, &message).await.unwrap();
+        }
+        drop(writer);
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap(),
+            Some("first".to_string())
+        );
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap(),
+            Some("second".to_string())
+        );
+        assert_eq!(read_frame::<_, String>(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refuses_out_of_range_header_before_reading_body() {
+        for length in [0, MAX_FRAME_BYTES as u32 + 1] {
+            let bytes = header(length, FRAME_VERSION.0, FRAME_VERSION.1);
+            assert!(matches!(
+                read_frame::<_, String>(&mut &bytes[..]).await,
+                Err(FrameError::InvalidLength { .. })
+            ));
+        }
+        for (major, minor) in [
+            (FRAME_VERSION.0 - 1, 0),
+            (FRAME_VERSION.0, FRAME_VERSION.1 + 1),
+        ] {
+            let bytes = header(12, major, minor);
+            assert!(matches!(
+                read_frame::<_, String>(&mut &bytes[..]).await,
+                Err(FrameError::UnsupportedVersion { .. })
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refuses_truncated_and_invalid_utf8_messages() {
+        let mut bytes = header(2, FRAME_VERSION.0, FRAME_VERSION.1).to_vec();
+        assert!(matches!(
+            read_frame::<_, String>(&mut &bytes[..3]).await,
+            Err(FrameError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            read_frame::<_, String>(&mut &bytes[..]).await,
+            Err(FrameError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        bytes.extend_from_slice(&[0xff, 0xff]);
+        assert!(matches!(
+            read_frame::<_, String>(&mut &bytes[..]).await,
+            Err(FrameError::InvalidUtf8)
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_user_can_exchange_frames_with_ephemeral_endpoint() {
+        let namespace = format!("transport-test-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let mut client = connect(&endpoint).await.unwrap();
+        let mut server = listener.accept().await.unwrap();
+
+        write_frame(&mut client, &"request").await.unwrap();
+        assert_eq!(
+            read_frame::<_, String>(&mut server)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("request")
+        );
+        write_frame(&mut server, &"reply").await.unwrap();
+        assert_eq!(
+            read_frame::<_, String>(&mut client)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("reply")
+        );
+
+        assert!(LocalListener::bind(&endpoint).is_err());
+        drop((server, client, listener));
+        // The Windows I/O driver may need a scheduling turn to release overlapped handles.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while LocalListener::bind(&endpoint).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("IPC endpoint was not released after the listener closed");
+    }
+}
