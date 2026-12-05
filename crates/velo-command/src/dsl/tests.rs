@@ -30,6 +30,28 @@ fn limit_and_cancel_keep_upstream_direction_and_identifier() {
 }
 
 #[test]
+fn queries_single_orders_by_venue_id_or_client_order_id() {
+    for id in ["18446744073709551615", "0x00112233445566778899aabbccddeeff"] {
+        let parsed = compile(&format!("query order {id}")).unwrap();
+        assert_eq!(
+            parsed.action,
+            Action::Query {
+                target: "order".into(),
+                order_id: Some(id.into()),
+            },
+        );
+        assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
+    }
+    assert!(compile("query order").is_err());
+    for invalid in ["0x001122", "123.45", "18446744073709551616"] {
+        assert!(compile(&format!("query order {invalid}")).is_err());
+    }
+
+    let legacy = serde_json::from_str::<Action>(r#"{"kind":"query","target":"quote"}"#).unwrap();
+    assert_eq!(legacy, compile("query quote").unwrap().action);
+}
+
+#[test]
 fn compiles_trading_examples_from_the_design_table() {
     let (_, rest) = include_str!("../../../../doc/velo_v2_0.md")
         .split_once("### 3.1 ")

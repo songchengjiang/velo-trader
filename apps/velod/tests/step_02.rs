@@ -1,7 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Output, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver},
@@ -9,12 +9,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nautilus_model::{
+    data::QuoteTick,
+    enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    reports::{OrderStatusReport, PositionStatusReport},
+    types::{Price, Quantity},
+};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, time::timeout};
 use velo_command::{
-    dsl::COMMAND_HELP,
+    dsl::{COMMAND_HELP, compile},
     ipc::{self, Endpoint, FRAME_VERSION, FrameError, MAX_FRAME_BYTES, read_frame, write_frame},
-    protocol::{Environment, Request},
+    protocol::{CommandResult, Environment, ExchangeResult, MarketEstimate, Reply, Request},
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -56,14 +63,194 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
         .unwrap()
         .read_to_string(&mut help)
         .unwrap();
-    let chase = COMMAND_HELP
-        .iter()
-        .find(|item| item.name == "chase")
-        .unwrap();
-    assert!(help.contains(chase.syntax));
-    for example in chase.examples {
-        assert!(help.contains(example));
+    let mut help = help.lines();
+    assert_command_help(&mut help, "chase");
+    assert_eq!(help.next(), None);
+
+    for (expression, topic) in [
+        ("query", "query"),
+        ("query order", "query"),
+        ("buy(0.01", "buy"),
+    ] {
+        let output = cli_command(&namespace).arg(expression).output().unwrap();
+        assert_incomplete_help(&output, topic);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
+    let namespace = format!("step02-quote-{}", std::process::id());
+    let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
+    let mut listener = ipc::LocalListener::bind(&endpoint).unwrap();
+    let quote = QuoteTick::new(
+        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        Price::from("44089.0"),
+        Price::from("44090.0"),
+        Quantity::from("0.33833"),
+        Quantity::from("0.01814"),
+        123.into(),
+        124.into(),
+    );
+    let order = OrderStatusReport::new(
+        AccountId::new_checked("HYPERLIQUID-001").unwrap(),
+        quote.instrument_id,
+        Some(ClientOrderId::from("0x00112233445566778899aabbccddeeff")),
+        VenueOrderId::new("123456"),
+        Some(OrderSide::Buy),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Accepted,
+        Quantity::from("0.01000"),
+        Quantity::zero(5),
+        123.into(),
+        124.into(),
+        125.into(),
+        None,
+    )
+    .with_price(quote.bid_price);
+    let mut position = PositionStatusReport::new(
+        order.account_id,
+        quote.instrument_id,
+        PositionSide::Long,
+        Quantity::from("0.01000"),
+        123.into(),
+        124.into(),
+        None,
+        None,
+        Some("44089.0".parse().unwrap()),
+    );
+    position.liquidation_price = Some("30000.0".parse().unwrap());
+    let mut cli = RunningCli(
+        cli_command(&namespace)
+            .args(["--environment", "testnet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = lines(cli.0.stdout.take().unwrap());
+    let mut output = cli_output(&stdout);
+
+    let cases = [
+        ("query quote", None, None),
+        ("buy 500$", None, None),
+        (
+            "buy 100$",
+            Some(MarketEstimate {
+                reference_price: quote.ask_price,
+                quantity: Quantity::from("0.00226"),
+                notional: "99.64340000 USDC".parse().unwrap(),
+            }),
+            None,
+        ),
+        (
+            "query orders",
+            None,
+            Some(ExchangeResult::Orders(vec![order])),
+        ),
+        (
+            "query positions",
+            None,
+            Some(ExchangeResult::Positions(vec![position])),
+        ),
+        (
+            "query positions",
+            None,
+            Some(ExchangeResult::Positions(vec![])),
+        ),
+    ];
+    for (expression, market_estimate, exchange) in cases {
+        let simulated = exchange.is_none();
+        let empty_positions =
+            matches!(&exchange, Some(ExchangeResult::Positions(positions)) if positions.is_empty());
+        cli.send(expression);
+        timeout(WAIT, async {
+            let mut stream = listener.accept().await.unwrap();
+            let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(request.expression, expression);
+            let reply = Reply::CommandResult {
+                simulated,
+                result: CommandResult {
+                    command: compile(expression).unwrap(),
+                    limit: None,
+                    quote: simulated.then_some(quote),
+                    market_estimate,
+                    exchange,
+                },
+            };
+            write_frame(&mut stream, &reply).await.unwrap();
+        })
+        .await
+        .expect("IPC traffic did not finish");
+        let ack = if simulated {
+            cli_success_log(expression)
+        } else {
+            format!("velo: ok (testnet) | {expression}")
+        };
+        assert_eq!(output.next().unwrap(), ack);
+        match expression {
+            "query quote" => assert_quote_table(&mut output),
+            "buy 100$" => {
+                assert_quote_table(&mut output);
+                assert_table(
+                    &mut output,
+                    "Market Order Estimate",
+                    &["Reference Price", "Quantity", "Notional"],
+                    &["44090.0", "0.00226", "99.64340000 USDC"],
+                );
+            }
+            "query orders" => assert_table(
+                &mut output,
+                "Open Orders",
+                &[
+                    "Instrument",
+                    "Order ID",
+                    "Side",
+                    "Type",
+                    "Status",
+                    "Qty",
+                    "Filled",
+                    "Limit",
+                    "Trigger",
+                    "Reduce",
+                ],
+                &[
+                    "BTC-USD-PERP.HYPERLIQUID",
+                    "123456",
+                    "BUY",
+                    "LIMIT",
+                    "ACCEPTED",
+                    "0.01000",
+                    "0.00000",
+                    "44089.0",
+                    "-",
+                    "false",
+                ],
+            ),
+            "query positions" if empty_positions => {
+                assert_eq!(output.next().unwrap().trim(), "Positions");
+                assert_eq!(output.next().unwrap().trim(), "No open positions");
+            }
+            "query positions" => assert_table(
+                &mut output,
+                "Positions",
+                &["Instrument", "Side", "Quantity", "Avg Open", "Liquidation"],
+                &[
+                    "BTC-USD-PERP.HYPERLIQUID",
+                    "LONG",
+                    "0.01000",
+                    "44089.0",
+                    "30000.0",
+                ],
+            ),
+            _ => {}
+        }
+    }
+
+    cli.send("exit");
+    assert!(wait_for_exit(&mut cli.0, "velo").success());
+    assert_eq!(output.next(), None);
 }
 
 #[test]
@@ -71,22 +258,32 @@ fn cli_sends_commands_and_velod_prints_results_and_errors() {
     let service = RunningService::start();
 
     let output = service.cli(&["limit", "buy", "500$", "at", "50000"]);
-    assert_cli_success(&output, LIMIT);
+    let mut cli_output = cli_success_lines(&output, LIMIT);
+    assert_limit_table(&mut cli_output);
+    assert_eq!(cli_output.next(), None);
     assert_limit(&service.event("command_result"), "BUY");
 
     let output = service.cli(&[INCOMPLETE]);
-    assert!(!output.status.success());
-    assert!(
-        output.stdout.is_empty(),
-        "failed command printed a success log"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("incomplete_input"), "{stderr}");
+    assert_incomplete_help(&output, "limit");
     let error = service.event("command_error");
     assert_eq!(error["error"]["code"], "incomplete_input");
     assert_eq!(error["error"]["offset"], INCOMPLETE.len());
 
-    assert_cli_success(&service.cli(&[LIMIT]), LIMIT);
+    for (expression, code) in [
+        ("limit wrong 500$ at 50000", "invalid_argument"),
+        ("not-a-command", "unknown_action"),
+    ] {
+        let output = service.cli(&[expression]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty(), "unexpected help for {expression}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(code));
+        assert_eq!(service.event("command_error")["error"]["code"], code);
+    }
+
+    let output = service.cli(&[LIMIT]);
+    let mut cli_output = cli_success_lines(&output, LIMIT);
+    assert_limit_table(&mut cli_output);
+    assert_eq!(cli_output.next(), None);
     assert_limit(&service.event("command_result"), "BUY");
     service.stop();
 }
@@ -160,7 +357,8 @@ fn cli_simulates_every_dsl_action() {
     ];
 
     for (expression, kind, property, expected) in cases {
-        assert_cli_success(&service.cli(&[expression]), expression);
+        let output = service.cli(&[expression]);
+        assert_eq!(cli_success_lines(&output, expression).next(), None);
         let reply = service.event("command_result");
         assert_eq!(reply["simulated"], true, "{expression}: {reply}");
         let result = &reply["result"];
@@ -186,32 +384,32 @@ fn cli_session_accepts_more_commands_after_an_error() {
             .unwrap(),
     );
     let stdout = lines(cli.0.stdout.take().unwrap());
+    let mut output = cli_output(&stdout);
 
     cli.send(LIMIT);
     assert_limit(&service.event("command_result"), "BUY");
-    assert_eq!(stdout.recv_timeout(WAIT).unwrap(), cli_success_log(LIMIT));
+    assert_eq!(output.next().unwrap(), cli_success_log(LIMIT));
+    assert_limit_table(&mut output);
     assert!(cli.0.try_wait().unwrap().is_none());
 
-    cli.send(INCOMPLETE);
-    assert_eq!(
-        service.event("command_error")["error"]["code"],
-        "incomplete_input"
-    );
-    assert!(cli.0.try_wait().unwrap().is_none());
+    for (expression, topic) in [("query", "query"), ("limit buy", "limit")] {
+        cli.send(expression);
+        assert_eq!(
+            service.event("command_error")["error"]["code"],
+            "incomplete_input"
+        );
+        assert_command_help(&mut output, topic);
+        assert!(cli.0.try_wait().unwrap().is_none());
+    }
 
     cli.send(sell_limit);
     assert_limit(&service.event("command_result"), "SELL");
-    assert_eq!(
-        stdout.recv_timeout(WAIT).unwrap(),
-        cli_success_log(sell_limit)
-    );
+    assert_eq!(output.next().unwrap(), cli_success_log(sell_limit));
+    assert_limit_table(&mut output);
     cli.send("exit");
     assert_eq!(wait_for_exit(&mut cli.0, "velo").code(), Some(1));
 
-    assert_eq!(
-        stdout.recv_timeout(WAIT),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    );
+    assert_eq!(output.next(), None);
     let mut stderr = String::new();
     cli.0
         .stderr
@@ -220,6 +418,51 @@ fn cli_session_accepts_more_commands_after_an_error() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(stderr.contains("incomplete_input"), "{stderr}");
+    service.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_service_stdout_does_not_delay_order_replies() {
+    let (resume, paused) = mpsc::channel();
+    let service =
+        RunningService::start_with_stdout(|stdout| lines_with_pause(stdout, Some(paused)));
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &service.namespace).unwrap();
+    let target = "x".repeat(4_000);
+    let request = Request {
+        expression: format!("query {target}"),
+    };
+
+    timeout(WAIT, async {
+        // The reader pauses after process_ready, leaving over 2 MiB of JSON destined for the pipe.
+        for _ in 0..512 {
+            let mut stream = ipc::connect(&endpoint).await.unwrap();
+            write_frame(&mut stream, &request).await.unwrap();
+            let reply: Value = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(reply["simulated"], true);
+            assert_eq!(
+                reply["result"]["command"]["action"]["target"].as_str(),
+                Some(target.as_str())
+            );
+        }
+
+        let mut stream = ipc::connect(&endpoint).await.unwrap();
+        write_frame(
+            &mut stream,
+            &Request {
+                expression: LIMIT.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let reply: Value = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_limit(&reply, "BUY");
+    })
+    .await
+    .expect("blocked stdout delayed command processing or the order reply");
+
+    resume.send(()).unwrap();
+    let dropped = service.event("output_dropped");
+    assert!(dropped["count"].as_u64().is_some_and(|count| count > 0));
     service.stop();
 }
 
@@ -298,19 +541,110 @@ fn assert_limit(reply: &Value, side: &str) {
     assert_eq!(limit["notional"], "500.00000000 USDC");
 }
 
-fn assert_cli_success(output: &Output, expression: &str) {
+fn cli_success_lines<'a>(output: &'a Output, expression: &str) -> impl Iterator<Item = &'a str> {
     assert!(
         output.status.success(),
         "CLI exited with {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
-        [cli_success_log(expression).as_str()]
+    let mut lines = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty());
+    assert_eq!(lines.next(), Some(cli_success_log(expression).as_str()));
+    lines
+}
+
+fn assert_incomplete_help(output: &Output, topic: &str) {
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("incomplete_input"), "{stderr}");
+    let mut lines = std::str::from_utf8(&output.stdout).unwrap().lines();
+    assert_command_help(&mut lines, topic);
+    assert_eq!(lines.next(), None);
+}
+
+fn assert_command_help<T: AsRef<str>>(output: &mut impl Iterator<Item = T>, name: &str) {
+    let help = COMMAND_HELP.iter().find(|item| item.name == name).unwrap();
+    for expected in [help.description, help.syntax, "Examples"]
+        .into_iter()
+        .chain(help.examples.iter().copied())
+    {
+        assert_eq!(output.next().unwrap().as_ref().trim(), expected);
+    }
+}
+
+fn cli_output(stdout: &Receiver<String>) -> impl Iterator<Item = String> + '_ {
+    std::iter::from_fn(move || match stdout.recv_timeout(WAIT) {
+        Ok(line) => Some(line),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        Err(error) => panic!("waiting for CLI output: {error}"),
+    })
+    .filter(|line| !line.trim().is_empty())
+}
+
+fn assert_quote_table<T: AsRef<str>>(output: &mut impl Iterator<Item = T>) {
+    assert_table(
+        output,
+        "Quote",
+        &[
+            "Instrument",
+            "Bid",
+            "Bid Size",
+            "Ask",
+            "Ask Size",
+            "Time (ns)",
+        ],
+        &[
+            "BTC-USD-PERP.HYPERLIQUID",
+            "44089.0",
+            "0.33833",
+            "44090.0",
+            "0.01814",
+            "123",
+        ],
     );
+}
+
+fn assert_limit_table<T: AsRef<str>>(output: &mut impl Iterator<Item = T>) {
+    assert_table(
+        output,
+        "Limit Order Estimate",
+        &["Instrument", "Limit Price", "Quantity", "Notional"],
+        &[
+            "BTC-USD-PERP.HYPERLIQUID",
+            "50000",
+            "0.010",
+            "500.00000000 USDC",
+        ],
+    );
+}
+
+fn assert_table<T: AsRef<str>>(
+    output: &mut impl Iterator<Item = T>,
+    title: &str,
+    headers: &[&str],
+    row: &[&str],
+) {
+    assert_eq!(output.next().unwrap().as_ref().trim(), title);
+    assert_table_cells(output.next().unwrap().as_ref(), headers);
+    let separator = output.next().unwrap();
+    assert!(
+        separator.as_ref().contains("-+-"),
+        "missing separator for {title}"
+    );
+    assert_table_cells(output.next().unwrap().as_ref(), row);
+}
+
+fn assert_table_cells(line: &str, expected: &[&str]) {
+    let cells: Vec<_> = line
+        .trim()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect();
+    assert_eq!(cells.as_slice(), expected, "{line}");
 }
 
 fn cli_success_log(expression: &str) -> String {
@@ -326,6 +660,10 @@ struct RunningService {
 
 impl RunningService {
     fn start() -> Self {
+        Self::start_with_stdout(lines)
+    }
+
+    fn start_with_stdout(read_stdout: impl FnOnce(ChildStdout) -> Receiver<String>) -> Self {
         let namespace = format!(
             "step02-{}-{}",
             std::process::id(),
@@ -339,7 +677,7 @@ impl RunningService {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdout = lines(child.stdout.take().unwrap());
+        let stdout = read_stdout(child.stdout.take().unwrap());
         let stderr = lines(child.stderr.take().unwrap());
         let service = Self {
             child,
@@ -444,10 +782,22 @@ fn finish_child(child: &mut Child) {
 }
 
 fn lines(stream: impl Read + Send + 'static) -> Receiver<String> {
+    lines_with_pause(stream, None)
+}
+
+fn lines_with_pause(
+    stream: impl Read + Send + 'static,
+    mut resume: Option<Receiver<()>>,
+) -> Receiver<String> {
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
             if send.send(line).is_err() {
+                break;
+            }
+            if let Some(resume) = resume.take()
+                && resume.recv().is_err()
+            {
                 break;
             }
         }

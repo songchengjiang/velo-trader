@@ -1,23 +1,40 @@
 mod command;
+mod credentials;
+mod execution;
 mod local;
+mod reporting;
+mod testnet;
 
-use std::io::{self, Write};
+use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
-use serde::Serialize;
+use engine_dylib::hyperliquid::TestnetExecution;
 use thiserror::Error;
 use tokio::runtime::Builder;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::time::timeout;
 use velo_command::ipc::{Endpoint, LocalListener};
-use velod::{Environment, Service, ServiceError, ServiceStatus};
+use velod::{Environment, Service, ServiceError};
+
+use reporting::{Reporter, report};
 
 #[derive(Parser)]
-#[command(version, about = "Run the local Velo service with an offline engine")]
+#[command(version, about = "Run the local Velo trading simulator")]
 struct Args {
     /// Select the isolated execution environment (paper or testnet).
     #[arg(long, default_value_t)]
     environment: Environment,
+
+    /// Run the simulator without public market data, including on the testnet endpoint.
+    #[arg(long)]
+    offline: bool,
+
+    /// Submit supported orders and query the configured Hyperliquid testnet account.
+    #[arg(long, conflicts_with = "offline")]
+    execute: bool,
 
     /// Stop when standard input closes, for use by a process supervisor.
     #[arg(long)]
@@ -26,6 +43,10 @@ struct Args {
 
 #[derive(Debug, Error)]
 enum RunError {
+    #[error("--execute requires --environment testnet")]
+    ExecutionEnvironment,
+    #[error("could not start Hyperliquid testnet execution: {0}")]
+    Execution(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error("could not register shutdown listeners: {0}")]
@@ -41,6 +62,8 @@ enum RunError {
 impl RunError {
     const fn code(&self) -> &'static str {
         match self {
+            Self::ExecutionEnvironment => "invalid_execution_environment",
+            Self::Execution(_) => "testnet_execution_init_failed",
             Self::Service(_) => "engine_init_failed",
             Self::ShutdownSetup(_) => "shutdown_setup_failed",
             Self::IpcSetup(_) => "ipc_setup_failed",
@@ -61,6 +84,14 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), RunError> {
+    if args.execute && args.environment != Environment::Testnet {
+        return Err(RunError::ExecutionEnvironment);
+    }
+    let credentials = args
+        .execute
+        .then(credentials::load)
+        .transpose()
+        .map_err(|error| RunError::Execution(error.into()))?;
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -76,24 +107,58 @@ fn run(args: Args) -> Result<(), RunError> {
         .then(watch_stdin_eof)
         .transpose()
         .map_err(RunError::ShutdownSetup)?;
+    let reporter = Reporter::start().map_err(RunError::Status)?;
 
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let signals = Signals::register().map_err(RunError::ShutdownSetup)?;
+        let shutdown = wait_for_shutdown(signals, stdin_eof);
+        tokio::pin!(shutdown);
+        let execution = if let Some(credentials) = credentials {
+            let connect = timeout(
+                Duration::from_secs(30),
+                TestnetExecution::connect(credentials.private_key, credentials.account_address),
+            );
+            let execution = tokio::select! {
+                result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
+                result = connect => result.map_err(|error| RunError::Execution(error.into()))?,
+            }
+            .map_err(RunError::Execution)?;
+            Some(Arc::new(execution))
+        } else {
+            None
+        };
         report(service.status()).map_err(RunError::Status)?;
-        local::run(listener, wait_for_shutdown(signals, stdin_eof))
-            .await
-            .map_err(RunError::Ipc)
-    })?;
+        if execution.is_some() {
+            report(&serde_json::json!({"event": "testnet_execution_ready"}))
+                .map_err(RunError::Status)?;
+        }
+        let reports = reporter.sender();
+        if args.environment == Environment::Testnet && !args.offline {
+            let (quotes, market_data) = watch::channel(None);
+            let (stop_feed, feed_shutdown) = oneshot::channel();
+            let market_reports = reports.clone();
+            let commands = async {
+                let result =
+                    local::run(listener, shutdown, Some(market_data), execution, reports).await;
+                let _ = stop_feed.send(());
+                result
+            };
+            let (result, ()) = tokio::join!(
+                commands,
+                testnet::run(quotes, feed_shutdown, market_reports)
+            );
+            result.map_err(RunError::Ipc)
+        } else {
+            local::run(listener, shutdown, None, None, reports)
+                .await
+                .map_err(RunError::Ipc)
+        }
+    });
 
     drop(service);
-    report(&ServiceStatus::ProcessStopped).map_err(RunError::Status)
-}
-
-fn report(message: &impl Serialize) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer(&mut stdout, message)?;
-    writeln!(stdout)?;
-    stdout.flush()
+    drop(runtime);
+    let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
+    result.and(output)
 }
 
 fn watch_stdin_eof() -> io::Result<oneshot::Receiver<io::Result<()>>> {

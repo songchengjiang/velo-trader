@@ -10,5 +10,12 @@ crate-type = ["dylib"]
 [dependencies]
 nautilus-common = { version = "=0.69.0", default-features = false }
 nautilus-core.workspace = true
+nautilus-hyperliquid = { version = "=0.69.0", default-features = false, features = ["high-precision"] }
 nautilus-model.workspace = true
 nautilus-system = { version = "=0.69.0", default-features = false }
+serde_json.workspace = true
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio-tungstenite = "0.30"

@@ -1,4 +1,4 @@
-use super::ActionKind;
+use super::{ActionKind, lex::first_token};
 
 /// Interactive help for the built-in DSL commands.
 pub struct CommandHelp {
@@ -8,12 +8,19 @@ pub struct CommandHelp {
     pub examples: &'static [&'static str],
 }
 
+/// Finds the help entry for the leading command, even if its arguments are incomplete.
+pub fn help_for_expression(input: &str) -> Option<&'static CommandHelp> {
+    let token = first_token(input).ok().flatten()?;
+    COMMAND_HELP.iter().find(|item| token.is(item.name))
+}
+
 pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: "buy",
         syntax: "buy <amount> [stop <price>] | buy risk <budget> stop <price>",
         description: "Market buy shorthand.",
         examples: &[
+            "buy 500$",
             "buy 10000$ if $funding < 0.01% and $spread_bps < 3bps",
             "buy risk 500$ stop $click",
         ],
@@ -43,7 +50,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Stop.as_str(),
         syntax: "stop <buy|sell> [<amount>] at <price>",
-        description: "Stop order. Omitting the amount selects the reducible position size.",
+        description: "Stop order. Testnet execution uses an explicit BTC quantity and numeric trigger price. Omitting the amount selects the reducible position size in simulation.",
         examples: &[
             "stop sell at $entry - 1.5 * $atr(14)",
             "stop buy 0.010 at 51000",
@@ -84,9 +91,16 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Query.as_str(),
-        syntax: "query <target>",
-        description: "Request a named query target.",
-        examples: &["query orders"],
+        syntax: "query <quote|orders|positions|balance> | query order <venue-order-id|0x-cloid>",
+        description: "Read BTC quotes or testnet account data. Order lookups accept a venue order ID or hexadecimal client order ID.",
+        examples: &[
+            "query quote",
+            "query orders",
+            "query positions",
+            "query balance",
+            "query order 123456",
+            "query order 0x00112233445566778899aabbccddeeff",
+        ],
     },
     CommandHelp {
         name: ActionKind::Strategy.as_str(),
@@ -114,7 +128,8 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
 ];
 
 pub const COMMAND_HELP_NOTES: &[&str] = &[
-    "Trading commands run as offline simulations.",
+    "Use velod --environment testnet --execute with a configured account for plain market, limit, and explicit stop orders and account queries.",
+    "Testnet quote queries use public Hyperliquid data. Sliced orders and advanced expressions are available in simulation.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",
     "A price can be absolute (50000) or relative (+100, -1.5%). A chase target can also be a percentage or basis points (3bps).",
     "Use reduce on order actions for reduce-only behavior. The --edge route and if <condition> are preserved in simulation.",

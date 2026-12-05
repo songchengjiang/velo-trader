@@ -9,7 +9,7 @@ use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use help::{COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp};
+pub use help::{COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, help_for_expression};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledCommand {
@@ -45,6 +45,8 @@ pub enum Action {
     },
     Query {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_id: Option<String>,
     },
     Market {
         side: OrderSide,

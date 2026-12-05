@@ -1,10 +1,14 @@
 use std::{fmt, str::FromStr};
 
 use nautilus_model::{
+    data::QuoteTick,
+    events::AccountState,
     identifiers::InstrumentId,
+    reports::{OrderStatusReport, PositionStatusReport},
     types::{Money, Price, Quantity},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::dsl::{CompiledCommand, DslError};
@@ -82,6 +86,22 @@ pub struct CommandResult {
     pub command: CompiledCommand,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<QuoteTick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_estimate: Option<MarketEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<ExchangeResult>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum ExchangeResult {
+    Order(OrderStatusReport),
+    Orders(Vec<OrderStatusReport>),
+    Positions(Vec<PositionStatusReport>),
+    Account(AccountState),
+    OrderStatus(Option<Value>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -89,6 +109,13 @@ pub struct LimitResult {
     pub instrument: InstrumentId,
     pub quantity: Quantity,
     pub limit_price: Price,
+    pub notional: Money,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MarketEstimate {
+    pub reference_price: Price,
+    pub quantity: Quantity,
     pub notional: Money,
 }
 

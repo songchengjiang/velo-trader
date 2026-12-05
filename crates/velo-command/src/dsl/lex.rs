@@ -52,6 +52,10 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token<'_>>, DslError> {
     Ok(tokens)
 }
 
+pub(super) fn first_token(input: &str) -> Result<Option<Token<'_>>, DslError> {
+    Lexer { input, offset: 0 }.next()
+}
+
 struct Lexer<'a> {
     input: &'a str,
     offset: usize,

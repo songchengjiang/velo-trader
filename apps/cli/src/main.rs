@@ -1,3 +1,5 @@
+mod output;
+
 use std::{
     error::Error,
     io::{self, BufRead, IsTerminal, Write},
@@ -8,12 +10,14 @@ use std::{
 use clap::Parser;
 use tokio::time::timeout;
 use velo_command::{
-    dsl::{COMMAND_HELP, COMMAND_HELP_NOTES},
+    dsl::{COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, compile, help_for_expression},
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{Environment, Reply, Request},
 };
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const TESTNET_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const INCOMPLETE_INPUT: &str = "incomplete_input";
 
 #[derive(Parser)]
 #[command(
@@ -98,12 +102,47 @@ async fn execute(environment: Environment, expression: &str) -> Result<(), Box<d
         }
         return Ok(show_help(topic)?);
     }
-    let endpoint = Endpoint::for_environment(environment)?;
-    let simulated = send_command(&endpoint, expression).await?;
-    let status = if simulated { "ok (simulated)" } else { "ok" };
+    let command_timeout = match environment {
+        Environment::Paper => PAPER_COMMAND_TIMEOUT,
+        Environment::Testnet => TESTNET_COMMAND_TIMEOUT,
+    };
+    let reply = match send_command(environment, expression, command_timeout).await {
+        Ok(reply) => reply,
+        Err(transport_error) => {
+            if help_for_expression(expression).is_some()
+                && let Err(error) = compile(expression)
+                && error.code == INCOMPLETE_INPUT
+            {
+                Reply::CommandError {
+                    error: error.into(),
+                }
+            } else {
+                return Err(transport_error);
+            }
+        }
+    };
+    let (simulated, result) = match reply {
+        Reply::CommandResult { simulated, result } => (simulated, result),
+        Reply::CommandError { error } => {
+            if error.code == INCOMPLETE_INPUT
+                && let Some(item) = help_for_expression(expression)
+            {
+                let mut stdout = io::stdout().lock();
+                write_command_help(&mut stdout, item)?;
+                stdout.flush()?;
+            }
+            return Err(error.into());
+        }
+    };
+    let status = match (simulated, environment) {
+        (true, _) => "ok (simulated)",
+        (false, Environment::Testnet) => "ok (testnet)",
+        (false, Environment::Paper) => "ok",
+    };
     let command = expression.replace(['\r', '\n'], " ");
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "velo: {status} | {command}")?;
+    output::write_result(&mut stdout, &result)?;
     stdout.flush()?;
     Ok(())
 }
@@ -139,42 +178,53 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
                         format!("Unknown command {name:?}. Type help to list commands"),
                     )
                 })?;
-            writeln!(stdout, "{}", item.description)?;
-            writeln!(stdout, "  {}", item.syntax)?;
-            writeln!(stdout, "Examples")?;
-            for example in item.examples {
-                writeln!(stdout, "  {example}")?;
-            }
+            write_command_help(&mut stdout, item)?;
         }
     }
     stdout.flush()
 }
 
-async fn send_command(endpoint: &Endpoint, expression: &str) -> Result<bool, Box<dyn Error>> {
+fn write_command_help(stdout: &mut impl Write, item: &CommandHelp) -> io::Result<()> {
+    writeln!(stdout, "{}", item.description)?;
+    writeln!(stdout, "  {}", item.syntax)?;
+    writeln!(stdout, "Examples")?;
+    for example in item.examples {
+        writeln!(stdout, "  {example}")?;
+    }
+    Ok(())
+}
+
+async fn send_command(
+    environment: Environment,
+    expression: &str,
+    command_timeout: Duration,
+) -> Result<Reply, Box<dyn Error>> {
+    let endpoint = Endpoint::for_environment(environment)?;
     let request = Request {
         expression: expression.to_owned(),
     };
 
-    timeout(COMMAND_TIMEOUT, async {
-        let mut stream = connect(endpoint).await.map_err(|error| {
+    timeout(command_timeout, async {
+        let mut stream = connect(&endpoint).await.map_err(|error| {
             io::Error::new(error.kind(), format!("could not connect to velod: {error}"))
         })?;
         write_frame(&mut stream, &request).await?;
-        match read_frame(&mut stream).await? {
-            Some(Reply::CommandResult { simulated, .. }) => Ok(simulated),
-            Some(Reply::CommandError { error }) => Err(error.into()),
-            None => Err(io::Error::new(
+        read_frame(&mut stream).await?.ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "velod closed the connection without a reply",
             )
-            .into()),
-        }
+            .into()
+        })
     })
     .await
     .map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            "velod did not reply within 5 seconds",
+            format!(
+                "velod did not reply within {} seconds",
+                command_timeout.as_secs()
+            ),
         )
     })?
 }

@@ -1,5 +1,7 @@
 //! Rust interface to the pinned NautilusTrader engine.
 
+pub mod hyperliquid;
+
 use std::{cell::Cell, io};
 
 use nautilus_common::{enums::Environment, logging::logger::LoggerConfig};

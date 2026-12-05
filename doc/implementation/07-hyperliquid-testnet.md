@@ -2,6 +2,30 @@
 
 **前置：06。** 沿用 01 的 Rust 原生动态链接。在同一条命令、风控和账本路径下接入 Hyperliquid，先验证候选发布物可以替换引擎库，再证明测试网委托可按原单号从重启中恢复。仅连接已有授权的测试网账户，主网交易、充值转账与真实收费另有发布条件。依赖项见[实施总表](README.md)、[交易适配契约](../design/execution.md)和[引擎及凭据边界](../velo_v2_0.md)第六章。
 
+## 公开行情模拟
+
+`velod --environment testnet` 使用 NautilusTrader 0.69.0 的 Hyperliquid 适配器，通过测试网公开 HTTP API 获取 BTC 永续合约规格，再通过官方 WebSocket 订阅该合约的最优买卖报价。`process_ready` 表示本地命令端点已就绪，`market_data_ready` 表示已收到可用报价。连接失败时服务输出 `market_data_unavailable` 并重试。WebSocket 适配器处理重连与重订阅，服务会丢弃已失效的报价并等待下一笔更新。测试网仅在最优报价变化时推送，报价收到后保留 30 秒。[测试网 WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket) · [BBO 订阅规则](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
+
+在同一环境的 CLI 中运行 `query quote`，可在行情表中查看品种、买卖报价及数量和纳秒级行情时间戳。`buy 500$` 和 `sell 0.01` 显示市价估算表，采用买入卖一价或卖出买一价估算数量和名义金额。`velod` 将报价和估算分别记录为 JSON 的 `result.quote` 和 `result.market_estimate`。行情缺失时，这些命令返回 `market_data_unavailable`。市价估算在本地完成，也无需账户凭据。[启动命令及示例](../../README.md#hyperliquid-测试网行情模拟)
+
+## 测试网委托与查询
+
+在仓库根目录的本地 `.env` 中填写已获授权的测试网 API 钱包私钥 `HYPERLIQUID_TESTNET_PK` 和实际交易账户的公开地址 `HYPERLIQUID_ACCOUNT_ADDRESS`。从该目录通过 `velod --environment testnet --execute` 开启测试网委托。服务每次启动都会读取当前目录的 `.env`，已设置的同名进程环境变量优先。CLI 用 `--environment testnet` 连接服务。普通 `testnet` 和 `paper` 启动方式执行模拟。[启动步骤](../../README.md#hyperliquid-测试网下单) · [Hyperliquid API 钱包](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
+
+委托由 NautilusTrader 适配器签名后经 WebSocket 发送至官方测试网。报价走 WebSocket，账户查询通过同一适配器的 HTTP `/info` 读取快照。CLI 显示 `ok (testnet)` 和结果表，覆盖订单回执、订单查询、仓位、余额和保证金。查询没有记录时，CLI 会显示提示。`velod` 输出完整 JSON，成交以回执及查单状态为准。[官方 WebSocket 请求](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/post-requests) · [官方订单查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
+
+| 动作 | 命令示例和行为 |
+| --- | --- |
+| 市价买卖 | `buy 500$`、`sell 0.01`、`market buy 0.01`。适配器使用最新买卖报价生成带价格边界的 IOC 委托 |
+| 限价买卖 | `limit buy 0.01 at 40000`、`limit sell 500$ at 50000`。数值限价使用 GTC |
+| 止损 | `stop sell 0.01 at 40000 reduce`。使用显式 BTC 数量和数值触发价，触发后执行市价止损 |
+| 行情与账户 | `query quote`、`query orders`、`query positions`、`query balance`。挂单和仓位查询限于 BTC 永续 |
+| 单笔订单 | `query order <OID>` 或 `query order <0xCLOID>`。支持查询已结束的委托 |
+
+支持的买卖命令可加 `reduce`。拆单、条件、`risk`、随单止损、`--edge`、撤单、省略数量、百分比和符号表达式在执行模式返回诊断。若订单结果不确定，用回执中的 CLOID 执行 `query order <0xCLOID>` 核对原委托，再决定是否提交新委托。在线订单生命周期和重启对账按下文单独验收。
+
+委托校验后直接通过已连接的 WebSocket 提交。服务的 JSON 由独立线程写入终端。输出持续阻塞且队列已满时，服务丢弃超出队列容量的终端日志，恢复后以 `output_dropped` 报告次数。CLI 仍根据交易所回执显示结果。
+
 ## 构建与接线
 
 1. **复验候选发布物的动态依赖。** 在 `crates/engine-dylib/` 沿用 01 锁定的 NautilusTrader 版本。记录 `rustc -Vv`、目标三元组、`Cargo.lock`、启用特性（包含 `high-precision`）、构建配置与链接参数。检查候选 `velod` 的动态依赖，确认操作系统实际装载 `engine-dylib`。按拟交付的源码和构建说明独立重建一份兼容库，在库内部加入诊断可见的变更。停机替换后，用原候选 `velod` 启动并观察该变更，再跑同一纸面用例。保留替换前后的库哈希和同一 `velod` 的哈希。[Rust 链接规则](https://doc.rust-lang.org/reference/linkage.html) · [LGPL v3 第 4 条](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc10/LICENSE)

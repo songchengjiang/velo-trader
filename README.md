@@ -37,29 +37,67 @@ cargo run --locked -p velo-cli
 velo> help
 velo> help limit
 velo> limit buy 500$ at 50000
-velo: ok (simulated) | limit buy 500$ at 50000
 velo> limit sell 500$ at 50000
-velo: ok (simulated) | limit sell 500$ at 50000
 velo> limit buy 500$ at $click
-velo: ok (simulated) | limit buy 500$ at $click
 velo> exit
 ```
 
 `help` 在 CLI 窗口列出命令、语法和示例。用 `help limit` 查询单个命令。服务尚未启动时也可以查询。
 
+命令缺少参数时，按回车即可看到该命令的语法和示例。输入 `query` 会列出查询选项，输入 `query order` 会提示订单编号，输入 `limit buy` 会显示完整的限价单写法。CLI 显示诊断和帮助后继续等待输入。服务未启动时，CLI 根据本地语法提供同样的帮助。
+
 ```powershell
 cargo run --locked -p velo-cli -- help
 ```
 
-收到成功回复后，CLI 在标准输出写一行确认日志，显示模拟状态和原命令。`velod` 在第一个窗口输出完整的 `command_result`。两条数值限价使用固定 BTC 永续品种换算，`result.limit` 中的数量为 `0.010 BTC`，限价为 `50000`，名义金额为 `500.00000000 USDC`。带 `$click` 的限价在 `result.command` 中保留表达式及其依赖。命令出错时，CLI 将诊断写入标准错误并继续等待输入。输入 `exit`、按 `Ctrl+C` 或发送 EOF 可结束 CLI。在第一个窗口按 `Ctrl+C` 停止服务。[更多买卖示例](doc/implementation/02-command-session.md#买卖命令示例)
+收到成功回复后，CLI 输出包含模拟状态和原命令的确认日志，并用表格显示可用的结果。两条数值限价的结果表展示固定 BTC 永续合约、数量 `0.010 BTC`、限价 `50000` 和名义金额 `500.00000000 USDC`。`velod` 在第一个窗口输出完整的 `command_result` JSON，带 `$click` 的限价在 `result.command` 中保留表达式及其依赖。命令出错时，CLI 将诊断写入标准错误并继续等待输入。输入 `exit`、按 `Ctrl+C` 或发送 EOF 可结束 CLI。在第一个窗口按 `Ctrl+C` 停止服务。[更多买卖示例](doc/implementation/02-command-session.md#买卖命令示例)
 
-脚本可将命令写在启动参数中，收到回复并输出日志后退出。PowerShell 中用单引号包住 `500$`。
+脚本可将命令写在启动参数中，收到回复并输出确认和结果后退出。单次调用缺少参数时也会显示相关帮助，并返回非零退出码。PowerShell 中用单引号包住 `500$`。
 
 ```powershell
 cargo run --locked -p velo-cli -- limit buy '500$' at 50000
 ```
 
-两个入口默认选用 `paper`。两端都传入 `--environment testnet` 可切换到另一个离线端点。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
+两个入口默认选用离线的 `paper`。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
+
+## Hyperliquid 测试网行情模拟
+
+在第一个窗口启动测试网服务。NautilusTrader 0.69.0 适配器通过测试网公开 HTTP API 加载 BTC 永续合约规格，再通过 WebSocket 订阅最优买卖报价。公开行情无需账户。[NautilusTrader 适配器](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [Hyperliquid WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
+
+```powershell
+cargo run --locked -p velod -- --environment testnet
+```
+
+服务先输出 `process_ready`，收到可用报价后输出 `market_data_ready`。在第二个窗口启动同一环境的 CLI。
+
+```powershell
+cargo run --locked -p velo-cli -- --environment testnet
+```
+
+```text
+velo> query quote
+velo> buy 500$
+velo> sell 0.01
+```
+
+`query quote` 在 CLI 用表格显示品种、买一和卖一的价格与数量，以及行情时间戳。上述市价买卖显示估算结果，使用买入卖一价、卖出买一价及测试网合约规格。`velod` 将报价和估算分别记录为 `result.quote` 和 `result.market_estimate`。连接失败或已有报价失效时留意 `market_data_unavailable`，待新鲜报价恢复后重试。要在 `testnet` 的本地端点运行离线模拟，在 `velod` 启动命令后加 `--offline`。[测试网行为与验证](doc/implementation/07-hyperliquid-testnet.md#公开行情模拟)
+
+## Hyperliquid 测试网下单
+
+在仓库根目录的 `.env` 中填写已授权的测试网 API 钱包私钥和实际交易账户的公开地址。这份本地文件已加入 Git 忽略规则。
+
+```dotenv
+HYPERLIQUID_TESTNET_PK=<测试网 API 钱包私钥>
+HYPERLIQUID_ACCOUNT_ADDRESS=<交易账户的公开地址>
+```
+
+从仓库根目录启动服务。`velod` 每次启动测试网下单模式时读取当前目录的 `.env`。已设置的同名进程环境变量优先。
+
+```powershell
+cargo run --locked -p velod -- --environment testnet --execute
+```
+
+在另一个窗口直接运行 `cargo run --locked -p velo-cli -- --environment testnet`，然后用 `query balance`、`query positions` 和 `query orders` 核对账户。CLI 以 `ok (testnet)` 确认测试网回复，并用表格显示订单回执或查询结果。查询没有记录时，CLI 会显示提示。市价、限价和显式数量止损单的命令示例见阶段 07。[测试网委托与查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
 
 ## Windows 引擎替换验收
 

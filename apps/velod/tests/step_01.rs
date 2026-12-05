@@ -49,6 +49,63 @@ fn invalid_configuration_never_becomes_ready() {
         velod("step01-invalid").arg("--environment"),
         "--environment",
     );
+    let program = env!("CARGO_BIN_EXE_velod");
+    assert_rejected(
+        Command::new(program).args(["--environment", "paper", "--execute"]),
+        "invalid_execution_environment",
+    );
+    let clean_directory = temp_directory();
+    assert_rejected(
+        Command::new(program)
+            .current_dir(clean_directory.path())
+            .env(
+                "VELO_IPC_NAMESPACE",
+                format!("step01-credentials-{}", std::process::id()),
+            )
+            .env_remove("HYPERLIQUID_TESTNET_PK")
+            .args(["--environment", "testnet", "--execute"]),
+        "Set HYPERLIQUID_TESTNET_PK",
+    );
+}
+
+#[test]
+fn testnet_execution_loads_local_credentials_and_prefers_environment_values() {
+    let directory = temp_directory();
+    let invalid_key = "invalid-testnet-key-sentinel";
+    std::fs::write(
+        directory.path().join(".env"),
+        format!(
+            "\u{feff}HYPERLIQUID_TESTNET_PK={invalid_key}\r\nHYPERLIQUID_ACCOUNT_ADDRESS=0x0000000000000000000000000000000000000000\r\n"
+        ),
+    )
+    .unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_velod"));
+        command
+            .current_dir(directory.path())
+            .env(
+                "VELO_IPC_NAMESPACE",
+                format!("step01-dotenv-{}", std::process::id()),
+            )
+            .env_remove("HYPERLIQUID_TESTNET_PK")
+            .env_remove("HYPERLIQUID_ACCOUNT_ADDRESS")
+            .args(["--environment", "testnet", "--execute"]);
+        command
+    };
+    let output = command().output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("Invalid HYPERLIQUID_TESTNET_PK"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(invalid_key));
+    assert!(output.stdout.is_empty());
+
+    assert_rejected(
+        command().env("HYPERLIQUID_TESTNET_PK", ""),
+        "Set HYPERLIQUID_TESTNET_PK",
+    );
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -182,6 +239,7 @@ fn velod(namespace: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_velod"));
     command
         .env("VELO_IPC_NAMESPACE", namespace)
+        .arg("--offline")
         .arg("--shutdown-on-stdin-eof");
     command
 }

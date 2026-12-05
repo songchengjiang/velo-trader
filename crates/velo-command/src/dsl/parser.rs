@@ -110,9 +110,7 @@ impl<'a> Parser<'a> {
                 })?;
                 Action::Cancel { order_id }
             }
-            ActionKind::Query => Action::Query {
-                target: self.identifier("a query target")?.to_owned(),
-            },
+            ActionKind::Query => self.query()?,
             ActionKind::Market => {
                 let side = self.side()?;
                 self.market(side)?
@@ -196,6 +194,30 @@ impl<'a> Parser<'a> {
                 all: self.accept("--all"),
             },
         })
+    }
+
+    fn query(&mut self) -> Result<Action, DslError> {
+        let target = self.identifier("a query target")?.to_owned();
+        let order_id = if target == "order" {
+            let offset = self.offset();
+            let id = self.identifier("a venue order ID or 0x client order ID")?;
+            let numeric = id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<u64>().is_ok();
+            let hexadecimal = id.strip_prefix("0x").is_some_and(|hex| {
+                hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            if !numeric && !hexadecimal {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    offset,
+                    "Expected a venue order ID or a 0x-prefixed 32-digit hexadecimal client order ID",
+                ));
+            }
+            Some(id.to_owned())
+        } else {
+            None
+        };
+
+        Ok(Action::Query { target, order_id })
     }
 
     fn strategy(&mut self) -> Result<StrategyCommand, DslError> {
