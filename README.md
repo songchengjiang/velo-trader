@@ -99,6 +99,12 @@ cargo run --locked -p velod -- --environment testnet --execute
 
 在另一个窗口直接运行 `cargo run --locked -p velo-cli -- --environment testnet`，然后用 `query balance`、`query positions` 和 `query orders` 核对账户。CLI 以 `ok (testnet)` 确认测试网回复，并用表格显示订单回执或查询结果。查询没有记录时，CLI 会显示提示。市价、限价和显式数量止损单的命令示例见阶段 07。[测试网委托与查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
 
+`cancel <OID>` 或 `cancel <0xCLOID>` 撤销单笔 BTC 永续委托。CLI 收到场所成功回执才显示 `CANCELED`。撤单被拒或结果未知时，用 `query order <原订单编号>` 核对。`query fills` 按时间从新到旧显示最多 50 笔近期 BTC 永续成交，含价格、数量和手续费。[撤单与成交查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
+
+服务输出 `testnet_execution_ready` 后可以查询账户。市价单和平仓还需要 `market_data_ready` 和仍然有效的报价。`close` 查询当前 BTC 永续仓位后提交只减仓 IOC 市价单，`close 0.001` 指定平仓数量。输入 `query positions` 可核对成交后的剩余仓位。[平仓规则](doc/implementation/07-hyperliquid-testnet.md#平仓)
+
+测试网下单模式会在启动目录建立 `.velo-testnet.sqlite3`，按账户保存订单与成交。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，可以用返回的 CLOID 执行 `query order <0xCLOID>`。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
+
 ## Windows 引擎替换验收
 
 `velod.exe` 在启动时加载 `engine_dylib.dll` 和锁定工具链的 Rust 标准库 DLL。`cargo run` 会配置开发环境的库搜索路径。直接启动构建产物时，将其所需的 DLL 放在同一目录。

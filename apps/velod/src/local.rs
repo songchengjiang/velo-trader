@@ -1,6 +1,5 @@
 use std::{future::Future, io, sync::Arc, time::Duration};
 
-use engine_dylib::hyperliquid::TestnetExecution;
 use tokio::{sync::Semaphore, time::timeout};
 use velo_command::{
     ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
@@ -8,6 +7,7 @@ use velo_command::{
 };
 
 use crate::{
+    live::LiveExecution,
     reporting::{Report, Reports},
     testnet::{MarketData, Snapshot},
 };
@@ -19,7 +19,7 @@ pub async fn run(
     mut listener: LocalListener,
     shutdown: impl Future<Output = io::Result<()>>,
     market_data: Option<MarketData>,
-    execution: Option<Arc<TestnetExecution>>,
+    execution: Option<Arc<LiveExecution>>,
     reports: Reports,
 ) -> io::Result<()> {
     let available = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -46,18 +46,20 @@ pub async fn run(
 async fn serve(
     mut stream: LocalConnection,
     market_data: Option<MarketData>,
-    execution: Option<&TestnetExecution>,
+    execution: Option<&LiveExecution>,
     reports: &Reports,
 ) {
     let reply = match timeout(FRAME_TIMEOUT, read_frame(&mut stream)).await {
         Ok(Ok(Some(Request { expression }))) if let Some(execution) = execution => {
-            let quote = market_data.as_ref().and_then(|quotes| {
-                quotes
-                    .borrow()
-                    .as_ref()
-                    .and_then(Snapshot::fresh)
-                    .map(|(_, quote)| quote)
-            });
+            let quote = || {
+                market_data.as_ref().and_then(|quotes| {
+                    quotes
+                        .borrow()
+                        .as_ref()
+                        .and_then(Snapshot::fresh)
+                        .map(|(_, quote)| quote)
+                })
+            };
             match crate::execution::execute(execution, &expression, quote).await {
                 Ok(result) => Reply::CommandResult {
                     simulated: false,

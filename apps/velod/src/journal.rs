@@ -1,0 +1,601 @@
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use engine_dylib::hyperliquid::HyperliquidOrderStatus;
+use nautilus_model::{
+    enums::OrderStatus,
+    reports::{FillReport, OrderStatusReport},
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+const SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JournalError {
+    #[error("SQLite order journal: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("order journal worker: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+    #[error("order journal serialization: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported order journal schema version {0}")]
+    Schema(i64),
+    #[error("order journal requires SQLite WAL mode")]
+    WalUnavailable,
+    #[error("order journal connection lock is poisoned")]
+    Poisoned,
+    #[error("invalid order journal {0}")]
+    Invalid(&'static str),
+}
+
+#[derive(Clone)]
+pub(crate) struct Journal {
+    connection: Arc<Mutex<Connection>>,
+    account: Arc<str>,
+}
+
+struct OrderFact {
+    venue_order_id: String,
+    client_order_id: Option<String>,
+    state: OrderState,
+    payload: String,
+}
+
+struct OrderState {
+    status: OrderStatus,
+    venue_timestamp: Option<i64>,
+    filled_qty: Option<Decimal>,
+}
+
+impl Journal {
+    pub(crate) fn open(path: &Path, account: &str) -> Result<Self, JournalError> {
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(2))?;
+        let mode: String =
+            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(JournalError::WalUnavailable);
+        }
+        connection.pragma_update(None, "synchronous", "FULL")?;
+
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => {
+                transaction.execute_batch(
+                    "CREATE TABLE order_intents (
+                        account TEXT NOT NULL,
+                        cloid TEXT NOT NULL,
+                        client_order_id TEXT NOT NULL,
+                        intent TEXT NOT NULL,
+                        venue_order_id TEXT,
+                        rejection TEXT,
+                        PRIMARY KEY (account, cloid),
+                        UNIQUE (account, client_order_id),
+                        UNIQUE (account, venue_order_id)
+                    );
+                    CREATE TABLE order_events (
+                        sequence INTEGER PRIMARY KEY,
+                        account TEXT NOT NULL,
+                        venue_order_id TEXT NOT NULL,
+                        venue_timestamp_ns INTEGER,
+                        status TEXT NOT NULL,
+                        terminal INTEGER NOT NULL,
+                        filled_qty TEXT,
+                        payload TEXT NOT NULL
+                    );
+                    CREATE INDEX order_events_latest
+                        ON order_events (account, venue_order_id, sequence DESC);
+                    CREATE TABLE fills (
+                        account TEXT NOT NULL,
+                        instrument_id TEXT NOT NULL,
+                        trade_id TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        PRIMARY KEY (account, instrument_id, trade_id)
+                    );",
+                )?;
+                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            other => return Err(JournalError::Schema(other)),
+        }
+        transaction.commit()?;
+
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+            account: Arc::from(account),
+        })
+    }
+
+    pub(crate) async fn record_intent(
+        &self,
+        cloid: &str,
+        client_order_id: &str,
+        intent: &str,
+    ) -> Result<(), JournalError> {
+        let cloid = cloid.to_owned();
+        let client_order_id = client_order_id.to_owned();
+        let intent = intent.to_owned();
+        self.run(move |connection, account| {
+            connection.execute(
+                "INSERT INTO order_intents (account, cloid, client_order_id, intent)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account, cloid, client_order_id, intent],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn record_ack(&self, report: &OrderStatusReport) -> Result<(), JournalError> {
+        // The adapter stamps submission acknowledgements with the local clock.
+        self.record_fact(OrderFact {
+            venue_order_id: report.venue_order_id.to_string(),
+            client_order_id: report.client_order_id.map(|id| id.to_string()),
+            state: OrderState {
+                status: report.order_status,
+                venue_timestamp: None,
+                filled_qty: Some(report.filled_qty.as_decimal()),
+            },
+            payload: serde_json::to_string(report)?,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_recovery(
+        &self,
+        cloid: &str,
+        entry: &Value,
+    ) -> Result<bool, JournalError> {
+        let order = &entry["order"];
+        if order["cloid"]
+            .as_str()
+            .is_some_and(|returned| !returned.eq_ignore_ascii_case(cloid))
+        {
+            return Err(JournalError::Invalid("recovery CLOID"));
+        }
+        let oid = order["oid"]
+            .as_u64()
+            .ok_or(JournalError::Invalid("recovery order ID"))?;
+        let status_time = entry["statusTimestamp"]
+            .as_u64()
+            .filter(|time| *time > 0)
+            .or_else(|| order["timestamp"].as_u64())
+            .and_then(|time| time.checked_mul(1_000_000))
+            .ok_or(JournalError::Invalid("recovery timestamp"))?;
+        let venue_status: HyperliquidOrderStatus = serde_json::from_value(entry["status"].clone())?;
+        let mut status = OrderStatus::from(venue_status);
+        let filled_qty = match (order["origSz"].as_str(), order["sz"].as_str()) {
+            (Some(original), Some(remaining)) => {
+                let original = parse_quantity(original)?.abs();
+                let remaining = parse_quantity(remaining)?.abs();
+                let filled = original - remaining;
+                if filled < Decimal::ZERO {
+                    return Err(JournalError::Invalid("recovery filled quantity"));
+                }
+                // Hyperliquid can use "filled" when an IOC remainder was canceled.
+                if status == OrderStatus::Filled && remaining > Decimal::ZERO {
+                    status = OrderStatus::Canceled;
+                }
+                Some(filled)
+            }
+            _ => None,
+        };
+
+        self.record_fact(OrderFact {
+            venue_order_id: oid.to_string(),
+            client_order_id: Some(cloid.to_owned()),
+            state: OrderState {
+                status,
+                venue_timestamp: Some(timestamp(status_time)?),
+                filled_qty,
+            },
+            payload: serde_json::to_string(entry)?,
+        })
+        .await
+    }
+
+    pub(crate) async fn record_rejection(
+        &self,
+        cloid: &str,
+        code: &str,
+    ) -> Result<(), JournalError> {
+        let cloid = cloid.to_owned();
+        let code = code.to_owned();
+        self.run(move |connection, account| {
+            connection.execute(
+                "UPDATE order_intents SET rejection = ?3
+                 WHERE account = ?1 AND cloid = ?2 AND venue_order_id IS NULL AND rejection IS NULL",
+                params![account, cloid, code],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn pending(&self) -> Result<Vec<String>, JournalError> {
+        self.run(|connection, account| {
+            let mut statement = connection.prepare(
+                "SELECT intent.cloid FROM order_intents AS intent
+                 WHERE intent.account = ?1 AND intent.rejection IS NULL AND COALESCE((
+                    SELECT event.terminal FROM order_events AS event
+                    WHERE event.account = intent.account AND event.venue_order_id = intent.venue_order_id
+                    ORDER BY event.sequence DESC LIMIT 1
+                 ), 0) = 0 ORDER BY intent.cloid",
+            )?;
+            Ok(statement
+                .query_map([account], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn record_fill(&self, report: &FillReport) -> Result<bool, JournalError> {
+        let trade_id = report.trade_id.to_string();
+        let instrument_id = report.instrument_id.to_string();
+        let venue_order_id = report.venue_order_id.to_string();
+        let client_order_id = report.client_order_id.map(|id| id.to_string());
+        let payload = serde_json::to_string(report)?;
+        self.run(move |connection, account| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            link_order(&transaction, account, &venue_order_id, client_order_id.as_deref())?;
+            let inserted = transaction.execute(
+                "INSERT INTO fills (account, instrument_id, trade_id, payload) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (account, instrument_id, trade_id) DO NOTHING",
+                params![account, instrument_id, trade_id, payload],
+            )?;
+            transaction.commit()?;
+            Ok(inserted > 0)
+        })
+        .await
+    }
+
+    async fn record_fact(&self, fact: OrderFact) -> Result<bool, JournalError> {
+        self.run(move |connection, account| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            link_order(
+                &transaction,
+                account,
+                &fact.venue_order_id,
+                fact.client_order_id.as_deref(),
+            )?;
+            let previous = transaction
+                .query_row(
+                    "SELECT status, venue_timestamp_ns, filled_qty FROM order_events
+                     WHERE account = ?1 AND venue_order_id = ?2 ORDER BY sequence DESC LIMIT 1",
+                    params![account, fact.venue_order_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let mut state = fact.state;
+            if let Some((status, venue_timestamp, filled_qty)) = previous {
+                let previous = OrderState {
+                    status: status
+                        .parse()
+                        .map_err(|_| JournalError::Invalid("stored order status"))?,
+                    venue_timestamp,
+                    filled_qty: filled_qty.as_deref().map(parse_quantity).transpose()?,
+                };
+                state.filled_qty = state.filled_qty.or(previous.filled_qty);
+                if !state.advances(&previous) {
+                    transaction.commit()?;
+                    return Ok(false);
+                }
+            }
+            transaction.execute(
+                "INSERT INTO order_events
+                    (account, venue_order_id, venue_timestamp_ns, status, terminal, filled_qty, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    account,
+                    fact.venue_order_id,
+                    state.venue_timestamp,
+                    state.status.as_ref(),
+                    state.status.is_closed(),
+                    state.filled_qty.map(|qty| qty.to_string()),
+                    fact.payload,
+                ],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Connection, &str) -> Result<T, JournalError> + Send + 'static,
+    ) -> Result<T, JournalError> {
+        let journal = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = journal
+                .connection
+                .lock()
+                .map_err(|_| JournalError::Poisoned)?;
+            run(&mut connection, &journal.account)
+        })
+        .await?
+    }
+}
+
+impl OrderState {
+    fn advances(&self, previous: &Self) -> bool {
+        if (previous.status.is_closed() && !self.status.is_closed())
+            || (self.status != OrderStatus::Voided && self.filled_qty < previous.filled_qty)
+        {
+            return false;
+        }
+        match (self.venue_timestamp, previous.venue_timestamp) {
+            (Some(incoming), Some(stored)) if incoming != stored => return incoming > stored,
+            (Some(_), None) => return true,
+            (None, Some(_)) => return self.status.is_closed() && !previous.status.is_closed(),
+            _ => {}
+        }
+
+        // More than one transition can share the same millisecond venue timestamp.
+        fn precedence(status: OrderStatus) -> u8 {
+            match status {
+                OrderStatus::Voided => 5,
+                OrderStatus::Filled => 4,
+                status if status.is_closed() => 3,
+                OrderStatus::PartiallyFilled => 2,
+                OrderStatus::Triggered => 1,
+                _ => 0,
+            }
+        }
+
+        let incoming = precedence(self.status);
+        let stored = precedence(previous.status);
+        incoming > stored || (incoming == stored && self.filled_qty > previous.filled_qty)
+    }
+}
+
+fn link_order(
+    connection: &Connection,
+    account: &str,
+    venue_order_id: &str,
+    client_order_id: Option<&str>,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE order_intents SET venue_order_id = ?2, rejection = NULL
+         WHERE account = ?1 AND (cloid = ?3 OR client_order_id = ?3)
+         AND venue_order_id IS NULL",
+        params![account, venue_order_id, client_order_id],
+    )?;
+    Ok(())
+}
+
+fn parse_quantity(value: &str) -> Result<Decimal, JournalError> {
+    value
+        .parse()
+        .map_err(|_| JournalError::Invalid("order quantity"))
+}
+
+fn timestamp(nanos: u64) -> Result<i64, JournalError> {
+    i64::try_from(nanos).map_err(|_| JournalError::Invalid("order timestamp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        enums::{LiquiditySide, OrderSide, OrderType, TimeInForce},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+        types::{Price, Quantity},
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    const ACCOUNT: &str = "account-one";
+    const CLOID: &str = "0x00112233445566778899aabbccddeeff";
+    const CLIENT_ID: &str = "our-client-order-id";
+    const INSTRUMENT: &str = "BTC-USD-PERP.HYPERLIQUID";
+
+    #[tokio::test]
+    async fn restart_keeps_unknown_intents_pending_for_lookup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        journal
+            .record_intent(CLOID, CLIENT_ID, "buy 20$")
+            .await
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+        assert!(
+            journal
+                .record_intent(CLOID, CLIENT_ID, "buy 20$")
+                .await
+                .is_err()
+        );
+        let other = Journal::open(&path, "other-account").unwrap();
+        assert!(other.pending().await.unwrap().is_empty());
+        other
+            .record_intent(CLOID, CLIENT_ID, "sell 20$")
+            .await
+            .unwrap();
+
+        let entry = json!({
+            "order": {"oid": u64::MAX, "cloid": CLOID, "origSz": "0.002", "sz": "0.001"},
+            "status": "filled",
+            "statusTimestamp": 4,
+        });
+        assert!(journal.record_recovery(CLOID, &entry).await.unwrap());
+        assert!(!journal.record_recovery(CLOID, &entry).await.unwrap());
+        assert!(journal.pending().await.unwrap().is_empty());
+        assert_eq!(other.pending().await.unwrap(), [CLOID]);
+        drop(journal);
+
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        assert!(journal.pending().await.unwrap().is_empty());
+        let (status, payload): (String, String) = journal
+            .run(|connection, account| {
+                Ok(connection.query_row(
+                    "SELECT status, payload FROM order_events WHERE account = ?1",
+                    [account],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(status, "CANCELED");
+        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), entry);
+    }
+
+    #[tokio::test]
+    async fn order_updates_link_duplicates_and_stale_events_without_regressing() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), ACCOUNT).unwrap();
+        journal
+            .record_intent(CLOID, CLIENT_ID, "buy 20$")
+            .await
+            .unwrap();
+        journal
+            .record_rejection(CLOID, "venue_rejected")
+            .await
+            .unwrap();
+        assert!(journal.pending().await.unwrap().is_empty());
+
+        let open = rest_order("open", "0.002", 2);
+        assert!(journal.record_recovery(CLOID, &open).await.unwrap());
+        assert!(!journal.record_recovery(CLOID, &open).await.unwrap());
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+        journal
+            .record_rejection(CLOID, "venue_rejected")
+            .await
+            .unwrap();
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+
+        let partial = rest_order("open", "0.001", 2);
+        assert!(journal.record_recovery(CLOID, &partial).await.unwrap());
+        assert!(!journal.record_recovery(CLOID, &open).await.unwrap());
+        let terminal = rest_order("filled", "0.000", 2);
+        assert!(journal.record_recovery(CLOID, &terminal).await.unwrap());
+        let stale = rest_order("canceled", "0.000", 1);
+        assert!(!journal.record_recovery(CLOID, &stale).await.unwrap());
+        let reopened = rest_order("open", "0.000", 3);
+        assert!(!journal.record_recovery(CLOID, &reopened).await.unwrap());
+        assert!(journal.pending().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn venue_status_supersedes_later_local_ack_timestamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), ACCOUNT).unwrap();
+        journal
+            .record_intent(CLOID, CLIENT_ID, "buy 20$")
+            .await
+            .unwrap();
+
+        let ack = submit_ack();
+        journal.record_ack(&ack).await.unwrap();
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+
+        let accepted = rest_order("open", "0.002", 2);
+        assert!(journal.record_recovery(CLOID, &accepted).await.unwrap());
+        assert!(!journal.record_recovery(CLOID, &accepted).await.unwrap());
+        journal.record_ack(&ack).await.unwrap();
+        assert!(!journal.record_recovery(CLOID, &accepted).await.unwrap());
+
+        let canceled = rest_order("canceled", "0.002", 3);
+        assert!(journal.record_recovery(CLOID, &canceled).await.unwrap());
+        journal.record_ack(&ack).await.unwrap();
+        assert!(journal.pending().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fill_dedupe_survives_reopen_and_respects_account_and_instrument() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        let fill = fill_report(INSTRUMENT);
+        assert!(journal.record_fill(&fill).await.unwrap());
+        drop(journal);
+
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        assert!(!journal.record_fill(&fill_report(INSTRUMENT)).await.unwrap());
+        assert!(
+            journal
+                .record_fill(&fill_report("ETH-USD-PERP.HYPERLIQUID"))
+                .await
+                .unwrap()
+        );
+        let other = Journal::open(&path, "other-account").unwrap();
+        assert!(other.record_fill(&fill).await.unwrap());
+        let payload: String = journal
+            .run(|connection, account| {
+                Ok(connection.query_row(
+                    "SELECT payload FROM fills WHERE account = ?1 AND instrument_id = ?2",
+                    [account, INSTRUMENT],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            serde_json::to_value(&fill).unwrap()
+        );
+    }
+
+    fn rest_order(status: &str, remaining: &str, millis: u64) -> Value {
+        json!({
+            "order": {"oid": 123, "origSz": "0.002", "sz": remaining},
+            "status": status,
+            "statusTimestamp": millis,
+        })
+    }
+
+    fn submit_ack() -> OrderStatusReport {
+        OrderStatusReport::new(
+            AccountId::new_checked("HYPERLIQUID-001").unwrap(),
+            InstrumentId::from(INSTRUMENT),
+            Some(ClientOrderId::from(CLIENT_ID)),
+            VenueOrderId::new("123"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.002"),
+            Quantity::from("0.000"),
+            1_000_000.into(),
+            100_000_000.into(),
+            5_000_000.into(),
+            None,
+        )
+    }
+
+    fn fill_report(instrument: &str) -> FillReport {
+        FillReport::new(
+            AccountId::new_checked("HYPERLIQUID-001").unwrap(),
+            InstrumentId::from(instrument),
+            VenueOrderId::new("123"),
+            TradeId::new("45"),
+            OrderSide::Buy,
+            Quantity::from("0.002"),
+            Price::from("50000.0"),
+            "0.22044500 USDC".parse().unwrap(),
+            LiquiditySide::Maker,
+            Some(ClientOrderId::from(CLIENT_ID)),
+            None,
+            4_000_000.into(),
+            5_000_000.into(),
+            None,
+        )
+    }
+}

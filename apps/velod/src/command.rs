@@ -34,7 +34,7 @@ pub fn evaluate(
             if environment == Environment::Testnet
                 && matches!(
                     target.as_str(),
-                    "orders" | "positions" | "balance" | "balances" | "order"
+                    "orders" | "positions" | "balance" | "balances" | "order" | "fills"
                 ) =>
         {
             return Err(CommandError::new(

@@ -4,7 +4,7 @@ use nautilus_model::{
     data::QuoteTick,
     events::AccountState,
     identifiers::InstrumentId,
-    reports::{OrderStatusReport, PositionStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Price, Quantity},
 };
 use serde::{Deserialize, Serialize};
@@ -98,10 +98,18 @@ pub struct CommandResult {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ExchangeResult {
     Order(OrderStatusReport),
+    Cancel(CancelResult),
     Orders(Vec<OrderStatusReport>),
+    Fills(Vec<FillReport>),
     Positions(Vec<PositionStatusReport>),
     Account(AccountState),
     OrderStatus(Option<Value>),
+}
+
+/// Identifies an order whose cancellation was acknowledged by the venue.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CancelResult {
+    pub order_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

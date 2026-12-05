@@ -1,38 +1,111 @@
-use std::{error::Error, io};
+use std::{cmp::Reverse, error::Error, io};
 
+use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
     common::enums::{HyperliquidEnvironment, HyperliquidInfoRequestType},
     http::{
         client::HyperliquidRawHttpClient,
         models::{Cloid, HyperliquidOrderStatus},
+        parse::{
+            parse_fill_report, parse_order_status_report_from_basic, parse_position_status_report,
+        },
         query::{InfoRequest, InfoRequestParams, OrderStatusByCloidParams},
     },
+    websocket::messages::WsBasicOrderData,
 };
 use nautilus_model::{
     events::AccountState,
-    reports::{OrderStatusReport, PositionStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
 };
 use serde_json::Value;
 
-use super::{HTTP_TIMEOUT_SECS, execution::TestnetExecution};
+use super::{
+    HTTP_TIMEOUT_SECS, HyperliquidOrderStatus as VenueOrderStatus, execution::TestnetExecution,
+};
 
 type QueryError = Box<dyn Error + Send + Sync>;
+
+const RECENT_FILL_LIMIT: usize = 50;
 
 impl TestnetExecution {
     /// Lists open orders for the configured account and fixed BTC perpetual.
     pub async fn orders(&self) -> Result<Vec<OrderStatusReport>, QueryError> {
-        Ok(self
-            .signer
-            .request_order_status_reports(&self.account_address, Some(self.instrument().id))
-            .await?)
+        let open_orders: Vec<Value> = serde_json::from_value(
+            self.signer
+                .info_frontend_open_orders(&self.account_address)
+                .await?,
+        )?;
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+        let mut reports = Vec::new();
+        for row in open_orders {
+            let coin = row["coin"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Hyperliquid open order is missing its coin"))?;
+            if coin == self.instrument().raw_symbol.as_str() {
+                let order: WsBasicOrderData = serde_json::from_value(row)?;
+                reports.push(parse_order_status_report_from_basic(
+                    &order,
+                    &VenueOrderStatus::Open,
+                    self.instrument(),
+                    self.account_id,
+                    ts_init,
+                )?);
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Returns up to 50 recent BTC perpetual fills, newest first.
+    pub async fn fills(&self) -> Result<Vec<FillReport>, QueryError> {
+        let mut fills = self.recent_fills_for_recovery().await?;
+        fills.sort_by_key(|fill| Reverse(fill.ts_event));
+        fills.truncate(RECENT_FILL_LIMIT);
+        Ok(fills)
+    }
+
+    /// Fetches all BTC perpetual fills in the venue's recent response window.
+    pub async fn recent_fills_for_recovery(&self) -> Result<Vec<FillReport>, QueryError> {
+        let fills = self.signer.info_user_fills(&self.account_address).await?;
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+        fills
+            .iter()
+            .filter(|fill| fill.coin.as_str() == self.instrument().raw_symbol.as_str())
+            .map(|fill| {
+                Ok(parse_fill_report(
+                    fill,
+                    self.instrument(),
+                    self.account_id,
+                    ts_init,
+                )?)
+            })
+            .collect()
     }
 
     /// Lists the configured account's BTC perpetual positions.
     pub async fn positions(&self) -> Result<Vec<PositionStatusReport>, QueryError> {
-        Ok(self
+        let state = self
             .signer
-            .request_position_status_reports(&self.account_address, Some(self.instrument().id))
-            .await?)
+            .info_clearinghouse_state(&self.account_address)
+            .await?;
+        let positions = state["assetPositions"].as_array().ok_or_else(|| {
+            io::Error::other("Hyperliquid clearinghouse state is missing assetPositions")
+        })?;
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+        let mut reports = Vec::new();
+        for position in positions {
+            let coin = position["position"]["coin"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Hyperliquid position is missing its coin"))?;
+            if coin == self.instrument().raw_symbol.as_str() {
+                reports.push(parse_position_status_report(
+                    position,
+                    self.instrument(),
+                    self.account_id,
+                    ts_init,
+                )?);
+            }
+        }
+        Ok(reports)
     }
 
     /// Returns the account's balances and margins as interpreted by NautilusTrader.

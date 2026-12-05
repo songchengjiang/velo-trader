@@ -19,14 +19,64 @@ fn limit_and_cancel_keep_upstream_direction_and_identifier() {
     assert!(parsed.dependencies.is_empty());
     assert_eq!(parsed.required_capabilities, [RequiredCapability::Trade]);
 
-    let cancel = compile("cancel 12345678-9abc-42ef-8012-abcdef012345").unwrap();
-    assert_eq!(cancel.action.kind(), ActionKind::Cancel);
+    for id in [
+        "18446744073709551615",
+        "0x00112233445566778899aabbccddeeff",
+        "12345678-9abc-42ef-8012-abcdef012345",
+    ] {
+        let cancel = compile(&format!("cancel {id}")).unwrap();
+        assert_eq!(cancel.action.kind(), ActionKind::Cancel);
+        assert_eq!(
+            cancel.action,
+            Action::Cancel {
+                order_id: ClientOrderId::from(id),
+            },
+        );
+    }
+}
+
+#[test]
+fn queries_fills_as_read_only() {
+    let parsed = compile("query fills").unwrap();
     assert_eq!(
-        cancel.action,
-        Action::Cancel {
-            order_id: ClientOrderId::from("12345678-9abc-42ef-8012-abcdef012345")
+        parsed.action,
+        Action::Query {
+            target: "fills".into(),
+            order_id: None,
         },
     );
+    assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
+}
+
+#[test]
+fn close_defaults_to_the_position_size_and_accepts_a_positive_btc_quantity() {
+    let full = compile("close").unwrap();
+    assert_eq!(full.action, Action::Close { amount: None });
+    assert_eq!(full.required_capabilities, [RequiredCapability::Trade]);
+    assert!(full.reduce_only);
+
+    let partial = compile("close 0.01000").unwrap();
+    assert!(partial.reduce_only);
+    let Action::Close {
+        amount: Some(amount),
+    } = partial.action
+    else {
+        panic!("expected a partial close");
+    };
+    assert_eq!(amount.unit, Unit::Quantity);
+    assert_eq!(amount.literal(), Some("0.01000"));
+
+    for invalid in [
+        "close 0.0",
+        "close -0.01",
+        "close 10$",
+        "close 50%",
+        "close $size",
+        "close 0.01 + 0.02",
+        "close 0.01 if $mid > 50000",
+    ] {
+        assert!(compile(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[test]

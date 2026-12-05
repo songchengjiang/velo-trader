@@ -38,6 +38,12 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         examples: &["market buy 500$", "market sell risk 500$ stop 52000"],
     },
     CommandHelp {
+        name: ActionKind::Close.as_str(),
+        syntax: "close [<quantity>]",
+        description: "Close all or part of the BTC position with a reduce-only market order. The optional quantity is in BTC.",
+        examples: &["close", "close 0.01"],
+    },
+    CommandHelp {
         name: ActionKind::Limit.as_str(),
         syntax: "limit <buy|sell> <amount> at <price>",
         description: "Limit order with an amount and a price.",
@@ -85,17 +91,18 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Cancel.as_str(),
-        syntax: "cancel <client-order-id>",
-        description: "Cancel an order by its original client order ID.",
-        examples: &["cancel 12345678-9abc-42ef-8012-abcdef012345"],
+        syntax: "cancel <venue-order-id|0x-cloid>",
+        description: "Cancel one testnet order by its venue order ID or hexadecimal client order ID.",
+        examples: &["cancel 123456", "cancel 0x00112233445566778899aabbccddeeff"],
     },
     CommandHelp {
         name: ActionKind::Query.as_str(),
-        syntax: "query <quote|orders|positions|balance> | query order <venue-order-id|0x-cloid>",
-        description: "Read BTC quotes or testnet account data. Order lookups accept a venue order ID or hexadecimal client order ID.",
+        syntax: "query <quote|orders|fills|positions|balance> | query order <venue-order-id|0x-cloid>",
+        description: "Read BTC quotes or testnet account data, including recent fills. Order lookups accept a venue order ID or hexadecimal client order ID.",
         examples: &[
             "query quote",
             "query orders",
+            "query fills",
             "query positions",
             "query balance",
             "query order 123456",
@@ -128,7 +135,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
 ];
 
 pub const COMMAND_HELP_NOTES: &[&str] = &[
-    "Use velod --environment testnet --execute with a configured account for plain market, limit, and explicit stop orders and account queries.",
+    "Use velod --environment testnet --execute with a configured account for market, limit, stop, and close orders and account queries.",
     "Testnet quote queries use public Hyperliquid data. Sliced orders and advanced expressions are available in simulation.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",
     "A price can be absolute (50000) or relative (+100, -1.5%). A chase target can also be a percentage or basis points (3bps).",

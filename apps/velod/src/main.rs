@@ -1,21 +1,20 @@
 mod command;
 mod credentials;
 mod execution;
+mod journal;
+mod live;
 mod local;
 mod reporting;
 mod testnet;
 
 use std::io;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
 
 use clap::Parser;
 use engine_dylib::hyperliquid::TestnetExecution;
 use thiserror::Error;
 use tokio::runtime::Builder;
 use tokio::sync::{oneshot, watch};
-use tokio::time::timeout;
 use velo_command::ipc::{Endpoint, LocalListener};
 use velod::{Environment, Service, ServiceError};
 
@@ -47,6 +46,8 @@ enum RunError {
     ExecutionEnvironment,
     #[error("could not start Hyperliquid testnet execution: {0}")]
     Execution(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("could not open the Hyperliquid testnet order journal: {0}")]
+    Journal(#[source] journal::JournalError),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error("could not register shutdown listeners: {0}")]
@@ -64,6 +65,7 @@ impl RunError {
         match self {
             Self::ExecutionEnvironment => "invalid_execution_environment",
             Self::Execution(_) => "testnet_execution_init_failed",
+            Self::Journal(_) => "testnet_journal_init_failed",
             Self::Service(_) => "engine_init_failed",
             Self::ShutdownSetup(_) => "shutdown_setup_failed",
             Self::IpcSetup(_) => "ipc_setup_failed",
@@ -113,17 +115,25 @@ fn run(args: Args) -> Result<(), RunError> {
         let signals = Signals::register().map_err(RunError::ShutdownSetup)?;
         let shutdown = wait_for_shutdown(signals, stdin_eof);
         tokio::pin!(shutdown);
+        let reports = reporter.sender();
         let execution = if let Some(credentials) = credentials {
-            let connect = timeout(
-                Duration::from_secs(30),
-                TestnetExecution::connect(credentials.private_key, credentials.account_address),
-            );
-            let execution = tokio::select! {
+            let connect =
+                TestnetExecution::connect(credentials.private_key, credentials.account_address);
+            let (execution, events) = tokio::select! {
                 result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
-                result = connect => result.map_err(|error| RunError::Execution(error.into()))?,
-            }
-            .map_err(RunError::Execution)?;
-            Some(Arc::new(execution))
+                result = connect => result.map_err(RunError::Execution)?,
+            };
+            let journal = journal::Journal::open(
+                std::path::Path::new(".velo-testnet.sqlite3"),
+                execution.account_address(),
+            )
+            .map_err(RunError::Journal)?;
+            Some(live::LiveExecution::start(
+                execution,
+                events,
+                journal,
+                reports.clone(),
+            ))
         } else {
             None
         };
@@ -132,8 +142,10 @@ fn run(args: Args) -> Result<(), RunError> {
             report(&serde_json::json!({"event": "testnet_execution_ready"}))
                 .map_err(RunError::Status)?;
         }
-        let reports = reporter.sender();
         if args.environment == Environment::Testnet && !args.offline {
+            let instrument = execution
+                .as_ref()
+                .map(|live| live.execution.instrument().clone());
             let (quotes, market_data) = watch::channel(None);
             let (stop_feed, feed_shutdown) = oneshot::channel();
             let market_reports = reports.clone();
@@ -145,7 +157,7 @@ fn run(args: Args) -> Result<(), RunError> {
             };
             let (result, ()) = tokio::join!(
                 commands,
-                testnet::run(quotes, feed_shutdown, market_reports)
+                testnet::run(quotes, feed_shutdown, market_reports, instrument)
             );
             result.map_err(RunError::Ipc)
         } else {

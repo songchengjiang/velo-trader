@@ -11,25 +11,51 @@ use nautilus_hyperliquid::{
         HyperliquidHttpClient,
         client::HyperliquidRawHttpClient,
         error::Error as ExchangeError,
+        models::Cloid,
         query::{InfoRequest, InfoRequestParams, SpotClearinghouseStateParams},
     },
-    websocket::HyperliquidWebSocketClient,
+    websocket::{HyperliquidWebSocketClient, NautilusWsMessage},
 };
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, OrderType, TimeInForce},
-    identifiers::{AccountId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
     reports::OrderStatusReport,
     types::{Price, Quantity},
 };
 
-use super::{BTC_PERPETUAL, HTTP_TIMEOUT_SECS};
+use super::{
+    HTTP_INIT_TIMEOUT, HTTP_TIMEOUT_SECS, WS_INIT_TIMEOUT, init_step, load_testnet_btc_perpetual,
+};
 
 #[cfg(test)]
 mod tests;
 
 const POST_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OrderIdentity {
+    pub client_order_id: ClientOrderId,
+    pub cloid: String,
+}
+
+/// Reconnect notifications from the WebSocket used to submit testnet orders.
+pub struct TestnetExecutionEvents {
+    socket: HyperliquidWebSocketClient,
+}
+
+impl TestnetExecutionEvents {
+    pub async fn next_reconnect(&mut self) -> Option<()> {
+        while let Some(message) = self.socket.next_event().await {
+            if matches!(message, NautilusWsMessage::Reconnected) {
+                return Some(());
+            }
+        }
+        None
+    }
+}
 
 pub struct TestnetOrder {
     pub side: OrderSide,
@@ -47,7 +73,7 @@ pub struct SubmitError {
 }
 
 impl SubmitError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -70,15 +96,16 @@ impl Error for SubmitError {}
 pub struct TestnetExecution {
     pub(super) signer: HyperliquidHttpClient,
     pub(super) account_address: String,
+    pub(super) account_id: AccountId,
     instrument: CryptoPerpetual,
-    socket: HyperliquidWebSocketClient,
+    pub(super) socket: HyperliquidWebSocketClient,
 }
 
 impl TestnetExecution {
     pub async fn connect(
         private_key: String,
         configured_address: String,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+    ) -> Result<(Self, TestnetExecutionEvents), Box<dyn Error + Send + Sync>> {
         let environment = HyperliquidEnvironment::Testnet;
         let secrets = Secrets::from_private_key(&private_key, None, environment).map_err(|_| {
             io::Error::new(
@@ -99,31 +126,20 @@ impl TestnetExecution {
                 )
             })?;
         let account_address = signer.get_account_address()?;
-        verify_signer_account(signer.get_user_address()?, &account_address).await?;
-        signer.set_account_id(AccountId::new_checked("HYPERLIQUID-001")?);
+        let account_id = AccountId::new_checked("HYPERLIQUID-001")?;
+        signer.set_account_id(account_id);
         signer.set_include_builder_attribution(false);
         // Validate exact wire prices instead of rounding a user's limit or stop.
         signer.set_normalize_prices(false);
 
-        let instruments = signer.request_instruments().await?;
-        let instrument_id = InstrumentId::from(BTC_PERPETUAL);
-        let mut instrument = None;
-        for metadata in instruments {
-            signer.cache_instrument(&metadata);
-            if let InstrumentAny::CryptoPerpetual(perpetual) = metadata
-                && perpetual.id == instrument_id
-            {
-                instrument = Some(perpetual);
-            }
-        }
-        let instrument = instrument.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "BTC perpetual missing from Hyperliquid testnet metadata",
-            )
-        })?;
+        let signer_address = signer.get_user_address()?;
+        let (_, instrument) = tokio::try_join!(
+            verify_signer_account(signer_address, &account_address),
+            load_testnet_btc_perpetual(&signer),
+        )?;
+        signer.cache_instrument(&InstrumentAny::CryptoPerpetual(instrument.clone()));
         if signer
-            .get_asset_index(instrument_id.symbol.as_str())
+            .get_asset_index(instrument.id.symbol.as_str())
             .is_none()
         {
             return Err(
@@ -134,13 +150,21 @@ impl TestnetExecution {
         let mut socket =
             HyperliquidWebSocketClient::new(None, environment, None, Default::default(), None);
         socket.set_post_timeout(POST_TIMEOUT);
-        socket.connect().await?;
-        Ok(Self {
-            signer,
-            account_address,
-            instrument,
-            socket,
-        })
+        connect_execution_socket(&mut socket).await?;
+        Ok((
+            Self {
+                signer,
+                account_address,
+                account_id,
+                instrument,
+                socket: socket.clone(),
+            },
+            TestnetExecutionEvents { socket },
+        ))
+    }
+
+    pub fn account_address(&self) -> &str {
+        &self.account_address
     }
 
     pub fn instrument(&self) -> &CryptoPerpetual {
@@ -168,7 +192,27 @@ impl TestnetExecution {
         Ok(self.instrument.try_normalize_price(price)?)
     }
 
-    pub async fn submit(&self, order: TestnetOrder) -> Result<OrderStatusReport, SubmitError> {
+    /// Allocates both order identifiers before any exchange dispatch.
+    pub fn new_order_identity(&self) -> Result<OrderIdentity, SubmitError> {
+        let client_order_id = ClientOrderId::new_checked(UUID4::new().to_string())
+            .map_err(|_| SubmitError::new("internal", "Could not create an order ID"))?;
+        Ok(OrderIdentity {
+            client_order_id,
+            cloid: Cloid::from_client_order_id(client_order_id).to_hex(),
+        })
+    }
+
+    #[cfg(test)]
+    async fn submit(&self, order: TestnetOrder) -> Result<OrderStatusReport, SubmitError> {
+        self.submit_with_identity(order, &self.new_order_identity()?)
+            .await
+    }
+
+    pub async fn submit_with_identity(
+        &self,
+        order: TestnetOrder,
+        identity: &OrderIdentity,
+    ) -> Result<OrderStatusReport, SubmitError> {
         let time_in_force = match (order.order_type, order.price, order.trigger_price) {
             (OrderType::Market, Some(_), None) => TimeInForce::Ioc,
             (OrderType::Limit, Some(_), None) | (OrderType::StopMarket, None, Some(_)) => {
@@ -202,14 +246,16 @@ impl TestnetExecution {
             ));
         }
 
-        let client_order_id = ClientOrderId::new_checked(UUID4::new().to_string())
-            .map_err(|_| SubmitError::new("internal", "Could not create an order ID"))?;
+        let OrderIdentity {
+            client_order_id,
+            cloid,
+        } = identity;
         let result = self
             .socket
             .submit_order(
                 &self.signer,
                 self.instrument.id(),
-                client_order_id,
+                *client_order_id,
                 order.side,
                 order.order_type,
                 quantity,
@@ -221,11 +267,6 @@ impl TestnetExecution {
             )
             .await;
 
-        let cloid = || {
-            self.signer
-                .get_or_generate_client_order_id_cloid(client_order_id)
-                .to_hex()
-        };
         match result {
             Ok(Some(report)) => Ok(report.with_reduce_only(order.reduce_only)),
             Err(
@@ -234,24 +275,19 @@ impl TestnetExecution {
                 | ExchangeError::NonceWindow(_)),
             ) => Err(SubmitError::new(
                 "order_rejected",
-                format!(
-                    "{error} (client order ID {client_order_id}, CLOID {})",
-                    cloid()
-                ),
+                format!("{error} (client order ID {client_order_id}, CLOID {cloid})",),
             )),
             Err(ExchangeError::Auth(_)) => Err(SubmitError::new(
                 "order_rejected",
                 format!(
-                    "Hyperliquid rejected the testnet authorization (client order ID {client_order_id}, CLOID {})",
-                    cloid()
+                    "Hyperliquid rejected the testnet authorization (client order ID {client_order_id}, CLOID {cloid})",
                 ),
             )),
             // The public adapter API does not distinguish transport errors before vs after dispatch.
             Ok(None) | Err(_) => Err(SubmitError::new(
                 "order_outcome_unknown",
                 format!(
-                    "No definitive testnet order result (client order ID {client_order_id}, CLOID {}). Query the order before resubmitting.",
-                    cloid()
+                    "No definitive testnet order result (client order ID {client_order_id}, CLOID {cloid}). Query the order before resubmitting.",
                 ),
             )),
         }
@@ -269,6 +305,15 @@ impl TestnetExecution {
     }
 }
 
+async fn connect_execution_socket(socket: &mut HyperliquidWebSocketClient) -> io::Result<()> {
+    init_step(
+        "Hyperliquid testnet execution WebSocket handshake",
+        WS_INIT_TIMEOUT,
+        socket.connect(),
+    )
+    .await
+}
+
 async fn verify_signer_account(
     signer_address: String,
     account_address: &str,
@@ -282,7 +327,12 @@ async fn verify_signer_account(
             user: signer_address.clone(),
         }),
     };
-    let role = http.send_info_request_raw(&request).await?;
+    let role = init_step(
+        "Hyperliquid testnet signer account verification (userRole)",
+        HTTP_INIT_TIMEOUT,
+        http.send_info_request_raw(&request),
+    )
+    .await?;
     let matches_account = match role["role"].as_str() {
         Some("user") => signer_address.eq_ignore_ascii_case(account_address),
         Some("agent") => role["data"]["user"]

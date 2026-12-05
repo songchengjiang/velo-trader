@@ -11,9 +11,9 @@ use std::{
 
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
-    reports::{OrderStatusReport, PositionStatusReport},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Price, Quantity},
 };
 use serde_json::{Value, json};
@@ -21,7 +21,9 @@ use tokio::{io::AsyncWriteExt, time::timeout};
 use velo_command::{
     dsl::{COMMAND_HELP, compile},
     ipc::{self, Endpoint, FRAME_VERSION, FrameError, MAX_FRAME_BYTES, read_frame, write_frame},
-    protocol::{CommandResult, Environment, ExchangeResult, MarketEstimate, Reply, Request},
+    protocol::{
+        CancelResult, CommandResult, Environment, ExchangeResult, MarketEstimate, Reply, Request,
+    },
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -108,6 +110,22 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
         None,
     )
     .with_price(quote.bid_price);
+    let fill = FillReport::new(
+        order.account_id,
+        order.instrument_id,
+        order.venue_order_id,
+        TradeId::new("654321"),
+        OrderSide::Buy,
+        Quantity::from("0.01000"),
+        quote.bid_price,
+        "0.22044500 USDC".parse().unwrap(),
+        LiquiditySide::Maker,
+        order.client_order_id,
+        None,
+        126.into(),
+        127.into(),
+        None,
+    );
     let mut position = PositionStatusReport::new(
         order.account_id,
         quote.instrument_id,
@@ -150,6 +168,15 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             Some(ExchangeResult::Orders(vec![order])),
         ),
         (
+            "cancel 123456",
+            None,
+            Some(ExchangeResult::Cancel(CancelResult {
+                order_id: "123456".into(),
+            })),
+        ),
+        ("query fills", None, Some(ExchangeResult::Fills(vec![fill]))),
+        ("query fills", None, Some(ExchangeResult::Fills(vec![]))),
+        (
             "query positions",
             None,
             Some(ExchangeResult::Positions(vec![position])),
@@ -164,6 +191,8 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
         let simulated = exchange.is_none();
         let empty_positions =
             matches!(&exchange, Some(ExchangeResult::Positions(positions)) if positions.is_empty());
+        let empty_fills =
+            matches!(&exchange, Some(ExchangeResult::Fills(fills)) if fills.is_empty());
         cli.send(expression);
         timeout(WAIT, async {
             let mut stream = listener.accept().await.unwrap();
@@ -226,6 +255,40 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
                     "44089.0",
                     "-",
                     "false",
+                ],
+            ),
+            "cancel 123456" => assert_table(
+                &mut output,
+                "Cancel Receipt",
+                &["Order ID", "Status"],
+                &["123456", "CANCELED"],
+            ),
+            "query fills" if empty_fills => {
+                assert_eq!(output.next().unwrap().trim(), "Recent Fills");
+                assert_eq!(output.next().unwrap().trim(), "No fills");
+            }
+            "query fills" => assert_table(
+                &mut output,
+                "Recent Fills",
+                &[
+                    "Instrument",
+                    "Order ID",
+                    "Trade ID",
+                    "Side",
+                    "Quantity",
+                    "Price",
+                    "Fee",
+                    "Time (ns)",
+                ],
+                &[
+                    "BTC-USD-PERP.HYPERLIQUID",
+                    "123456",
+                    "654321",
+                    "BUY",
+                    "0.01000",
+                    "44089.0",
+                    "0.22044500 USDC",
+                    "126",
                 ],
             ),
             "query positions" if empty_positions => {
@@ -304,7 +367,15 @@ fn cli_simulates_every_dsl_action() {
             "/action/order_id",
             json!("12345678-9abc-42ef-8012-abcdef012345"),
         ),
+        ("close", "close", "/reduce_only", json!(true)),
+        (
+            "close 0.001",
+            "close",
+            "/action/amount/value/decimal",
+            json!("0.001"),
+        ),
         ("query orders", "query", "/action/target", json!("orders")),
+        ("query fills", "query", "/action/target", json!("fills")),
         (
             "market buy risk 50$ stop $click",
             "market",

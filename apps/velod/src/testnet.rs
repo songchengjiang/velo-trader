@@ -9,7 +9,6 @@ use tokio::{
 
 use crate::reporting::{MarketStatus, Report, Reports};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_QUOTE_AGE: Duration = Duration::from_secs(30);
@@ -32,14 +31,21 @@ pub async fn run(
     quotes: watch::Sender<Option<Snapshot>>,
     mut shutdown: oneshot::Receiver<()>,
     reports: Reports,
+    instrument: Option<CryptoPerpetual>,
 ) {
     loop {
+        let connect = async {
+            match instrument.clone() {
+                Some(instrument) => TestnetQuotes::connect_with_instrument(instrument).await,
+                None => TestnetQuotes::connect().await,
+            }
+        };
         let connection = tokio::select! {
             _ = &mut shutdown => return,
-            connection = timeout(CONNECT_TIMEOUT, TestnetQuotes::connect()) => connection,
+            connection = connect => connection,
         };
         let reason = match connection {
-            Ok(Ok((mut feed, instrument))) => {
+            Ok((mut feed, instrument)) => {
                 let instrument = Arc::new(instrument);
                 let mut health = interval(Duration::from_secs(1));
                 health.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -73,8 +79,7 @@ pub async fn run(
                     None => return,
                 }
             }
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "Hyperliquid testnet connection timed out".into(),
+            Err(error) => error.to_string(),
         };
         reports.send(Report::Market(MarketStatus::MarketDataUnavailable {
             reason,

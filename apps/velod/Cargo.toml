@@ -8,6 +8,7 @@ rust-version.workspace = true
 clap.workspace = true
 engine-dylib.workspace = true
 nautilus-model.workspace = true
+rusqlite = { version = "=0.32.1", features = ["bundled"] }
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true

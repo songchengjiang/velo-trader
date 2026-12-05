@@ -43,6 +43,9 @@ pub enum Action {
     Cancel {
         order_id: ClientOrderId,
     },
+    Close {
+        amount: Option<Expr>,
+    },
     Query {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +130,7 @@ pub struct StrategyParameter {
 pub enum ActionKind {
     Limit,
     Cancel,
+    Close,
     Query,
     Market,
     Stop,
@@ -144,6 +148,7 @@ impl Action {
         match self {
             Self::Limit { .. } => ActionKind::Limit,
             Self::Cancel { .. } => ActionKind::Cancel,
+            Self::Close { .. } => ActionKind::Close,
             Self::Query { .. } => ActionKind::Query,
             Self::Market { .. } => ActionKind::Market,
             Self::Stop { .. } => ActionKind::Stop,
@@ -163,6 +168,7 @@ impl ActionKind {
         match self {
             Self::Limit => "limit",
             Self::Cancel => "cancel",
+            Self::Close => "close",
             Self::Query => "query",
             Self::Market => "market",
             Self::Stop => "stop",
@@ -181,7 +187,7 @@ impl ActionKind {
 
         match self {
             Self::Query => &[Read],
-            Self::Limit | Self::Cancel | Self::Market | Self::Stop => &[Trade],
+            Self::Limit | Self::Cancel | Self::Close | Self::Market | Self::Stop => &[Trade],
             Self::Chase | Self::Scale | Self::Swarm | Self::Twap => &[Trade, Algorithms],
             Self::Strategy | Self::Handover => &[Strategy],
             Self::Nuke => &[Trade, Emergency],
@@ -193,6 +199,7 @@ impl ActionKind {
 pub const BUILTIN_ACTIONS: &[ActionKind] = &[
     ActionKind::Limit,
     ActionKind::Cancel,
+    ActionKind::Close,
     ActionKind::Query,
     ActionKind::Market,
     ActionKind::Stop,

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId};
+use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId, types::Quantity};
 
 use super::{
     Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
@@ -73,8 +73,10 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
-        // An omitted stop amount means the reducible position size.
-        reduce_only |= matches!(&action, Action::Stop { amount: None, .. });
+        reduce_only |= matches!(
+            &action,
+            Action::Close { .. } | Action::Stop { amount: None, .. }
+        );
         let mut required_capabilities = action.kind().required_capabilities().to_vec();
         if edge {
             required_capabilities.push(RequiredCapability::Edge);
@@ -104,12 +106,13 @@ impl<'a> Parser<'a> {
             }
             ActionKind::Cancel => {
                 let offset = self.offset();
-                let id = self.identifier("a client order ID")?;
+                let id = self.identifier("a venue order ID or client order ID")?;
                 let order_id = ClientOrderId::new_checked(id).map_err(|error| {
                     DslError::new("invalid_argument", offset, error.to_string())
                 })?;
                 Action::Cancel { order_id }
             }
+            ActionKind::Close => self.close()?,
             ActionKind::Query => self.query()?,
             ActionKind::Market => {
                 let side = self.side()?;
@@ -291,6 +294,40 @@ impl<'a> Parser<'a> {
             amount,
             risk,
             stop,
+        })
+    }
+
+    fn close(&mut self) -> Result<Action, DslError> {
+        let Some(token) = self.peek() else {
+            return Ok(Action::Close { amount: None });
+        };
+        self.advance();
+        if token.kind != Kind::Number(Unit::Scalar)
+            || !token
+                .text
+                .parse::<Quantity>()
+                .is_ok_and(|qty| !qty.is_zero())
+        {
+            return Err(DslError::new(
+                "invalid_argument",
+                token.start,
+                "Expected a positive BTC quantity",
+            ));
+        }
+        if let Some(token) = self.peek() {
+            return Err(DslError::new(
+                "invalid_syntax",
+                token.start,
+                format!("Unexpected {:?}", token.text),
+            ));
+        }
+        Ok(Action::Close {
+            amount: Some(Expr {
+                unit: Unit::Quantity,
+                value: Expression::Number {
+                    decimal: token.text.to_owned(),
+                },
+            }),
         })
     }
 

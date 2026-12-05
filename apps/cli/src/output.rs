@@ -73,6 +73,13 @@ pub fn write_result(output: &mut impl Write, result: &CommandResult) -> io::Resu
 fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Result<()> {
     match exchange {
         ExchangeResult::Order(report) => write_order(output, report),
+        ExchangeResult::Cancel(cancel) => table(
+            output,
+            "Cancel Receipt",
+            ["Order ID", "Status"],
+            [[cancel.order_id.clone(), "CANCELED".into()]],
+            "",
+        ),
         ExchangeResult::Orders(orders) => table(
             output,
             "Open Orders",
@@ -103,6 +110,33 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
                 ]
             }),
             "No open orders",
+        ),
+        ExchangeResult::Fills(fills) => table(
+            output,
+            "Recent Fills",
+            [
+                "Instrument",
+                "Order ID",
+                "Trade ID",
+                "Side",
+                "Quantity",
+                "Price",
+                "Fee",
+                "Time (ns)",
+            ],
+            fills.iter().map(|fill| {
+                [
+                    fill.instrument_id.to_string(),
+                    fill.venue_order_id.to_string(),
+                    fill.trade_id.to_string(),
+                    fill.order_side.to_string(),
+                    fill.last_qty.to_string(),
+                    fill.last_px.to_string(),
+                    fill.commission.to_string(),
+                    fill.ts_event.to_string(),
+                ]
+            }),
+            "No fills",
         ),
         ExchangeResult::Positions(positions) => table(
             output,
@@ -292,11 +326,68 @@ fn line<const N: usize>(
 mod tests {
     use super::*;
     use nautilus_model::{
-        enums::AccountType,
-        identifiers::AccountId,
-        types::{AccountBalance, MarginBalance},
+        enums::{AccountType, LiquiditySide, OrderSide},
+        identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+        reports::FillReport,
+        types::{AccountBalance, MarginBalance, Price, Quantity},
     };
     use serde_json::json;
+    use velo_command::protocol::CancelResult;
+
+    #[test]
+    fn cancellation_receipt_lists_the_confirmed_order() {
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::Cancel(CancelResult {
+                order_id: "0x00112233445566778899aabbccddeeff".into(),
+            }),
+        )
+        .unwrap();
+        assert!(has_row(
+            &String::from_utf8(output).unwrap(),
+            &["0x00112233445566778899aabbccddeeff", "CANCELED"],
+        ));
+    }
+
+    #[test]
+    fn fills_list_preserves_trade_ids_quantity_and_signed_fees() {
+        let fill = FillReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            VenueOrderId::new("9007199254740993"),
+            TradeId::new("9007199254740994"),
+            OrderSide::Buy,
+            Quantity::from("0.01000"),
+            Price::from("50000.0"),
+            "-0.00010000 USDC".parse().unwrap(),
+            LiquiditySide::Maker,
+            None,
+            None,
+            123.into(),
+            456.into(),
+            None,
+        );
+        let mut output = Vec::new();
+        write_exchange(&mut output, &ExchangeResult::Fills(vec![fill])).unwrap();
+        assert!(has_row(
+            &String::from_utf8(output).unwrap(),
+            &[
+                "BTC-USD-PERP.HYPERLIQUID",
+                "9007199254740993",
+                "9007199254740994",
+                "BUY",
+                "0.01000",
+                "50000.0",
+                "-0.00010000 USDC",
+                "123",
+            ],
+        ));
+
+        let mut output = Vec::new();
+        write_exchange(&mut output, &ExchangeResult::Fills(vec![])).unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("No fills"));
+    }
 
     #[test]
     fn account_table_distinguishes_free_and_locked_from_margin() {

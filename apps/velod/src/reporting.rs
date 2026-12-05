@@ -25,10 +25,28 @@ pub enum MarketStatus {
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ExecutionStatus {
+    OrderJournalError {
+        operation: &'static str,
+        reason: String,
+    },
+    OrderRecoveryError {
+        reason: String,
+    },
+    OrderRecovered {
+        cloid: String,
+        status: serde_json::Value,
+    },
+    OrderRecoveryPending {
+        cloid: String,
+    },
+}
+
 pub enum Report {
     Command(Reply),
     Market(MarketStatus),
+    Execution(ExecutionStatus),
 }
 
 #[derive(Default)]
@@ -92,7 +110,11 @@ impl Reporter {
 
 fn drain(pending: Receiver<Report>, state: &State) -> io::Result<()> {
     for message in pending {
-        report(&message)?;
+        match message {
+            Report::Command(reply) => report(&reply)?,
+            Report::Market(status) => report(&status)?,
+            Report::Execution(status) => report(&status)?,
+        }
         report_dropped(state)?;
     }
     report_dropped(state)?;

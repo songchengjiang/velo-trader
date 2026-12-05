@@ -14,6 +14,7 @@ nautilus-hyperliquid = { version = "=0.69.0", default-features = false, features
 nautilus-model.workspace = true
 nautilus-system = { version = "=0.69.0", default-features = false }
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
 
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }
