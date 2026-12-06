@@ -1,3 +1,4 @@
+mod connection;
 mod runtime;
 
 use std::{
@@ -9,11 +10,9 @@ use std::{
     process::ExitCode,
 };
 
-use velo_command::{
-    ipc::{read_frame, write_frame},
-    strategy::{StrategyHostReply, StrategyHostRequest},
-};
+use velo_command::strategy::{StrategyHostReply, StrategyHostRequest};
 
+use connection::{Connection, connect};
 use runtime::StrategyRuntime;
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -32,19 +31,20 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let path = source_path(std::env::args_os().skip(1))?;
-    let mut input = tokio::io::stdin();
-    let mut output = tokio::io::stdout();
-    let mut runtime = match initialize(&path).await {
+    let connection = connect();
+    let mut runtime = match initialize(&path, connection.clone()).await {
         Ok(runtime) => runtime,
         Err(message) => {
-            write_frame(&mut output, &failure(message)).await?;
+            connection.borrow_mut().send(&failure(message))?;
             return Ok(());
         }
     };
-    write_frame(&mut output, &StrategyHostReply::Ready).await?;
+    connection.borrow_mut().send(&StrategyHostReply::Ready)?;
 
     let mut started = false;
-    while let Some(request) = read_frame::<_, StrategyHostRequest>(&mut input).await? {
+    loop {
+        let request = connection.borrow_mut().receive()?;
+        let Some(request) = request else { break };
         let stopping = matches!(request, StrategyHostRequest::Stop);
         let result = match request {
             StrategyHostRequest::Start if !started => {
@@ -54,6 +54,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             StrategyHostRequest::Quote { quote } if started => {
                 runtime.invoke("on_quote", Some(&quote)).await
             }
+            StrategyHostRequest::TradeResult { id, result } if started => {
+                runtime.complete_trade(id, &result).await
+            }
             StrategyHostRequest::Stop if started => runtime.invoke("on_stop", None).await,
             _ => Err("Unexpected strategy lifecycle request".to_owned()),
         };
@@ -61,7 +64,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             Ok(logs) => StrategyHostReply::Completed { logs },
             Err(message) => failure(message),
         };
-        write_frame(&mut output, &reply).await?;
+        connection.borrow_mut().send(&reply)?;
         if stopping || matches!(reply, StrategyHostReply::Failed { .. }) {
             break;
         }
@@ -82,7 +85,7 @@ fn source_path(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, &'st
     }
 }
 
-async fn initialize(path: &Path) -> Result<StrategyRuntime, String> {
+async fn initialize(path: &Path, connection: Connection) -> Result<StrategyRuntime, String> {
     let file =
         File::open(path).map_err(|error| format!("Could not open strategy source: {error}"))?;
     let mut source = String::new();
@@ -92,5 +95,5 @@ async fn initialize(path: &Path) -> Result<StrategyRuntime, String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(format!("Strategy source exceeds {MAX_SOURCE_BYTES} bytes"));
     }
-    StrategyRuntime::new(path, &source).await
+    StrategyRuntime::new(path, &source, Some(connection)).await
 }

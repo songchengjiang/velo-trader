@@ -6491,6 +6491,7 @@ dependencies = [
  "icu_calendar",
  "nautilus-model",
  "oxc",
+ "serde_json",
  "tokio",
  "velo-command",
 ]

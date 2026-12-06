@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,21 +26,29 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, Interval, MissedTickBehavior, interval_at, timeout},
+    time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, timeout_at},
 };
 use velo_command::{
     dsl::StrategyCommand,
-    ipc::{read_frame, write_frame},
+    ipc::{FrameError, read_frame, write_frame},
     protocol::{CommandError, Environment},
-    strategy::{StrategyHostReply, StrategyHostRequest, StrategyState, StrategyStatus},
+    strategy::{
+        MAX_STRATEGY_TRADES, StrategyHostReply, StrategyHostRequest, StrategyQueryResult,
+        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+    },
 };
 
-use crate::market_data::{SharedStrategyFeed, StrategyFeeds, StrategyMarketEvent};
+use crate::{
+    local::StrategyQueries,
+    market_data::{SharedStrategyFeed, StrategyFeeds, StrategyMarketEvent},
+};
 
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+const QUERY_BUDGET: Duration = Duration::from_secs(5);
+// A stop can wait for an in-flight callback, its own callback and child exit.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const FIXTURE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_LOGS: usize = 16;
 const MAX_MESSAGE_CHARS: usize = 256;
@@ -48,30 +56,50 @@ const MAX_FINISHED_RUNS: usize = 32;
 
 pub(crate) struct StrategyManager {
     markets: Option<StrategyMarkets>,
-    runs: Mutex<RunRegistry>,
+    queries: StrategyQueries,
+    runs: Arc<Mutex<RunRegistry>>,
 }
 
 #[derive(Default)]
 struct RunRegistry {
     entries: VecDeque<ManagedRun>,
+    stopped: VecDeque<StoppedRun>,
+    finished: VecDeque<u128>,
     last_started: u128,
     closing: bool,
 }
 
 impl RunRegistry {
-    fn prune_finished(&mut self) {
-        let mut remaining = MAX_FINISHED_RUNS;
-        self.entries.retain(|run| {
-            if is_active(run.status.borrow().state) {
-                true
-            } else if remaining > 0 {
-                remaining -= 1;
-                true
-            } else {
-                false
-            }
+    fn record_stop(&mut self, started: u128, status: &StrategyStatus) {
+        let Some(index) = self.entries.iter().position(|run| run.started == started) else {
+            return;
+        };
+        self.entries.remove(index);
+        self.stopped.push_back(StoppedRun {
+            started,
+            run_id: status.run_id.clone(),
+            name: status.name.clone(),
+            instrument_id: status.instrument_id,
         });
+        self.record_finish(started);
     }
+
+    fn record_finish(&mut self, started: u128) {
+        self.finished.push_back(started);
+        if self.finished.len() > MAX_FINISHED_RUNS
+            && let Some(oldest) = self.finished.pop_front()
+        {
+            self.entries.retain(|run| run.started != oldest);
+            self.stopped.retain(|run| run.started != oldest);
+        }
+    }
+}
+
+struct StoppedRun {
+    started: u128,
+    run_id: String,
+    name: String,
+    instrument_id: Option<InstrumentId>,
 }
 
 enum StrategyMarkets {
@@ -94,6 +122,7 @@ enum QuoteSource {
 }
 
 struct ManagedRun {
+    started: u128,
     status: watch::Receiver<StrategyStatus>,
     commands: mpsc::Sender<Control>,
     shutdown: oneshot::Sender<()>,
@@ -102,8 +131,10 @@ struct ManagedRun {
 
 struct Control {
     action: ControlAction,
-    reply: oneshot::Sender<Result<StrategyStatus, CommandError>>,
+    reply: ControlReply,
 }
+
+type ControlReply = oneshot::Sender<Result<StrategyStatus, CommandError>>;
 
 #[derive(Clone, Copy)]
 enum ControlAction {
@@ -127,6 +158,7 @@ impl StrategyManager {
         environment: Environment,
         strategy_events: Option<watch::Sender<Option<StrategyMarketEvent>>>,
         catalog: Option<Arc<TestnetMarketCatalog>>,
+        queries: StrategyQueries,
     ) -> Self {
         Self {
             markets: match environment {
@@ -141,7 +173,8 @@ impl StrategyManager {
                     })
                 }
             },
-            runs: Mutex::new(RunRegistry::default()),
+            queries,
+            runs: Arc::new(Mutex::new(RunRegistry::default())),
         }
     }
 
@@ -179,8 +212,7 @@ impl StrategyManager {
     ) -> Result<Vec<StrategyStatus>, CommandError> {
         match command {
             StrategyCommand::Status { target } => {
-                let mut runs = self.runs.lock().await;
-                runs.prune_finished();
+                let runs = self.runs.lock().await;
                 if let Some(target) = target
                     && let Some(run) = runs
                         .entries
@@ -211,7 +243,7 @@ impl StrategyManager {
             StrategyCommand::Stop { target } => self.control(target, ControlAction::Stop).await,
             StrategyCommand::Set { .. } => Err(error(
                 "strategy_parameters_unavailable",
-                "The read-only strategy host has no runtime parameters",
+                "The strategy host has no runtime parameters",
             )),
         }
     }
@@ -224,11 +256,19 @@ impl StrategyManager {
     ) -> Result<StrategyStatus, CommandError> {
         let previous = {
             let runs = self.runs.lock().await;
-            runs.entries.iter().find_map(|run| {
-                let status = run.status.borrow();
-                (status.run_id == target)
-                    .then(|| (status.name.clone(), status.instrument_id, status.state))
-            })
+            runs.entries
+                .iter()
+                .find_map(|run| {
+                    let status = run.status.borrow();
+                    (status.run_id == target)
+                        .then(|| (status.name.clone(), status.instrument_id, status.state))
+                })
+                .or_else(|| {
+                    runs.stopped
+                        .iter()
+                        .find(|run| run.run_id == target)
+                        .map(|run| (run.name.clone(), run.instrument_id, StrategyState::Stopped))
+                })
         };
 
         if let Some((name, instrument, state)) = previous {
@@ -379,31 +419,29 @@ impl StrategyManager {
         let (status, observed) = watch::channel(initial.clone());
         let (commands, receiver) = mpsc::channel(8);
         let (shutdown, stopping) = oneshot::channel();
+        let queries = self.queries.clone();
+        let registry = Arc::downgrade(&self.runs);
         let supervisor = tokio::spawn(async move {
-            if let Err(failure) = supervise(
+            let outcome = supervise(
                 host,
                 source,
                 instrument_id,
                 quote_source,
+                queries,
                 &status,
                 receiver,
                 stopping,
             )
-            .await
-            {
-                status.send_modify(|current| {
-                    current.last_error = Some(bounded(&failure.to_string()));
-                    current.state = StrategyState::Faulted;
-                });
-            }
+            .await;
+            finish_run(registry, started, status, outcome).await;
         });
         runs.entries.push_front(ManagedRun {
+            started,
             status: observed,
             commands,
             shutdown,
             supervisor,
         });
-        runs.prune_finished();
         Ok(initial)
     }
 
@@ -457,7 +495,6 @@ impl StrategyManager {
                 }
             }
         }
-        self.runs.lock().await.prune_finished();
         if let Some((id, failure)) = first_failure {
             if target != "*" {
                 return Err(failure);
@@ -472,6 +509,38 @@ impl StrategyManager {
             ));
         }
         Ok(summarize_runs(confirmed))
+    }
+}
+
+async fn finish_run(
+    registry: Weak<Mutex<RunRegistry>>,
+    started: u128,
+    status: watch::Sender<StrategyStatus>,
+    outcome: io::Result<Option<ControlReply>>,
+) {
+    match outcome {
+        Ok(reply) => {
+            let mut stopped = status.borrow().clone();
+            stopped.state = StrategyState::Stopped;
+            if let Some(registry) = registry.upgrade() {
+                registry.lock().await.record_stop(started, &stopped);
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(stopped));
+            }
+        }
+        Err(failure) => {
+            status.send_modify(|current| {
+                current.last_error = Some(bounded(&failure.to_string()));
+                current.state = StrategyState::Faulted;
+            });
+            if let Some(registry) = registry.upgrade() {
+                let mut runs = registry.lock().await;
+                if runs.entries.iter().any(|run| run.started == started) {
+                    runs.record_finish(started);
+                }
+            }
+        }
     }
 }
 
@@ -621,6 +690,15 @@ struct Host {
     child: Child,
     input: ChildStdin,
     output: ChildStdout,
+    instrument_id: InstrumentId,
+    queries: StrategyQueries,
+    last_trade_id: u32,
+    pending_trades: VecDeque<QueuedTrade>,
+}
+
+struct QueuedTrade {
+    id: u32,
+    trade: Result<StrategyTrade, CommandError>,
 }
 
 enum QuoteFeed {
@@ -752,7 +830,12 @@ impl NativeQuoteWorker {
 }
 
 impl Host {
-    fn start(executable: &Path, source: &Path) -> io::Result<Self> {
+    fn start(
+        executable: &Path,
+        source: &Path,
+        instrument_id: InstrumentId,
+        queries: StrategyQueries,
+    ) -> io::Result<Self> {
         let mut command = Command::new(executable);
         command
             .arg("--source")
@@ -781,6 +864,10 @@ impl Host {
             child,
             input,
             output,
+            instrument_id,
+            queries,
+            last_trade_id: 0,
+            pending_trades: VecDeque::new(),
         })
     }
 
@@ -811,21 +898,130 @@ impl Host {
     }
 
     async fn callback(&mut self, request: StrategyHostRequest) -> io::Result<Vec<String>> {
-        timeout(CALLBACK_TIMEOUT, async {
-            write_frame(&mut self.input, &request)
+        let accepts_trade = matches!(
+            request,
+            StrategyHostRequest::Start | StrategyHostRequest::Quote { .. }
+        );
+        let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
+        let mut query_budget = QUERY_BUDGET;
+        timeout_at(deadline, self.send_callback(request))
+            .await
+            .map_err(callback_timed_out)??;
+        loop {
+            match timeout_at(deadline, self.read())
                 .await
-                .map_err(io::Error::other)?;
-            match self.read().await? {
-                StrategyHostReply::Completed { logs } => Ok(logs),
-                StrategyHostReply::Failed { message } => Err(io::Error::other(message)),
-                _ => Err(io::Error::other("Invalid strategy callback response")),
+                .map_err(callback_timed_out)??
+            {
+                StrategyHostReply::Completed { logs } => return Ok(logs),
+                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
+                StrategyHostReply::Trade { id, trade } => {
+                    if !accepts_trade
+                        || id <= self.last_trade_id
+                        || self.pending_trades.len() >= MAX_STRATEGY_TRADES
+                    {
+                        return Err(io::Error::other("Invalid strategy trade request"));
+                    }
+                    self.last_trade_id = id;
+                    self.pending_trades.push_back(QueuedTrade {
+                        id,
+                        trade: Ok(trade),
+                    });
+                }
+                StrategyHostReply::Query { id, query } => {
+                    let started = Instant::now();
+                    let result = if query_budget.is_zero() {
+                        query_timed_out()
+                    } else {
+                        match timeout(
+                            query_budget,
+                            self.queries.execute(self.instrument_id, query),
+                        )
+                        .await
+                        {
+                            Ok(Ok(data)) => StrategyQueryResult::Ok { data },
+                            Ok(Err(error)) => StrategyQueryResult::Error { error },
+                            Err(_) => query_timed_out(),
+                        }
+                    };
+                    // Keep the existing callback watchdog for guest work. Time spent
+                    // serving read-only queries has its own bounded budget per callback.
+                    let waited = started.elapsed().min(query_budget);
+                    query_budget -= waited;
+                    deadline += waited;
+                    timeout_at(
+                        deadline,
+                        self.send_callback(StrategyHostRequest::QueryResult { id, result }),
+                    )
+                    .await
+                    .map_err(callback_timed_out)??;
+                }
+                StrategyHostReply::Ready => {
+                    return Err(io::Error::other("Invalid strategy callback response"));
+                }
             }
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Strategy callback timed out"))?
+        }
+    }
+
+    async fn send_callback(&mut self, frame: StrategyHostRequest) -> io::Result<()> {
+        match write_frame(&mut self.input, &frame).await {
+            Ok(()) => Ok(()),
+            Err(failure @ FrameError::InvalidLength { .. }) => {
+                let next = match frame {
+                    StrategyHostRequest::QueryResult { id, .. } => {
+                        StrategyHostRequest::QueryResult {
+                            id,
+                            result: StrategyQueryResult::Error {
+                                error: error(
+                                    "response_too_large",
+                                    "The strategy query result exceeds the IPC frame size limit",
+                                ),
+                            },
+                        }
+                    }
+                    StrategyHostRequest::TradeResult { id, .. } => {
+                        StrategyHostRequest::TradeResult {
+                            id,
+                            result: StrategyTradeResult::Error {
+                                error: error(
+                                    "trade_receipt_too_large",
+                                    "Trade receipt exceeds the IPC frame size limit. Query orders and fills to verify the outcome.",
+                                ),
+                            },
+                        }
+                    }
+                    _ => return Err(io::Error::other(failure)),
+                };
+                write_frame(&mut self.input, &next)
+                    .await
+                    .map_err(io::Error::other)
+            }
+            Err(failure) => Err(io::Error::other(failure)),
+        }
     }
 
     async fn stop(&mut self) -> io::Result<Vec<String>> {
+        let result = self.graceful_stop().await;
+        if result.is_err() {
+            self.terminate().await?;
+        }
+        result
+    }
+
+    async fn terminate(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        timeout(CALLBACK_TIMEOUT, self.child.kill())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Strategy host termination timed out",
+                )
+            })?
+    }
+
+    async fn graceful_stop(&mut self) -> io::Result<Vec<String>> {
         let logs = self.callback(StrategyHostRequest::Stop).await?;
         let exit = timeout(CALLBACK_TIMEOUT, self.child.wait())
             .await
@@ -844,43 +1040,58 @@ impl Host {
     }
 }
 
+fn callback_timed_out(_: tokio::time::error::Elapsed) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Strategy callback timed out")
+}
+
+fn query_timed_out() -> StrategyQueryResult {
+    StrategyQueryResult::Error {
+        error: error(
+            "strategy_query_timeout",
+            "The callback's strategy query time budget is exhausted",
+        ),
+    }
+}
+
+enum Startup {
+    Ready(QuoteFeed, Vec<String>),
+    Stop(Option<ControlReply>),
+}
+
 async fn supervise(
     executable: PathBuf,
     source: NamedTempFile,
     instrument_id: InstrumentId,
     quote_source: QuoteSource,
+    queries: StrategyQueries,
     status: &watch::Sender<StrategyStatus>,
     mut commands: mpsc::Receiver<Control>,
     mut stopping: oneshot::Receiver<()>,
-) -> io::Result<()> {
-    let (mut host, mut quotes, startup) = {
+) -> io::Result<Option<ControlReply>> {
+    let mut host =
+        Host::start(&executable, source.path(), instrument_id, queries).map_err(|failure| {
+            io::Error::new(
+                failure.kind(),
+                format!("Could not start ts-strategy-host: {failure}"),
+            )
+        })?;
+    let startup = {
         let start = async {
-            let mut host = Host::start(&executable, source.path()).map_err(|failure| {
-                io::Error::new(
-                    failure.kind(),
-                    format!("Could not start ts-strategy-host: {failure}"),
-                )
-            })?;
             host.ready().await?;
             let startup = host.callback(StrategyHostRequest::Start).await?;
             let quotes = QuoteFeed::start(quote_source).await?;
-            Ok::<_, io::Error>((host, quotes, startup))
+            Ok::<_, io::Error>(Startup::Ready(quotes, startup))
         };
         tokio::pin!(start);
         loop {
             tokio::select! {
                 biased;
-                _ = &mut stopping => {
-                    status.send_modify(|current| current.state = StrategyState::Stopped);
-                    return Ok(());
-                }
+                _ = &mut stopping => break Startup::Stop(None),
                 control = commands.recv() => {
-                    let Some(Control { action, reply }) = control else { return Ok(()) };
+                    let Some(Control { action, reply }) = control else { break Startup::Stop(None) };
                     if reply.is_closed() { continue; }
                     if matches!(action, ControlAction::Stop) {
-                        status.send_modify(|current| current.state = StrategyState::Stopped);
-                        let _ = reply.send(Ok(status.borrow().clone()));
-                        return Ok(());
+                        break Startup::Stop(Some(reply));
                     }
                     let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
                 }
@@ -888,39 +1099,41 @@ async fn supervise(
             }
         }
     };
+    let (mut quotes, startup) = match startup {
+        Startup::Ready(quotes, logs) => (quotes, logs),
+        Startup::Stop(reply) => return stop_outcome(reply, host.terminate().await),
+    };
     let mut logs = VecDeque::new();
     publish(status, &mut logs, startup, |current| {
         current.state = StrategyState::Running
     });
 
     let mut native_quotes = None;
-    loop {
+    let mut trade_task: Option<JoinHandle<(u32, StrategyTradeResult)>> = None;
+    let run_id = status.borrow().run_id.clone();
+    let reply = loop {
         let running = status.borrow().state == StrategyState::Running;
         tokio::select! {
             biased;
-            _ = &mut stopping => return stop_host(&mut host, status, &mut logs).await,
+            _ = &mut stopping => break None,
             control = commands.recv() => {
-                let Some(Control { action, reply }) = control else { return Ok(()) };
+                let Some(Control { action, reply }) = control else { break None };
                 if reply.is_closed() { continue; }
                 let state = status.borrow().state;
                 let next = match action {
-                    ControlAction::Pause if state == StrategyState::Running => StrategyState::Paused,
+                    ControlAction::Pause if state == StrategyState::Running => {
+                        for pending in &mut host.pending_trades {
+                            if pending.trade.is_ok() {
+                                pending.trade = Err(error("strategy_paused", "Strategy paused before trade dispatch"));
+                            }
+                        }
+                        StrategyState::Paused
+                    }
                     ControlAction::Resume if state == StrategyState::Paused => {
                         quotes.resume();
                         StrategyState::Running
                     }
-                    ControlAction::Stop => {
-                        match stop_host(&mut host, status, &mut logs).await {
-                            Ok(()) => {
-                                let _ = reply.send(Ok(status.borrow().clone()));
-                                return Ok(());
-                            }
-                            Err(failure) => {
-                                let _ = reply.send(Err(error("strategy_stop_failed", bounded(&failure.to_string()))));
-                                return Err(failure);
-                            }
-                        }
-                    }
+                    ControlAction::Stop => break Some(reply),
                     _ => {
                         let _ = reply.send(Err(error("invalid_strategy_state", "This control does not apply to the current strategy state")));
                         continue;
@@ -931,6 +1144,31 @@ async fn supervise(
             }
             exit = host.child.wait() => {
                 return Err(io::Error::other(format!("Strategy host exited unexpectedly ({})", exit?)));
+            }
+            result = async { trade_task.as_mut().unwrap().await }, if trade_task.is_some() => {
+                let (id, result) = result.map_err(io::Error::other)?;
+                trade_task = None;
+                let output = host.callback(StrategyHostRequest::TradeResult { id, result }).await?;
+                publish(status, &mut logs, output, |_| {});
+            }
+            _ = std::future::ready(()), if trade_task.is_none() && !host.pending_trades.is_empty() => {
+                let QueuedTrade { id, trade } = host.pending_trades.pop_front().unwrap();
+                let queries = host.queries.clone();
+                let run_id = run_id.clone();
+                // Dropping the handle on stop leaves an already-dispatched trade with
+                // the existing execution and recovery path to finish tracking it.
+                trade_task = Some(tokio::spawn(async move {
+                    let result = match trade {
+                        Ok(trade) if running => queries.trade(instrument_id, &run_id, trade).await,
+                        Ok(_) => Err(error("strategy_paused", "Strategy paused before trade dispatch")),
+                        Err(error) => Err(error),
+                    };
+                    let result = match result {
+                        Ok(data) => StrategyTradeResult::Ok { data },
+                        Err(error) => StrategyTradeResult::Error { error },
+                    };
+                    (id, result)
+                }));
             }
             event = quotes.next(), if running => {
                 let quote = match event? {
@@ -964,19 +1202,28 @@ async fn supervise(
                 }
             }
         }
-    }
+    };
+    let stopped = host
+        .stop()
+        .await
+        .map(|output| publish(status, &mut logs, output, |_| {}));
+    stop_outcome(reply, stopped)
 }
 
-async fn stop_host(
-    host: &mut Host,
-    status: &watch::Sender<StrategyStatus>,
-    logs: &mut VecDeque<String>,
-) -> io::Result<()> {
-    let output = host.stop().await?;
-    publish(status, logs, output, |current| {
-        current.state = StrategyState::Stopped
-    });
-    Ok(())
+fn stop_outcome(
+    reply: Option<ControlReply>,
+    result: io::Result<()>,
+) -> io::Result<Option<ControlReply>> {
+    if let Err(failure) = result {
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(error(
+                "strategy_stop_failed",
+                bounded(&failure.to_string()),
+            )));
+        }
+        return Err(failure);
+    }
+    Ok(reply)
 }
 
 fn publish(
@@ -1010,11 +1257,33 @@ fn error(code: &'static str, message: impl Into<String>) -> CommandError {
 }
 
 #[cfg(test)]
+#[path = "strategy/on_quote_perf.rs"]
+mod on_quote_perf;
+
+#[cfg(test)]
 mod tests {
     use futures_util::FutureExt;
     use nautilus_model::types::{Price, Quantity};
 
     use super::*;
+
+    #[test]
+    fn a_long_running_strategy_keeps_its_restart_record_when_stopped() {
+        let mut registry = RunRegistry::default();
+        // Run 1 started first and finished last.
+        for started in (2..=MAX_FINISHED_RUNS as u128 + 1).chain([1]) {
+            registry.stopped.push_back(StoppedRun {
+                started,
+                run_id: started.to_string(),
+                name: "observe_btc".into(),
+                instrument_id: None,
+            });
+            registry.record_finish(started);
+        }
+        assert_eq!(registry.stopped.len(), MAX_FINISHED_RUNS);
+        assert_eq!(registry.stopped.back().unwrap().run_id, "1");
+        assert!(!registry.stopped.iter().any(|run| run.run_id == "2"));
+    }
 
     #[test]
     fn missing_strategy_host_reports_its_path_and_build_command() {

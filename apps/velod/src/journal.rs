@@ -375,7 +375,8 @@ impl Journal {
             let mut statement = connection.prepare(
                 "SELECT cloid, intent FROM order_intents
                  WHERE account = ?1 AND rejection IS NULL
-                 AND ltrim(intent, char(9, 10, 11, 12, 13, 32)) LIKE 'protect%'",
+                 AND (ltrim(intent, char(9, 10, 11, 12, 13, 32)) LIKE 'protect%'
+                      OR intent LIKE 'strategy %: protect%')",
             )?;
             let rows = statement.query_map([account], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -383,7 +384,7 @@ impl Journal {
             let mut cloids = HashSet::new();
             for row in rows {
                 let (cloid, intent) = row?;
-                if compile(&intent).is_ok_and(|command| {
+                if compile(intent_expression(&intent)).is_ok_and(|command| {
                     matches!(command.action, Action::Protect { amount: None, .. })
                 }) {
                     cloids.insert(cloid);
@@ -487,6 +488,13 @@ impl Journal {
         })
         .await?
     }
+}
+
+fn intent_expression(intent: &str) -> &str {
+    intent
+        .strip_prefix("strategy ")
+        .and_then(|attributed| attributed.split_once(": "))
+        .map_or(intent, |(_, expression)| expression)
 }
 
 fn insert_intents<'a>(

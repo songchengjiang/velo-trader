@@ -17,7 +17,7 @@ const RECOVERY_RETRY: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 struct RecoveryProgress {
     state: RecoveryState,

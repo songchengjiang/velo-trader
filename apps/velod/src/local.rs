@@ -3,16 +3,20 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 use engine_dylib::hyperliquid::{TestnetMarketCatalog, request_quote_for};
 use nautilus_model::{
     enums::OrderSide,
+    identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
+use rust_decimal::Decimal;
+use serde_json::Value;
 use tokio::{sync::Semaphore, time::timeout};
 use velo_command::{
-    dsl::{Action, Unit},
+    dsl::{Action, ActionKind, CompiledCommand, RequiredCapability, Unit},
     ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
     protocol::{
         CommandError, CommandResult, Environment, ExchangeResult, InstrumentInfo, InstrumentPage,
-        MarketProduct, PendingOrders, RecoveryStatus, Reply, Request,
+        LimitResult, MarketEstimate, MarketProduct, PendingOrders, RecoveryStatus, Reply, Request,
     },
+    strategy::{StrategyQuery, StrategyTrade},
 };
 
 use crate::{
@@ -26,6 +30,500 @@ use crate::{
 const MAX_CONNECTIONS: usize = 32;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const INSTRUMENTS_PER_PAGE: u32 = 50;
+
+#[derive(Clone)]
+pub(crate) struct StrategyQueries {
+    environment: Environment,
+    market_data: Option<MarketData>,
+    execution: Option<Arc<LiveExecution>>,
+    markets: Option<Arc<TestnetMarketCatalog>>,
+}
+
+impl StrategyQueries {
+    pub(crate) fn new(
+        environment: Environment,
+        market_data: Option<MarketData>,
+        execution: Option<Arc<LiveExecution>>,
+        markets: Option<Arc<TestnetMarketCatalog>>,
+    ) -> Self {
+        Self {
+            environment,
+            market_data,
+            execution,
+            markets,
+        }
+    }
+
+    pub(crate) async fn trade(
+        &self,
+        bound: InstrumentId,
+        run_id: &str,
+        trade: StrategyTrade,
+    ) -> Result<Value, CommandError> {
+        let simulated = self.environment == Environment::Paper;
+        if !simulated && self.execution.is_none() {
+            return Err(crate::command::unconfigured_account(
+                self.environment,
+                "trade",
+            ));
+        }
+        let (kind, expression) = trade_expression(trade)?;
+        let result = crate::command::compile_result(&expression)?;
+        if result.command.action.kind() != kind
+            || result.command.condition.is_some()
+            || !result.command.dependencies.is_empty()
+            || result.command.edge
+            || result.command.instrument.is_some()
+        {
+            return Err(CommandError::new(
+                "invalid_argument",
+                "Invalid strategy trade intent",
+            ));
+        }
+
+        let request = Request {
+            expression: format!("strategy {run_id}: {expression}"),
+            instrument: Some(bound.to_string()),
+        };
+        let result = dispatch_compiled(
+            request,
+            result,
+            self.environment,
+            self.market_data.as_ref(),
+            self.execution.as_deref().filter(|_| !simulated),
+            self.markets.as_deref(),
+        )
+        .await?;
+
+        #[derive(serde::Serialize)]
+        struct TradeResult {
+            simulated: bool,
+            exchange: Option<ExchangeResult>,
+            limit: Option<LimitResult>,
+            market_estimate: Option<MarketEstimate>,
+        }
+
+        let mut data = serde_json::to_value(TradeResult {
+            simulated,
+            exchange: result.exchange,
+            limit: result.limit,
+            market_estimate: result.market_estimate,
+        })
+        .map_err(|error| {
+            CommandError::new("strategy_trade_serialization_failed", error.to_string())
+        })?;
+        normalize_strategy_data(&mut data, None);
+        Ok(data)
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        bound: InstrumentId,
+        query: StrategyQuery,
+    ) -> Result<Value, CommandError> {
+        let on_bound = |instrument: Option<String>| instrument.or_else(|| Some(bound.to_string()));
+        let mut order_id = None;
+        let (mut start_ms, mut end_ms) = (None, None);
+        let mut page = None;
+        let (target, instrument) = match query {
+            StrategyQuery::Quote { instrument } => ("quote", on_bound(instrument)),
+            StrategyQuery::Instrument { instrument } => ("instrument", on_bound(instrument)),
+            StrategyQuery::Instruments { page: requested } => {
+                page = requested;
+                ("instruments", None)
+            }
+            StrategyQuery::Balance { instrument } => ("balance", instrument),
+            StrategyQuery::Positions { instrument } => ("positions", instrument),
+            StrategyQuery::Orders { instrument } => ("orders", instrument),
+            StrategyQuery::Order { id, instrument } => {
+                validate_order_id(&id)?;
+                order_id = Some(id);
+                ("order", instrument)
+            }
+            StrategyQuery::History { instrument } => ("history", instrument),
+            StrategyQuery::Fills {
+                instrument,
+                from_ms,
+                to_ms,
+            } => {
+                (start_ms, end_ms) = (from_ms, to_ms);
+                ("fills", instrument)
+            }
+            StrategyQuery::Funding {
+                instrument,
+                from_ms,
+                to_ms,
+            } => {
+                (start_ms, end_ms) = (from_ms, to_ms);
+                ("funding", on_bound(instrument))
+            }
+            StrategyQuery::Leverage { instrument } => ("leverage", on_bound(instrument)),
+            StrategyQuery::Twap { instrument } => ("twap", on_bound(instrument)),
+            StrategyQuery::Status => ("status", None),
+            StrategyQuery::Pending => ("pending", None),
+            StrategyQuery::Risk => ("risk", None),
+        };
+        validate_query_range(start_ms, end_ms)?;
+
+        let request = Request {
+            expression: format!("query {target}"),
+            instrument,
+        };
+        let result = CommandResult {
+            command: CompiledCommand {
+                action: Action::Query {
+                    target: target.into(),
+                    instrument: None,
+                    order_id,
+                    start_ms,
+                    end_ms,
+                    page,
+                },
+                instrument: None,
+                condition: None,
+                dependencies: Vec::new(),
+                required_capabilities: vec![RequiredCapability::Read],
+                edge: false,
+                reduce_only: false,
+            },
+            limit: None,
+            quote: None,
+            market_estimate: None,
+            exchange: None,
+        };
+        let result = dispatch_compiled(
+            request,
+            result,
+            self.environment,
+            self.market_data.as_ref(),
+            self.execution.as_deref(),
+            self.markets.as_deref(),
+        )
+        .await?;
+
+        let serialization_error = |error: serde_json::Error| {
+            CommandError::new("strategy_query_serialization_failed", error.to_string())
+        };
+        let mut data = if let Some(exchange) = result.exchange {
+            serde_json::to_value(exchange)
+                .map_err(serialization_error)?
+                .as_object_mut()
+                .and_then(|value| value.remove("data"))
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "strategy_query_serialization_failed",
+                        "Query payload is missing",
+                    )
+                })?
+        } else if let Some(quote) = result.quote {
+            serde_json::to_value(quote).map_err(serialization_error)?
+        } else {
+            return Err(crate::command::unconfigured_account(
+                self.environment,
+                "query the account",
+            ));
+        };
+        normalize_strategy_data(&mut data, None);
+        Ok(data)
+    }
+}
+
+fn trade_expression(trade: StrategyTrade) -> Result<(ActionKind, String), CommandError> {
+    let side_text = |side| match side {
+        OrderSide::Buy => "buy",
+        OrderSide::Sell => "sell",
+    };
+    let (kind, mut expression, reduce_only) = match trade {
+        StrategyTrade::Market {
+            side,
+            amount,
+            slippage_bps,
+            sl,
+            tp,
+            reduce_only,
+        } => {
+            let mut expression = format!("market {} {}", side_text(side), trade_number(&amount)?);
+            let slippage = slippage_bps.map(|bps| format!("{bps}bps"));
+            append_trade_options(
+                &mut expression,
+                &[
+                    ("slippage", slippage.as_deref()),
+                    ("sl", sl.as_deref()),
+                    ("tp", tp.as_deref()),
+                ],
+            )?;
+            (ActionKind::Market, expression, reduce_only)
+        }
+        StrategyTrade::Limit {
+            side,
+            amount,
+            price,
+            tif,
+            sl,
+            tp,
+            reduce_only,
+        } => {
+            let mut expression = format!(
+                "limit {} {} at {}",
+                side_text(side),
+                trade_number(&amount)?,
+                trade_number(&price)?
+            );
+            if let Some(tif) = tif {
+                expression.push_str(" tif ");
+                expression.push_str(tif.as_str());
+            }
+            append_trade_options(
+                &mut expression,
+                &[("sl", sl.as_deref()), ("tp", tp.as_deref())],
+            )?;
+            (ActionKind::Limit, expression, reduce_only)
+        }
+        StrategyTrade::Stop {
+            side,
+            amount,
+            trigger,
+            limit_price,
+            reduce_only,
+        } => {
+            let mut expression = format!("stop {}", side_text(side));
+            append_trade_options(
+                &mut expression,
+                &[
+                    ("", amount.as_deref()),
+                    ("at", Some(&trigger)),
+                    ("limit", limit_price.as_deref()),
+                ],
+            )?;
+            (ActionKind::Stop, expression, reduce_only)
+        }
+        StrategyTrade::Take {
+            side,
+            amount,
+            trigger,
+            limit_price,
+            reduce_only,
+        } => {
+            let mut expression = format!(
+                "take {} {} at {}",
+                side_text(side),
+                trade_number(&amount)?,
+                trade_number(&trigger)?
+            );
+            append_trade_options(&mut expression, &[("limit", limit_price.as_deref())])?;
+            (ActionKind::Take, expression, reduce_only)
+        }
+        StrategyTrade::Scale {
+            side,
+            amount,
+            slices,
+            from,
+            to,
+            cubic,
+            reduce_only,
+        } => {
+            let mut expression = format!(
+                "scale {} {} into {slices} from {} to {}",
+                side_text(side),
+                trade_number(&amount)?,
+                trade_number(&from)?,
+                trade_number(&to)?
+            );
+            append_trade_options(&mut expression, &[("cubic", cubic.as_deref())])?;
+            (ActionKind::Scale, expression, reduce_only)
+        }
+        StrategyTrade::Twap {
+            side,
+            amount,
+            minutes,
+            randomize,
+            reduce_only,
+        } => {
+            let mut expression = format!(
+                "twap {} {} over {minutes}",
+                side_text(side),
+                trade_number(&amount)?
+            );
+            if randomize {
+                expression.push_str(" randomize");
+            }
+            (ActionKind::Twap, expression, reduce_only)
+        }
+        StrategyTrade::Trailing {
+            side,
+            amount,
+            distance,
+            activation_price,
+            reduce_only,
+        } => {
+            let mut expression = format!(
+                "trailing {} {} by {}",
+                side_text(side),
+                trade_number(&amount)?,
+                trade_number(&distance)?
+            );
+            append_trade_options(
+                &mut expression,
+                &[("activate", activation_price.as_deref())],
+            )?;
+            (ActionKind::Trailing, expression, reduce_only)
+        }
+        StrategyTrade::Cancel { order_id } => {
+            validate_order_id(&order_id)?;
+            (ActionKind::Cancel, format!("cancel {order_id}"), false)
+        }
+        StrategyTrade::Amend {
+            order_id,
+            price,
+            amount,
+        } => {
+            validate_order_id(&order_id)?;
+            let mut expression = format!("amend {order_id}");
+            append_trade_options(
+                &mut expression,
+                &[("at", price.as_deref()), ("size", amount.as_deref())],
+            )?;
+            (ActionKind::Amend, expression, false)
+        }
+        StrategyTrade::CancelAll {} => (ActionKind::Cancel, "cancel all".to_owned(), false),
+        StrategyTrade::CancelTwap { twap_id } => {
+            if twap_id.len() > 20
+                || !twap_id.bytes().all(|byte| byte.is_ascii_digit())
+                || !twap_id.parse::<u64>().is_ok_and(|id| id > 0)
+            {
+                return Err(CommandError::new(
+                    "invalid_argument",
+                    "Expected a positive TWAP ID",
+                ));
+            }
+            (ActionKind::Cancel, format!("cancel twap {twap_id}"), false)
+        }
+        StrategyTrade::Close { amount } => {
+            let mut expression = "close".to_owned();
+            append_trade_options(&mut expression, &[("", amount.as_deref())])?;
+            (ActionKind::Close, expression, false)
+        }
+        StrategyTrade::Protect { amount, sl, tp } => {
+            let mut expression = "protect".to_owned();
+            append_trade_options(
+                &mut expression,
+                &[
+                    ("", amount.as_deref()),
+                    ("sl", Some(&sl)),
+                    ("tp", Some(&tp)),
+                ],
+            )?;
+            (ActionKind::Protect, expression, false)
+        }
+    };
+    if reduce_only {
+        expression.push_str(" reduce");
+    }
+    Ok((kind, expression))
+}
+
+fn append_trade_options(
+    expression: &mut String,
+    options: &[(&str, Option<&str>)],
+) -> Result<(), CommandError> {
+    for &(name, value) in options {
+        if let Some(value) = value {
+            expression.push(' ');
+            if !name.is_empty() {
+                expression.push_str(name);
+                expression.push(' ');
+            }
+            expression.push_str(trade_number(value)?);
+        }
+    }
+    Ok(())
+}
+
+fn trade_number(value: &str) -> Result<&str, CommandError> {
+    let decimal = value
+        .strip_suffix(['$', '%'])
+        .or_else(|| value.strip_suffix("bps"))
+        .unwrap_or(value);
+    if value.len() > 40
+        || !decimal
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        || Decimal::from_str_exact(decimal).is_err()
+    {
+        return Err(CommandError::new(
+            "invalid_argument",
+            "Expected a single decimal trade argument",
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_order_id(id: &str) -> Result<(), CommandError> {
+    let numeric = id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<u64>().is_ok();
+    let hexadecimal = id
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if id.len() > 34 || (!numeric && !hexadecimal) {
+        return Err(CommandError::new(
+            "invalid_argument",
+            "Expected a venue order ID or a 0x-prefixed 32-digit hexadecimal client order ID",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_query_range(start_ms: Option<u64>, end_ms: Option<u64>) -> Result<(), CommandError> {
+    let message = match (start_ms, end_ms) {
+        (Some(0), _) | (_, Some(0)) => "Expected a positive Unix timestamp in milliseconds",
+        (None, Some(_)) => "Specify from_ms before to_ms",
+        (Some(start), Some(end)) if start > end => {
+            "The end timestamp must be at or after the start timestamp"
+        }
+        _ => return Ok(()),
+    };
+    Err(CommandError::new("invalid_argument", message))
+}
+
+fn normalize_strategy_data(value: &mut Value, field: Option<&str>) {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                normalize_strategy_data(item, None);
+            }
+        }
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                normalize_strategy_data(value, Some(field));
+            }
+        }
+        Value::Number(number)
+            if matches!(
+                field,
+                Some(
+                    "ts_event"
+                        | "ts_init"
+                        | "ts_last"
+                        | "ts_accepted"
+                        | "ts_triggered"
+                        | "expire_time"
+                        | "oid"
+                        | "twap_id"
+                        | "order_id"
+                )
+            ) || number
+                .as_u64()
+                .is_some_and(|value| value > MAX_SAFE_INTEGER)
+                || number
+                    .as_i64()
+                    .is_some_and(|value| value.unsigned_abs() > MAX_SAFE_INTEGER) =>
+        {
+            *value = Value::String(number.to_string());
+        }
+        _ => {}
+    }
+}
 
 pub async fn run(
     mut listener: LocalListener,
@@ -58,6 +556,12 @@ pub async fn run(
         environment,
         strategy_events,
         markets.clone(),
+        StrategyQueries::new(
+            environment,
+            market_data.clone(),
+            execution.clone(),
+            markets.clone(),
+        ),
     ));
     tokio::pin!(shutdown);
     let result = loop {
@@ -178,6 +682,25 @@ async fn dispatch_request(
         ));
         return Ok(result);
     }
+    dispatch_compiled(
+        request,
+        result,
+        environment,
+        market_data,
+        execution,
+        markets,
+    )
+    .await
+}
+
+async fn dispatch_compiled(
+    request: Request,
+    mut result: CommandResult,
+    environment: Environment,
+    market_data: Option<&MarketData>,
+    execution: Option<&LiveExecution>,
+    markets: Option<&TestnetMarketCatalog>,
+) -> Result<CommandResult, CommandError> {
     if environment == Environment::Mainnet
         && execution.is_none()
         && !matches!(
@@ -503,6 +1026,154 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn paper_strategy_trades_use_the_bound_market_and_return_simulations() {
+        let queries = StrategyQueries {
+            environment: Environment::Paper,
+            market_data: None,
+            execution: None,
+            markets: None,
+        };
+        let bound = crate::command::instrument().unwrap().id();
+        let order = StrategyTrade::Limit {
+            side: OrderSide::Buy,
+            amount: "100$".into(),
+            price: "50000".into(),
+            tif: Some(velo_command::strategy::StrategyTimeInForce::Alo),
+            sl: Some("2%".into()),
+            tp: Some("4%".into()),
+            reduce_only: false,
+        };
+        let result = queries.trade(bound, "run-1", order.clone()).await.unwrap();
+        assert_eq!(result["simulated"], true);
+        assert!(result["exchange"].is_null());
+        assert_eq!(result["limit"]["instrument"], bound.to_string());
+
+        for environment in [Environment::Testnet, Environment::Mainnet] {
+            let online = StrategyQueries {
+                environment,
+                ..queries.clone()
+            };
+            let error = online
+                .trade(bound, "run-1", order.clone())
+                .await
+                .unwrap_err();
+            assert!(error.code.ends_with("account_not_configured"));
+        }
+    }
+
+    #[test]
+    fn strategy_trade_fields_do_not_accept_commands_or_instrument_selectors() {
+        for amount in ["100$ for ETH", "100$\nquery balance", "$mid", "1+1", "all"] {
+            let error = trade_expression(StrategyTrade::Close {
+                amount: Some(amount.into()),
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "invalid_argument");
+        }
+
+        let cancel = trade_expression(StrategyTrade::Cancel {
+            order_id: "all".into(),
+        })
+        .unwrap_err();
+        assert_eq!(cancel.code, "invalid_argument");
+        assert_eq!(
+            trade_expression(StrategyTrade::Close { amount: None })
+                .unwrap()
+                .1,
+            "close"
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_queries_share_catalog_and_account_dispatch() {
+        let queries = StrategyQueries {
+            environment: Environment::Paper,
+            market_data: None,
+            execution: None,
+            markets: None,
+        };
+        let bound = crate::command::instrument().unwrap().id();
+        let instrument = queries
+            .execute(bound, StrategyQuery::Instrument { instrument: None })
+            .await
+            .unwrap();
+        assert_eq!(instrument["instrument"], bound.to_string());
+
+        let page = queries
+            .execute(bound, StrategyQuery::Instruments { page: Some(0) })
+            .await
+            .unwrap_err();
+        assert_eq!(page.code, "invalid_instrument_page");
+
+        let pending = queries
+            .execute(bound, StrategyQuery::Pending)
+            .await
+            .unwrap();
+        assert_eq!(pending, serde_json::json!({ "total": 0, "orders": [] }));
+
+        let balance = queries
+            .execute(bound, StrategyQuery::Balance { instrument: None })
+            .await
+            .unwrap_err();
+        assert_eq!(balance.code, "account_not_configured");
+
+        let fills = queries
+            .execute(
+                bound,
+                StrategyQuery::Fills {
+                    instrument: None,
+                    from_ms: Some(2),
+                    to_ms: Some(1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fills.code, "invalid_argument");
+
+        let order = queries
+            .execute(
+                bound,
+                StrategyQuery::Order {
+                    id: "cancel all".into(),
+                    instrument: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(order.code, "invalid_argument");
+    }
+
+    #[test]
+    fn strategy_query_data_retains_exact_timestamps_and_order_ids() {
+        let mut data = serde_json::json!({
+            "entries": [{
+                "oid": 9_007_199_254_740_993_u64,
+                "twap_id": 12,
+                "order_id": 17,
+                "ts_event": 0,
+                "statusTimestamp": 1_791_234_567_890_u64,
+                "balance": "1.25000000 USDC",
+                "unknown": -9_007_199_254_740_993_i64,
+            }],
+        });
+        normalize_strategy_data(&mut data, None);
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "entries": [{
+                    "oid": "9007199254740993",
+                    "twap_id": "12",
+                    "order_id": "17",
+                    "ts_event": "0",
+                    "statusTimestamp": 1_791_234_567_890_u64,
+                    "balance": "1.25000000 USDC",
+                    "unknown": "-9007199254740993",
+                }],
+            })
+        );
+    }
 
     #[tokio::test]
     async fn recovery_queries_do_not_require_an_instrument_or_execution() {

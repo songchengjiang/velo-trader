@@ -901,6 +901,118 @@ fn cli_runs_a_repeatable_native_quote_trace_in_a_typescript_strategy() {
 }
 
 #[test]
+fn typescript_strategy_runs_synchronous_queries_in_each_callback() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("query_probe.ts"),
+        r#"
+import { defineStrategy } from "@velo/strategy-sdk";
+
+export default defineStrategy({
+  on_start(ctx) {
+    const market = ctx.query.instrument();
+    const page = ctx.query.instruments();
+    const status = ctx.query.status();
+    const pending = ctx.query.pending();
+    ctx.log(`${market.instrument} price_step=${market.price_increment}`);
+    ctx.log(`instruments=${page.total} state=${status.state} pending=${pending.total}`);
+    for (const [name, query] of [
+      ["balance", () => ctx.query.balance()],
+      ["fills", () => ctx.query.fills({ from_ms: 1_735_689_600_000, to_ms: 1_735_776_000_000 })],
+    ]) {
+      try {
+        query();
+        throw new Error(`Paper unexpectedly returned authenticated ${name}`);
+      } catch (error) {
+        if (error.code !== "account_not_configured") throw error;
+        ctx.log(`${name}_error=${error.code}`);
+      }
+    }
+  },
+  on_quote(ctx, quote) {
+    const market = ctx.query.instrument();
+    if (market.instrument !== quote.instrument_id) throw new Error("Wrong instrument");
+    ctx.log(`quote=${quote.ts_event}`);
+  },
+  on_stop(ctx) {
+    ctx.log(`stop=${ctx.query.status().state}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let started = service.strategy("strat start query_probe for btc");
+    let run_id = started["run_id"].as_str().unwrap();
+    let status = service.strategy_until(run_id, |run| run["quotes_processed"] == 3);
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["last_error"], Value::Null);
+    let stopped = service.strategy(&format!("strat stop {run_id}"));
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["last_error"], Value::Null);
+    assert_eq!(
+        stopped["recent_logs"],
+        json!([
+            "BTC-USD-PERP.HYPERLIQUID price_step=1",
+            "instruments=1 state=disabled pending=0",
+            "balance_error=account_not_configured",
+            "fills_error=account_not_configured",
+            "quote=1700000000000000000",
+            "quote=1700000001000000000",
+            "quote=1700000002000000000",
+            "stop=disabled",
+        ])
+    );
+    service.stop();
+}
+
+#[test]
+fn typescript_strategy_settles_trade_promises_outside_synchronous_callbacks() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("trade_probe.ts"),
+        r#"
+import { defineStrategy } from "@velo/strategy-sdk";
+
+export default defineStrategy({
+  on_start(ctx) {
+    let callbackReturned = false;
+    const trade = ctx.trade.limit({ side: "BUY", amount: "0.010", price: "45000" });
+    void trade.then(
+      (result) => ctx.log(`trade=${callbackReturned}/${result.simulated}/${result.limit?.quantity}`),
+      (error) => ctx.log(`trade_error=${callbackReturned}/${error.code}`),
+    );
+    ctx.log(`query=${ctx.query.status().state}`);
+    callbackReturned = true;
+  },
+  on_quote(ctx, quote) {
+    ctx.log(`quote=${quote.ts_event}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let started = service.strategy("strat start trade_probe for btc");
+    let run_id = started["run_id"].as_str().unwrap();
+    let running = service.strategy_until(run_id, |run| {
+        run["quotes_processed"] == 3
+            && run["recent_logs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|log| log == "trade=true/true/0.010")
+    });
+    assert_eq!(running["recent_logs"][0], "query=disabled");
+    assert_eq!(running["last_error"], Value::Null);
+    assert_eq!(
+        service.strategy(&format!("strat stop {run_id}"))["state"],
+        "stopped"
+    );
+    service.stop();
+}
+
+#[test]
 fn cli_restarts_a_stopped_strategy_by_run_id_with_its_saved_instrument() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
     let service = RunningService::spawn_offline(lines, Some(&path), Environment::Paper);
@@ -936,10 +1048,16 @@ fn cli_restarts_a_stopped_strategy_by_run_id_with_its_saved_instrument() {
             .contains("eth"),
         "{error}"
     );
-    assert_strategy_states(
-        &service.strategy_runs("strat status"),
-        &[(original_id, "stopped")],
-    );
+    for expression in [
+        "strat status".to_owned(),
+        "strat status observe_btc".to_owned(),
+        format!("strat status {original_id}"),
+    ] {
+        assert!(
+            service.strategy_runs(&expression).is_empty(),
+            "{expression}"
+        );
+    }
 
     let restarted = service.strategy(&restart);
     let restarted_id = restarted["run_id"].as_str().unwrap();
@@ -950,9 +1068,14 @@ fn cli_restarts_a_stopped_strategy_by_run_id_with_its_saved_instrument() {
     assert_eq!(restarted["version"], original["version"]);
     let restarted_trace = service.strategy_until(restarted_id, |run| run["quotes_processed"] == 3);
     assert_eq!(restarted_trace["recent_logs"], trace["recent_logs"]);
-    assert_eq!(
-        service.strategy(&format!("strat status {original_id}")),
-        stopped
+    assert!(
+        service
+            .strategy_runs(&format!("strat status {original_id}"))
+            .is_empty()
+    );
+    assert_strategy_states(
+        &service.strategy_runs("strat status observe_btc"),
+        &[(restarted_id, "running")],
     );
 
     let output = service.cli(&["--instrument", "ETH", &restart]);
@@ -1045,13 +1168,19 @@ export default {
 
     let stopped = service.strategy(&format!("strat stop {first_id}"));
     assert_eq!(stopped["state"], "stopped");
-    assert_eq!(
-        service.strategy(&format!("strat status {second_id}"))["state"],
-        "running"
+    assert!(
+        service
+            .strategy_runs(&format!("strat status {first_id}"))
+            .is_empty()
+    );
+    assert_strategy_states(
+        &service.strategy_runs("strat status counter"),
+        &[(second_id, "running")],
     );
     let remaining = service.strategy("strat stop *");
     assert_eq!(remaining["run_id"], second_id);
     assert_eq!(remaining["state"], "stopped");
+    assert!(service.strategy_runs("strat status").is_empty());
     assert!(service.strategy_runs("strat stop *").is_empty());
     service.stop();
 }
@@ -1105,8 +1234,57 @@ fn cli_bulk_stop_reports_a_failure_without_leaving_other_strategies_running() {
             .unwrap()
             .contains("stop callback failed")
     );
-    let stopped = service.strategy_until(healthy_id, |run| run["state"] == "stopped");
-    assert_eq!(stopped["recent_logs"], json!(["graceful stop"]));
+    assert!(
+        service
+            .strategy_runs(&format!("strat status {healthy_id}"))
+            .is_empty()
+    );
+    assert!(service.strategy_runs("strat status healthy").is_empty());
+    assert_strategy_states(
+        &service.strategy_runs("strat status"),
+        &[(broken_id, "faulted")],
+    );
+    service.stop();
+}
+
+#[test]
+fn cli_can_stop_a_starting_strategy_and_remove_it_from_status() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("startup_stall.ts"),
+        "for (;;) {} export default {};",
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let mut cli = RunningCli(
+        service
+            .cli_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for expression in [
+        "strat start startup_stall for btc",
+        "strat stop startup_stall",
+        "strat status startup_stall",
+        "exit",
+    ] {
+        cli.send(expression);
+    }
+
+    let started = service.event("command_result");
+    let started = &started["result"]["exchange"]["data"][0];
+    assert_eq!(started["state"], "starting");
+    let stopped = service.event("command_result");
+    let stopped = &stopped["result"]["exchange"]["data"][0];
+    assert_eq!(stopped["run_id"], started["run_id"]);
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["last_error"], Value::Null);
+    let status = service.event("command_result");
+    assert_eq!(status["result"]["exchange"]["data"], json!([]));
+    assert!(wait_for_exit(&mut cli.0, "velo").success());
     service.stop();
 }
 

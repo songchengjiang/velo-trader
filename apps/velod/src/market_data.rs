@@ -138,6 +138,15 @@ pub(crate) fn fixture_quote(quote: QuoteTick) -> MarketFeed {
     feed
 }
 
+#[cfg(test)]
+pub(crate) fn publish_fixture(
+    publisher: &MarketPublisher,
+    instrument: &Arc<InstrumentAny>,
+    quote: QuoteTick,
+) {
+    publish(publisher, instrument, quote, None);
+}
+
 impl Snapshot {
     pub fn fresh(&self) -> Option<QuoteTick> {
         (self.received.elapsed() < MAX_QUOTE_AGE).then_some(self.quote)

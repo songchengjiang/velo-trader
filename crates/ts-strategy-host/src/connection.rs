@@ -1,0 +1,72 @@
+use std::{
+    cell::RefCell,
+    io::{self, Stdin, Stdout},
+    rc::Rc,
+};
+use velo_command::{
+    ipc::{FrameError, read_frame_sync, write_frame_sync},
+    strategy::{
+        StrategyHostReply, StrategyHostRequest, StrategyQuery, StrategyQueryResult, StrategyTrade,
+    },
+};
+
+pub(crate) type Connection = Rc<RefCell<Pipes>>;
+
+pub(crate) fn connect() -> Connection {
+    Rc::new(RefCell::new(Pipes {
+        input: io::stdin(),
+        output: io::stdout(),
+        next_id: 1,
+    }))
+}
+
+pub(crate) struct Pipes {
+    input: Stdin,
+    output: Stdout,
+    next_id: u32,
+}
+
+impl Pipes {
+    pub(crate) fn receive(&mut self) -> Result<Option<StrategyHostRequest>, FrameError> {
+        read_frame_sync(&mut self.input)
+    }
+
+    pub(crate) fn send(&mut self, reply: &StrategyHostReply) -> Result<(), FrameError> {
+        write_frame_sync(&mut self.output, reply)
+    }
+
+    pub(crate) fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
+        let id = self.allocate_id()?;
+        self.send(&StrategyHostReply::Query { id, query })
+            .map_err(io::Error::other)?;
+        match self.receive().map_err(io::Error::other)? {
+            Some(StrategyHostRequest::QueryResult {
+                id: received,
+                result,
+            }) if received == id => Ok(result),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected strategy query response",
+            )),
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Strategy query connection closed",
+            )),
+        }
+    }
+
+    pub(crate) fn trade(&mut self, trade: StrategyTrade) -> io::Result<u32> {
+        let id = self.allocate_id()?;
+        self.send(&StrategyHostReply::Trade { id, trade })
+            .map_err(io::Error::other)?;
+        Ok(id)
+    }
+
+    fn allocate_id(&mut self) -> io::Result<u32> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Strategy request ID exhausted"))?;
+        Ok(id)
+    }
+}

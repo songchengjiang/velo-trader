@@ -459,7 +459,7 @@ pub struct MarketEstimate {
     pub notional: Money,
 }
 
-#[derive(Debug, Deserialize, Error, Serialize)]
+#[derive(Debug, Clone, Deserialize, Error, PartialEq, Eq, Serialize)]
 #[error("{code}: {message}")]
 pub struct CommandError {
     pub code: String,

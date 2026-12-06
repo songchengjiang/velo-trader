@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use velo_command::dsl::{Action, compile};
 
-use super::{Journal, JournalError, insert_intents};
+use super::{Journal, JournalError, insert_intents, intent_expression};
 
 const RISK_RECOVERY_LIMIT: usize = 10;
 
@@ -384,7 +384,7 @@ fn require_valued_history(
     let mut rows = statement.query(params![account, instrument])?;
     while let Some(row) = rows.next()? {
         let intent: String = row.get(0)?;
-        if !compile(&intent).is_ok_and(|command| {
+        if !compile(intent_expression(&intent)).is_ok_and(|command| {
             command.reduce_only
                 || matches!(
                     command.action,

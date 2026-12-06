@@ -2,8 +2,8 @@ use std::{path::Path, rc::Rc};
 
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
-    ModuleSource, ModuleSourceCode, ModuleSpecifier, ModuleType, PollEventLoopOptions,
-    ResolutionKind, RuntimeOptions, serde_v8, v8,
+    ModuleSource, ModuleSourceCode, ModuleSpecifier, ModuleType, OpState, PollEventLoopOptions,
+    ResolutionKind, RuntimeOptions, op2, serde_v8, v8,
 };
 use deno_error::JsErrorBox;
 use nautilus_model::data::QuoteTick;
@@ -15,6 +15,11 @@ use oxc::{
     span::SourceType,
     transformer::{TransformOptions, Transformer},
 };
+use velo_command::strategy::{
+    MAX_STRATEGY_TRADES, StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+};
+
+use crate::connection::Connection;
 
 const STRATEGY_MODULE: &str = "velo:strategy.ts";
 const SDK_IMPORT: &str = "@velo/strategy-sdk";
@@ -23,21 +28,63 @@ const SDK_SOURCE: &str = include_str!("../../../packages/strategy-sdk/index.ts")
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
+#[op2]
+#[serde]
+fn op_strategy_query(
+    state: &OpState,
+    #[string] query: String,
+) -> Result<StrategyQueryResult, JsErrorBox> {
+    // Parsing JSON retains safe JavaScript integers as integers, even when they
+    // exceed the range serde_v8 treats as integers for tagged enum inputs.
+    let query = serde_json::from_str::<StrategyQuery>(&query)
+        .map_err(|error| JsErrorBox::type_error(format!("Invalid strategy query: {error}")))?;
+    let connection = state
+        .try_borrow::<Connection>()
+        .ok_or_else(|| JsErrorBox::generic("Strategy query connection is unavailable"))?;
+    connection
+        .borrow_mut()
+        .query(query)
+        .map_err(|error| JsErrorBox::generic(error.to_string()))
+}
+
+#[op2(fast)]
+fn op_strategy_trade(state: &OpState, #[string] trade: String) -> Result<u32, JsErrorBox> {
+    let trade = serde_json::from_str::<StrategyTrade>(&trade)
+        .map_err(|error| JsErrorBox::type_error(format!("Invalid strategy trade: {error}")))?;
+    let connection = state
+        .try_borrow::<Connection>()
+        .ok_or_else(|| JsErrorBox::generic("Strategy trade connection is unavailable"))?;
+    connection
+        .borrow_mut()
+        .trade(trade)
+        .map_err(|error| JsErrorBox::generic(error.to_string()))
+}
+
+deno_core::extension!(strategy_ops, ops = [op_strategy_query, op_strategy_trade]);
+
 pub struct StrategyRuntime {
     invoke: v8::Global<v8::Function>,
     runtime: JsRuntime,
 }
 
 impl StrategyRuntime {
-    pub async fn new(path: &Path, source: &str) -> Result<Self, String> {
+    pub async fn new(
+        path: &Path,
+        source: &str,
+        connection: Option<Connection>,
+    ) -> Result<Self, String> {
         let source = transpile(path, source)?;
         let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE)?;
         let mut runtime = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(StrategyLoader { sdk })),
+            extensions: vec![strategy_ops::init()],
             create_params: Some(v8::CreateParams::default().heap_limits(0, HEAP_LIMIT_BYTES)),
             ..Default::default()
         })
         .map_err(|error| error.to_string())?;
+        if let Some(connection) = connection {
+            runtime.op_state().borrow_mut().put(connection);
+        }
         let bootstrap = runtime
             .execute_script("velo:bootstrap", BOOTSTRAP)
             .map_err(|error| error.to_string())?;
@@ -57,13 +104,17 @@ impl StrategyRuntime {
         let namespace = runtime
             .get_module_namespace(entry)
             .map_err(|error| error.to_string())?;
-        let namespace = {
+        let args = {
             deno_core::scope!(scope, &mut runtime);
             let namespace = v8::Local::new(scope, namespace);
-            v8::Global::new(scope, v8::Local::<v8::Value>::from(namespace))
+            let trade_limit = v8::Integer::new_from_unsigned(scope, MAX_STRATEGY_TRADES as u32);
+            [
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(namespace)),
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(trade_limit)),
+            ]
         };
         let invoke = runtime
-            .call_with_args(&bootstrap, &[namespace])
+            .call_with_args(&bootstrap, &args)
             .await
             .map_err(|error| error.to_string())?;
         let invoke = as_function(&mut runtime, invoke)?;
@@ -87,9 +138,32 @@ impl StrategyRuntime {
                 v8::Global::new(scope, quote),
             ]
         };
+        self.call_logs(&args).await
+    }
+
+    pub async fn complete_trade(
+        &mut self,
+        id: u32,
+        result: &StrategyTradeResult,
+    ) -> Result<Vec<String>, String> {
+        let args = {
+            deno_core::scope!(scope, &mut self.runtime);
+            let hook = v8::undefined(scope);
+            let id = v8::Integer::new_from_unsigned(scope, id);
+            let result = serde_v8::to_v8(scope, result).map_err(|error| error.to_string())?;
+            [
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(id)),
+                v8::Global::new(scope, result),
+            ]
+        };
+        self.call_logs(&args).await
+    }
+
+    async fn call_logs(&mut self, args: &[v8::Global<v8::Value>]) -> Result<Vec<String>, String> {
         let result = self
             .runtime
-            .call_with_args(&self.invoke, &args)
+            .call_with_args(&self.invoke, args)
             .await
             .map_err(|error| error.to_string())?;
         deno_core::scope!(scope, &mut self.runtime);
@@ -179,6 +253,7 @@ mod tests {
         identifiers::InstrumentId,
         types::{Price, Quantity},
     };
+    use velo_command::protocol::CommandError;
 
     use super::*;
 
@@ -200,7 +275,7 @@ mod tests {
             1_765_000_000_000_000_001u64.into(),
             1_765_000_000_000_000_002u64.into(),
         );
-        let mut runtime = StrategyRuntime::new(Path::new("quote.ts"), source)
+        let mut runtime = StrategyRuntime::new(Path::new("quote.ts"), source, None)
             .await
             .unwrap();
         let logs = runtime.invoke("on_quote", Some(&tick)).await.unwrap();
@@ -208,5 +283,145 @@ mod tests {
             logs,
             [r#"["QuoteTick","1765000000000000001","1765000000000000002"]"#]
         );
+    }
+
+    #[tokio::test]
+    async fn queries_throw_synchronously_and_reject_retained_callback_contexts() {
+        let source = r#"
+            let startContext;
+            export default {
+                on_start(ctx) {
+                    startContext = ctx;
+                    try {
+                        ctx.query.fills({ from_ms: 1_735_689_600_000 });
+                    } catch (error) {
+                        ctx.log(error.message);
+                    }
+                    for (const from_ms of [NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+                        try {
+                            ctx.query.fills({ from_ms });
+                        } catch (error) {
+                            ctx.log(error.message);
+                        }
+                    }
+                    try {
+                        ctx.query.funding({
+                            get to_ms() { throw new Error("Funding options unavailable"); },
+                        });
+                    } catch (error) {
+                        ctx.log(error.message);
+                    }
+                },
+                on_stop(ctx) {
+                    try {
+                        startContext.query.quote();
+                    } catch (error) {
+                        ctx.log(error.message);
+                    }
+                },
+            };
+        "#;
+        let mut runtime = StrategyRuntime::new(Path::new("query.ts"), source, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.invoke("on_start", None).await.unwrap(),
+            [
+                "Strategy query connection is unavailable",
+                "Strategy query from_ms must be a non-negative safe integer",
+                "Strategy query from_ms must be a non-negative safe integer",
+                "Strategy query from_ms must be a non-negative safe integer",
+                "Funding options unavailable",
+            ]
+        );
+        assert_eq!(
+            runtime.invoke("on_stop", None).await.unwrap(),
+            ["Strategy queries require the current callback context"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_async_strategy_hooks() {
+        let source = "export default { async on_start() {} };";
+        let mut runtime = StrategyRuntime::new(Path::new("async.ts"), source, None)
+            .await
+            .unwrap();
+        let error = runtime.invoke("on_start", None).await.unwrap_err();
+        assert!(
+            error.contains("Strategy on_start must complete synchronously"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trades_return_before_receipt_and_settle_under_the_receipt_log_scope() {
+        let mock = r#"
+            let submitted = 0;
+            Deno.core.ops.op_strategy_trade = (encoded) => {
+                const { kind, side, amount } = JSON.parse(encoded);
+                if (kind !== "market" || side !== "BUY" || amount !== "0.01") {
+                    throw new Error("Unexpected trade payload");
+                }
+                return ++submitted;
+            };
+            const prepare =
+        "#;
+        let strategy = r#"
+            prepare({ default: {
+                on_start(ctx) {
+                    const order = { kind: "close", side: "BUY", amount: "0.01" };
+                    ctx.trade.market(order).then((result) => {
+                        ctx.log(`received ${result.status}`);
+                        return ctx.trade.cancelAll().catch((error) => ctx.log(error.message));
+                    }).then(() => ctx.log("receipt chain done"));
+                    ctx.trade.market(order).catch((error) => ctx.log(error.code));
+                    for (let i = 2; i < 8; i++) ctx.trade.market(order);
+                    ctx.trade.market(order).catch((error) => ctx.log(error.message));
+                    ctx.trade.close({ amount: NaN }).catch((error) => ctx.log(error.message));
+                    ctx.log(`submitted ${submitted}`);
+                },
+                on_stop(ctx) {
+                    ctx.trade.close().catch((error) => ctx.log(error.message));
+                },
+            }}, 8);
+        "#;
+        let mut runtime = JsRuntime::new(RuntimeOptions::default());
+        let invoke = runtime
+            .execute_script("velo:test-trades", [mock, BOOTSTRAP, strategy].concat())
+            .unwrap();
+        let invoke = as_function(&mut runtime, invoke).unwrap();
+        let mut runtime = StrategyRuntime { invoke, runtime };
+
+        assert_eq!(
+            runtime.invoke("on_start", None).await.unwrap(),
+            [
+                "submitted 8",
+                "At most 8 strategy trades may be pending",
+                "Invalid strategy trade option: amount",
+            ]
+        );
+        let accepted = StrategyTradeResult::Ok {
+            data: serde_json::json!({ "status": "accepted" }),
+        };
+        let rejected = StrategyTradeResult::Error {
+            error: CommandError::new("test_trade_rejected", "Test rejection"),
+        };
+        let inactive = "Strategy trades require the current on_start or on_quote callback";
+        assert_eq!(
+            runtime.complete_trade(1, &accepted).await.unwrap(),
+            ["received accepted", inactive, "receipt chain done"]
+        );
+        assert_eq!(
+            runtime.complete_trade(2, &rejected).await.unwrap(),
+            ["test_trade_rejected"]
+        );
+        assert!(
+            runtime
+                .complete_trade(3, &rejected)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(runtime.invoke("on_stop", None).await.unwrap(), [inactive]);
     }
 }

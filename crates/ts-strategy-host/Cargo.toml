@@ -11,5 +11,6 @@ deno_error = "=0.7.3"
 icu_calendar = "=2.1.1"
 nautilus-model.workspace = true
 oxc = { version = "=0.101.0", default-features = false, features = ["semantic", "transformer", "codegen"] }
-tokio = { workspace = true, features = ["io-std", "macros", "rt"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 velo-command.workspace = true

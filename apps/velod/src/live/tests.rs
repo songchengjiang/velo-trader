@@ -4,13 +4,16 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use engine_dylib::hyperliquid::{HyperliquidEnvironment, TestnetExecution};
+use engine_dylib::hyperliquid::{
+    HyperliquidEnvironment, TestnetExecution, TestnetExecutionEvents, TestnetMarketCatalog,
+};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_model::{
     data::QuoteTick,
+    enums::OrderSide,
     events::AccountState,
     instruments::{Instrument, InstrumentAny},
     reports::PositionStatusReport,
@@ -30,11 +33,13 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::{
     ipc::{Endpoint, LocalListener, connect, read_frame, write_frame},
     protocol::{Environment, Reply, Request, RiskStatus},
+    strategy::StrategyTrade,
 };
 
 use super::LiveExecution;
 use crate::{
     journal::{Journal, RiskLimits},
+    local::StrategyQueries,
     reporting::Reporter,
 };
 
@@ -57,6 +62,102 @@ const TRADE_ID: u64 = 91;
 const BTC_INSTRUMENT: &str = "BTC-USD-PERP.HYPERLIQUID";
 const ETH_INSTRUMENT: &str = "ETH-USD-PERP.HYPERLIQUID";
 const ORDER: &str = "limit buy 0.004 at 45000";
+
+#[tokio::test]
+async fn strategy_trades_share_risk_limits_and_order_journal() {
+    let venue = MockVenue::with_risk_exposure().await;
+    let directory = TempDir::new().unwrap();
+    let (execution, events, markets) =
+        TestnetExecution::connect_recovery_fixture(venue.websocket, venue.info)
+            .await
+            .unwrap();
+    let instrument = execution.instrument().id();
+    let journal = Journal::open(
+        &directory.path().join("orders.sqlite3"),
+        execution.account_address(),
+    )
+    .unwrap();
+    journal
+        .configure_risk_limits(RiskLimits {
+            max_order_notional: Some(250.into()),
+            max_market_exposure: Some(300.into()),
+        })
+        .await
+        .unwrap();
+    let reporter = Reporter::start().unwrap();
+    let markets = Arc::new(markets);
+    let live = LiveExecution::start(
+        execution,
+        events,
+        journal,
+        reporter.sender(),
+        markets.clone(),
+    );
+    let queries = StrategyQueries::new(
+        Environment::Testnet,
+        None,
+        Some(live.clone()),
+        Some(markets),
+    );
+    let limit = |side, amount: &str, reduce_only| StrategyTrade::Limit {
+        side,
+        amount: amount.into(),
+        price: "45000".into(),
+        tif: None,
+        sl: None,
+        tp: None,
+        reduce_only,
+    };
+
+    let denied = queries
+        .trade(
+            instrument,
+            "fixture-run",
+            limit(OrderSide::Buy, "0.006", false),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "risk_order_limit");
+    assert!(venue.state.lock().unwrap().writes.is_empty());
+
+    let unknown = queries
+        .trade(
+            instrument,
+            "fixture-run",
+            limit(OrderSide::Buy, "0.004", false),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, "order_outcome_unknown");
+    let cloid = {
+        let state = venue.state.lock().unwrap();
+        assert_eq!(state.writes.len(), 1);
+        state.writes[0].clone()
+    };
+    let pending = live.pending_orders().await.unwrap();
+    assert_eq!(pending.total, 1);
+    assert_eq!(pending.orders[0].cloid.as_deref(), Some(cloid.as_str()));
+    assert_eq!(
+        pending.orders[0].intent,
+        format!("strategy fixture-run: {ORDER}")
+    );
+
+    let accepted = queries
+        .trade(
+            instrument,
+            "fixture-run",
+            limit(OrderSide::Sell, "0.001", true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["simulated"], false);
+    assert_eq!(accepted["exchange"]["kind"], "order");
+    let order = &accepted["exchange"]["data"];
+    assert_eq!(order["instrument_id"], BTC_INSTRUMENT);
+    assert_eq!(order["venue_order_id"], REDUCE_ORDER_ID.to_string());
+    assert_eq!(order["order_status"], "FILLED");
+    assert!(order["ts_last"].is_string());
+}
 
 #[tokio::test]
 async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
@@ -734,6 +835,36 @@ struct VenueState {
     risk: Option<RiskVenueState>,
     percentage_orders: Option<Vec<(bool, String)>>,
     close_batch: Option<CloseBatchVenueState>,
+    strategy_perf: Option<StrategyPerfState>,
+}
+
+#[derive(Default)]
+struct StrategyPerfState {
+    delay: Duration,
+    ack_waits: Vec<Duration>,
+    opens: usize,
+    closes: usize,
+    position: bool,
+}
+
+impl StrategyPerfState {
+    fn fill(&mut self, order: &Value) -> Value {
+        assert_eq!(order["a"], 0, "expected BTC order: {order}");
+        assert_eq!(order["t"], json!({"limit": {"tif": "Ioc"}}));
+        assert_eq!(order["s"], "0.001");
+        let buy = order["b"].as_bool().unwrap();
+        assert_eq!(order["r"], !buy);
+        assert_ne!(self.position, buy, "expected alternating opens and closes");
+        self.position = buy;
+        if buy {
+            self.opens += 1;
+        } else {
+            self.closes += 1;
+        }
+        json!({"type": "order", "data": {"statuses": [{
+            "filled": {"totalSz": "0.001", "avgPx": "45000", "oid": 10_000 + self.opens + self.closes}
+        }]}})
+    }
 }
 
 struct CloseBatchVenueState {
@@ -765,6 +896,62 @@ struct MockVenue {
     info: SocketAddr,
     state: Arc<Mutex<VenueState>>,
     tasks: [JoinHandle<()>; 2],
+}
+
+pub(crate) struct StrategyPerfVenue(MockVenue);
+
+impl StrategyPerfVenue {
+    pub(crate) async fn start(delay: Duration) -> Self {
+        Self(
+            MockVenue::with_state(VenueState {
+                strategy_perf: Some(StrategyPerfState {
+                    delay,
+                    ..StrategyPerfState::default()
+                }),
+                ..VenueState::default()
+            })
+            .await,
+        )
+    }
+
+    pub(crate) async fn connect(
+        &self,
+    ) -> (
+        TestnetExecution,
+        TestnetExecutionEvents,
+        TestnetMarketCatalog,
+    ) {
+        TestnetExecution::connect_recovery_fixture(self.0.websocket, self.0.info)
+            .await
+            .unwrap()
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize, bool) {
+        let state = self.0.state.lock().unwrap();
+        let perf = state.strategy_perf.as_ref().unwrap();
+        (perf.opens, perf.closes, perf.position)
+    }
+
+    pub(crate) fn ack_wait_ms(&self) -> [u64; 3] {
+        let mut waits = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .strategy_perf
+            .as_ref()
+            .unwrap()
+            .ack_waits
+            .clone();
+        if waits.is_empty() {
+            return [0; 3];
+        }
+        waits.sort_unstable();
+        [50, 95, 100].map(|percentile| {
+            let rank = (percentile * waits.len()).div_ceil(100);
+            waits[rank - 1].as_millis() as u64
+        })
+    }
 }
 
 impl MockVenue {
@@ -868,8 +1055,28 @@ async fn serve_websocket(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
             }
             assert!(matches!(signature["v"].as_u64(), Some(27 | 28)));
             assert!(payload["nonce"].as_u64().is_some_and(|nonce| nonce > 0));
-            let response = handle_action(&mut state.lock().unwrap(), &payload["action"]);
+            let (response, delay) = {
+                let mut state = state.lock().unwrap();
+                let delay = state
+                    .strategy_perf
+                    .as_ref()
+                    .map_or(Duration::ZERO, |perf| perf.delay);
+                (handle_action(&mut state, &payload["action"]), delay)
+            };
             if let Some(response) = response {
+                if !delay.is_zero() {
+                    let started = Instant::now();
+                    sleep(delay).await;
+                    let waited = started.elapsed();
+                    state
+                        .lock()
+                        .unwrap()
+                        .strategy_perf
+                        .as_mut()
+                        .unwrap()
+                        .ack_waits
+                        .push(waited);
+                }
                 let reply = json!({
                     "channel": "post",
                     "data": {"id": request["id"], "response": {"type": "action", "payload": {
@@ -899,6 +1106,9 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
     let orders = action["orders"].as_array().unwrap();
     assert_eq!(orders.len(), 1);
     let order = &orders[0];
+    if let Some(perf) = &mut state.strategy_perf {
+        return Some(perf.fill(order));
+    }
     if let Some(close) = &mut state.close_batch {
         let index = order["a"].as_u64().unwrap() as usize;
         let (buy, size, price) = [(false, "0.001", "45000"), (true, "0.010", "3000")][index];
@@ -993,7 +1203,7 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
         let reply = {
             let mut state = state.lock().unwrap();
             match request["type"].as_str() {
-                Some("l2Book") if state.close_batch.is_some() => {
+                Some("l2Book") if state.close_batch.is_some() || state.strategy_perf.is_some() => {
                     let coin = request["coin"].as_str().unwrap();
                     let (bid, ask) = match coin {
                         "BTC" => ("44999.9", "45000"),
@@ -1004,6 +1214,15 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                         [{"px": bid, "sz": "1", "n": 1}],
                         [{"px": ask, "sz": "1", "n": 1}],
                     ]})
+                }
+                Some("clearinghouseState") if state.strategy_perf.is_some() => {
+                    let perf = state.strategy_perf.as_ref().unwrap();
+                    let positions = if perf.position {
+                        vec![fixture_position("BTC", "45000", "0.001", "45", "15")]
+                    } else {
+                        Vec::new()
+                    };
+                    json!({"assetPositions": positions})
                 }
                 Some("clearinghouseState") if state.close_batch.is_some() => {
                     let close = state.close_batch.as_ref().unwrap();

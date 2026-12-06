@@ -86,7 +86,31 @@ where
         return Ok(None);
     }
     stream.read_exact(&mut header[1..]).await?;
+    let mut body = vec![0; frame_length(header)?];
+    stream.read_exact(&mut body).await?;
+    decode_frame(&body).map(Some)
+}
 
+/// Reads one message from a blocking stream. `None` means EOF at a frame boundary.
+pub fn read_frame_sync<R: io::Read, T: DeserializeOwned>(
+    stream: &mut R,
+) -> Result<Option<T>, FrameError> {
+    let mut header = [0; FRAME_HEADER_BYTES];
+    loop {
+        match stream.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    stream.read_exact(&mut header[1..])?;
+    let mut body = vec![0; frame_length(header)?];
+    stream.read_exact(&mut body)?;
+    decode_frame(&body).map(Some)
+}
+
+fn frame_length(header: [u8; FRAME_HEADER_BYTES]) -> Result<usize, FrameError> {
     let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
     if !(1..=MAX_FRAME_BYTES).contains(&length) {
         return Err(FrameError::InvalidLength { length });
@@ -96,13 +120,12 @@ where
     if major != FRAME_VERSION.0 || minor > FRAME_VERSION.1 {
         return Err(FrameError::UnsupportedVersion { major, minor });
     }
+    Ok(length)
+}
 
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).await?;
-    let text = std::str::from_utf8(&body).map_err(|_| FrameError::InvalidUtf8)?;
-    serde_json::from_str(text)
-        .map(Some)
-        .map_err(FrameError::InvalidMessage)
+fn decode_frame<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
+    let text = std::str::from_utf8(body).map_err(|_| FrameError::InvalidUtf8)?;
+    serde_json::from_str(text).map_err(FrameError::InvalidMessage)
 }
 
 pub async fn write_frame<W, T>(stream: &mut W, message: &T) -> Result<(), FrameError>
@@ -111,7 +134,26 @@ where
     T: Serialize,
 {
     let body = serde_json::to_vec(message).map_err(FrameError::InvalidMessage)?;
-    let length = body.len();
+    let header = frame_header(body.len())?;
+    stream.write_all(&header).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+pub fn write_frame_sync<W: io::Write, T: Serialize>(
+    stream: &mut W,
+    message: &T,
+) -> Result<(), FrameError> {
+    let body = serde_json::to_vec(message).map_err(FrameError::InvalidMessage)?;
+    let header = frame_header(body.len())?;
+    stream.write_all(&header)?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn frame_header(length: usize) -> Result<[u8; FRAME_HEADER_BYTES], FrameError> {
     if !(1..=MAX_FRAME_BYTES).contains(&length) {
         return Err(FrameError::InvalidLength { length });
     }
@@ -119,10 +161,7 @@ where
     header[..4].copy_from_slice(&(length as u32).to_le_bytes());
     header[4..6].copy_from_slice(&FRAME_VERSION.0.to_le_bytes());
     header[6..8].copy_from_slice(&FRAME_VERSION.1.to_le_bytes());
-    stream.write_all(&header).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await?;
-    Ok(())
+    Ok(header)
 }
 
 #[cfg(test)]

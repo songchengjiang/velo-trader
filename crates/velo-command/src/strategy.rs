@@ -1,12 +1,24 @@
-use nautilus_model::{data::QuoteTick, identifiers::InstrumentId};
+use nautilus_model::{data::QuoteTick, enums::OrderSide, identifiers::InstrumentId};
 use serde::{Deserialize, Serialize};
+
+use crate::protocol::CommandError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StrategyHostRequest {
     Start,
-    Quote { quote: QuoteTick },
+    Quote {
+        quote: QuoteTick,
+    },
     Stop,
+    QueryResult {
+        id: u32,
+        result: StrategyQueryResult,
+    },
+    TradeResult {
+        id: u32,
+        result: StrategyTradeResult,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -15,6 +27,180 @@ pub enum StrategyHostReply {
     Ready,
     Completed { logs: Vec<String> },
     Failed { message: String },
+    Query { id: u32, query: StrategyQuery },
+    Trade { id: u32, trade: StrategyTrade },
+}
+
+pub const MAX_STRATEGY_TRADES: usize = 8;
+
+/// The daemon binds every operation to the run's account and instrument.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StrategyTrade {
+    Market {
+        side: OrderSide,
+        amount: String,
+        slippage_bps: Option<u32>,
+        sl: Option<String>,
+        tp: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Limit {
+        side: OrderSide,
+        amount: String,
+        price: String,
+        tif: Option<StrategyTimeInForce>,
+        sl: Option<String>,
+        tp: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Stop {
+        side: OrderSide,
+        amount: Option<String>,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Take {
+        side: OrderSide,
+        amount: String,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Scale {
+        side: OrderSide,
+        amount: String,
+        slices: u32,
+        from: String,
+        to: String,
+        cubic: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Twap {
+        side: OrderSide,
+        amount: String,
+        minutes: u32,
+        #[serde(default)]
+        randomize: bool,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Trailing {
+        side: OrderSide,
+        amount: String,
+        distance: String,
+        activation_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Cancel {
+        order_id: String,
+    },
+    Amend {
+        order_id: String,
+        price: Option<String>,
+        amount: Option<String>,
+    },
+    CancelAll {},
+    CancelTwap {
+        twap_id: String,
+    },
+    Close {
+        amount: Option<String>,
+    },
+    Protect {
+        amount: Option<String>,
+        sl: String,
+        tp: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StrategyTimeInForce {
+    Gtc,
+    Ioc,
+    Alo,
+}
+
+impl StrategyTimeInForce {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gtc => "gtc",
+            Self::Ioc => "ioc",
+            Self::Alo => "alo",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StrategyTradeResult {
+    Ok { data: serde_json::Value },
+    Error { error: CommandError },
+}
+
+/// Queries available to a strategy. Account identity is bound by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StrategyQuery {
+    Quote {
+        instrument: Option<String>,
+    },
+    Instrument {
+        instrument: Option<String>,
+    },
+    Instruments {
+        page: Option<u32>,
+    },
+    Balance {
+        instrument: Option<String>,
+    },
+    Positions {
+        instrument: Option<String>,
+    },
+    Orders {
+        instrument: Option<String>,
+    },
+    Order {
+        id: String,
+        instrument: Option<String>,
+    },
+    History {
+        instrument: Option<String>,
+    },
+    Fills {
+        instrument: Option<String>,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    },
+    Funding {
+        instrument: Option<String>,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    },
+    Leverage {
+        instrument: Option<String>,
+    },
+    Twap {
+        instrument: Option<String>,
+    },
+    Status,
+    Pending,
+    Risk,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StrategyQueryResult {
+    Ok { data: serde_json::Value },
+    Error { error: CommandError },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +247,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn strategy_queries_only_accept_declared_read_only_arguments() {
+        let wire = json!({
+            "event": "query",
+            "id": 3,
+            "query": {"kind": "order", "id": "9007199254740993"}
+        });
+        assert_eq!(
+            serde_json::from_value::<StrategyHostReply>(wire).unwrap(),
+            StrategyHostReply::Query {
+                id: 3,
+                query: StrategyQuery::Order {
+                    id: "9007199254740993".into(),
+                    instrument: None,
+                },
+            }
+        );
+        for query in [
+            json!({"kind": "place_order", "side": "buy"}),
+            json!({"kind": "balance", "account": "different-account"}),
+        ] {
+            assert!(serde_json::from_value::<StrategyQuery>(query).is_err());
+        }
+    }
 
     #[test]
     fn quote_wire_format_preserves_decimal_and_timestamp_precision() {

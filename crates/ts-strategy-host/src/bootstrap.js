@@ -1,22 +1,74 @@
 (() => {
   "use strict";
 
+  const { runMicrotasks, ops } = globalThis.Deno.core;
+  const { op_strategy_query: queryOp, op_strategy_trade: tradeOp } = ops;
   // deno_core's defaults include host printing, which would corrupt stdout frames.
   delete globalThis.Deno;
   delete globalThis.__bootstrap;
   delete globalThis.console;
 
-  const { create, freeze, setPrototypeOf } = Object;
+  const { create, freeze, keys, setPrototypeOf } = Object;
   const { apply } = Reflect;
+  const isArray = Array.isArray;
+  const arrayIncludes = Array.prototype.includes;
   const arrayPush = Array.prototype.push;
+  const PromiseType = Promise;
+  const promiseThen = Promise.prototype.then;
   const stringSlice = String.prototype.slice;
+  const stringify = JSON.stringify;
+  const isFiniteNumber = Number.isFinite;
+  const isSafeInteger = Number.isSafeInteger;
   const timestampString = String;
   const ErrorType = TypeError;
+  const StrategyError = Error;
+  const ignore = () => {};
   const names = ["on_start", "on_quote", "on_stop"];
   const maxLogLines = 16;
   const maxLogLength = 512;
 
-  return function prepare(namespace) {
+  function validateInteger(value, label) {
+    if (value !== undefined && value !== null && (!isSafeInteger(value) || value < 0)) {
+      throw new ErrorType(`Strategy ${label} must be a non-negative safe integer`);
+    }
+  }
+
+  function commandError(error) {
+    const failure = new StrategyError(error.message);
+    failure.code = error.code;
+    return failure;
+  }
+
+  function tradePayload(kind, fields, options) {
+    const trade = create(null);
+    trade.kind = kind;
+    if (options === undefined) return trade;
+    if (options === null || typeof options !== "object" || isArray(options)) {
+      throw new ErrorType("Strategy trade options must be an object");
+    }
+    const supplied = keys(options);
+    for (let i = 0; i < supplied.length; i++) {
+      const field = supplied[i];
+      if (field !== "kind" && !apply(arrayIncludes, fields, [field])) {
+        throw new ErrorType(`Unknown strategy trade option: ${field}`);
+      }
+    }
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i];
+      const value = options[field];
+      if (value === undefined) continue;
+      if (typeof value !== "boolean" && typeof value !== "string" && !isFiniteNumber(value)) {
+        throw new ErrorType(`Invalid strategy trade option: ${field}`);
+      }
+      trade[field] = value;
+    }
+    validateInteger(trade.slippage_bps, "trade slippage_bps");
+    validateInteger(trade.slices, "trade slices");
+    validateInteger(trade.minutes, "trade minutes");
+    return trade;
+  }
+
+  return function prepare(namespace, maxPendingTrades) {
     const strategy = namespace.default;
     if (strategy === null || typeof strategy !== "object") {
       throw new ErrorType("Strategy must default-export an object");
@@ -32,9 +84,10 @@
       hooks[name] = hook;
     }
 
+    const pendingTrades = create(null);
+    let pendingTradeCount = 0;
     let logs;
-    const ctx = create(null);
-    ctx.log = (message) => {
+    const log = (message) => {
       if (typeof message !== "string") {
         throw new ErrorType("ctx.log requires a string");
       }
@@ -42,26 +95,120 @@
         apply(arrayPush, logs, [apply(stringSlice, message, [0, maxLogLength])]);
       }
     };
-    freeze(ctx);
+    function completeTrade(id, result) {
+      const pending = pendingTrades[id];
+      if (pending === undefined) throw new StrategyError("Unexpected strategy trade result");
+      delete pendingTrades[id];
+      pendingTradeCount--;
 
-    return function invoke(name, quote) {
       logs = setPrototypeOf([], null);
+      try {
+        if (result.status === "error") {
+          pending.reject(commandError(result.error));
+        } else {
+          pending.resolve(result.data);
+        }
+        runMicrotasks();
+        return logs;
+      } finally {
+        logs = undefined;
+      }
+    }
+
+    return function invoke(name, quote, tradeResult) {
+      if (name === undefined) return completeTrade(quote, tradeResult);
+      logs = setPrototypeOf([], null);
+      let active = true;
+      function request(query, options) {
+        if (!active) {
+          throw new StrategyError("Strategy queries require the current callback context");
+        }
+        setPrototypeOf(query, null);
+        if (options !== undefined && options !== null) {
+          query.instrument = options.instrument;
+          query.from_ms = options.from_ms;
+          query.to_ms = options.to_ms;
+        }
+        validateInteger(query.page, "query page");
+        validateInteger(query.from_ms, "query from_ms");
+        validateInteger(query.to_ms, "query to_ms");
+        const result = queryOp(stringify(query));
+        if (result.status === "error") {
+          throw commandError(result.error);
+        }
+        return result.data;
+      }
+      function submitTrade(kind, fields, options) {
+        const promise = new PromiseType((resolve, reject) => {
+          if (!active || name === "on_stop") {
+            throw new StrategyError("Strategy trades require the current on_start or on_quote callback");
+          }
+          const trade = stringify(tradePayload(kind, fields, options));
+          if (pendingTradeCount >= maxPendingTrades) {
+            throw new StrategyError(`At most ${maxPendingTrades} strategy trades may be pending`);
+          }
+          const id = tradeOp(trade);
+          pendingTrades[id] = { resolve, reject };
+          pendingTradeCount++;
+        });
+        // Keep fire-and-forget rejections handled and let callers observe the original Promise.
+        apply(promiseThen, promise, [undefined, ignore]);
+        return promise;
+      }
+      const ctx = create(null);
+      ctx.log = log;
+      ctx.query = freeze({
+        quote: (instrument) => request({ kind: "quote", instrument }),
+        instrument: (instrument) => request({ kind: "instrument", instrument }),
+        instruments: (page) => request({ kind: "instruments", page }),
+        balance: (instrument) => request({ kind: "balance", instrument }),
+        positions: (instrument) => request({ kind: "positions", instrument }),
+        orders: (instrument) => request({ kind: "orders", instrument }),
+        order: (id, instrument) => request({ kind: "order", id, instrument }),
+        history: (instrument) => request({ kind: "history", instrument }),
+        fills: (options) => request({ kind: "fills" }, options),
+        funding: (options) => request({ kind: "funding" }, options),
+        leverage: (instrument) => request({ kind: "leverage", instrument }),
+        twap: (instrument) => request({ kind: "twap", instrument }),
+        status: () => request({ kind: "status" }),
+        pending: () => request({ kind: "pending" }),
+        risk: () => request({ kind: "risk" }),
+      });
+      ctx.trade = freeze({
+        market: (options) => submitTrade("market", ["side", "amount", "slippage_bps", "sl", "tp", "reduce_only"], options),
+        limit: (options) => submitTrade("limit", ["side", "amount", "price", "tif", "sl", "tp", "reduce_only"], options),
+        stop: (options) => submitTrade("stop", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
+        take: (options) => submitTrade("take", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
+        scale: (options) => submitTrade("scale", ["side", "amount", "slices", "from", "to", "cubic", "reduce_only"], options),
+        twap: (options) => submitTrade("twap", ["side", "amount", "minutes", "randomize", "reduce_only"], options),
+        trailing: (options) => submitTrade("trailing", ["side", "amount", "distance", "activation_price", "reduce_only"], options),
+        cancel: (options) => submitTrade("cancel", ["order_id"], options),
+        amend: (options) => submitTrade("amend", ["order_id", "price", "amount"], options),
+        cancelAll: (options) => submitTrade("cancel_all", [], options),
+        cancelTwap: (options) => submitTrade("cancel_twap", ["twap_id"], options),
+        close: (options) => submitTrade("close", ["amount"], options),
+        protect: (options) => submitTrade("protect", ["amount", "sl", "tp"], options),
+      });
+      freeze(ctx);
       try {
         const hook = hooks[name];
         if (hook === undefined) return logs;
 
-      if (quote !== undefined) {
-        // serde_v8 uses a BigInt when a nanosecond timestamp exceeds Number's safe range.
-        quote.ts_event = timestampString(quote.ts_event);
-        quote.ts_init = timestampString(quote.ts_init);
-        freeze(quote);
-      }
-      const result = apply(hook, strategy, quote === undefined ? [ctx] : [ctx, quote]);
+        if (quote !== undefined) {
+          // serde_v8 uses a BigInt when a nanosecond timestamp exceeds Number's safe range.
+          quote.ts_event = timestampString(quote.ts_event);
+          quote.ts_init = timestampString(quote.ts_init);
+          freeze(quote);
+        }
+        const result = apply(hook, strategy, quote === undefined ? [ctx] : [ctx, quote]);
+        active = false;
         if (result !== undefined && result !== null && typeof result.then === "function") {
           throw new ErrorType(`Strategy ${name} must complete synchronously`);
         }
+        runMicrotasks();
         return logs;
       } finally {
+        active = false;
         logs = undefined;
       }
     };
