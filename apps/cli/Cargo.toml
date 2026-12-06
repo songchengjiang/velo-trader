@@ -12,5 +12,6 @@ path = "src/main.rs"
 clap.workspace = true
 nautilus-model.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 velo-command.workspace = true

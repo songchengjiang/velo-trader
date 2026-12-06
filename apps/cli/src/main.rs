@@ -1,3 +1,4 @@
+mod aliases;
 mod output;
 
 use std::{
@@ -25,6 +26,9 @@ const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
 const EXCHANGE_CLOSE_ALL_TIMEOUT: Duration = Duration::from_secs(40);
 const INCOMPLETE_INPUT: &str = "incomplete_input";
 const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
+const ALIAS_SAVE_HELP: &str = "  alias <name> <command>  Save a local command alias";
+const ALIAS_LIST_HELP: &str = "  alias list             Show saved aliases";
+const ALIAS_REMOVE_HELP: &str = "  unalias <name>          Remove a saved alias";
 
 #[derive(Parser)]
 #[command(
@@ -137,6 +141,15 @@ async fn execute(
     instrument: &mut Option<String>,
     expression: &str,
 ) -> Result<(), Box<dyn Error>> {
+    {
+        let mut stdout = io::stdout();
+        if aliases::execute_local(expression, &mut stdout)? {
+            stdout.flush()?;
+            return Ok(());
+        }
+    }
+    let expanded = aliases::expand(expression)?;
+    let expression = expanded.as_deref().unwrap_or(expression);
     let mut words = expression.split_whitespace();
     let verb = words.next();
     if verb == Some("help") {
@@ -363,6 +376,9 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
             writeln!(stdout, "\nSession commands")?;
             writeln!(stdout, "  help [command]  Show usage and examples")?;
             writeln!(stdout, "{CLEAR_SELECTION_HELP}")?;
+            writeln!(stdout, "{ALIAS_SAVE_HELP}")?;
+            writeln!(stdout, "{ALIAS_LIST_HELP}")?;
+            writeln!(stdout, "{ALIAS_REMOVE_HELP}")?;
             writeln!(stdout, "  exit or quit    Close the CLI")?;
             writeln!(stdout, "\nSyntax notes")?;
             for note in COMMAND_HELP_NOTES {
@@ -370,6 +386,14 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
             }
         }
         Some("help") => writeln!(stdout, "help [command]  Show usage and examples")?,
+        Some("alias") => {
+            writeln!(stdout, "{ALIAS_SAVE_HELP}")?;
+            writeln!(stdout, "{ALIAS_LIST_HELP}")?;
+            writeln!(stdout, "Examples")?;
+            writeln!(stdout, "  alias etc20 buy 20% for ETC")?;
+            writeln!(stdout, "  etc20")?;
+        }
+        Some("unalias") => writeln!(stdout, "{ALIAS_REMOVE_HELP}")?,
         Some("exit" | "quit") => writeln!(stdout, "exit or quit  Close the CLI")?,
         Some(name) => {
             let item = COMMAND_HELP

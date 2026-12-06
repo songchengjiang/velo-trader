@@ -613,6 +613,81 @@ fn cli_routes_explicit_orders_without_changing_the_session_instrument() {
 }
 
 #[test]
+fn cli_saves_trade_aliases_and_expands_them_in_later_processes() {
+    let directory = tempfile::tempdir().unwrap();
+    let aliases_file = directory.path().join("aliases.json");
+    let namespace = format!("step02-alias-{}", std::process::id());
+    let offline = || {
+        let mut command = cli_command(&namespace);
+        command.env("VELO_ALIASES_FILE", &aliases_file);
+        command
+    };
+
+    let mut setup = RunningCli(
+        offline()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    setup.send(r#"alias btc20 "buy 20% for BTC""#);
+    setup.send("exit");
+    let status = wait_for_exit(&mut setup.0, "velo");
+    let mut stderr = String::new();
+    setup
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "{stderr}");
+    assert!(aliases_file.is_file());
+
+    let list = offline().args(["alias", "list"]).output().unwrap();
+    assert!(list.status.success(), "{:?}", list.stderr);
+    let aliases = String::from_utf8_lossy(&list.stdout);
+    assert!(aliases.contains("btc20"), "{aliases}");
+    assert!(aliases.contains("buy 20% for BTC"), "{aliases}");
+
+    let service = RunningService::start();
+    let invoke = || {
+        service
+            .cli_command()
+            .env("VELO_ALIASES_FILE", &aliases_file)
+            .arg("BtC20")
+            .output()
+            .unwrap()
+    };
+    let output = invoke();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("buy 20% for BTC"));
+    let reply = service.event("command_result");
+    assert_eq!(reply["simulated"], true);
+    let command = &reply["result"]["command"];
+    assert_eq!(command["instrument"], "BTC");
+    assert_eq!(command["action"]["kind"], "market");
+    assert_eq!(command["action"]["side"], "BUY");
+    assert_eq!(command["action"]["amount"]["unit"], "percent");
+    assert_eq!(command["action"]["amount"]["value"]["decimal"], "20");
+
+    let deleted = offline().args(["unalias", "btc20"]).output().unwrap();
+    assert!(deleted.status.success(), "{:?}", deleted.stderr);
+    let list = offline().args(["alias", "list"]).output().unwrap();
+    assert!(list.status.success(), "{:?}", list.stderr);
+    assert!(!String::from_utf8_lossy(&list.stdout).contains("btc20"));
+    let missing = invoke();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown_action"));
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "unknown_action"
+    );
+    service.stop();
+}
+
+#[test]
 fn cli_sends_commands_and_velod_prints_results_and_errors() {
     let service = RunningService::start();
 
@@ -1143,6 +1218,10 @@ fn cli_command(namespace: &str) -> Command {
     );
     let mut command = Command::new(executable);
     command.env("VELO_IPC_NAMESPACE", namespace);
+    command.env(
+        "VELO_ALIASES_FILE",
+        std::env::temp_dir().join(format!("{namespace}-aliases.json")),
+    );
     command
 }
 

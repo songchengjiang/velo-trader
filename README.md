@@ -54,6 +54,8 @@ cargo run --locked -p velo-cli -- help
 
 收到成功回复后，CLI 输出包含模拟状态和原命令的确认日志，并用表格显示可用的结果。两条数值限价的结果表展示固定 BTC 永续合约、数量 `0.010 BTC`、限价 `50000` 和名义金额 `500.00000000 USDC`。`velod` 在第一个窗口输出完整的 `command_result` JSON，带 `$click` 的限价在 `result.command` 中保留表达式及其依赖。命令出错时，CLI 将诊断写入标准错误并继续等待输入。输入 `exit`、按 `Ctrl+C` 或发送 EOF 可结束 CLI。在第一个窗口按 `Ctrl+C` 停止服务。[更多买卖示例](doc/implementation/02-command-session.md#买卖命令示例)
 
+可把常用命令保存为本地别名。`alias etc20 buy 20% for ETC` 保存命令，随后单独输入 `etc20` 执行。CLI 发送展开后的命令，使用当前连接的环境和正常风控。用 `alias list` 查看，用 `unalias etc20` 删除，重复保存同名别名会更新命令。别名按用户保存在本地，重启 CLI 后仍可使用。Windows 默认保存到 `%APPDATA%\Velo\aliases.json`，也可通过 `VELO_ALIASES_FILE` 指定文件位置。
+
 脚本可用 `--instrument <symbol>` 指定品种，并将命令写在启动参数中。CLI 收到回复并输出结果后退出。单次调用缺少参数时也会显示相关帮助，并返回非零退出码。PowerShell 中用单引号包住 `500$`。
 
 ```powershell
