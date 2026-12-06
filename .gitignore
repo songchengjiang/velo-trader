@@ -1,4 +1,7 @@
 /target/
 /.env
+/.env.mainnet
 /.velo-testnet.sqlite3
 /.velo-testnet.sqlite3-*
+/.velo-mainnet.sqlite3
+/.velo-mainnet.sqlite3-*

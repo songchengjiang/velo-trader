@@ -55,7 +55,12 @@ async fn discovers_tradeable_markets_and_quotes_by_the_native_venue_coin() {
 
     let mut http = HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 2, None).unwrap();
     http.set_base_info_url(url.clone());
-    let catalog = TestnetMarketCatalog::load_with_client(&http).await.unwrap();
+    let mut raw = HyperliquidRawHttpClient::new(HyperliquidEnvironment::Testnet, 2, None).unwrap();
+    raw.set_base_info_url(url);
+    let catalog = TestnetMarketCatalog::load_with_clients(&http, &raw)
+        .await
+        .unwrap();
+    assert_eq!(catalog.network(), HyperliquidEnvironment::Testnet);
     assert_eq!(catalog.instruments().len(), 5);
     let signer_cache =
         HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 2, None).unwrap();
@@ -91,8 +96,6 @@ async fn discovers_tradeable_markets_and_quotes_by_the_native_venue_coin() {
         );
     }
 
-    let mut raw = HyperliquidRawHttpClient::new(HyperliquidEnvironment::Testnet, 2, None).unwrap();
-    raw.set_base_info_url(url);
     let outcome = catalog.resolve("#10").unwrap();
     let quote = request_quote(&raw, outcome).await.unwrap();
     assert_eq!(quote.instrument_id, outcome.id());
@@ -107,6 +110,55 @@ async fn discovers_tradeable_markets_and_quotes_by_the_native_venue_coin() {
     }
     server.await.unwrap();
     assert_execution_routes(&catalog).await;
+}
+
+#[tokio::test]
+async fn mainnet_market_discovery_fallback_and_quote_use_mainnet() {
+    let network = HyperliquidEnvironment::Mainnet;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/info", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for (request, response) in [
+            (
+                json!({"type": "spotMeta"}),
+                json!({"tokens": [], "universe": []}),
+            ),
+            (json!({"type": "allPerpMetas"}), json!([])),
+            (json!({"type": "outcomeMeta"}), json!({"outcomes": []})),
+            (
+                json!({"type": "meta"}),
+                json!({"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}),
+            ),
+            (
+                json!({"type": "l2Book", "coin": "BTC"}),
+                json!({"coin": "BTC", "time": 1_700_000_000_000_u64, "levels": [
+                    [{"px": "50000", "sz": "0.9", "n": 1}],
+                    [{"px": "50001", "sz": "1", "n": 1}],
+                ]}),
+            ),
+        ] {
+            serve_info(&listener, request, response).await;
+        }
+    });
+
+    let mut http = HyperliquidHttpClient::new(network, 2, None).unwrap();
+    http.set_base_info_url(url.clone());
+    let mut raw = HyperliquidRawHttpClient::new(network, 2, None).unwrap();
+    raw.set_base_info_url(url);
+    let catalog = TestnetMarketCatalog::load_with_clients(&http, &raw)
+        .await
+        .unwrap();
+    assert_eq!(catalog.network(), network);
+    let btc = catalog.resolve("btc").unwrap();
+    let quote = request_quote(&raw, btc).await.unwrap();
+    assert_eq!(quote.instrument_id, btc.id());
+    assert_eq!(quote.bid_price, Price::from("50000"));
+    assert_eq!(quote.ask_price, Price::from("50001"));
+    server.await.unwrap();
+
+    assert_eq!(quote_client(network).unwrap().environment(), network);
+    let testnet = HyperliquidEnvironment::Testnet;
+    assert_eq!(quote_client(testnet).unwrap().environment(), testnet);
 }
 
 async fn assert_execution_routes(catalog: &TestnetMarketCatalog) {

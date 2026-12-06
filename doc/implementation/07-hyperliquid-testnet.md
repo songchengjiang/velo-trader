@@ -14,9 +14,9 @@
 
 CLI 默认以未选品种的状态启动。这时可以运行 `query instruments [页码]`，也可以用 `query instrument bTc` 按名称查询 BTC 永续及价格、数量最小步长。品种名称忽略大小写。用 `use <symbol>` 选中品种后，再运行下单命令及针对当前品种的查询，包括省略品种的 `query instrument`。未选品种时，这些命令会提示先选择品种。交互启动或运行单次命令时，可以在命令前传入 `--instrument <symbol>` 指定品种。`paper` 和 `velod --environment testnet --offline` 只提供 BTC 永续。多市场接入使用本地 IPC v4，升级时从同一构建版本重新启动 CLI 和 `velod`。
 
-买卖、撤单、改单及订单、成交、资金费、仓位和杠杆查询使用当前选择。单笔订单的 OID 或 CLOID 需要与所选市场匹配。`cancel all` 的范围是所选市场的挂单。下单金额的 `$` 表示品种报价币种的名义金额，永续的保证金和结算币种由交易所规格决定。BTC 永续的 `500$` 表示 500 USDC 的名义金额。
+买卖、撤单、改单、资金费及杠杆查询使用所选品种。`query balance`、`query positions`、`query orders`、`query history`、`query fills` 和 `query order <ID>` 在未选品种时按账户查询，选中后按所选品种查询。加 `for <symbol>` 可为本次查询指定品种。按品种查单时，OID 或 CLOID 必须属于该品种。`cancel all` 的范围是所选市场的挂单。下单金额的 `$` 表示品种报价币种的名义金额，永续的保证金和结算币种由交易所规格决定。BTC 永续的 `500$` 表示 500 USDC 的名义金额。
 
-`query balance` 在现货和结果市场显示交易账户的现金余额，在永续市场查询相应账户或抵押品余额。HIP-3 的余额来源也取决于账户的抵押模式。现货和结果资产的持有量通过 `query balance` 查看，使用买卖调整。`close`、`protect`、`reduce`、随单保护、杠杆、保证金操作及资金费查询适用于永续市场。
+未选品种时，`query balance` 返回账户余额概览。选中品种或用 `for <symbol>` 指定品种时，现货和结果市场显示钱包币种余额，永续市场显示相应的保证金或抵押品余额。HIP-3 的余额来源也取决于账户的抵押模式。现货和结果资产的持有量通过买卖调整。`close`、`protect`、`reduce`、随单保护、杠杆、保证金操作及资金费查询适用于永续市场。
 
 ## 测试网委托与查询
 
@@ -36,17 +36,17 @@ CLI 默认以未选品种的状态启动。这时可以运行 `query instruments
 | TWAP 管理 | `query twap` 查看所选市场的原生 TWAP 历史。用 `cancel twap <TWAP ID>` 撤销指定的原生 TWAP |
 | 追踪止损 | `trailing sell 0.01 by 1.5% activate 52500 reduce`。永续回撤触发使交易所按市价执行，返回普通订单号 |
 | 平仓 | `close` 或 `close 0.001`。从所选永续的仓位决定买卖方向，提交只减仓 IOC 市价单 |
-| 行情与账户 | `query quote`、`query orders`、`query positions`、`query balance`。挂单和永续仓位按品种查询，余额按市场类型查询 |
-| 单笔订单 | `query order <OID>` 或 `query order <0xCLOID>`。支持查询所选市场已结束的委托 |
-| 委托历史 | `query history`。按最后更新时间从新到旧显示当前账户在所选市场最多 50 条委托。包括交易所记录中已结束的委托及其状态 |
+| 行情与账户 | `query quote` 查看所选品种。`query orders`、`query positions` 和 `query balance` 随会话选择确定范围。用 `query positions for BTC` 可直接查 BTC 仓位 |
+| 单笔订单 | `query order <OID>` 或 `query order <0xCLOID>` 可查询包括已结束在内的委托。可用 `for <symbol>` 指定品种 |
+| 委托历史 | `query history` 在当前查询范围内按最后更新时间从新到旧显示最近最多 50 条委托。`query history for BTC` 指定 BTC |
 | 单笔撤单 | `cancel <OID>` 或 `cancel <0xCLOID>`。撤销所选市场内的单笔委托，场所确认后显示 `CANCELED` |
 | 批量撤单 | `cancel all`。批量撤销当前账户在所选市场的活动委托，包含触发单。逐单区分已撤、拒绝、未知和未发送 |
 | 限价改单 | `amend <OID或CLOID> at <价格> size <数量>`。可只改价格或只改数量，`size` 指换单后的剩余数量。回执提供新 CLOID |
 | 仓位止盈止损 | `protect [合约数量或仓位百分比] sl <止损价或百分比> tp <止盈价或百分比>`。省略数量时创建或更新随净仓变化的全仓保护，填写数量或仓位百分比时每次新增一组固定数量保护 |
 | 随单止盈止损 | `buy 500$ sl <止损价> tp <止盈价>` 或 `limit sell 0.01 at <限价> sl <止损价> tp <止盈价>`。可单独指定任一项 |
-| 成交明细 | `query fills`。从近期成交中筛选所选市场，按时间从新到旧列出最多 50 笔。价格、数量和手续费保留上游类型的精度，空结果显示 `No fills` |
+| 成交明细 | `query fills` 在当前查询范围内按时间从新到旧列出最多 50 笔近期成交。`query fills for BTC` 指定 BTC。价格、数量和手续费保留上游类型的精度，空结果显示 `No fills` |
 
-支持的永续买卖命令可加 `reduce`。指定切片数的本地 `twap ... into ...`、追价、阶梯单的 `cubic` 权重、条件、`risk`、旧 `stop` 后缀、`--edge`、买卖命令中的百分比委托数量和符号表达式在执行模式返回诊断。独立止损和止盈单均需要显式品种数量。下单结果不确定时，在该委托的市场用回执中的 CLOID 执行 `query order <0xCLOID>` 核对。撤单被拒或结果未知时，按原 OID 或 CLOID 查单确认状态。
+支持的永续买卖命令可加 `reduce`。指定切片数的本地 `twap ... into ...`、追价、阶梯单的 `cubic` 权重、条件、`risk`、旧 `stop` 后缀、`--edge`、买卖命令中的百分比委托数量和符号表达式在执行模式返回诊断。独立止损和止盈单均需要显式品种数量。下单结果不确定时，用回执中的 CLOID 执行 `query order <0xCLOID>` 核对。撤单被拒或结果未知时，按原 OID 或 CLOID 查单确认状态。
 
 在获授权的测试账户中提交预算内的 BTC 永续限价单，从 `query orders` 取得该单的 OID。输入 `cancel <OID>` 后执行 `query order <OID>` 核对终态，再用 `query fills` 检查成交明细。若撤单前已有成交，按成交记录核对数量和手续费。[官方撤单接口](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#cancel-order-s) · [官方成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills)
 
@@ -68,10 +68,10 @@ CLI 默认以未选品种的状态启动。这时可以运行 `query instruments
 
 ### 仓位和账户操作
 
-- `query positions` 查询所选永续的仓位、开仓均价、标记价、未实现盈亏、强平价、全仓或逐仓方式、杠杆和已用保证金。交易所暂时没有提供的字段显示为 `-`。
+- 未选品种时，`query positions` 显示账户的永续仓位与现货持有量。选中永续时，`query positions` 显示开仓均价、标记价、未实现盈亏、强平价、全仓或逐仓方式、杠杆和已用保证金。也可用 `query positions for BTC` 查询指定永续。交易所暂时没有提供的字段显示为 `-`。
 - `query leverage` 查询所选永续当前杠杆和保证金方式，空仓也可用。`leverage 10` 沿用当前方式，`leverage 10 isolated` 同时指定逐仓。`margin cross` 和 `margin isolated` 切换方式并沿用当前杠杆。成功回执展示请求值与回读值。[更新杠杆](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-leverage)
 - `margin add 50$` 和 `margin remove 50$` 适用于以 USDC 抵押的永续，金额最多精确到六位 USDC 小数。CLI 显示交易所确认的调整额及查询到的已用保证金。结果未知时，用 `query positions` 核对。[调整逐仓保证金](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-isolated-margin)
-- `query fills from <Unix毫秒> [to <Unix毫秒>]` 与 `query funding from <Unix毫秒> [to <Unix毫秒>]` 查询所选市场的成交或永续资金费。CLI 显示交易所响应范围内最近最多 50 条。无参数的 `query fills` 沿用近期成交，`query funding` 默认查最近 7 天。[成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills-by-time) · [资金费查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
+- `query fills from <Unix毫秒> [to <Unix毫秒>]` 按时间查询成交。`for <symbol>` 可写在时间范围前或后，用来指定品种。`query funding from <Unix毫秒> [to <Unix毫秒>]` 查询所选永续的资金费。CLI 显示交易所响应范围内最近最多 50 条。无参数的 `query fills` 沿用近期成交，`query funding` 默认查最近 7 天。[成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills-by-time) · [资金费查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
 
 ### 批撤、改单与仓位保护
 
@@ -121,16 +121,21 @@ protect 50% sl 8% tp 15%
 离线回归包含在工作区测试中。在线验收使用 Node.js 22.13 或以上版本，从仓库根目录运行独立脚本。脚本通过实际 `velo` 与 `velod` 二进制执行命令，使用现有测试网凭据启动隔离 IPC 端点及订单日志。
 
 ```powershell
+cargo build --locked --workspace
 cargo test --locked --workspace
 cargo build --locked --workspace
 node scripts/acceptance-hyperliquid-testnet.mjs --execute --bin-dir target/debug
 ```
 
-Windows 上先完成离线测试，再构建生产二进制。并行开展验收时，将同一次生产构建的 `velo.exe`、`velod.exe` 和 `engine_dylib.dll` 放到独立目录，并把该路径传给 `--bin-dir`。
+第一次构建提供离线进程测试使用的最新 CLI。完成离线测试后重新构建在线验收所需的生产二进制。并行开展验收时，将同一次生产构建的 `velo.exe`、`velod.exe` 和 `engine_dylib.dll` 放到独立目录，并把该路径传给 `--bin-dir`。
 
 在线验收先确认 BTC 永续空仓、无挂单、无活动或未确认 TWAP，并检查测试 USDC 余额。常规委托和保护单用例按委托价计算的开仓名义额各限于 30 USDC，TWAP 按提交前报价估算的名义额限于 125 USDC。只用专用测试账户，验收期间保持该账户的 BTC 订单和仓位由脚本独占管理。脚本按本次订单编号撤单，并以成交记录核对剩余仓位。只有本次订单的成交净额与仓位相符时才发送只减仓平仓单。缺少归属证据或清理失败时，脚本记录已知编号并返回失败。
 
 默认依次运行限价挂单及重启、原生 TWAP、开仓与原生保护联动。可用 `--case lifecycle`、`--case twap` 或 `--case protection` 复跑单个场景。保护单默认等待自然行情 180 秒，可用 `--protection-wait-seconds` 设置等待时长。观察到一腿成交及另一腿以 `siblingFilledCanceled` 联动取消才算通过。未观察到这两个终态时，脚本保留最后一次查询和清理结果并返回状态码 `2`。任何运行或核对失败返回 `1`，全部选定场景通过返回 `0`。[Hyperliquid 订单终态](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
+
+独立运行 `--case risk` 验收开仓风控。它使用隔离订单日志记录单笔和品种限额，核对被拒委托的日志及交易所订单历史，重启服务后确认 `halt` 和限额仍生效。暂停时按原单号查单和撤单，`resume` 后再验证一次委托和撤单。最后用最多 16 USDC 的 IOC 委托建立测试仓位，核对本次成交与仓位，再在暂停期间按实际持仓数量执行 `close`，确认 BTC 仓位、挂单和活动 TWAP 均为零。
+
+用 `--case market --instrument <symbol>` 验收一个标准永续或 USDC 现货品种。用例在干净的品种状态下挂一笔最多 15 USDC 的 ALO 委托，交叉核对 OID 和 CLOID 后撤销。永续用例核对最终仓位、挂单和 TWAP，现货用例核对挂单和对应币种余额。
 
 脚本启动时打印脱敏证据文件 `target/hl-acceptance-*/acceptance.json`。证据包含源码修订、工作树状态、二进制 SHA-256、委托编号、场所状态和最终敞口，可在 Hyperliquid 测试网界面用相同编号核对。原始凭据只传给验收用的 `velod` 进程。订单日志留在隔离目录，用于核对丢失回执后的 CLOID。
 

@@ -38,7 +38,7 @@ impl TestnetExecution {
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
-                "Testnet order WebSocket is disconnected",
+                "Hyperliquid order WebSocket is disconnected",
             ));
         }
 
@@ -69,7 +69,7 @@ impl TestnetExecution {
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
-                "Testnet order WebSocket is disconnected",
+                "Hyperliquid order WebSocket is disconnected",
             ));
         }
 
@@ -103,7 +103,7 @@ impl TestnetExecution {
                 let reason = if expired {
                     "cancel-all deadline reached"
                 } else {
-                    "testnet order WebSocket disconnected"
+                    "Hyperliquid order WebSocket disconnected"
                 };
                 // All remaining targets belong to the same snapshot and operation.
                 // Stop on an unavailable socket or expired deadline, never replay.

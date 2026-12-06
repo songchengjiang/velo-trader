@@ -37,6 +37,57 @@ fn limit_and_cancel_keep_upstream_direction_and_identifier() {
 }
 
 #[test]
+fn order_percentages_are_distinct_from_price_and_protection_percentages() {
+    for (input, expected, reduce_only) in [
+        ("buy 25% sl 5% tp 10%", "25", false),
+        ("sell 50% reduce", "50", true),
+        ("market sell .5% slippage 0.2%", ".5", false),
+        ("limit buy 100% at 50000 tif alo", "100", false),
+        ("stop buy 25% at 51000", "25", false),
+        ("take sell 25% at 53000 limit 52900 reduce", "25", true),
+        ("scale buy 25% into 4 from 40000 to 43000", "25", false),
+        ("twap buy 30% over 5", "30", false),
+        ("trailing sell 25% by 2% reduce", "25", true),
+    ] {
+        let command = compile(input).unwrap();
+        let amount = match &command.action {
+            Action::Market { amount, .. }
+            | Action::Limit { amount, .. }
+            | Action::Stop {
+                amount: Some(amount),
+                ..
+            }
+            | Action::Take { amount, .. }
+            | Action::Scale { amount, .. }
+            | Action::NativeTwap { amount, .. }
+            | Action::TrailingStop { amount, .. } => amount,
+            _ => panic!("expected an order amount in {input}"),
+        };
+        assert_eq!(amount.unit, Unit::Percent, "{input}");
+        assert_eq!(amount.literal(), Some(expected), "{input}");
+        assert_eq!(command.reduce_only, reduce_only, "{input}");
+    }
+
+    for input in [
+        "buy 0%",
+        "sell -25% reduce",
+        "limit buy 100.01% at 50000",
+        "stop sell 101% at 49000 reduce",
+        "take buy 250% at 49000 limit 49100",
+        "scale buy 0% into 4 from 40000 to 43000",
+        "twap buy 101% over 5",
+        "trailing sell 0% by 2%",
+    ] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "invalid_argument",
+            "{input}"
+        );
+    }
+    assert!(compile("swarm sell (25% * 2) into 4 irregular reduce").is_ok());
+}
+
+#[test]
 fn entry_orders_accept_either_or_both_protection_prices_in_any_order() {
     for (input, stop_loss, take_profit) in [
         ("buy 500$ sl 49000", Some("49000"), None),
@@ -360,6 +411,29 @@ fn cancel_all_and_amend_use_trade_capability() {
 }
 
 #[test]
+fn trading_pause_commands_require_trade_access_and_accept_no_modifiers() {
+    for (expression, action, kind) in [
+        ("halt", Action::Halt, ActionKind::Halt),
+        ("resume", Action::Resume, ActionKind::Resume),
+    ] {
+        let command = compile(expression).unwrap();
+        assert_eq!(command.action, action);
+        assert_eq!(command.action.kind(), kind);
+        assert_eq!(command.required_capabilities, [RequiredCapability::Trade]);
+        assert_eq!(help_for_expression(expression).unwrap().name, expression);
+    }
+
+    for expression in [
+        "halt BTC",
+        "resume reduce",
+        "halt if $mid > 100",
+        "resume --edge",
+    ] {
+        assert_eq!(compile(expression).unwrap_err().code, "invalid_syntax");
+    }
+}
+
+#[test]
 fn distinguishes_twap_cancellation_from_order_ids() {
     let cancel = compile("cancel twap 9007199254740993").unwrap();
     assert_eq!(
@@ -426,7 +500,6 @@ fn distinguishes_native_twap_from_simulated_slices() {
         "twap buy 150$ over 10081",
         "twap buy 150$ over 5.5",
         "twap buy 150$ over 5%",
-        "twap buy 30% over 5",
         "twap buy 0 over 5",
         "twap buy -0.01 over 5",
         "twap buy 150$ over 5 randomize randomize",
@@ -476,7 +549,6 @@ fn trailing_stop_accepts_price_distance_or_percentage_and_optional_activation() 
     assert!(!absolute.reduce_only);
 
     for input in [
-        "trailing buy 25% by 2%",
         "trailing buy 0.010 by 0",
         "trailing buy 0.010 by -2%",
         "trailing buy 0.010 by 20bps",
@@ -661,8 +733,8 @@ fn incomplete_order_expressions_have_contextual_help() {
 }
 
 #[test]
-fn queries_fills_funding_history_and_leverage_as_read_only() {
-    for target in ["fills", "funding", "history", "leverage"] {
+fn queries_fills_funding_history_leverage_and_risk_as_read_only() {
+    for target in ["fills", "funding", "history", "leverage", "risk"] {
         let parsed = compile(&format!("query {target}")).unwrap();
         assert_eq!(
             parsed.action,
@@ -676,6 +748,92 @@ fn queries_fills_funding_history_and_leverage_as_read_only() {
             },
         );
         assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
+    }
+}
+
+#[test]
+fn parses_explicit_market_scopes_for_account_queries() {
+    for target in [
+        "balance",
+        "balances",
+        "positions",
+        "orders",
+        "history",
+        "fills",
+    ] {
+        let parsed = compile(&format!("query {target} for bTc")).unwrap();
+        assert_eq!(
+            parsed.action,
+            Action::Query {
+                target: target.into(),
+                instrument: Some("bTc".into()),
+                order_id: None,
+                start_ms: None,
+                end_ms: None,
+                page: None,
+            }
+        );
+        assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
+    }
+
+    for (expression, end_ms) in [
+        ("query fills for @107 from 1735689600000", None),
+        ("query fills from 1735689600000 for @107", None),
+        (
+            "query fills for @107 from 1735689600000 to 1735776000000",
+            Some(1_735_776_000_000),
+        ),
+        (
+            "query fills from 1735689600000 to 1735776000000 for @107",
+            Some(1_735_776_000_000),
+        ),
+    ] {
+        assert_eq!(
+            compile(expression).unwrap().action,
+            Action::Query {
+                target: "fills".into(),
+                instrument: Some("@107".into()),
+                order_id: None,
+                start_ms: Some(1_735_689_600_000),
+                end_ms,
+                page: None,
+            },
+            "{expression}"
+        );
+    }
+
+    assert_eq!(
+        compile("query order 0x00112233445566778899aabbccddeeff for dex:COIN")
+            .unwrap()
+            .action,
+        Action::Query {
+            target: "order".into(),
+            instrument: Some("dex:COIN".into()),
+            order_id: Some("0x00112233445566778899aabbccddeeff".into()),
+            start_ms: None,
+            end_ms: None,
+            page: None,
+        }
+    );
+
+    for expression in [
+        "query orders for",
+        "query order 123456 for",
+        "query fills from 5 for",
+    ] {
+        assert_eq!(compile(expression).unwrap_err().code, "incomplete_input");
+    }
+    for expression in [
+        "query quote for BTC",
+        "query funding for BTC",
+        "query history BTC",
+        "query fills for BTC from 5 for ETH",
+    ] {
+        assert_eq!(
+            compile(expression).unwrap_err().code,
+            "invalid_syntax",
+            "{expression}"
+        );
     }
 }
 

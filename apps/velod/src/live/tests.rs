@@ -7,7 +7,16 @@ use std::{
     time::Duration,
 };
 
+use engine_dylib::hyperliquid::{HyperliquidEnvironment, TestnetExecution};
 use futures_util::{SinkExt, StreamExt};
+use nautilus_model::{
+    data::QuoteTick,
+    events::AccountState,
+    instruments::{Instrument, InstrumentAny},
+    reports::PositionStatusReport,
+    types::{Currency, Price, Quantity},
+};
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -20,20 +29,33 @@ use tokio::{
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::{
     ipc::{Endpoint, LocalListener, connect, read_frame, write_frame},
-    protocol::{Environment, Reply, Request},
+    protocol::{Environment, Reply, Request, RiskStatus},
 };
 
 use super::LiveExecution;
-use crate::{journal::Journal, reporting::Reporter};
+use crate::{
+    journal::{Journal, RiskLimits},
+    reporting::Reporter,
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
 const JOURNAL_ENV: &str = "VELO_RECOVERY_FIXTURE_JOURNAL";
 const NAMESPACE_ENV: &str = "VELO_RECOVERY_FIXTURE_NAMESPACE";
+const ENVIRONMENT_ENV: &str = "VELO_RECOVERY_FIXTURE_ENVIRONMENT";
 const WS_ENV: &str = "VELO_RECOVERY_FIXTURE_WS";
 const INFO_ENV: &str = "VELO_RECOVERY_FIXTURE_INFO";
+const RISK_ENV: &str = "VELO_RECOVERY_FIXTURE_RISK";
+const QUOTE_ENV: &str = "VELO_RECOVERY_FIXTURE_QUOTE";
 const ORDER_ID: u64 = 59;
+const OPEN_ORDER_ID: u64 = 60;
+const REDUCE_ORDER_ID: u64 = 61;
+const ETH_OPEN_ORDER_ID: u64 = 62;
+const BTC_HISTORY_ORDER_ID: u64 = 63;
+const ETH_HISTORY_ORDER_ID: u64 = 64;
 const TRADE_ID: u64 = 91;
+const BTC_INSTRUMENT: &str = "BTC-USD-PERP.HYPERLIQUID";
+const ETH_INSTRUMENT: &str = "ETH-USD-PERP.HYPERLIQUID";
 const ORDER: &str = "limit buy 0.004 at 45000";
 
 #[tokio::test]
@@ -43,7 +65,7 @@ async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
     let journal = directory.path().join("orders.sqlite3");
     let namespace = format!("stage06-{}", std::process::id());
     let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
-    let mut first = FixtureService::start(&journal, &namespace, &venue);
+    let mut first = FixtureService::start(Environment::Testnet, &journal, &namespace, &venue);
     first.event("fixture_ready").await;
     assert_eq!(
         query(&endpoint, "query pending", "pending_orders").await["total"],
@@ -74,7 +96,7 @@ async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
         state.lookup_visible = true;
     }
 
-    let mut second = FixtureService::start(&journal, &namespace, &venue);
+    let mut second = FixtureService::start(Environment::Testnet, &journal, &namespace, &venue);
     second.event("fixture_ready").await;
     let recovered = second.event("order_recovered").await;
     assert_eq!(recovered["cloid"], cloid);
@@ -125,30 +147,362 @@ async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
 }
 
 #[tokio::test]
-#[ignore = "started as a subprocess by the stage 06 recovery test"]
+async fn risk_controls_serialize_clients_and_keep_unknown_exposure_across_restart() {
+    let namespace = format!("stage06-risk-{}", std::process::id());
+    // Use one namespace for both running daemons to exercise environment routing.
+    tokio::join!(
+        exercise_risk_controls(Environment::Testnet, &namespace),
+        exercise_risk_controls(Environment::Mainnet, &namespace),
+    );
+}
+
+#[tokio::test]
+async fn market_order_percent_uses_side_capacity_and_existing_risk_limits() {
+    let venue = MockVenue::with_state(VenueState {
+        risk: Some(RiskVenueState::with_exposure()),
+        percentage_orders: Some(Vec::new()),
+        ..VenueState::default()
+    })
+    .await;
+    let directory = TempDir::new().unwrap();
+    let journal = directory.path().join("orders.sqlite3");
+    let namespace = format!("stage06-percent-{}", std::process::id());
+    let environment = Environment::Mainnet;
+    let endpoint = Endpoint::with_namespace(environment, &namespace).unwrap();
+    let mut service = FixtureService::start(environment, &journal, &namespace, &venue);
+    service.event("fixture_ready").await;
+    wait_for_state(&endpoint, "ready").await;
+
+    assert_order_error(&endpoint, "buy 50%", "risk_order_limit").await;
+    assert!(
+        venue
+            .state
+            .lock()
+            .unwrap()
+            .percentage_orders
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Hyperliquid returns a different maximum size for each side; both quantities floor.
+    for (expression, quantity) in [("buy 7%", "0.001"), ("sell 7%", "0.002")] {
+        let reply = command(&endpoint, expression, Some("BTC")).await;
+        assert_eq!(reply["event"], "command_result", "{expression}: {reply}");
+        assert_eq!(reply["simulated"], false);
+        let exchange = &reply["result"]["exchange"];
+        assert_eq!(exchange["kind"], "order");
+        assert_eq!(exchange["data"]["quantity"], quantity);
+    }
+    {
+        let state = venue.state.lock().unwrap();
+        assert_eq!(
+            state.percentage_orders.as_deref(),
+            Some(&[(true, "0.001".to_owned()), (false, "0.002".to_owned())][..]),
+        );
+    }
+    drop(service.child.stdin.take());
+    assert!(
+        timeout(WAIT, service.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    venue.wait_disconnected().await;
+}
+
+async fn exercise_risk_controls(environment: Environment, namespace: &str) {
+    let venue = MockVenue::with_risk_exposure().await;
+    let directory = TempDir::new().unwrap();
+    let journal = directory.path().join("orders.sqlite3");
+    let endpoint = Endpoint::with_namespace(environment, namespace).unwrap();
+
+    let mut first = FixtureService::start(environment, &journal, namespace, &venue);
+    assert_eq!(
+        first.event("fixture_ready").await["environment"],
+        environment.as_str()
+    );
+    wait_for_state(&endpoint, "ready").await;
+    assert_account_queries(&endpoint).await;
+    assert_risk_status(&endpoint, "query risk", false).await;
+    assert_order_error(&endpoint, "limit buy 0.006 at 45000", "risk_order_limit").await;
+    assert_order_error(&endpoint, "twap buy 0.004 over 5", "risk_price_unbounded").await;
+    // The $225 candidate exceeds the $300 cap only with both $45 venue components.
+    assert_order_error(&endpoint, "limit buy 0.005 at 45000", "risk_market_limit").await;
+    assert_order_error(
+        &endpoint,
+        &format!("amend {OPEN_ORDER_ID} size 0.005"),
+        "risk_market_limit",
+    )
+    .await;
+    assert!(venue.state.lock().unwrap().writes.is_empty());
+
+    let (one, two) = tokio::join!(
+        command(&endpoint, ORDER, Some("BTC")),
+        command(&endpoint, ORDER, Some("BTC"))
+    );
+    assert_eq!(one["event"], "command_error", "{one}");
+    assert_eq!(two["event"], "command_error", "{two}");
+    let mut codes = [
+        one["error"]["code"].as_str().unwrap(),
+        two["error"]["code"].as_str().unwrap(),
+    ];
+    codes.sort_unstable();
+    assert_eq!(codes, ["order_outcome_unknown", "risk_market_limit"]);
+    let cloid = {
+        let state = venue.state.lock().unwrap();
+        assert_eq!(state.writes.len(), 1);
+        state.writes[0].clone()
+    };
+    venue.wait_lookup(&cloid).await;
+    assert_risk_status(&endpoint, "halt", true).await;
+    first.child.kill().await.unwrap();
+    assert!(!first.child.wait().await.unwrap().success());
+
+    let mut second = FixtureService::start(environment, &journal, namespace, &venue);
+    assert_eq!(
+        second.event("fixture_ready").await["environment"],
+        environment.as_str()
+    );
+    assert_risk_status(&endpoint, "query risk", true).await;
+    assert_order_error(&endpoint, ORDER, "risk_paused").await;
+    assert_order_error(
+        &endpoint,
+        "scale buy 0.004 into 2 from 44000 to 45000",
+        "risk_paused",
+    )
+    .await;
+    assert_order_error(&endpoint, "stop buy 0.004 at 46000", "risk_paused").await;
+    assert_order_error(&endpoint, "twap buy 0.004 over 5", "risk_paused").await;
+
+    let pending = query(&endpoint, "query pending", "pending_orders").await;
+    assert_eq!(pending["total"], 1);
+    assert_eq!(pending["orders"][0]["cloid"], cloid);
+    let recovery = wait_for_state(&endpoint, "waiting_for_reconciliation").await;
+    assert_eq!(recovery["pending_count"], 1);
+    let orders = command(&endpoint, "query orders", Some("BTC")).await;
+    assert_eq!(orders["event"], "command_result", "{orders}");
+    let exchange = &orders["result"]["exchange"];
+    assert_eq!(exchange["kind"], "orders", "{orders}");
+    assert_eq!(exchange["data"].as_array().unwrap().len(), 1);
+
+    let cancel = command(&endpoint, &format!("cancel {OPEN_ORDER_ID}"), Some("BTC")).await;
+    assert_eq!(cancel["event"], "command_result", "{cancel}");
+    assert_eq!(cancel["simulated"], false);
+    assert_eq!(cancel["result"]["exchange"]["kind"], "cancel");
+    assert_eq!(
+        cancel["result"]["exchange"]["data"]["order_id"],
+        OPEN_ORDER_ID.to_string()
+    );
+    let reduce = command(&endpoint, "limit sell 0.001 at 45000 reduce", Some("BTC")).await;
+    assert_eq!(reduce["event"], "command_result", "{reduce}");
+    assert_eq!(reduce["simulated"], false);
+    assert_eq!(reduce["result"]["exchange"]["kind"], "order");
+    assert_eq!(
+        reduce["result"]["exchange"]["data"]["venue_order_id"],
+        REDUCE_ORDER_ID.to_string()
+    );
+
+    assert_risk_status(&endpoint, "resume", false).await;
+    // Even with venue BTC exposure cleared, the unknown $180 still occupies capacity.
+    assert_order_error(&endpoint, ORDER, "risk_market_limit").await;
+
+    drop(second.child.stdin.take());
+    assert!(
+        timeout(WAIT, second.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    venue.wait_disconnected().await;
+    let state = venue.state.lock().unwrap();
+    let risk = state.risk.as_ref().unwrap();
+    assert_eq!(state.writes, [cloid]);
+    assert_eq!(risk.cancellations, [OPEN_ORDER_ID]);
+    assert_eq!(risk.reductions, 1);
+}
+
+async fn assert_account_queries(endpoint: &Endpoint) {
+    for selected in [None, Some("BTC")] {
+        let balance: AccountState =
+            serde_json::from_value(query_at(endpoint, "query balance", "account", selected).await)
+                .unwrap();
+        let usdc = balance
+            .balances
+            .iter()
+            .find(|balance| balance.currency == Currency::USDC())
+            .unwrap();
+        assert_eq!(usdc.total.as_decimal(), Decimal::from(1000));
+        assert_eq!(usdc.free.as_decimal(), Decimal::from(975));
+    }
+    let positions: Vec<PositionStatusReport> =
+        serde_json::from_value(query(endpoint, "query positions", "positions").await).unwrap();
+    assert_eq!(positions.len(), 2);
+    for (instrument, quantity) in [(BTC_INSTRUMENT, "0.001"), (ETH_INSTRUMENT, "0.010")] {
+        let position = positions
+            .iter()
+            .find(|row| row.instrument_id.to_string() == instrument)
+            .unwrap();
+        assert_eq!(
+            position.quantity.as_decimal(),
+            quantity.parse::<Decimal>().unwrap()
+        );
+    }
+    for (expression, kind, btc, eth) in [
+        ("query orders", "orders", OPEN_ORDER_ID, ETH_OPEN_ORDER_ID),
+        (
+            "query history",
+            "order_history",
+            BTC_HISTORY_ORDER_ID,
+            ETH_HISTORY_ORDER_ID,
+        ),
+        (
+            "query fills",
+            "fills",
+            BTC_HISTORY_ORDER_ID,
+            ETH_HISTORY_ORDER_ID,
+        ),
+    ] {
+        let all = query(endpoint, expression, kind).await;
+        let all = all.as_array().unwrap();
+        assert_eq!(all.len(), 2, "{expression}: {all:?}");
+        for (instrument, oid) in [(BTC_INSTRUMENT, btc), (ETH_INSTRUMENT, eth)] {
+            assert!(
+                all.iter().any(|row| row["instrument_id"] == instrument
+                    && row["venue_order_id"] == oid.to_string()),
+                "{expression}: {all:?}"
+            );
+        }
+        let selected = query_at(endpoint, expression, kind, Some("BTC")).await;
+        assert_eq!(
+            selected.as_array().unwrap().len(),
+            1,
+            "{expression}: {selected}"
+        );
+        assert_eq!(selected[0]["instrument_id"], BTC_INSTRUMENT);
+        assert_eq!(selected[0]["venue_order_id"], btc.to_string());
+
+        let explicit = query_at(
+            endpoint,
+            &format!("{expression} for ETH"),
+            kind,
+            Some("BTC"),
+        )
+        .await;
+        assert_eq!(
+            explicit.as_array().unwrap().len(),
+            1,
+            "{expression}: {explicit}"
+        );
+        assert_eq!(explicit[0]["instrument_id"], ETH_INSTRUMENT);
+        assert_eq!(explicit[0]["venue_order_id"], eth.to_string());
+    }
+
+    let expression = format!("query order {ETH_OPEN_ORDER_ID}");
+    let order = query(endpoint, &expression, "order_status").await;
+    assert_eq!(order["order"]["oid"], ETH_OPEN_ORDER_ID);
+    assert_eq!(order["order"]["coin"], "ETH");
+    let outside = command(endpoint, &expression, Some("BTC")).await;
+    assert_eq!(outside["event"], "command_error", "{outside}");
+    assert!(
+        outside["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the selected instrument")
+    );
+    let explicit = query_at(
+        endpoint,
+        &format!("{expression} for ETH"),
+        "order_status",
+        Some("BTC"),
+    )
+    .await;
+    assert_eq!(explicit["order"]["oid"], ETH_OPEN_ORDER_ID);
+
+    let rejected = command(endpoint, ORDER, None).await;
+    assert_eq!(rejected["event"], "command_error", "{rejected}");
+    assert_eq!(rejected["error"]["code"], "instrument_required");
+}
+
+async fn assert_risk_status(endpoint: &Endpoint, expression: &str, paused: bool) {
+    let status: RiskStatus =
+        serde_json::from_value(query(endpoint, expression, "risk_status").await).unwrap();
+    assert_eq!(
+        status,
+        RiskStatus {
+            paused,
+            max_order_notional: Some(250.into()),
+            max_market_exposure: Some(300.into()),
+        }
+    );
+}
+
+async fn assert_order_error(endpoint: &Endpoint, expression: &str, code: &str) {
+    let reply = command(endpoint, expression, Some("BTC")).await;
+    assert_eq!(reply["event"], "command_error", "{expression}: {reply}");
+    assert_eq!(reply["error"]["code"], code, "{expression}: {reply}");
+}
+
+#[tokio::test]
+#[ignore = "started as a subprocess by the stage 06 recovery and risk tests"]
 async fn fixture_process() {
     let journal_file = env::var_os(JOURNAL_ENV).expect("fixture journal path");
     let namespace = env::var(NAMESPACE_ENV).unwrap();
+    let environment: Environment = env::var(ENVIRONMENT_ENV).unwrap().parse().unwrap();
+    let network = match environment {
+        Environment::Testnet => HyperliquidEnvironment::Testnet,
+        Environment::Mainnet => HyperliquidEnvironment::Mainnet,
+        Environment::Paper => panic!("expected a signed fixture environment"),
+    };
     let ws = env::var(WS_ENV).unwrap().parse().unwrap();
     let info = env::var(INFO_ENV).unwrap().parse().unwrap();
     let (execution, events, markets) =
-        engine_dylib::hyperliquid::TestnetExecution::connect_recovery_fixture(ws, info)
+        TestnetExecution::connect_recovery_fixture_for(network, ws, info)
             .await
             .unwrap();
+    assert_eq!(execution.network(), network);
+    let market_data = env::var_os(QUOTE_ENV).map(|_| {
+        let InstrumentAny::CryptoPerpetual(instrument) = execution.instrument() else {
+            panic!("expected a fixture perpetual");
+        };
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("44999.9"),
+            Price::from("45000.0"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            1.into(),
+            1.into(),
+        );
+        crate::market_data::fixture_quote(instrument.clone(), quote)
+    });
     let journal = Journal::open(Path::new(&journal_file), execution.account_address()).unwrap();
+    if env::var_os(RISK_ENV).is_some() {
+        journal
+            .configure_risk_limits(RiskLimits {
+                max_order_notional: Some(250.into()),
+                max_market_exposure: Some(300.into()),
+            })
+            .await
+            .unwrap();
+    }
     let markets = Arc::new(markets);
     let reporter = Reporter::start().unwrap();
     let reports = reporter.sender();
     let execution =
         LiveExecution::start(execution, events, journal, reports.clone(), markets.clone());
-    let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
+    let endpoint = Endpoint::with_namespace(environment, &namespace).unwrap();
     let listener = LocalListener::bind(&endpoint).unwrap();
     let shutdown = crate::watch_stdin_eof().unwrap();
-    crate::reporting::report(&json!({"event":"fixture_ready"})).unwrap();
+    crate::reporting::report(&json!({"event":"fixture_ready", "environment": environment}))
+        .unwrap();
     crate::local::run(
         listener,
+        environment,
         async { shutdown.await.map_err(std::io::Error::other)? },
-        None,
+        market_data,
         Some(execution),
         Some(markets),
         reports,
@@ -177,8 +531,18 @@ async fn command(endpoint: &Endpoint, expression: &str, instrument: Option<&str>
 }
 
 async fn query(endpoint: &Endpoint, expression: &str, kind: &str) -> Value {
-    let mut value = command(endpoint, expression, None).await;
+    query_at(endpoint, expression, kind, None).await
+}
+
+async fn query_at(
+    endpoint: &Endpoint,
+    expression: &str,
+    kind: &str,
+    instrument: Option<&str>,
+) -> Value {
+    let mut value = command(endpoint, expression, instrument).await;
     assert_eq!(value["event"], "command_result", "{expression}: {value}");
+    assert_eq!(value["simulated"], false, "{expression}: {value}");
     assert_eq!(value["result"]["exchange"]["kind"], kind);
     value["result"]["exchange"]["data"].take()
 }
@@ -203,8 +567,21 @@ struct FixtureService {
 }
 
 impl FixtureService {
-    fn start(journal: &Path, namespace: &str, venue: &MockVenue) -> Self {
-        let mut child = Command::new(env::current_exe().unwrap())
+    fn start(environment: Environment, journal: &Path, namespace: &str, venue: &MockVenue) -> Self {
+        let mut process = Command::new(env::current_exe().unwrap());
+        let state = venue.state.lock().unwrap();
+        if state.risk.is_some() {
+            process.env(RISK_ENV, "1");
+        } else {
+            process.env_remove(RISK_ENV);
+        }
+        if state.percentage_orders.is_some() {
+            process.env(QUOTE_ENV, "1");
+        } else {
+            process.env_remove(QUOTE_ENV);
+        }
+        drop(state);
+        let mut child = process
             .args([
                 "--exact",
                 "live::tests::fixture_process",
@@ -213,6 +590,7 @@ impl FixtureService {
             ])
             .env(JOURNAL_ENV, journal)
             .env(NAMESPACE_ENV, namespace)
+            .env(ENVIRONMENT_ENV, environment.as_str())
             .env(WS_ENV, venue.websocket.to_string())
             .env(INFO_ENV, venue.info.to_string())
             .stdin(Stdio::piped())
@@ -251,6 +629,26 @@ struct VenueState {
     writes: Vec<String>,
     lookups: Vec<String>,
     lookup_visible: bool,
+    risk: Option<RiskVenueState>,
+    percentage_orders: Option<Vec<(bool, String)>>,
+}
+
+struct RiskVenueState {
+    open_order: bool,
+    position: bool,
+    cancellations: Vec<u64>,
+    reductions: usize,
+}
+
+impl RiskVenueState {
+    fn with_exposure() -> Self {
+        Self {
+            open_order: true,
+            position: true,
+            cancellations: Vec::new(),
+            reductions: 0,
+        }
+    }
 }
 
 struct MockVenue {
@@ -262,9 +660,21 @@ struct MockVenue {
 
 impl MockVenue {
     async fn start() -> Self {
+        Self::with_state(VenueState::default()).await
+    }
+
+    async fn with_risk_exposure() -> Self {
+        Self::with_state(VenueState {
+            risk: Some(RiskVenueState::with_exposure()),
+            ..VenueState::default()
+        })
+        .await
+    }
+
+    async fn with_state(state: VenueState) -> Self {
         let websocket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let info = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let state = Arc::new(Mutex::new(VenueState::default()));
+        let state = Arc::new(Mutex::new(state));
         Self {
             websocket: websocket.local_addr().unwrap(),
             info: info.local_addr().unwrap(),
@@ -336,24 +746,117 @@ async fn serve_websocket(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                 continue;
             }
             assert_eq!(request["method"], "post");
-            let action = &request["request"]["payload"]["action"];
-            assert!(request["request"]["payload"]["signature"]["r"].is_string());
-            assert_eq!(action["type"], "order");
-            let orders = action["orders"].as_array().unwrap();
-            assert_eq!(orders.len(), 1);
-            assert_eq!(orders[0]["a"], 0);
-            assert_eq!(orders[0]["b"], true);
-            assert_eq!(orders[0]["s"], "0.004");
-            assert_eq!(orders[0]["p"], "45000");
-            // The venue keeps the order and deliberately never sends the acknowledgment.
-            state
-                .lock()
-                .unwrap()
-                .writes
-                .push(orders[0]["c"].as_str().unwrap().to_owned());
+            let payload = &request["request"]["payload"];
+            let signature = &payload["signature"];
+            for component in ["r", "s"] {
+                let digits = signature[component]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("0x")
+                    .unwrap();
+                assert_eq!(digits.len(), 64);
+                assert!(digits.bytes().all(|digit| digit.is_ascii_hexdigit()));
+            }
+            assert!(matches!(signature["v"].as_u64(), Some(27 | 28)));
+            assert!(payload["nonce"].as_u64().is_some_and(|nonce| nonce > 0));
+            let response = handle_action(&mut state.lock().unwrap(), &payload["action"]);
+            if let Some(response) = response {
+                let reply = json!({
+                    "channel": "post",
+                    "data": {"id": request["id"], "response": {"type": "action", "payload": {
+                        "status": "ok", "response": response
+                    }}}
+                });
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
         }
         state.lock().unwrap().disconnected += 1;
     }
+}
+
+fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
+    if action["type"] == "cancel" {
+        assert_eq!(action["cancels"], json!([{"a": 0, "o": OPEN_ORDER_ID}]));
+        let risk = state.risk.as_mut().unwrap();
+        assert!(risk.open_order);
+        risk.open_order = false;
+        risk.cancellations.push(OPEN_ORDER_ID);
+        return Some(json!({"type": "cancel", "data": {"statuses": ["success"]}}));
+    }
+    assert_eq!(action["type"], "order");
+    let orders = action["orders"].as_array().unwrap();
+    assert_eq!(orders.len(), 1);
+    let order = &orders[0];
+    assert_eq!(order["a"], 0);
+    if let Some(orders) = &mut state.percentage_orders {
+        assert_eq!(order["r"], false);
+        assert_eq!(order["t"], json!({"limit":{"tif":"Ioc"}}));
+        let quantity = order["s"].as_str().unwrap();
+        orders.push((order["b"].as_bool().unwrap(), quantity.to_owned()));
+        return Some(json!({"type": "order", "data": {"statuses": [{
+            "filled": {"totalSz": quantity, "avgPx": "45000", "oid": ETH_HISTORY_ORDER_ID + orders.len() as u64}
+        }]}}));
+    }
+    assert_eq!(order["p"], "45000");
+    if order["r"] == true {
+        assert_eq!(order["b"], false);
+        assert_eq!(order["s"], "0.001");
+        let risk = state.risk.as_mut().unwrap();
+        assert!(risk.position);
+        risk.position = false;
+        risk.reductions += 1;
+        return Some(json!({"type": "order", "data": {"statuses": [{
+            "filled": {"totalSz": "0.001", "avgPx": "45000", "oid": REDUCE_ORDER_ID}
+        }]}}));
+    }
+    assert_eq!(order["b"], true);
+    assert_eq!(order["s"], "0.004");
+    // Keep the order on the venue and deliberately drop its acknowledgment.
+    state.writes.push(order["c"].as_str().unwrap().to_owned());
+    None
+}
+
+fn fixture_order(coin: &str, oid: u64, price: &str, size: &str) -> Value {
+    json!({"coin": coin, "side": "B", "oid": oid, "limitPx": price, "sz": size,
+        "origSz": size, "timestamp": 1700000000000_u64, "cloid": null, "tif": "Gtc",
+        "reduceOnly": false, "orderType": "Limit"})
+}
+
+fn fixture_order_status(order: Value, status: &str) -> Value {
+    json!({"order": order, "status": status, "statusTimestamp": 1700000001000_u64})
+}
+
+fn fixture_history_order(coin: &str, oid: u64, price: &str, size: &str) -> Value {
+    let mut order = fixture_order(coin, oid, price, size);
+    order["sz"] = json!("0");
+    fixture_order_status(order, "filled")
+}
+
+fn fixture_fill(coin: &str, oid: u64, tid: u64, price: &str, size: &str) -> Value {
+    json!({"coin": coin, "time": 1700000001000_u64, "oid": oid, "tid": tid,
+        "side": "B", "px": price, "sz": size, "startPosition": "0", "dir": "Open Long",
+        "closedPnl": "0", "fee": "0.01", "feeToken": "USDC", "crossed": false,
+        "hash": "0x0000000000000000000000000000000000000000000000000000000000000000"})
+}
+
+fn fixture_position(coin: &str, price: &str, size: &str, value: &str, margin: &str) -> Value {
+    json!({"type": "oneWay", "position": {
+        "coin": coin, "szi": size, "entryPx": price, "positionValue": value,
+        "leverage": {"type": "cross", "value": 3},
+        "cumFunding": {"allTime": "0", "sinceOpen": "0", "sinceChange": "0"},
+        "marginUsed": margin, "returnOnEquity": "0", "unrealizedPnl": "0"
+    }})
+}
+
+fn risk_open_orders(risk: &RiskVenueState) -> Vec<Value> {
+    let mut orders = vec![fixture_order("ETH", ETH_OPEN_ORDER_ID, "3000", "0.010")];
+    if risk.open_order {
+        orders.push(fixture_order("BTC", OPEN_ORDER_ID, "45000", "0.001"));
+    }
+    orders
 }
 
 async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
@@ -364,31 +867,68 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
         let reply = {
             let mut state = state.lock().unwrap();
             match request["type"].as_str() {
+                Some("activeAssetData") if state.percentage_orders.is_some() => {
+                    assert_eq!(request["coin"], "BTC");
+                    let user = request["user"].as_str().unwrap();
+                    json!({"user": user, "coin": "BTC", "leverage": {"type": "cross", "value": 3},
+                        "maxTradeSzs": ["0.02", "0.03"], "availableToTrade": ["300", "450"],
+                        "markPx": "45000"})
+                }
+                Some("orderStatus") if request["oid"].is_u64() => {
+                    let order = state.risk.as_ref().and_then(|risk| {
+                        risk_open_orders(risk)
+                            .into_iter()
+                            .find(|order| order["oid"] == request["oid"])
+                    });
+                    order.map_or_else(
+                        || json!({"status":"unknownOid"}),
+                        |order| json!({"status":"order", "order": fixture_order_status(order, "open")}),
+                    )
+                }
                 Some("orderStatus") => {
                     let cloid = request["oid"].as_str().unwrap().to_owned();
                     let found = state.lookup_visible && state.writes.contains(&cloid);
                     state.lookups.push(cloid.clone());
                     if found {
-                        json!({"status": "order", "order": {
-                            "order": {
-                                "coin": "BTC", "side": "B", "oid": ORDER_ID, "limitPx": "45000",
-                                "sz": "0", "origSz": "0.004", "timestamp": 1700000000000_u64,
-                                "cloid": cloid, "reduceOnly": false, "tif": "Gtc", "orderType": "Limit"
-                            },
-                            "status": "filled", "statusTimestamp": 1700000001000_u64
-                        }})
+                        let mut order = fixture_history_order("BTC", ORDER_ID, "45000", "0.004");
+                        order["order"]["cloid"] = json!(cloid);
+                        json!({"status": "order", "order": order})
                     } else {
                         json!({"status":"unknownOid"})
                     }
                 }
-                Some("userFills") if state.lookup_visible => json!([{
-                    "coin": "BTC", "time": 1700000001000_u64, "oid": ORDER_ID, "tid": TRADE_ID,
-                    "side": "B", "px": "45000", "sz": "0.004", "startPosition": "0",
-                    "dir": "Open Long", "closedPnl": "0", "fee": "0.01", "feeToken": "USDC",
-                    "hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                    "crossed": false
-                }]),
+                Some("userFills") if state.lookup_visible => {
+                    json!([fixture_fill("BTC", ORDER_ID, TRADE_ID, "45000", "0.004")])
+                }
+                Some("userFills") if state.risk.is_some() => json!([
+                    fixture_fill("BTC", BTC_HISTORY_ORDER_ID, TRADE_ID + 1, "45000", "0.001"),
+                    fixture_fill("ETH", ETH_HISTORY_ORDER_ID, TRADE_ID + 2, "3000", "0.010"),
+                ]),
                 Some("userFills") => json!([]),
+                Some("historicalOrders") if state.risk.is_some() => json!([
+                    fixture_history_order("BTC", BTC_HISTORY_ORDER_ID, "45000", "0.001"),
+                    fixture_history_order("ETH", ETH_HISTORY_ORDER_ID, "3000", "0.010"),
+                ]),
+                Some("spotClearinghouseState") if state.risk.is_some() => json!({"balances": []}),
+                Some("userAbstraction") if state.risk.is_some() => json!("disabled"),
+                Some("clearinghouseState") if state.risk.is_some() => {
+                    let mut positions = vec![fixture_position("ETH", "3000", "0.010", "30", "10")];
+                    let (notional, margin, withdrawable) = if state.risk.as_ref().unwrap().position
+                    {
+                        positions.push(fixture_position("BTC", "45000", "0.001", "45", "15"));
+                        ("75", "25", "975")
+                    } else {
+                        ("30", "10", "990")
+                    };
+                    json!({"assetPositions": positions, "withdrawable": withdrawable,
+                        "crossMarginSummary": {"accountValue": "1000", "totalRawUsd": "1000",
+                            "totalNtlPos": notional, "totalMarginUsed": margin}})
+                }
+                Some("frontendOpenOrders" | "openOrders") if state.risk.is_some() => {
+                    json!(risk_open_orders(state.risk.as_ref().unwrap()))
+                }
+                Some("allMids") if state.risk.is_some() => json!({"BTC": "45000"}),
+                Some("twapHistory") if state.risk.is_some() => json!([]),
                 _ => panic!("unexpected fixture request: {request}"),
             }
         };

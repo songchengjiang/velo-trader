@@ -89,7 +89,7 @@ velo[BTC]> sell 0.01
 
 ### 选择测试网市场
 
-测试网行情模拟和下单共用市场目录。CLI 默认以未选品种的状态启动，可以先用 `query instruments [页码]` 列出品种，也可以用 `query instrument <symbol>` 按名称查看价格和数量的最小步长。品种名称忽略大小写。列表把标准永续和 HIP-3 永续排在现货前面，每页最多 50 项，默认第 1 页。下单或查询当前品种前，用 `use <symbol>` 选中品种。每个 CLI 窗口独立记住自己的选择。
+测试网行情模拟和下单共用市场目录。CLI 默认以未选品种的状态启动，可以先用 `query instruments [页码]` 列出品种，也可以用 `query instrument <symbol>` 按名称查看价格和数量的最小步长。品种名称忽略大小写。列表把标准永续和 HIP-3 永续排在现货前面，每页最多 50 项，默认第 1 页。用 `use <symbol>` 选中品种，用 `use --clear` 清除当前选择并回到账户查询范围。每个 CLI 窗口独立记住自己的选择。
 
 ```text
 velo> query instruments
@@ -97,6 +97,8 @@ velo> query instrument bTc
 velo> use ETH
 velo[ETH]> query instrument
 velo[ETH]> query quote
+velo[ETH]> use --clear
+velo> query positions
 ```
 
 上例使用目录中可用的 `ETH`。也可在启动时用 `--instrument <symbol>` 选择品种，交互和单次命令均支持。离线 `paper` 及 `testnet --offline` 只提供 BTC 永续。[测试网市场语义](doc/implementation/07-hyperliquid-testnet.md#选择市场)
@@ -126,11 +128,13 @@ cargo run --locked -p velod -- --environment testnet --execute
 Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -ContentType 'application/json' -Body '{"type":"meta"}'
 ```
 
-在另一个窗口直接运行 `cargo run --locked -p velo-cli -- --environment testnet`。用 `use <symbol>` 选中品种，然后用 `query balance`、`query positions` 和 `query orders` 核对账户。CLI 以 `ok (testnet)` 确认测试网回复，并用表格显示订单回执或查询结果。查询没有记录时，CLI 会显示提示。市价、限价和显式数量止损单的命令示例见阶段 07。[测试网委托与查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
+在另一个窗口直接运行 `cargo run --locked -p velo-cli -- --environment testnet`。未选品种时，`query balance`、`query positions`、`query orders`、`query history`、`query fills` 和 `query order <ID>` 按账户查询。通过 `use <symbol>` 或 `--instrument <symbol>` 选中品种后，这些查询使用所选品种。加上 `for <symbol>` 可为本次查询指定品种，例如 `query orders for BTC`。CLI 以 `ok (testnet)` 确认测试网回复，并用表格显示订单回执或查询结果。[测试网委托与查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
 
-`cancel <OID>` 或 `cancel <0xCLOID>` 撤销当前市场的一笔委托。CLI 收到场所成功回执才显示 `CANCELED`。撤单被拒或结果未知时，在原市场用 `query order <原订单编号>` 核对。`query fills` 按时间从新到旧显示当前市场最多 50 笔近期成交，含价格、数量和手续费。[撤单与成交查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
+`cancel <OID>` 或 `cancel <0xCLOID>` 撤销当前市场的一笔委托。CLI 收到场所成功回执才显示 `CANCELED`。撤单被拒或结果未知时，用 `query order <原订单编号>` 核对。`query fills` 按查询范围显示最多 50 笔近期成交，从新到旧列出价格、数量和手续费。`query fills for BTC` 查询 BTC 成交。[撤单与成交查询](doc/implementation/07-hyperliquid-testnet.md#测试网委托与查询)
 
-带 `$` 的下单金额按所选品种的报价币种计算。例如 BTC 永续的 `500$` 表示 500 USDC 的名义金额。永续的保证金和结算币种以交易所规格为准。`query balance` 在永续市场查看对应的保证金账户或抵押品余额，在现货和结果市场查看现金账户余额及持有量。`close`、`protect`、只减仓、随单保护、杠杆和保证金操作适用于永续。现货和结果资产的持有量通过买卖调整。
+带 `$` 的下单金额按所选品种的报价币种计算。例如 BTC 永续的 `500$` 表示 500 USDC 的名义金额。永续的保证金和结算币种以交易所规格为准。未选品种时，`query balance` 显示账户余额概览。选中品种或用 `for <symbol>` 指定后，永续使用对应的保证金或抵押品余额口径，现货和结果市场显示钱包币种余额与持有量。`close`、`protect`、只减仓、随单保护、杠杆和保证金操作适用于永续。现货和结果资产的持有量通过买卖调整。
+
+可用 `buy 10%`、`limit buy 10% at 50000` 或 `sell 25% reduce` 指定下单比例。普通永续委托按 Hyperliquid 返回的买入或卖出可交易量计算。现货买入按可用报价币余额计算，卖出按可用持币量计算。永续带 `reduce` 时按当前仓位大小计算。下单比例须大于 0% 且不超过 100%，换算数量按品种步长向下取整，继续执行现有风控检查。
 
 以下委托价格和数量以选中 BTC 永续为例。
 
@@ -142,11 +146,11 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 | 阶梯限价 | `scale buy 0.03 into 3 from 45000 to 47000` 通过交易所批量接口同时提交三个 GTC 限价单。支持 2 至 20 档，价格端点须为符合交易所精度的正数，永续可加 `reduce` |
 | 原生 TWAP | `twap buy 0.03 over 10 randomize` 提交由 Hyperliquid 执行的 10 分钟 TWAP。可选 `randomize`，永续可加 `reduce` |
 | 追踪止损 | `trailing sell 0.01 by 1.5% activate 52500 reduce` 提交永续只减仓追踪止损。回撤可用百分比或绝对价差，激活价可省略 |
-| 订单历史 | `query history` 查询当前测试网账户在所选市场最近最多 50 条委托 |
+| 订单历史 | `query history` 在当前查询范围内显示最近最多 50 条委托，`query history for BTC` 指定 BTC |
 
 阶梯限价按数量步长分配合约数量。填写报价币名义金额（如 `300$`）时，预算先按档数均分，再按各档价格和数量步长向下取整。CLI 逐档显示成交量、拒单或未确认状态。遇到未确认项，可在所选市场用 `query order <CLOID>` 核对。[阶梯限价规则](doc/implementation/07-hyperliquid-testnet.md#阶梯限价与-twap-管理)
 
-原生 TWAP 回执返回 TWAP ID。用 `query twap` 查询所选市场的 TWAP，用 `cancel twap <TWAP ID>` 撤销。追踪止损回执返回普通订单号，可用 `query order <OID>` 和 `cancel <OID>` 管理。两种委托都接受显式数量或报价币金额。金额在提交时按买一或卖一换算为固定数量，实际成交额随执行价格变化。[原生 TWAP 与追踪止损](doc/implementation/07-hyperliquid-testnet.md#阶梯限价原生-twap-与追踪止损)
+原生 TWAP 回执返回 TWAP ID。用 `query twap` 查询所选市场的 TWAP，用 `cancel twap <TWAP ID>` 撤销。追踪止损回执返回普通订单号，可用 `query order <OID>` 和 `cancel <OID>` 管理。两种委托都接受显式数量、报价币金额或百分比。金额在提交时按买一或卖一换算为固定数量，实际成交额随执行价格变化。[原生 TWAP 与追踪止损](doc/implementation/07-hyperliquid-testnet.md#阶梯限价原生-twap-与追踪止损)
 
 | 操作 | 命令与结果 |
 | --- | --- |
@@ -167,7 +171,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 | 仓位和账户操作 | 命令示例 |
 | --- | --- |
-| 查看仓位 | `query positions` 显示所选永续的数量、开仓均价、标记价、未实现盈亏、强平价、保证金方式、杠杆和已用保证金 |
+| 查看仓位 | 未选品种时，`query positions` 显示账户仓位和现货持有量。选中永续时查看该品种的标记价、未实现盈亏、保证金方式和杠杆等详情，也可直接用 `query positions for BTC` |
 | 查看和设置杠杆 | `query leverage`、`leverage 10`、`leverage 10 isolated`。省略方式时沿用所选永续当前全仓或逐仓设置 |
 | 切换保证金方式 | `margin cross`、`margin isolated`。沿用所选永续当前杠杆 |
 | 增减逐仓保证金 | `margin add 50$`、`margin remove 50$`。适用于以 USDC 抵押的永续，金额单位为 USDC |
@@ -175,9 +179,43 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 变更杠杆或保证金方式后，CLI 分别显示请求值和从交易所回读的值。回执显示 `Pending` 时，可用 `query leverage` 核对。[仓位和账户操作](doc/implementation/07-hyperliquid-testnet.md#仓位和账户操作)
 
-测试网下单模式会在启动目录建立 `.velo-testnet.sqlite3`，按账户保存订单与成交。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，回到该委托的市场，用返回的 CLOID 执行 `query order <0xCLOID>`。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
+测试网下单模式会在启动目录建立 `.velo-testnet.sqlite3`，按账户保存订单与成交。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
-`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求，最多显示 50 条。这两条命令在选品前就可用。普通委托可按原 CLOID 核对。原生 TWAP 和追踪止损在场所返回 ID 前使用本地请求编号，可按所列品种查询 `query twap` 或 `query history` 核对。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
+`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求，最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 和追踪止损在场所返回 ID 前使用本地请求编号，可在所列市场用 `query twap` 或 `query history for <symbol>` 核对。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
+
+### 开仓限额与账户暂停
+
+测试网执行模式可为当前账户配置单次委托名义金额上限和单品种总敞口上限。两个参数接受正十进制数，以每个品种的报价币种计算。例如 BTC 永续按 USDC 计价。
+
+```powershell
+cargo run --locked -p velod -- --environment testnet --execute --max-order-notional 250 --max-market-exposure 1000
+```
+
+限额保存在当前账户的本地 SQLite 日志中。新账户默认未设置限额，每次启动可独立更新任一限额，省略的限额沿用保存值。使用 `--clear-risk-limits` 可以清除两个金额限额。品种总敞口计入现有仓位、场所挂单的未成交开仓部分、尚未在场所快照确认的本地开仓委托和本次委托。配置品种限额后，场所数据不可用时拒绝新增敞口。
+
+在 CLI 输入 `query risk` 查看两个限额以及账户是否暂停。`halt` 暂停该账户通过 Velo 发起的新开仓，所有连接到同一服务的 CLI 共用暂停状态。此前已获准提交的委托仍可发往交易所，暂停期间仍可查询、撤单、`close` 和提交 `reduce` 委托。`resume` 恢复开仓许可，未确认委托继续计入敞口。这三条命令选品前即可使用，暂停状态随同一日志跨服务重启保存。[敞口计算与故障验收](doc/implementation/06-recovery-halt.md#测试网风控切片)
+
+## Hyperliquid 主网
+
+开启主网公开行情，另开一个窗口连接 CLI。`use BTC` 后可用 `query quote` 查询报价，`query instruments` 可在选品前使用。
+
+```powershell
+cargo run --locked -p velod -- --environment mainnet
+cargo run --locked -p velo-cli -- --environment mainnet
+```
+
+要启用实盘下单，将主网 API 钱包私钥和授权它的交易账户公开地址填入仓库根目录的 `.env.mainnet`。进程环境中的同名变量优先。API 钱包用于签单，账户地址用于查询余额和仓位。[Hyperliquid API 钱包](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
+
+```text
+HYPERLIQUID_PK=<主网 API 钱包私钥>
+HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS=<主网交易账户地址>
+```
+
+```powershell
+cargo run --locked -p velod -- --environment mainnet --execute
+```
+
+启动时会在主网核对钱包授权。等 `velod` 输出 `mainnet_execution_ready` 后，CLI 可直接运行 `query balance`、`query positions`、`query orders` 等账户查询。用 `use <symbol>` 选择品种后可以提交委托。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态存入 `.velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
 
 ## Windows 引擎替换验收
 

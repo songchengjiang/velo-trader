@@ -16,8 +16,8 @@ use velo_command::{
 };
 
 use super::{
-    LiveExecution, close_quantity, closing_quantity, command_error, gain_loss, intent_error,
-    invalid, position_reports, record_ack, record_failure,
+    LiveExecution, close_quantity, closing_quantity, command_error, gain_loss, invalid,
+    position_reports, record_ack, record_failure,
 };
 
 pub(super) async fn update(
@@ -126,16 +126,9 @@ pub(super) async fn update(
             .map_err(command_error)?;
         let intents: Vec<_> = replacements
             .iter()
-            .map(|leg| {
-                (
-                    leg.identity.cloid.as_str(),
-                    leg.identity.client_order_id.as_str(),
-                )
-            })
+            .map(|leg| crate::risk::intent(expression, leg.identity, true, None))
             .collect();
-        if let Err(error) = live.journal.record_intents(&intents, expression).await {
-            return Err(intent_error(live, error));
-        }
+        live.admit_orders(intents).await?;
 
         if !targets.is_empty()
             && let Err(error) = confirm_replacement(

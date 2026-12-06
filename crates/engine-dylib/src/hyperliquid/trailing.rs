@@ -102,7 +102,7 @@ fn trailing_order_id(data: &Value) -> Result<u64, SubmitError> {
 fn trailing_outcome_unknown() -> SubmitError {
     SubmitError::new(
         "trailing_stop_outcome_unknown",
-        "No definitive testnet trailing-stop submission result. Check 'query orders' and 'query history' before retrying.",
+        "No definitive Hyperliquid trailing-stop submission result. Check 'query orders' and 'query history' before retrying.",
     )
 }
 

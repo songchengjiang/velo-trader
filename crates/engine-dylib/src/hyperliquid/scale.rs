@@ -109,7 +109,7 @@ impl TestnetExecution {
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
-                "Testnet order WebSocket is disconnected",
+                "Hyperliquid order WebSocket is disconnected",
             ));
         }
 
@@ -249,7 +249,7 @@ fn scale_post_error(error: &ExchangeError, identity: &OrderIdentity) -> SubmitEr
         ExchangeError::Auth(_) => rejected_receipt(
             "Scale child",
             identity,
-            "Hyperliquid rejected testnet authorization",
+            "Hyperliquid rejected authorization",
         ),
         ExchangeError::BadRequest(message) if message.starts_with("API error: ") => {
             rejected_receipt("Scale child", identity, message)

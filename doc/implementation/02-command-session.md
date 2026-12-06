@@ -16,7 +16,7 @@ cargo run --locked -p velod
 cargo run --locked -p velo-cli
 ```
 
-CLI 默认以未选品种的状态启动。在 `velo>` 提示符后逐条输入命令。用 `query instruments` 查看可用品种，或用 `query instrument <symbol>` 查看具体品种。下单和查询当前品种前，用 `use <symbol>` 选中品种。
+CLI 默认以未选品种的状态启动。在 `velo>` 提示符后逐条输入命令。用 `query instruments` 查看可用品种，或用 `query instrument <symbol>` 查看具体品种。下单和查询当前品种前，用 `use <symbol>` 选中品种。用 `use --clear` 清除本窗口的品种选择，回到账户查询范围。
 
 ```text
 velo> help

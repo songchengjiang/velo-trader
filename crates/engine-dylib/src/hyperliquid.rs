@@ -1,10 +1,8 @@
-mod account;
-pub use account::{FundingPayment, PositionDetails};
-mod amend;
-mod cancel;
-
 use std::{error::Error, fmt, future::Future, io, time::Duration};
 
+mod account;
+mod amend;
+mod cancel;
 mod execution;
 mod margin;
 mod markets;
@@ -14,12 +12,14 @@ mod scale;
 mod trailing;
 mod twap;
 
+pub use account::{FundingPayment, PositionDetails};
+pub use amend::PreparedAmend;
 pub use cancel::BatchCancelResult;
 pub use execution::{
     OrderIdentity, SubmitError, TestnetExecution, TestnetExecutionEvents, TestnetOrder,
 };
-pub use markets::{TestnetMarketCatalog, request_testnet_quote};
-pub use nautilus_hyperliquid::common::enums::HyperliquidOrderStatus;
+pub use markets::{TestnetMarketCatalog, request_quote_for, request_testnet_quote};
+pub use nautilus_hyperliquid::common::enums::{HyperliquidEnvironment, HyperliquidOrderStatus};
 pub use position_protection::PositionProtectionOrder;
 pub use protection::{BracketOutcome, ProtectionKind, ProtectionOutcome, ProtectionSpec};
 pub use scale::{MAX_SCALE_ORDERS, scale_limit_price};
@@ -28,7 +28,7 @@ pub use twap::TwapHistoryEntry;
 
 use nautilus_core::params::Params;
 use nautilus_hyperliquid::{
-    common::{consts::HYPERLIQUID_TESTNET_INFO_URL, enums::HyperliquidEnvironment},
+    common::consts::info_url,
     http::{
         HyperliquidHttpClient, client::HyperliquidRawHttpClient, error::Error as HyperliquidError,
         models::PerpMeta, parse::parse_perp_instruments, query::InfoRequest,
@@ -63,20 +63,22 @@ async fn init_step<T, E: fmt::Display>(
         .map_err(|error| io::Error::other(format!("{stage}: {error}")))
 }
 
-async fn testnet_info_step<T>(
+async fn info_step<T>(
+    network: HyperliquidEnvironment,
     stage: &str,
     request: impl Future<Output = Result<T, HyperliquidError>>,
 ) -> io::Result<T> {
+    let url = info_url(network);
     init_step(stage, HTTP_INIT_TIMEOUT, async {
         request.await.map_err(|error| match error {
             HyperliquidError::Http {
                 status: 403,
                 message,
             } if message.contains("CloudFront") => {
-                format!("HTTP 403 from {HYPERLIQUID_TESTNET_INFO_URL} (CloudFront error page)")
+                format!("HTTP 403 from {url} (CloudFront error page)")
             }
             HyperliquidError::Http { status, .. } => {
-                format!("HTTP {status} from {HYPERLIQUID_TESTNET_INFO_URL}")
+                format!("HTTP {status} from {url}")
             }
             other => other.to_string(),
         })
@@ -99,19 +101,20 @@ async fn wait_for_subscriptions(
     Ok(())
 }
 
-async fn load_testnet_btc_perpetual(
+async fn load_btc_perpetual(
+    network: HyperliquidEnvironment,
     http: &HyperliquidHttpClient,
 ) -> Result<CryptoPerpetual, Box<dyn Error + Send + Sync>> {
-    let raw =
-        HyperliquidRawHttpClient::new(HyperliquidEnvironment::Testnet, HTTP_TIMEOUT_SECS, None)?;
-    let response = testnet_info_step(
-        "Hyperliquid testnet BTC perpetual metadata (meta)",
+    let raw = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+    let response = info_step(
+        network,
+        &format!("Hyperliquid {network} BTC perpetual metadata (meta)"),
         raw.send_info_request_raw(&InfoRequest::meta()),
     )
     .await?;
     let meta: PerpMeta = serde_json::from_value(response).map_err(|error| {
         io::Error::other(format!(
-            "Invalid Hyperliquid testnet perpetual metadata: {error}"
+            "Invalid Hyperliquid {network} perpetual metadata: {error}"
         ))
     })?;
     btc_perpetual_from_meta(http, &meta)
@@ -124,7 +127,7 @@ fn btc_perpetual_from_meta(
     // The Nautilus standard perp parser uses the default dex's USDC collateral.
     if meta.collateral_token.is_some_and(|token| token != 0) {
         return Err(io::Error::other(
-            "Unexpected collateral in Hyperliquid testnet standard perpetual metadata",
+            "Unexpected collateral in Hyperliquid standard perpetual metadata",
         )
         .into());
     }
@@ -147,7 +150,7 @@ fn btc_perpetual_from_meta(
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "Active BTC perpetual missing from Hyperliquid testnet metadata",
+                "Active BTC perpetual missing from Hyperliquid metadata",
             )
         })?;
     set_perp_max_leverage(&mut instrument, max_leverage);
@@ -171,7 +174,7 @@ pub enum QuoteEvent {
     Error(String),
 }
 
-/// Public best bid and offer for a Hyperliquid testnet market.
+/// Public best bid and offer for a Hyperliquid market.
 pub struct TestnetQuotes {
     client: HyperliquidWebSocketClient,
 }
@@ -179,13 +182,27 @@ pub struct TestnetQuotes {
 impl TestnetQuotes {
     /// Fetches the venue's instrument precision before subscribing over WebSocket.
     pub async fn connect() -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
-        let http =
-            HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, HTTP_TIMEOUT_SECS, None)?;
-        Self::connect_with_instrument(load_testnet_btc_perpetual(&http).await?).await
+        Self::connect_for(HyperliquidEnvironment::Testnet).await
+    }
+
+    /// Fetches the selected network's BTC instrument before subscribing over WebSocket.
+    pub async fn connect_for(
+        network: HyperliquidEnvironment,
+    ) -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
+        let http = HyperliquidHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+        Self::connect_with_instrument_for(network, load_btc_perpetual(network, &http).await?).await
     }
 
     /// Subscribes using the BTC perpetual metadata already loaded during execution startup.
     pub async fn connect_with_instrument(
+        instrument: CryptoPerpetual,
+    ) -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
+        Self::connect_with_instrument_for(HyperliquidEnvironment::Testnet, instrument).await
+    }
+
+    /// Subscribes on the selected network using its previously loaded BTC metadata.
+    pub async fn connect_with_instrument_for(
+        network: HyperliquidEnvironment,
         instrument: CryptoPerpetual,
     ) -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
         let instrument_id = InstrumentId::from(BTC_PERPETUAL);
@@ -197,7 +214,7 @@ impl TestnetQuotes {
             .into());
         }
         let quotes =
-            Self::connect_for_instrument(&InstrumentAny::CryptoPerpetual(instrument.clone()))
+            Self::connect_instrument(network, &InstrumentAny::CryptoPerpetual(instrument.clone()))
                 .await?;
         Ok((quotes, instrument))
     }
@@ -206,20 +223,26 @@ impl TestnetQuotes {
     pub async fn connect_for_instrument(
         instrument: &InstrumentAny,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::connect_instrument(HyperliquidEnvironment::Testnet, instrument).await
+    }
+
+    async fn connect_instrument(
+        network: HyperliquidEnvironment,
+        instrument: &InstrumentAny,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         markets::ensure_hyperliquid_instrument(instrument)?;
         let instrument_id = instrument.id();
-        let environment = HyperliquidEnvironment::Testnet;
         let mut client =
-            HyperliquidWebSocketClient::new(None, environment, None, Default::default(), None);
+            HyperliquidWebSocketClient::new(None, network, None, Default::default(), None);
         client.cache_instrument(instrument.clone());
         init_step(
-            "Hyperliquid testnet quote WebSocket handshake",
+            &format!("Hyperliquid {network} quote WebSocket handshake"),
             WS_INIT_TIMEOUT,
             client.connect(),
         )
         .await?;
         init_step(
-            "Hyperliquid testnet quote subscription",
+            &format!("Hyperliquid {network} quote subscription"),
             SUBSCRIPTION_TIMEOUT,
             async {
                 client

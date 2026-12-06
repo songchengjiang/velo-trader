@@ -129,6 +129,21 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_namespace_keeps_environment_endpoints_distinct() {
+        let endpoints = [
+            Environment::Paper,
+            Environment::Testnet,
+            Environment::Mainnet,
+        ]
+        .map(|environment| Endpoint::with_namespace(environment, "environment-test").unwrap());
+        let [paper, testnet, mainnet] = endpoints.each_ref().map(Endpoint::name);
+        let hash = paper.strip_prefix("paper-").unwrap();
+        assert_eq!(hash.len(), 16);
+        assert_eq!(testnet, format!("testnet-{hash}"));
+        assert_eq!(mainnet, format!("mainnet-{hash}"));
+    }
+
     fn header(length: u32, major: u16, minor: u16) -> [u8; FRAME_HEADER_BYTES] {
         let mut header = [0; FRAME_HEADER_BYTES];
         header[..4].copy_from_slice(&length.to_le_bytes());

@@ -108,6 +108,44 @@ fn testnet_execution_loads_local_credentials_and_prefers_environment_values() {
     );
 }
 
+#[test]
+fn mainnet_execution_never_loads_testnet_credentials() {
+    let directory = temp_directory();
+    std::fs::write(
+        directory.path().join(".env"),
+        "HYPERLIQUID_TESTNET_PK=testnet-sentinel\nHYPERLIQUID_ACCOUNT_ADDRESS=0x0000000000000000000000000000000000000000\n",
+    ).unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_velod"));
+        command
+            .current_dir(directory.path())
+            .env(
+                "VELO_IPC_NAMESPACE",
+                format!("step01-mainnet-credentials-{}", std::process::id()),
+            )
+            .env_remove("HYPERLIQUID_PK")
+            .env_remove("HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS")
+            .args(["--environment", "mainnet", "--execute"]);
+        command
+    };
+    assert_rejected(&mut command(), "Set HYPERLIQUID_PK in .env.mainnet");
+
+    std::fs::write(
+        directory.path().join(".env.mainnet"),
+        "HYPERLIQUID_PK=mainnet-test-sentinel\nHYPERLIQUID_MAINNET_ACCOUNT_ADDRESS=0x0000000000000000000000000000000000000000\n",
+    ).unwrap();
+    let output = command().output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("mainnet_execution_init_failed")
+            && stderr.contains("Invalid HYPERLIQUID_PK"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("mainnet-test-sentinel"));
+    assert!(output.stdout.is_empty());
+}
+
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct OrderFixture {
     instrument_id: InstrumentId,

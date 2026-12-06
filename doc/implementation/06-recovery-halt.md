@@ -5,11 +5,22 @@
 ## 测试网订单恢复切片
 
 - 在 CLI 中执行 `query status` 查看 WebSocket 是否连接、最近一次对账状态和未确认数量。用 `query pending` 查本账户仍未拿到明确场所结果的提交。两条命令都适用于未选品种的会话。
-- 普通委托按原 CLOID 查询，交易所回执明确后从未确认列表移除。原生 TWAP 与追踪止损的提交使用本地请求编号。若场所 ID 未收到，记录跨重启保留，操作者用 `query twap` 或 `query history` 按品种核对。后台只做查询。
+- 普通委托按原 CLOID 查询，交易所回执明确后从未确认列表移除。原生 TWAP 与追踪止损的提交使用本地请求编号。若场所 ID 未收到，记录跨重启保留，操作者用所选市场的 `query twap` 或账户级 `query history` 核对。后台只做查询。
 - 故障测试通过同一临时 SQLite 日志重启实际 IPC 服务进程。测试场所先受理订单再丢回执，记录写请求总数。重启后确认按原 CLOID 查到同一笔订单和成交，未确认列表从一条变为空，场所总写单数仍为一。
 
 ```powershell
 cargo test --locked -p velod --bin velod venue_accepts_then_lost_ack_is_reconciled_after_process_restart
+```
+
+## 测试网风控切片
+
+- 在 `velod --environment testnet --execute` 启动参数中设置 `--max-order-notional <amount>` 和 `--max-market-exposure <amount>`。两个限额都按所选品种的报价币种计算。限额按账户保存，可在后续启动时独立更新。`--clear-risk-limits` 清除保存的限额，暂停状态由 `resume` 恢复。
+- 品种敞口合计现有永续仓位的名义价值或按场所盘口估值的现货余额、场所剩余开仓挂单、尚未被场所快照覆盖的本地开仓委托和本次委托。委托按签名载荷的价格乘数量，买卖方向按绝对金额累加。阶梯单逐腿检查单笔限额，再合计检查品种限额。开仓改单保守计入原单和新单。场所快照不可用时，启用了品种限额的市场暂停接受新开仓。启用任一限额时，原生 TWAP 和追踪止损只接受 `reduce` 委托。
+- `halt` 将账户的开仓暂停状态写入 SQLite，之后的 Velo 开仓请求会被拒绝。已提交委托继续由交易所执行。暂停期间仍可查询、撤单和平仓或提交 `reduce` 委托。用 `resume` 恢复开仓许可，未确认委托继续占用原有额度。用 `query risk` 查看暂停状态和限额，三个命令均可在未选品种时使用。
+- 验收通过两个独立 IPC 客户端同时向本地模拟场所提交开仓指令。测试先确认现有仓位与挂单均占用额度，再验证两笔并发委托只有一笔到达场所。场所丢弃这笔回执后，测试强制结束并重启服务，验证暂停仍生效，查询、撤单、减仓仍可用，恢复后未知委托继续占用额度。
+
+```powershell
+cargo test --locked -p velod --bin velod risk_controls_serialize_clients_and_keep_unknown_exposure_across_restart
 ```
 
 ## 实现顺序

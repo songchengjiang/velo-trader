@@ -4,15 +4,16 @@ mod execution;
 mod journal;
 mod live;
 mod local;
+mod market_data;
 mod reporting;
-mod testnet;
+mod risk;
 
-use std::io;
-use std::process::ExitCode;
+use std::{io, path::Path, process::ExitCode, sync::Arc};
 
 use clap::Parser;
-use engine_dylib::hyperliquid::{TestnetExecution, TestnetMarketCatalog};
+use engine_dylib::hyperliquid::{HyperliquidEnvironment, TestnetExecution, TestnetMarketCatalog};
 use nautilus_model::instruments::InstrumentAny;
+use rust_decimal::Decimal;
 use thiserror::Error;
 use tokio::runtime::Builder;
 use tokio::sync::{oneshot, watch};
@@ -22,33 +23,55 @@ use velod::{Environment, Service, ServiceError};
 use reporting::{Reporter, report};
 
 #[derive(Parser)]
-#[command(version, about = "Run the local Velo trading simulator")]
+#[command(version, about = "Run the local Velo trading service")]
 struct Args {
-    /// Select the isolated execution environment (paper or testnet).
+    /// Select the isolated execution environment (paper, testnet, or mainnet).
     #[arg(long, default_value_t)]
     environment: Environment,
 
-    /// Run the simulator without public market data, including on the testnet endpoint.
+    /// Disable public market data and exchange execution.
     #[arg(long)]
     offline: bool,
 
-    /// Submit supported orders and query the configured Hyperliquid testnet account.
+    /// Enable orders and private account queries on the selected Hyperliquid network.
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
+
+    /// Persist the largest opening order notional in the selected market's quote currency.
+    #[arg(long, requires = "execute", value_parser = positive_decimal)]
+    max_order_notional: Option<Decimal>,
+
+    /// Persist the largest gross opening exposure per market in its quote currency.
+    #[arg(long, requires = "execute", value_parser = positive_decimal)]
+    max_market_exposure: Option<Decimal>,
+
+    /// Clear the stored notional limits for the configured account.
+    #[arg(long, requires = "execute", conflicts_with_all = ["max_order_notional", "max_market_exposure"])]
+    clear_risk_limits: bool,
 
     /// Stop when standard input closes, for use by a process supervisor.
     #[arg(long)]
     shutdown_on_stdin_eof: bool,
 }
 
+fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
+    Decimal::from_str_exact(input)
+        .ok()
+        .filter(|amount| *amount > Decimal::ZERO)
+        .ok_or("Enter a positive decimal amount")
+}
+
 #[derive(Debug, Error)]
 enum RunError {
-    #[error("--execute requires --environment testnet")]
+    #[error("--execute requires --environment testnet or --environment mainnet")]
     ExecutionEnvironment,
-    #[error("could not start Hyperliquid testnet execution: {0}")]
-    Execution(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("could not open the Hyperliquid testnet order journal: {0}")]
-    Journal(#[source] journal::JournalError),
+    #[error("could not start Hyperliquid {0} execution: {1}")]
+    Execution(
+        HyperliquidEnvironment,
+        #[source] Box<dyn std::error::Error + Send + Sync>,
+    ),
+    #[error("could not open the Hyperliquid {0} order journal: {1}")]
+    Journal(HyperliquidEnvironment, #[source] journal::JournalError),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error("could not register shutdown listeners: {0}")]
@@ -65,8 +88,10 @@ impl RunError {
     const fn code(&self) -> &'static str {
         match self {
             Self::ExecutionEnvironment => "invalid_execution_environment",
-            Self::Execution(_) => "testnet_execution_init_failed",
-            Self::Journal(_) => "testnet_journal_init_failed",
+            Self::Execution(HyperliquidEnvironment::Testnet, _) => "testnet_execution_init_failed",
+            Self::Execution(HyperliquidEnvironment::Mainnet, _) => "mainnet_execution_init_failed",
+            Self::Journal(HyperliquidEnvironment::Testnet, _) => "testnet_journal_init_failed",
+            Self::Journal(HyperliquidEnvironment::Mainnet, _) => "mainnet_journal_init_failed",
             Self::Service(_) => "engine_init_failed",
             Self::ShutdownSetup(_) => "shutdown_setup_failed",
             Self::IpcSetup(_) => "ipc_setup_failed",
@@ -74,6 +99,21 @@ impl RunError {
             Self::Status(_) => "status_output_failed",
         }
     }
+}
+
+fn hyperliquid_network(environment: Environment) -> Option<HyperliquidEnvironment> {
+    match environment {
+        Environment::Paper => None,
+        Environment::Testnet => Some(HyperliquidEnvironment::Testnet),
+        Environment::Mainnet => Some(HyperliquidEnvironment::Mainnet),
+    }
+}
+
+fn journal_path(network: HyperliquidEnvironment) -> &'static Path {
+    Path::new(match network {
+        HyperliquidEnvironment::Testnet => ".velo-testnet.sqlite3",
+        HyperliquidEnvironment::Mainnet => ".velo-mainnet.sqlite3",
+    })
 }
 
 fn main() -> ExitCode {
@@ -87,14 +127,15 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), RunError> {
-    if args.execute && args.environment != Environment::Testnet {
-        return Err(RunError::ExecutionEnvironment);
-    }
-    let credentials = args
-        .execute
-        .then(credentials::load)
-        .transpose()
-        .map_err(|error| RunError::Execution(error.into()))?;
+    let network = hyperliquid_network(args.environment);
+    let credentials = if args.execute {
+        let network = network.ok_or(RunError::ExecutionEnvironment)?;
+        let credentials = credentials::load(network)
+            .map_err(|error| RunError::Execution(network, error.into()))?;
+        Some((network, credentials))
+    } else {
+        None
+    };
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -117,19 +158,29 @@ fn run(args: Args) -> Result<(), RunError> {
         let shutdown = wait_for_shutdown(signals, stdin_eof);
         tokio::pin!(shutdown);
         let reports = reporter.sender();
-        let (execution, markets) = if let Some(credentials) = credentials {
-            let connect =
-                TestnetExecution::connect(credentials.private_key, credentials.account_address);
+        let (execution, markets) = if let Some((network, credentials)) = credentials {
+            let connect = TestnetExecution::connect_for(network, credentials.private_key, credentials.account_address);
             let (execution, events, catalog) = tokio::select! {
                 result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
-                result = connect => result.map_err(RunError::Execution)?,
+                result = connect => result.map_err(|error| RunError::Execution(network, error))?,
             };
-            let catalog = std::sync::Arc::new(catalog);
-            let journal = journal::Journal::open(
-                std::path::Path::new(".velo-testnet.sqlite3"),
-                execution.account_address(),
-            )
-            .map_err(RunError::Journal)?;
+            let catalog = Arc::new(catalog);
+            let journal = journal::Journal::open(journal_path(network), execution.account_address())
+                .map_err(|error| RunError::Journal(network, error))?;
+            if args.clear_risk_limits {
+                journal
+                    .clear_risk_limits()
+                    .await
+                    .map_err(|error| RunError::Journal(network, error))?;
+            } else if args.max_order_notional.is_some() || args.max_market_exposure.is_some() {
+                journal
+                    .configure_risk_limits(journal::RiskLimits {
+                        max_order_notional: args.max_order_notional,
+                        max_market_exposure: args.max_market_exposure,
+                    })
+                    .await
+                    .map_err(|error| RunError::Journal(network, error))?;
+            }
             let live = live::LiveExecution::start(
                 execution,
                 events,
@@ -138,21 +189,25 @@ fn run(args: Args) -> Result<(), RunError> {
                 catalog.clone(),
             );
             (Some(live), Some(catalog))
-        } else if args.environment == Environment::Testnet && !args.offline {
+        } else if let Some(network) = network.filter(|_| !args.offline) {
             let catalog = tokio::select! {
                 result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
-                catalog = TestnetMarketCatalog::load() => catalog.map_err(RunError::Execution)?,
+                catalog = TestnetMarketCatalog::load_for(network) => catalog.map_err(|error| RunError::Execution(network, error))?,
             };
-            (None, Some(std::sync::Arc::new(catalog)))
+            (None, Some(Arc::new(catalog)))
         } else {
             (None, None)
         };
         report(service.status()).map_err(RunError::Status)?;
-        if execution.is_some() {
-            report(&serde_json::json!({"event": "testnet_execution_ready"}))
+        if let Some(live) = &execution {
+            let event = match live.execution.network() {
+                HyperliquidEnvironment::Mainnet => "mainnet_execution_ready",
+                HyperliquidEnvironment::Testnet => "testnet_execution_ready",
+            };
+            report(&serde_json::json!({"event": event}))
                 .map_err(RunError::Status)?;
         }
-        if args.environment == Environment::Testnet && !args.offline {
+        if let Some(network) = network.filter(|_| !args.offline) {
             let instrument =
                 markets
                     .as_ref()
@@ -166,6 +221,7 @@ fn run(args: Args) -> Result<(), RunError> {
             let commands = async {
                 let result = local::run(
                     listener,
+                    args.environment,
                     shutdown,
                     Some(market_data),
                     execution,
@@ -178,11 +234,11 @@ fn run(args: Args) -> Result<(), RunError> {
             };
             let (result, ()) = tokio::join!(
                 commands,
-                testnet::run(quotes, feed_shutdown, market_reports, instrument)
+                market_data::run_for(network, quotes, feed_shutdown, market_reports, instrument)
             );
             result.map_err(RunError::Ipc)
         } else {
-            local::run(listener, shutdown, None, None, markets, reports)
+            local::run(listener, args.environment, shutdown, None, None, markets, reports)
                 .await
                 .map_err(RunError::Ipc)
         }

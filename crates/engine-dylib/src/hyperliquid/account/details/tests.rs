@@ -47,6 +47,57 @@ async fn margin_settings_validate_account_leverage_and_cross_or_isolated_mode() 
 }
 
 #[tokio::test]
+async fn perpetual_trade_capacity_uses_the_requested_side_of_the_verified_venue_snapshot() {
+    let mut capacity = active_asset("isolated", 7);
+    capacity["maxTradeSzs"] = json!(["0.01234", "0.00456"]);
+    let mut wrong_user = capacity.clone();
+    wrong_user["user"] = json!("0x0000000000000000000000000000000000000001");
+    let mut wrong_coin = capacity.clone();
+    wrong_coin["coin"] = json!("ETH");
+    let mut negative = capacity.clone();
+    negative["maxTradeSzs"] = json!(["-0.001", "0.00456"]);
+    let mut missing = capacity.clone();
+    missing.as_object_mut().unwrap().remove("maxTradeSzs");
+    let responses = [
+        capacity.clone(),
+        capacity,
+        active_asset("cross", 7),
+        wrong_user,
+        wrong_coin,
+        negative,
+        missing,
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/info", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for response in responses {
+            serve_info(&listener, active_asset_request(), response).await;
+        }
+    });
+    let (execution, _socket) = mock_account_execution(url).await;
+    for (side, expected) in [
+        (OrderSide::Buy, Decimal::new(1234, 5)),
+        (OrderSide::Sell, Decimal::new(456, 5)),
+        (OrderSide::Buy, Decimal::ZERO),
+    ] {
+        assert_eq!(execution.perp_trade_capacity(side).await.unwrap(), expected);
+    }
+    for expected in [
+        "did not match",
+        "did not match",
+        "negative maximum trade size",
+        "maxTradeSzs",
+    ] {
+        let error = execution
+            .perp_trade_capacity(OrderSide::Sell)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn time_filtered_fills_use_the_venue_range_without_aggregating_and_keep_latest_btc_rows() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/info", listener.local_addr().unwrap());

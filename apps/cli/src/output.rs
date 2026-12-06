@@ -112,6 +112,28 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
                 "",
             )
         }
+        ExchangeResult::RiskStatus(status) => table(
+            output,
+            "Trading Risk",
+            ["Field", "Value"],
+            [
+                field("Trading Pause", if status.paused { "On" } else { "Off" }),
+                field("Limit Currency", "Instrument quote currency"),
+                field(
+                    "Max Order Notional",
+                    status
+                        .max_order_notional
+                        .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
+                ),
+                field(
+                    "Max Market Exposure",
+                    status
+                        .max_market_exposure
+                        .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
+                ),
+            ],
+            "",
+        ),
         ExchangeResult::PendingOrders(pending) => {
             let title = format!(
                 "Pending Orders ({} of {} shown)",
@@ -135,7 +157,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             if pending.orders.iter().any(|order| order.cloid.is_none()) {
                 writeln!(
                     output,
-                    "  For a request without a CLOID, check 'query twap' or 'query history' for the selected market before submitting again."
+                    "  For a request without a CLOID, use 'query twap' in its market or check 'query history for <symbol>' before submitting again."
                 )?;
             }
             Ok(())
@@ -881,8 +903,33 @@ mod tests {
     use velo_command::protocol::{
         AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CommandError,
         InstrumentPage, PendingOrder, PendingOrders, ProtectionLegResult, RecoveryStatus,
-        ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult, TwapPlacedResult,
+        RiskStatus, ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult, TwapPlacedResult,
     };
+
+    #[test]
+    fn shows_trading_pause_and_configured_risk_limits() {
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::RiskStatus(RiskStatus {
+                paused: true,
+                max_order_notional: Some("125.50".parse().unwrap()),
+                max_market_exposure: None,
+            }),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(&rendered, &["Trading Pause", "On"]));
+        assert!(has_row(
+            &rendered,
+            &["Limit Currency", "Instrument quote currency"],
+        ));
+        assert!(has_row(&rendered, &["Max Order Notional", "125.50"]));
+        assert!(has_row(
+            &rendered,
+            &["Max Market Exposure", "Not configured"]
+        ));
+    }
 
     #[test]
     fn shows_recovery_state_and_unconfirmed_submissions() {
@@ -947,7 +994,8 @@ mod tests {
                 "twap buy 150$ over 10"
             ],
         ));
-        assert!(rendered.contains("'query twap' or 'query history'"));
+        assert!(rendered.contains("'query twap' in its market"));
+        assert!(rendered.contains("'query history for <symbol>'"));
     }
 
     #[test]

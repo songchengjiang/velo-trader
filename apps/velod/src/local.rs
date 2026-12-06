@@ -1,7 +1,10 @@
 use std::{future::Future, io, sync::Arc, time::Duration};
 
-use engine_dylib::hyperliquid::{TestnetMarketCatalog, request_testnet_quote};
-use nautilus_model::instruments::{Instrument, InstrumentAny};
+use engine_dylib::hyperliquid::{TestnetMarketCatalog, request_quote_for};
+use nautilus_model::{
+    enums::OrderSide,
+    instruments::{Instrument, InstrumentAny},
+};
 use tokio::{sync::Semaphore, time::timeout};
 use velo_command::{
     dsl::{Action, Unit},
@@ -13,9 +16,10 @@ use velo_command::{
 };
 
 use crate::{
+    execution::AccountQuery,
     live::LiveExecution,
+    market_data::{MarketData, Snapshot},
     reporting::{Report, Reports},
-    testnet::{MarketData, Snapshot},
 };
 
 const MAX_CONNECTIONS: usize = 32;
@@ -24,12 +28,26 @@ const INSTRUMENTS_PER_PAGE: u32 = 50;
 
 pub async fn run(
     mut listener: LocalListener,
+    environment: Environment,
     shutdown: impl Future<Output = io::Result<()>>,
     market_data: Option<MarketData>,
     execution: Option<Arc<LiveExecution>>,
     markets: Option<Arc<TestnetMarketCatalog>>,
     reports: Reports,
 ) -> io::Result<()> {
+    let network = crate::hyperliquid_network(environment);
+    if execution
+        .as_ref()
+        .is_some_and(|live| Some(live.execution.network()) != network)
+        || markets
+            .as_ref()
+            .is_some_and(|catalog| Some(catalog.network()) != network)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Hyperliquid network does not match the command endpoint",
+        ));
+    }
     let available = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {
@@ -44,7 +62,7 @@ pub async fn run(
                     let reports = reports.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve(stream, market_data.as_ref(), execution.as_deref(), markets.as_deref(), &reports).await;
+                        serve(stream, environment, market_data.as_ref(), execution.as_deref(), markets.as_deref(), &reports).await;
                     });
                 }
             }
@@ -54,19 +72,23 @@ pub async fn run(
 
 async fn serve(
     mut stream: LocalConnection,
+    environment: Environment,
     market_data: Option<&MarketData>,
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
     reports: &Reports,
 ) {
     let reply = match timeout(FRAME_TIMEOUT, read_frame(&mut stream)).await {
-        Ok(Ok(Some(request))) => match dispatch(request, market_data, execution, markets).await {
-            Ok(result) => Reply::CommandResult {
-                simulated: execution.is_none(),
-                result,
-            },
-            Err(error) => Reply::CommandError { error },
-        },
+        Ok(Ok(Some(request))) => {
+            match dispatch(request, environment, market_data, execution, markets).await {
+                Ok(result) => Reply::CommandResult {
+                    simulated: execution.is_none()
+                        && (environment != Environment::Mainnet || markets.is_none()),
+                    result,
+                },
+                Err(error) => Reply::CommandError { error },
+            }
+        }
         Ok(Err(error)) => Reply::CommandError {
             error: frame_error(error),
         },
@@ -87,11 +109,40 @@ async fn serve(
 
 async fn dispatch(
     request: Request,
+    environment: Environment,
     market_data: Option<&MarketData>,
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
 ) -> Result<CommandResult, CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
+    if environment == Environment::Mainnet
+        && execution.is_none()
+        && !matches!(
+            &result.command.action,
+            Action::Query { .. } | Action::Use { .. }
+        )
+    {
+        return Err(CommandError::new(
+            "mainnet_execution_required",
+            "Mainnet order and account commands require velod --environment mainnet --execute",
+        ));
+    }
+    match &result.command.action {
+        Action::Halt | Action::Resume => {
+            let live = risk_execution(execution, environment)?;
+            let paused = matches!(result.command.action, Action::Halt);
+            result.exchange = Some(ExchangeResult::RiskStatus(
+                live.set_risk_paused(paused).await?,
+            ));
+            return Ok(result);
+        }
+        Action::Query { target, .. } if target == "risk" => {
+            let live = risk_execution(execution, environment)?;
+            result.exchange = Some(ExchangeResult::RiskStatus(live.risk_status().await?));
+            return Ok(result);
+        }
+        _ => {}
+    }
     if let Action::Query { target, .. } = &result.command.action {
         let exchange = match target.as_str() {
             "status" => Some(ExchangeResult::RecoveryStatus(match execution {
@@ -108,6 +159,19 @@ async fn dispatch(
             result.exchange = exchange;
             return Ok(result);
         }
+    }
+    if request.instrument.is_none()
+        && let Some(query) = AccountQuery::from_action(&result.command.action)
+    {
+        let live = execution.ok_or_else(|| {
+            crate::command::unconfigured_account(environment, "query the account")
+        })?;
+        let exchange = query
+            .execute(live)
+            .await
+            .map_err(|error| execution_error(environment, error))?;
+        result.exchange = Some(exchange);
+        return Ok(result);
     }
     let offline;
     let catalog = match markets {
@@ -129,10 +193,9 @@ async fn dispatch(
     let selector = match &result.command.action {
         Action::Use { symbol } => symbol.as_str(),
         Action::Query {
-            target,
             instrument: Some(instrument),
             ..
-        } if target == "instrument" => instrument.as_str(),
+        } => instrument.as_str(),
         _ => request.instrument.as_deref().ok_or_else(|| {
             CommandError::new(
                 "instrument_required",
@@ -168,11 +231,12 @@ async fn dispatch(
     let perpetual = matches!(instrument, InstrumentAny::CryptoPerpetual(_));
     let native_notional = execution.is_some()
         && match &result.command.action {
-            Action::NativeTwap { amount, .. } => {
-                amount.unit == Unit::QuoteAmount
-                    && (perpetual
-                        || (matches!(instrument, InstrumentAny::CurrencyPair(_))
-                            && !result.command.reduce_only))
+            Action::NativeTwap { side, amount, .. } => {
+                (amount.unit == Unit::QuoteAmount && perpetual)
+                    || (matches!(instrument, InstrumentAny::CurrencyPair(_))
+                        && !result.command.reduce_only
+                        && (amount.unit == Unit::QuoteAmount
+                            || (amount.unit == Unit::Percent && *side == OrderSide::Buy)))
             }
             Action::TrailingStop { amount, .. } => perpetual && amount.unit == Unit::QuoteAmount,
             _ => false,
@@ -197,29 +261,61 @@ async fn dispatch(
     });
     if quote_required
         && quote.is_none()
-        && markets.is_some()
+        && let Some(markets) = markets
         && (perpetual || !matches!(result.command.action, Action::Close { .. }))
     {
         quote = Some(
-            timeout(FRAME_TIMEOUT, request_testnet_quote(instrument))
-                .await
-                .map_err(|_| {
-                    CommandError::new("market_data_unavailable", "Quote request timed out")
-                })?
-                .map_err(|error| CommandError::new("market_data_unavailable", error.to_string()))?,
+            timeout(
+                FRAME_TIMEOUT,
+                request_quote_for(markets.network(), instrument),
+            )
+            .await
+            .map_err(|_| CommandError::new("market_data_unavailable", "Quote request timed out"))?
+            .map_err(|error| CommandError::new("market_data_unavailable", error.to_string()))?,
         );
     }
     if let Some(live) = execution {
         let scoped = live.for_instrument(instrument);
-        crate::execution::execute(&scoped, &request.expression, result, || quote).await
+        crate::execution::execute(&scoped, &request.expression, result, || quote)
+            .await
+            .map_err(|error| execution_error(environment, error))
     } else {
-        let environment = if markets.is_some() {
-            Environment::Testnet
+        let environment = if markets.is_some() || environment == Environment::Mainnet {
+            environment
         } else {
             Environment::Paper
         };
         crate::command::evaluate_compiled(result, environment, instrument, quote)
     }
+}
+
+fn execution_error(environment: Environment, mut error: CommandError) -> CommandError {
+    // Retain the existing testnet wire codes for clients handling these errors.
+    let code = match (environment, error.code.as_str()) {
+        (Environment::Testnet, "exchange_query_timeout") => "testnet_query_timeout",
+        (Environment::Testnet, "exchange_query_failed") => "testnet_query_failed",
+        (Environment::Testnet, "unsupported_exchange_command") => "unsupported_testnet_command",
+        _ => return error,
+    };
+    error.code = code.into();
+    error
+}
+
+fn risk_execution(
+    live: Option<&LiveExecution>,
+    environment: Environment,
+) -> Result<&LiveExecution, CommandError> {
+    live.ok_or_else(|| {
+        let environment = if environment == Environment::Mainnet {
+            Environment::Mainnet
+        } else {
+            Environment::Testnet
+        };
+        CommandError::new(
+            "execution_unavailable",
+            format!("Risk controls require velod --environment {environment} --execute"),
+        )
+    })
 }
 
 fn instrument_page(catalog: &[InstrumentAny], page: u32) -> Result<InstrumentPage, CommandError> {
@@ -305,9 +401,15 @@ mod tests {
             expression: expression.into(),
             instrument: None,
         };
-        let status = dispatch(request("query status"), None, None, None)
-            .await
-            .unwrap();
+        let status = dispatch(
+            request("query status"),
+            Environment::Paper,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             match status.exchange {
                 Some(ExchangeResult::RecoveryStatus(status)) => status,
@@ -315,9 +417,15 @@ mod tests {
             },
             RecoveryStatus::default(),
         );
-        let pending = dispatch(request("query pending"), None, None, None)
-            .await
-            .unwrap();
+        let pending = dispatch(
+            request("query pending"),
+            Environment::Paper,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             match pending.exchange {
                 Some(ExchangeResult::PendingOrders(pending)) => pending,
@@ -332,7 +440,7 @@ mod tests {
         for expression in [
             "limit buy 0.01 at 45000",
             "query quote",
-            "query positions",
+            "query leverage",
             "query instrument",
         ] {
             let error = dispatch(
@@ -340,6 +448,7 @@ mod tests {
                     expression: expression.into(),
                     instrument: None,
                 },
+                Environment::Paper,
                 None,
                 None,
                 None,
@@ -353,12 +462,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unselected_account_queries_report_missing_connection_before_instrument() {
+        for environment in [
+            Environment::Paper,
+            Environment::Testnet,
+            Environment::Mainnet,
+        ] {
+            for expression in [
+                "query balance",
+                "query positions",
+                "query orders",
+                "query history",
+                "query fills",
+                "query order 123",
+            ] {
+                let error = dispatch(
+                    Request {
+                        expression: expression.into(),
+                        instrument: None,
+                    },
+                    environment,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    error.code.ends_with("account_not_configured"),
+                    "{expression}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn markets_can_be_discovered_and_selected_without_a_current_instrument() {
         let listed = dispatch(
             Request {
                 expression: "query instruments".into(),
                 instrument: None,
             },
+            Environment::Paper,
             None,
             None,
             None,
@@ -376,6 +521,7 @@ mod tests {
                     expression: expression.into(),
                     instrument: None,
                 },
+                Environment::Paper,
                 None,
                 None,
                 None,
@@ -402,6 +548,7 @@ mod tests {
                     expression: expression.into(),
                     instrument: Some(selected.into()),
                 },
+                Environment::Paper,
                 None,
                 None,
                 None,
@@ -423,6 +570,7 @@ mod tests {
                 expression: "query instrument eTh".into(),
                 instrument: Some("BTC".into()),
             },
+            Environment::Paper,
             None,
             None,
             None,
@@ -430,6 +578,42 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "unknown_instrument");
+    }
+
+    #[tokio::test]
+    async fn mainnet_without_execution_allows_market_queries_and_rejects_writes() {
+        let route = |expression: &str| {
+            dispatch(
+                Request {
+                    expression: expression.into(),
+                    instrument: Some("BTC".into()),
+                },
+                Environment::Mainnet,
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(matches!(
+            route("query instrument").await.unwrap().exchange,
+            Some(ExchangeResult::Instrument(_))
+        ));
+        assert_eq!(
+            route("query balance").await.unwrap_err().code,
+            "mainnet_account_not_configured"
+        );
+        for command in [
+            "limit buy 0.01 at 45000",
+            "cancel all",
+            "close",
+            "halt",
+            "resume",
+        ] {
+            assert_eq!(
+                route(command).await.unwrap_err().code,
+                "mainnet_execution_required"
+            );
+        }
     }
 
     #[test]

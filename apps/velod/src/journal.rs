@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -18,7 +18,11 @@ use velo_command::{
     protocol::{PendingOrder, PendingOrders},
 };
 
-const SCHEMA_VERSION: i64 = 2;
+mod risk;
+
+pub(crate) use risk::{RiskAdmissionError, RiskLimits, RiskOrderIntent, RiskSnapshot};
+
+const SCHEMA_VERSION: i64 = 3;
 const UNCONFIRMED_LIST_LIMIT: u32 = 50;
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +47,7 @@ pub(crate) enum JournalError {
 pub(crate) struct Journal {
     connection: Arc<Mutex<Connection>>,
     account: Arc<str>,
+    risk_recovery_cursors: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 pub(crate) enum NativeOutcome {
@@ -111,11 +116,10 @@ impl Journal {
                     );",
                 )?;
             }
-            1 => {}
-            SCHEMA_VERSION => {}
+            1 | 2 | SCHEMA_VERSION => {}
             other => return Err(JournalError::Schema(other)),
         }
-        if version < SCHEMA_VERSION {
+        if version < 2 {
             transaction.execute_batch(
                 "CREATE TABLE native_order_attempts (
                     sequence INTEGER PRIMARY KEY,
@@ -129,6 +133,11 @@ impl Journal {
                 ON native_order_attempts(account, sequence)
                 WHERE venue_order_id IS NULL AND rejection IS NULL;",
             )?;
+        }
+        if version < 3 {
+            risk::migrate(&transaction)?;
+        }
+        if version < SCHEMA_VERSION {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
@@ -136,9 +145,11 @@ impl Journal {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             account: Arc::from(account),
+            risk_recovery_cursors: Arc::default(),
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_intent(
         &self,
         cloid: &str,
@@ -149,6 +160,7 @@ impl Journal {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_intents(
         &self,
         identities: &[(&str, &str)],
@@ -162,15 +174,13 @@ impl Journal {
         self.run(move |connection, account| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut insert = transaction.prepare(
-                    "INSERT INTO order_intents (account, cloid, client_order_id, intent)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                for (cloid, client_order_id) in &identities {
-                    insert.execute(params![account, cloid, client_order_id, intent])?;
-                }
-            }
+            insert_intents(
+                &transaction,
+                account,
+                identities.iter().map(|(cloid, client_order_id)| {
+                    (cloid.as_str(), client_order_id.as_str(), intent.as_str())
+                }),
+            )?;
             transaction.commit()?;
             Ok(())
         })
@@ -264,6 +274,7 @@ impl Journal {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_native_attempt(
         &self,
         instrument: String,
@@ -476,6 +487,21 @@ impl Journal {
         })
         .await?
     }
+}
+
+fn insert_intents<'a>(
+    connection: &Connection,
+    account: &str,
+    intents: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> rusqlite::Result<()> {
+    let mut insert = connection.prepare(
+        "INSERT INTO order_intents (account, cloid, client_order_id, intent)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (cloid, client_order_id, intent) in intents {
+        insert.execute(params![account, cloid, client_order_id, intent])?;
+    }
+    Ok(())
 }
 
 fn count_unconfirmed(connection: &Connection, account: &str) -> rusqlite::Result<(u32, u32)> {
@@ -714,7 +740,12 @@ mod tests {
         drop(journal);
         let old_connection = Connection::open(&path).unwrap();
         old_connection
-            .execute_batch("DROP TABLE native_order_attempts; PRAGMA user_version = 1;")
+            .execute_batch(
+                "DROP TABLE native_order_attempts;
+                 DROP TABLE account_risk_reservations;
+                 DROP TABLE account_risk_settings;
+                 PRAGMA user_version = 1;",
+            )
             .unwrap();
         drop(old_connection);
 

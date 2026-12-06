@@ -1,8 +1,8 @@
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::HashSet};
 
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
-    common::enums::HyperliquidInfoRequestType,
+    common::enums::{HyperliquidInfoRequestType, HyperliquidTwapStatus},
     http::{
         error::Error as ExchangeError,
         models::{
@@ -21,10 +21,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::{
-    account::raw_info,
-    execution::{SubmitError, TestnetExecution},
-};
+use super::execution::{SubmitError, TestnetExecution};
 
 pub use nautilus_hyperliquid::data_types::HyperliquidTwapHistory as TwapHistoryEntry;
 
@@ -102,13 +99,43 @@ impl TestnetExecution {
 
     /// Fetches recent venue TWAP history for the selected market and configured account.
     pub async fn twap_history(&self) -> Result<Vec<TwapHistoryEntry>, SubmitError> {
-        let response = raw_info(&twap_history_request(self.account_address(), self.dex()))
-            .await
-            .map_err(|error| history_failed(error.to_string()))?;
-        self.selected_twap_history(response)
+        self.request_twap_history(Some(RECENT_TWAP_LIMIT)).await
     }
 
-    fn selected_twap_history(&self, response: Value) -> Result<Vec<TwapHistoryEntry>, SubmitError> {
+    /// Detects venue-managed opening TWAPs whose future slices have no fixed order price.
+    pub async fn has_pending_open_twap(&self) -> Result<bool, SubmitError> {
+        let mut seen = HashSet::new();
+        Ok(self
+            .request_twap_history(None)
+            .await?
+            .into_iter()
+            .any(|entry| {
+                entry.twap_id.is_none_or(|id| seen.insert(id))
+                    && !entry.reduce_only
+                    && matches!(
+                        entry.status,
+                        HyperliquidTwapStatus::Activated | HyperliquidTwapStatus::Unknown
+                    )
+            }))
+    }
+
+    async fn request_twap_history(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<TwapHistoryEntry>, SubmitError> {
+        let request = twap_history_request(self.account_address(), self.dex());
+        let response = self
+            .account_info(&request)
+            .await
+            .map_err(|error| history_failed(error.to_string()))?;
+        self.selected_twap_history(response, limit)
+    }
+
+    fn selected_twap_history(
+        &self,
+        response: Value,
+        limit: Option<usize>,
+    ) -> Result<Vec<TwapHistoryEntry>, SubmitError> {
         let rows: Vec<WsTwapHistoryData> =
             serde_json::from_value(response).map_err(|error| history_failed(error.to_string()))?;
         let instrument = self.instrument();
@@ -127,7 +154,9 @@ impl TestnetExecution {
             history.push(entry);
         }
         history.sort_by_key(|entry| Reverse(entry.ts_event));
-        history.truncate(RECENT_TWAP_LIMIT);
+        if let Some(limit) = limit {
+            history.truncate(limit);
+        }
         Ok(history)
     }
 
@@ -168,7 +197,7 @@ impl TestnetExecution {
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
-                "Testnet execution WebSocket is disconnected",
+                "Hyperliquid execution WebSocket is disconnected",
             ));
         }
         native_action_response(
@@ -215,14 +244,14 @@ fn history_failed(message: impl Into<String>) -> SubmitError {
 fn twap_submit_unknown() -> SubmitError {
     SubmitError::new(
         "twap_order_outcome_unknown",
-        "No definitive testnet TWAP submission result. Check 'query twap' before retrying.",
+        "No definitive Hyperliquid TWAP submission result. Check 'query twap' before retrying.",
     )
 }
 
 fn cancel_unknown() -> SubmitError {
     SubmitError::new(
         "twap_cancel_outcome_unknown",
-        "No definitive testnet TWAP cancellation result. Check 'query twap' before retrying.",
+        "No definitive Hyperliquid TWAP cancellation result. Check 'query twap' before retrying.",
     )
 }
 
@@ -305,7 +334,9 @@ mod tests {
             .map(|id| row("BTC", user, id, 1_700_000_000 + id))
             .collect();
         rows.push(row("ETH", user, 300, 1_800_000_000_u64));
-        let history = execution.selected_twap_history(json!(rows)).unwrap();
+        let history = execution
+            .selected_twap_history(json!(rows), Some(RECENT_TWAP_LIMIT))
+            .unwrap();
         assert_eq!(history.len(), RECENT_TWAP_LIMIT);
         assert_eq!(history[0].twap_id, Some(50));
         assert_eq!(history[0].instrument_id, Some(execution.instrument().id()));
@@ -314,12 +345,12 @@ mod tests {
         assert_eq!(history[49].twap_id, Some(1));
         assert!(
             execution
-                .selected_twap_history(json!([row("BTC", "wrong", 300, 1_800_000_000)]))
+                .selected_twap_history(json!([row("BTC", "wrong", 300, 1_800_000_000)]), None)
                 .is_err()
         );
         assert!(
             execution
-                .selected_twap_history(json!({"error": "bad"}))
+                .selected_twap_history(json!({"error": "bad"}), None)
                 .is_err()
         );
     }

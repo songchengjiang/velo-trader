@@ -18,9 +18,10 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: "buy",
         syntax: "buy <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] | buy <amount> stop <price> | buy risk <budget> stop <price>",
-        description: "Market buy shorthand. Slippage can be set as a percentage or as whole basis points. SL and TP percentages use the leveraged return from the entry price.",
+        description: "Market buy shorthand. Use a percentage to size the order from available buying capacity. Slippage can be set as a percentage or as whole basis points. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "buy 500$",
+            "buy 25%",
             "buy 500$ slippage 0.5%",
             "buy 500$ sl 49000 tp 53000",
             "buy 500$ sl 2% tp 4%",
@@ -31,9 +32,10 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: "sell",
         syntax: "sell <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] | sell <amount> stop <price> | sell risk <budget> stop <price>",
-        description: "Market sell shorthand. Slippage can be set as a percentage or as whole basis points. SL and TP percentages use the leveraged return from the entry price.",
+        description: "Market sell shorthand. Use a percentage for the available sell size, or add reduce to use a percentage of the open position. Slippage can be set as a percentage or as whole basis points. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "sell 0.010",
+            "sell 50% reduce",
             "sell 0.010 slippage 50bps",
             "sell 0.010 tp 49000 sl 53000",
             "sell risk 500$ stop 52000",
@@ -45,6 +47,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         description: "Market entry with optional stop-loss and take-profit. Slippage accepts 0 through 10000 whole basis points, for example 0.5% or 50bps. SL and TP percentages use the leveraged return from the entry price. Legacy risk sizing uses a quote budget and a stop in simulation.",
         examples: &[
             "market buy 500$ sl 49000",
+            "market buy 25% sl 5% tp 10%",
             "market sell risk 500$ stop 52000",
         ],
     },
@@ -77,6 +80,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         description: "Limit entry with optional stop-loss and take-profit. GTC is the default time in force. Use ioc for immediate-or-cancel or alo for post-only. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "limit buy 500$ at 50000",
+            "limit buy 25% at 50000",
             "limit buy 500$ at 50000 tif alo",
             "limit buy 500$ at 50000 sl 49000 tp 53000",
             "limit sell 0.010 at 50000 tp 4% sl 53000",
@@ -87,28 +91,31 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Stop.as_str(),
         syntax: "stop <buy|sell> [<amount>] at <trigger> [limit <price>]",
-        description: "Stop-market order with an optional execution limit price for stop-limit. Testnet execution uses an explicit base-asset quantity and numeric prices. Omitting the amount selects the reducible position size in simulation.",
+        description: "Stop-market order with an optional execution limit price for stop-limit. Hyperliquid execution uses a base-asset quantity or a percentage with numeric prices. Omitting the amount selects the reducible position size in simulation.",
         examples: &[
             "stop sell at $entry - 1.5 * $atr(14)",
             "stop buy 0.010 at 51000",
+            "stop buy 25% at 51000",
             "stop sell 0.010 at 49000 limit 48900 reduce",
         ],
     },
     CommandHelp {
         name: ActionKind::Take.as_str(),
-        syntax: "take <buy|sell> <quantity> at <trigger> [limit <price>]",
-        description: "Place a take-profit market or limit trigger with an explicit base-asset quantity. Use reduce to only reduce an open position.",
+        syntax: "take <buy|sell> <quantity|percent> at <trigger> [limit <price>]",
+        description: "Place a take-profit market or limit trigger with a base-asset quantity or a percentage. Use reduce to only reduce an open position.",
         examples: &[
             "take sell 0.010 at 53000 reduce",
+            "take sell 50% at 53000 reduce",
             "take buy 0.010 at 49000 limit 49100 reduce",
         ],
     },
     CommandHelp {
         name: ActionKind::Scale.as_str(),
         syntax: "scale <buy|sell> <amount> into <slices> from <price> to <price> [cubic <weight>] [reduce]",
-        description: "Submit 2 to 20 GTC limit orders as one testnet batch. Specify base size or quote notional and absolute prices. Cubic weighting and price expressions are available in simulation.",
+        description: "Submit 2 to 20 GTC limit orders as one Hyperliquid batch. Specify base size, quote notional, or a percentage for the entire batch, with absolute prices. Cubic weighting and price expressions are available in simulation.",
         examples: &[
             "scale buy 0.02 into 4 from 40000 to 43000",
+            "scale buy 25% into 4 from 40000 to 43000",
             "scale buy 10000$ into 10 from -100 to -1.2% cubic 0.25",
         ],
     },
@@ -130,9 +137,10 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Twap.as_str(),
         syntax: "twap <buy|sell> <amount> over <minutes> [randomize] [reduce] | twap <buy|sell> <amount> into <slices> [over <duration>]",
-        description: "Submit a native TWAP for 5 to 10080 minutes. Amount is a base-asset quantity or quote notional. The venue minimum is 100 USD of total notional. The into form models explicit slices in simulation.",
+        description: "Submit a native TWAP for 5 to 10080 minutes. Amount is a base-asset quantity, quote notional, or a percentage. The venue minimum is 100 USD of total notional. The into form models explicit slices in simulation.",
         examples: &[
             "twap buy 150$ over 15",
+            "twap buy 25% over 15",
             "twap sell 0.010 over 30 randomize reduce",
             "twap buy 500$ into 4 over 60",
         ],
@@ -140,16 +148,17 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Trailing.as_str(),
         syntax: "trailing <buy|sell> <amount> by <percent|price-distance> [activate <price>] [reduce]",
-        description: "Place a native trailing stop on a perpetual. Amount is a base-asset quantity or quote notional. The retracement percentage measures a move in mark price. An absolute retracement is a distance in the quote currency.",
+        description: "Place a native trailing stop on a perpetual. Amount is a base-asset quantity, quote notional, or a percentage. The retracement percentage measures a move in mark price. An absolute retracement is a distance in the quote currency.",
         examples: &[
             "trailing sell 0.010 by 2% reduce",
+            "trailing sell 50% by 2% reduce",
             "trailing sell 100$ by 500 activate 52000 reduce",
         ],
     },
     CommandHelp {
         name: ActionKind::Cancel.as_str(),
         syntax: "cancel <venue-order-id|0x-cloid> | cancel all | cancel twap <twap-id>",
-        description: "Cancel one testnet order by ID, cancel open order-book orders in the selected market, or cancel an exchange TWAP by its separate TWAP ID.",
+        description: "Cancel one order by ID, cancel open order-book orders in the selected market, or cancel an exchange TWAP by its separate TWAP ID.",
         examples: &[
             "cancel 123456",
             "cancel 0x00112233445566778899aabbccddeeff",
@@ -158,9 +167,21 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         ],
     },
     CommandHelp {
+        name: ActionKind::Halt.as_str(),
+        syntax: "halt",
+        description: "Pause exposure-increasing Velo commands for the configured Hyperliquid account. Queries, cancellations, and reduce-only commands remain available.",
+        examples: &["halt"],
+    },
+    CommandHelp {
+        name: ActionKind::Resume.as_str(),
+        syntax: "resume",
+        description: "Resume exposure-increasing Velo commands for the configured Hyperliquid account, subject to configured risk limits.",
+        examples: &["resume"],
+    },
+    CommandHelp {
         name: ActionKind::Amend.as_str(),
         syntax: "amend <venue-order-id|0x-cloid> [at <price>] [size <quantity>]",
-        description: "Change the price, remaining base-asset quantity, or both for an open limit order on testnet.",
+        description: "Change the price, remaining base-asset quantity, or both for an open Hyperliquid limit order.",
         examples: &[
             "amend 123456 at 50000",
             "amend 123456 size 0.010",
@@ -188,27 +209,33 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Query.as_str(),
-        syntax: "query <status|pending> | query instrument [symbol] | query instruments [page] | query <quote|orders|history|twap|positions|balance|leverage> | query <fills|funding> [from <unix-ms> [to <unix-ms>]] | query order <venue-order-id|0x-cloid>",
-        description: "Read service recovery status or unconfirmed account submissions with query status and query pending. These commands and instrument discovery work before selecting a market. Use the CLOID to look up an unconfirmed order, or check venue history for native orders without a CLOID. Other queries require a selected instrument. Instrument lists put perpetuals before spot, starting at page 1. Fills and funding accept a time range in Unix milliseconds.",
+        syntax: "query <status|pending|risk> | query instrument [symbol] | query instruments [page] | query <balance|balances|positions|orders|history> [for <symbol>] | query fills [for <symbol>] [from <unix-ms> [to <unix-ms>]] | query order <venue-order-id|0x-cloid> [for <symbol>] | query <quote|twap|leverage> | query funding [from <unix-ms> [to <unix-ms>]]",
+        description: "Balance, positions, orders, history, fills, and order lookup use the account when no market is selected and the selected market otherwise. Balance for a market shows its wallet or collateral view. Add for <symbol> to choose a market for one query. For fills, the scope can appear before or after the time range. Quote, leverage, funding, and TWAP require a selected market. Status, pending, risk, and instrument discovery work without a market selection. Risk limits use each instrument's quote currency.",
         examples: &[
             "query status",
             "query pending",
+            "query risk",
             "query quote",
             "query instrument",
             "query instrument eth",
             "query instruments",
             "query instruments 2",
             "query orders",
+            "query orders for BTC",
             "query history",
             "query twap",
             "query fills",
             "query fills from 1735689600000",
+            "query fills for BTC from 1735689600000 to 1735776000000",
             "query funding",
             "query funding from 1735689600000 to 1735776000000",
             "query positions",
+            "query positions for ETH",
             "query balance",
+            "query balance for BTC",
             "query leverage",
             "query order 123456",
+            "query order 123456 for BTC",
             "query order 0x00112233445566778899aabbccddeeff",
         ],
     },
@@ -232,16 +259,17 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Nuke.as_str(),
         syntax: "nuke [--all]",
-        description: "Request an emergency halt. Use --all for global scope.",
+        description: "Preview an emergency halt in simulation, with --all for global scope. Use halt to pause opening orders on Hyperliquid.",
         examples: &["nuke --all"],
     },
 ];
 
 pub const COMMAND_HELP_NOTES: &[&str] = &[
-    "Use velod --environment testnet --execute with a configured account for market, limit, stop, take, and close orders and account queries.",
-    "Testnet quote queries use public Hyperliquid data. Sliced orders and advanced expressions are available in simulation.",
+    "Use velod --environment testnet or --environment mainnet. Add --execute and configure the matching Hyperliquid account for trading and account queries.",
+    "Quote queries use public Hyperliquid data in the selected network. Sliced orders and advanced expressions are available in simulation.",
     "Select a market with use <symbol> or pass --instrument <symbol> before placing orders or querying a selected market.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",
+    "Percentage order amounts must be above 0% and at most 100%. Opening perpetual orders use the available size on that side at current leverage. Spot buys use the free quote balance and spot sells use the free base balance. With reduce, the percentage uses the current position.",
     "Use absolute prices or positive leverage-adjusted percentages for sl and tp, such as sl 5% tp 10%. Percentages use the entry price. Either order is accepted. The protect command requires both legs.",
     "A price can be absolute (50000) or relative (+100, -1.5%). A chase target can also be a percentage or basis points (3bps).",
     "Use reduce on order actions for reduce-only behavior. The --edge route and if <condition> are preserved in simulation.",

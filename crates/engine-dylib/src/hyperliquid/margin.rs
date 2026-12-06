@@ -19,7 +19,7 @@ pub(super) const MAX_LEVERAGE_INFO_KEY: &str = "maxLeverage";
 const USDC_MICRO_PRECISION: u8 = 6;
 
 impl TestnetExecution {
-    /// Changes leverage and margin mode for the selected perpetual instrument on testnet.
+    /// Changes leverage and margin mode for the selected perpetual instrument.
     pub async fn set_btc_leverage(
         &self,
         leverage: NonZeroU32,
@@ -64,7 +64,7 @@ impl TestnetExecution {
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
-                "Testnet execution WebSocket is disconnected",
+                "Hyperliquid execution WebSocket is disconnected",
             ));
         }
         check_margin_update(self.socket.post_action_exec(&self.signer, action).await)
@@ -79,10 +79,7 @@ fn checked_leverage(instrument: &dyn Instrument, leverage: NonZeroU32) -> Result
     if let Some(maximum) = maximum.filter(|&maximum| u64::from(leverage) > maximum) {
         return Err(SubmitError::new(
             "invalid_leverage",
-            format!(
-                "{} testnet maximum leverage is {maximum}x",
-                instrument.raw_symbol()
-            ),
+            format!("{} maximum leverage is {maximum}x", instrument.raw_symbol()),
         ));
     }
     Ok(leverage)
@@ -118,13 +115,13 @@ fn check_margin_update(
         Err(ExchangeError::BadRequest(message)) if message.starts_with("API error: ") => {
             Err(rejected(message))
         }
-        Err(ExchangeError::Auth(_)) => Err(rejected("Hyperliquid rejected testnet authorization")),
+        Err(ExchangeError::Auth(_)) => Err(rejected("Hyperliquid rejected authorization")),
         Err(error @ (ExchangeError::RateLimit { .. } | ExchangeError::NonceWindow(_))) => {
             Err(rejected(error.to_string()))
         }
         _ => Err(SubmitError::new(
             "margin_update_outcome_unknown",
-            "No definitive testnet margin update result. Check `query leverage` or `query positions` before retrying.",
+            "No definitive Hyperliquid margin update result. Check `query leverage` or `query positions` before retrying.",
         )),
     }
 }

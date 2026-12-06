@@ -1940,6 +1940,7 @@ dependencies = [
  "nautilus-model",
  "nautilus-network",
  "nautilus-system",
+ "rmp-serde",
  "rust_decimal",
  "serde_json",
  "tokio",

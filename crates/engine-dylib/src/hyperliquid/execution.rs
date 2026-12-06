@@ -5,7 +5,10 @@ use nautilus_hyperliquid::{
     common::{
         credential::Secrets,
         enums::{HyperliquidEnvironment, HyperliquidInfoRequestType},
-        parse::{clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price},
+        parse::{
+            clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price,
+            round_to_sig_figs,
+        },
     },
     http::{
         HyperliquidHttpClient,
@@ -24,10 +27,9 @@ use nautilus_model::{
     reports::OrderStatusReport,
     types::{Currency, Price, Quantity},
 };
+use rust_decimal::Decimal;
 
-use super::{
-    HTTP_TIMEOUT_SECS, TestnetMarketCatalog, WS_INIT_TIMEOUT, init_step, testnet_info_step,
-};
+use super::{HTTP_TIMEOUT_SECS, TestnetMarketCatalog, WS_INIT_TIMEOUT, info_step, init_step};
 
 #[cfg(feature = "recovery-fixture")]
 mod recovery_fixture;
@@ -43,7 +45,7 @@ pub struct OrderIdentity {
     pub cloid: String,
 }
 
-/// Reconnect notifications from the WebSocket used to submit testnet orders.
+/// Reconnect notifications from the WebSocket used to submit orders.
 pub struct TestnetExecutionEvents {
     socket: HyperliquidWebSocketClient,
 }
@@ -99,6 +101,7 @@ impl Error for SubmitError {}
 
 #[derive(Clone)]
 pub struct TestnetExecution {
+    network: HyperliquidEnvironment,
     pub(super) signer: HyperliquidHttpClient,
     pub(super) account_address: String,
     pub(super) account_id: AccountId,
@@ -106,6 +109,8 @@ pub struct TestnetExecution {
     pub(super) socket: HyperliquidWebSocketClient,
     #[cfg(feature = "recovery-fixture")]
     pub(super) recovery_fixture_info: Option<HyperliquidRawHttpClient>,
+    #[cfg(any(test, feature = "recovery-fixture"))]
+    pub(super) active_asset_info_url_override: Option<String>,
 }
 
 impl TestnetExecution {
@@ -114,36 +119,29 @@ impl TestnetExecution {
         configured_address: String,
     ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
     {
-        let environment = HyperliquidEnvironment::Testnet;
-        let secrets = Secrets::from_private_key(&private_key, None, environment).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid HYPERLIQUID_TESTNET_PK",
-            )
-        })?;
+        Self::connect_for(
+            HyperliquidEnvironment::Testnet,
+            private_key,
+            configured_address,
+        )
+        .await
+    }
+
+    pub async fn connect_for(
+        network: HyperliquidEnvironment,
+        private_key: String,
+        configured_address: String,
+    ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
+    {
+        let signer = execution_signer(network, &private_key, Some(configured_address))?;
         drop(private_key);
-        let mut signer = HyperliquidHttpClient::with_secrets(&secrets, HTTP_TIMEOUT_SECS, None)
-            .map_err(|_| io::Error::other("Could not initialize the Hyperliquid testnet signer"))?;
-        drop(secrets);
-        signer
-            .set_account_address(Some(configured_address))
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid HYPERLIQUID_ACCOUNT_ADDRESS",
-                )
-            })?;
         let account_address = signer.get_account_address()?;
         let account_id = AccountId::new_checked("HYPERLIQUID-001")?;
-        signer.set_account_id(account_id);
-        signer.set_include_builder_attribution(false);
-        // Validate exact wire prices instead of rounding a user's limit or stop.
-        signer.set_normalize_prices(false);
 
         let signer_address = signer.get_user_address()?;
         let (_, markets) = tokio::try_join!(
-            verify_signer_account(signer_address, &account_address),
-            TestnetMarketCatalog::load(),
+            verify_signer_account(network, signer_address, &account_address),
+            TestnetMarketCatalog::load_for(network),
         )?;
         let instrument = markets.resolve("BTC")?.clone();
         for market in markets.instruments() {
@@ -159,11 +157,12 @@ impl TestnetExecution {
         }
 
         let mut socket =
-            HyperliquidWebSocketClient::new(None, environment, None, Default::default(), None);
+            HyperliquidWebSocketClient::new(None, network, None, Default::default(), None);
         socket.set_post_timeout(POST_TIMEOUT);
-        connect_execution_socket(&mut socket).await?;
+        connect_execution_socket(&mut socket, network).await?;
         Ok((
             Self {
+                network,
                 signer,
                 account_address,
                 account_id,
@@ -171,10 +170,16 @@ impl TestnetExecution {
                 socket: socket.clone(),
                 #[cfg(feature = "recovery-fixture")]
                 recovery_fixture_info: None,
+                #[cfg(any(test, feature = "recovery-fixture"))]
+                active_asset_info_url_override: None,
             },
             TestnetExecutionEvents { socket },
             markets,
         ))
+    }
+
+    pub fn network(&self) -> HyperliquidEnvironment {
+        self.network
     }
 
     pub fn account_address(&self) -> &str {
@@ -218,7 +223,7 @@ impl TestnetExecution {
             .ok_or_else(|| {
                 SubmitError::new(
                     "execution_unavailable",
-                    "The selected market's testnet asset index is unavailable",
+                    "The selected Hyperliquid market's asset index is unavailable",
                 )
             })
     }
@@ -229,6 +234,28 @@ impl TestnetExecution {
         side: OrderSide,
     ) -> Result<Price, Box<dyn Error + Send + Sync>> {
         self.market_price_with_slippage(quote, side, None)
+    }
+
+    /// Prices a prepared order at the price the adapter includes in the exchange action.
+    pub fn order_wire_price(&self, order: &TestnetOrder) -> Result<Decimal, SubmitError> {
+        if let Some(price) = order.price {
+            return Ok(self.exact_venue_price(price, "Order price")?.as_decimal());
+        }
+        let trigger = order
+            .trigger_price
+            .ok_or_else(|| SubmitError::invalid("Order price is missing"))?;
+        let trigger = self.exact_venue_price(trigger, "Trigger price")?;
+        let is_buy = order.side == OrderSide::Buy;
+        let cap = derive_limit_from_trigger(
+            trigger.as_decimal().normalize(),
+            is_buy,
+            self.signer.market_order_slippage_bps(),
+        );
+        let precision = self
+            .signer
+            .get_price_precision(self.instrument.id().symbol.as_str())
+            .unwrap_or(2);
+        Ok(clamp_price_to_precision(round_to_sig_figs(cap, 5), precision, is_buy).normalize())
     }
 
     /// Computes the price bound for an IOC market order at the given best quote.
@@ -412,14 +439,14 @@ impl TestnetExecution {
             Err(ExchangeError::Auth(_)) => Err(SubmitError::new(
                 "order_rejected",
                 format!(
-                    "Hyperliquid rejected the testnet authorization (client order ID {client_order_id}, CLOID {cloid})",
+                    "Hyperliquid rejected authorization (client order ID {client_order_id}, CLOID {cloid})",
                 ),
             )),
             // The public adapter API does not distinguish transport errors before vs after dispatch.
             Ok(None) | Err(_) => Err(SubmitError::new(
                 "order_outcome_unknown",
                 format!(
-                    "No definitive testnet order result (client order ID {client_order_id}, CLOID {cloid}). Query the order before resubmitting.",
+                    "No definitive Hyperliquid order result (client order ID {client_order_id}, CLOID {cloid}). Query the order before resubmitting.",
                 ),
             )),
         }
@@ -452,9 +479,48 @@ impl TestnetExecution {
     }
 }
 
-async fn connect_execution_socket(socket: &mut HyperliquidWebSocketClient) -> io::Result<()> {
+fn execution_signer(
+    network: HyperliquidEnvironment,
+    private_key: &str,
+    account_address: Option<String>,
+) -> Result<HyperliquidHttpClient, Box<dyn Error + Send + Sync>> {
+    let (key_field, account_field) = match network {
+        HyperliquidEnvironment::Testnet => {
+            ("HYPERLIQUID_TESTNET_PK", "HYPERLIQUID_ACCOUNT_ADDRESS")
+        }
+        HyperliquidEnvironment::Mainnet => {
+            ("HYPERLIQUID_PK", "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS")
+        }
+    };
+    let secrets = Secrets::from_private_key(private_key, None, network)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid {key_field}")))?;
+    let mut signer = HyperliquidHttpClient::with_secrets(&secrets, HTTP_TIMEOUT_SECS, None)
+        .map_err(|_| {
+            io::Error::other(format!(
+                "Could not initialize the Hyperliquid {network} signer"
+            ))
+        })?;
+    if let Some(address) = account_address {
+        signer.set_account_address(Some(address)).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid {account_field}"),
+            )
+        })?;
+    }
+    signer.set_account_id(AccountId::new_checked("HYPERLIQUID-001")?);
+    signer.set_include_builder_attribution(false);
+    // Validate exact wire prices instead of rounding a user's limit or stop.
+    signer.set_normalize_prices(false);
+    Ok(signer)
+}
+
+async fn connect_execution_socket(
+    socket: &mut HyperliquidWebSocketClient,
+    network: HyperliquidEnvironment,
+) -> io::Result<()> {
     init_step(
-        "Hyperliquid testnet execution WebSocket handshake",
+        &format!("Hyperliquid {network} execution WebSocket handshake"),
         WS_INIT_TIMEOUT,
         socket.connect(),
     )
@@ -462,11 +528,11 @@ async fn connect_execution_socket(socket: &mut HyperliquidWebSocketClient) -> io
 }
 
 async fn verify_signer_account(
+    network: HyperliquidEnvironment,
     signer_address: String,
     account_address: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let http =
-        HyperliquidRawHttpClient::new(HyperliquidEnvironment::Testnet, HTTP_TIMEOUT_SECS, None)?;
+    let http = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
     let request = InfoRequest {
         request_type: HyperliquidInfoRequestType::UserRole,
         // The userRole request takes the same single user field.
@@ -474,8 +540,9 @@ async fn verify_signer_account(
             user: signer_address.clone(),
         }),
     };
-    let role = testnet_info_step(
-        "Hyperliquid testnet signer account verification (userRole)",
+    let role = info_step(
+        network,
+        &format!("Hyperliquid {network} signer account verification (userRole)"),
         http.send_info_request_raw(&request),
     )
     .await?;
@@ -489,7 +556,9 @@ async fn verify_signer_account(
     if !matches_account {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Testnet signer does not belong to HYPERLIQUID_ACCOUNT_ADDRESS",
+            format!(
+                "Hyperliquid {network} signer does not belong to the configured trading account"
+            ),
         )
         .into());
     }

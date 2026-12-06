@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use engine_dylib::hyperliquid::{QuoteEvent, TestnetQuotes};
+use engine_dylib::hyperliquid::{HyperliquidEnvironment, QuoteEvent, TestnetQuotes};
 use nautilus_model::{data::QuoteTick, instruments::CryptoPerpetual};
 use tokio::{
     sync::{oneshot, watch},
@@ -21,13 +21,24 @@ pub struct Snapshot {
     received: Instant,
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_quote(instrument: CryptoPerpetual, quote: QuoteTick) -> MarketData {
+    watch::channel(Some(Snapshot {
+        instrument: Arc::new(instrument),
+        quote,
+        received: Instant::now(),
+    }))
+    .1
+}
+
 impl Snapshot {
     pub fn fresh(&self) -> Option<(&CryptoPerpetual, QuoteTick)> {
         (self.received.elapsed() < MAX_QUOTE_AGE).then_some((self.instrument.as_ref(), self.quote))
     }
 }
 
-pub async fn run(
+pub async fn run_for(
+    network: HyperliquidEnvironment,
     quotes: watch::Sender<Option<Snapshot>>,
     mut shutdown: oneshot::Receiver<()>,
     reports: Reports,
@@ -36,8 +47,10 @@ pub async fn run(
     loop {
         let connect = async {
             match instrument.clone() {
-                Some(instrument) => TestnetQuotes::connect_with_instrument(instrument).await,
-                None => TestnetQuotes::connect().await,
+                Some(instrument) => {
+                    TestnetQuotes::connect_with_instrument_for(network, instrument).await
+                }
+                None => TestnetQuotes::connect_for(network).await,
             }
         };
         let connection = tokio::select! {
@@ -61,13 +74,13 @@ pub async fn run(
                                 invalidate(&quotes, "awaiting a fresh BTC quote after reconnect", &reports);
                             }
                             Some(QuoteEvent::Error(error)) => break Some(error),
-                            None => break Some("Hyperliquid testnet WebSocket closed".into()),
+                            None => break Some(format!("Hyperliquid {network} WebSocket closed")),
                         },
                         _ = health.tick() => {
                             if !feed.is_active() {
-                                invalidate(&quotes, "Hyperliquid testnet WebSocket disconnected", &reports);
+                                invalidate(&quotes, &format!("Hyperliquid {network} WebSocket disconnected"), &reports);
                             } else if quotes.borrow().as_ref().is_some_and(|quote| quote.fresh().is_none()) {
-                                invalidate(&quotes, "Hyperliquid testnet BTC quote expired", &reports);
+                                invalidate(&quotes, &format!("Hyperliquid {network} BTC quote expired"), &reports);
                             }
                         }
                     }

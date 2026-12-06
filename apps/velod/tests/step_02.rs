@@ -48,6 +48,18 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
     }
     assert!(help.contains("help [command]"));
     assert!(help.contains("exit or quit"));
+    assert!(help.contains("use --clear"));
+
+    let scoped_help = cli_command(&namespace)
+        .args(["help", "use"])
+        .output()
+        .unwrap();
+    assert!(scoped_help.status.success(), "{:?}", scoped_help.stderr);
+    assert!(
+        String::from_utf8(scoped_help.stdout)
+            .unwrap()
+            .contains("use --clear")
+    );
 
     let mut cli = RunningCli(
         cli_command(&namespace)
@@ -205,7 +217,7 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             })),
         ),
         (
-            "query positions",
+            "query positions for BTC",
             None,
             Some(ExchangeResult::PositionDetails(vec![PositionDetails {
                 position,
@@ -217,7 +229,7 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             }])),
         ),
         (
-            "query positions",
+            "query positions for BTC",
             None,
             Some(ExchangeResult::Positions(vec![])),
         ),
@@ -356,11 +368,11 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
                 &["Margin Mode", "Leverage"],
                 &["Isolated", "20x"],
             ),
-            "query positions" if empty_positions => {
+            "query positions for BTC" if empty_positions => {
                 assert_eq!(output.next().unwrap().trim(), "Positions");
                 assert_eq!(output.next().unwrap().trim(), "No open positions");
             }
-            "query positions" => assert_table(
+            "query positions for BTC" => assert_table(
                 &mut output,
                 "Positions",
                 &[
@@ -415,18 +427,29 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
     };
     let mut first = start();
     let mut second = start();
-    for (is_first, command, expected, confirmed) in [
-        (true, "use eth", None, Some("ETH")),
-        (true, "use missing", Some("ETH"), None),
-        (false, "query instrument btc", None, Some("BTC")),
-        (true, "query instrument bTc", Some("ETH"), Some("BTC")),
-        (true, "query instrument", Some("ETH"), Some("ETH")),
-    ] {
-        if is_first {
-            first.send(command);
-        } else {
-            second.send(command);
+    let steps: &[(bool, &[&str], Option<&str>, Option<&str>)] = &[
+        (true, &["use eth"], None, Some("ETH")),
+        (true, &["use missing"], Some("ETH"), None),
+        (false, &["use BTC"], None, Some("BTC")),
+        (false, &["query instrument"], Some("BTC"), Some("BTC")),
+        // Only the query should reach IPC after clearing the second CLI's selection.
+        (
+            false,
+            &["use --clear", "query instrument btc"],
+            None,
+            Some("BTC"),
+        ),
+        (false, &["use BTC"], None, Some("BTC")),
+        (false, &["query instrument"], Some("BTC"), Some("BTC")),
+        (true, &["query instrument bTc"], Some("ETH"), Some("BTC")),
+        (true, &["query instrument"], Some("ETH"), Some("ETH")),
+    ];
+    for &(is_first, commands, expected, confirmed) in steps {
+        let cli = if is_first { &mut first } else { &mut second };
+        for command in commands {
+            cli.send(command);
         }
+        let command = *commands.last().unwrap();
         timeout(WAIT, async {
             let mut stream = listener.accept().await.unwrap();
             let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
@@ -598,8 +621,18 @@ fn cli_simulates_every_dsl_action() {
             "/action/amount/value/decimal",
             json!("0.001"),
         ),
-        ("query orders", "query", "/action/target", json!("orders")),
-        ("query fills", "query", "/action/target", json!("fills")),
+        (
+            "query orders for BTC",
+            "query",
+            "/action/target",
+            json!("orders"),
+        ),
+        (
+            "query fills for BTC",
+            "query",
+            "/action/target",
+            json!("fills"),
+        ),
         (
             "market buy risk 50$ stop $click",
             "market",

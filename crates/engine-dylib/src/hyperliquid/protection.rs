@@ -448,7 +448,7 @@ impl TestnetExecution {
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
-                "Testnet order WebSocket is disconnected",
+                "Hyperliquid order WebSocket is disconnected",
             ));
         }
         let action = HyperliquidExchangeAction::Order {
@@ -766,7 +766,7 @@ fn protection_post_error(error: ExchangeError, action: &HyperliquidExchangeActio
     match error {
         ExchangeError::Auth(_) => SubmitError::new(
             "order_rejected",
-            format!("Hyperliquid rejected the testnet authorization ({ids})"),
+            format!("Hyperliquid rejected authorization ({ids})"),
         ),
         ExchangeError::BadRequest(ref message) if message.starts_with("API error: ") => {
             SubmitError::new(

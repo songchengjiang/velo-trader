@@ -1,4 +1,8 @@
-use nautilus_model::identifiers::{InstrumentId, Symbol};
+use nautilus_model::{
+    identifiers::{InstrumentId, Symbol},
+    instruments::CurrencyPair,
+    types::Quantity,
+};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -10,6 +14,165 @@ use super::*;
 use crate::hyperliquid::execution::tests::mock_execution;
 
 pub(super) const USER: &str = "0x0000000000000000000000000000000000abcdef";
+
+#[tokio::test]
+async fn raw_account_clients_are_cached_separately_by_network() {
+    let mainnet = account_info_client(HyperliquidEnvironment::Mainnet).unwrap();
+    let testnet = account_info_client(HyperliquidEnvironment::Testnet).unwrap();
+    assert_eq!(mainnet.environment(), HyperliquidEnvironment::Mainnet);
+    assert_eq!(testnet.environment(), HyperliquidEnvironment::Testnet);
+    assert!(!std::ptr::eq(mainnet, testnet));
+    assert!(std::ptr::eq(
+        mainnet,
+        account_info_client(HyperliquidEnvironment::Mainnet).unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        testnet,
+        account_info_client(HyperliquidEnvironment::Testnet).unwrap(),
+    ));
+}
+
+#[tokio::test]
+async fn account_overview_reads_wallet_balances_and_respects_account_mode() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}/info", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for mode in ["disabled", "unifiedAccount"] {
+            serve_info(
+                &listener,
+                json!({"type": "clearinghouseState", "user": USER}),
+                json!({
+                    "assetPositions": [],
+                    "crossMarginSummary": {
+                        "accountValue": "500", "totalNtlPos": "0", "totalRawUsd": "500",
+                        "totalMarginUsed": "50"
+                    },
+                    "withdrawable": "450"
+                }),
+            )
+            .await;
+            serve_info(
+                &listener,
+                json!({"type": "spotClearinghouseState", "user": USER}),
+                json!({"balances": [
+                    {"coin": "USDC", "token": 0, "total": "75", "hold": "5", "entryNtl": "0"},
+                    {"coin": "PURR", "token": 1, "total": "10", "hold": "0", "entryNtl": "5"}
+                ]}),
+            )
+            .await;
+            serve_info(
+                &listener,
+                json!({"type": "userAbstraction", "user": USER}),
+                json!(mode),
+            )
+            .await;
+        }
+    });
+    let (execution, _socket) = mock_account_execution(http_url).await;
+    for usdc in [500, 75] {
+        let state = execution.account_overview().await.unwrap();
+        assert_eq!(state.balances.len(), 2);
+        assert!(state.balances.iter().any(|balance| {
+            balance.currency == Currency::USDC()
+                && balance.total.as_decimal() == Decimal::from(usdc)
+        }));
+        assert!(state.balances.iter().any(|balance| {
+            balance.currency.code.as_str() == "PURR" && balance.total.as_decimal() == Decimal::TEN
+        }));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn account_positions_and_open_orders_cover_spot_default_and_cached_builder_dexes() {
+    const BUILDER_COIN: &str = "test:XYZ";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}/info", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for (coin, dex) in [("BTC", None), (BUILDER_COIN, Some("test"))] {
+            let mut request = json!({"type": "clearinghouseState", "user": USER});
+            if let Some(dex) = dex {
+                request["dex"] = json!(dex);
+            }
+            serve_info(
+                &listener,
+                request,
+                json!({"assetPositions": [{"type": "oneWay", "position": {
+                    "coin": coin, "szi": "0.003", "entryPx": "45000",
+                    "leverage": {"type": "cross", "value": 7}, "liquidationPx": null,
+                    "marginUsed": "20", "unrealizedPnl": "1", "positionValue": "135",
+                    "returnOnEquity": "0.01", "cumFunding": {"allTime": "0", "sinceOpen": "0", "sinceChange": "0"}
+                }}]}),
+            )
+            .await;
+        }
+        serve_info(
+            &listener,
+            json!({"type": "spotClearinghouseState", "user": USER}),
+            json!({"balances": [
+                {"coin": "BTC", "token": 1, "total": "0.003", "hold": "0", "entryNtl": "135"}
+            ]}),
+        )
+        .await;
+        for (coin, dex, oid) in [("BTC", None, 1), (BUILDER_COIN, Some("test"), 2)] {
+            let mut request = json!({"type": "frontendOpenOrders", "user": USER});
+            if let Some(dex) = dex {
+                request["dex"] = json!(dex);
+            }
+            let mut orders = vec![history_row(coin, oid, 700, "open")["order"].clone()];
+            if dex.is_none() {
+                orders.push(history_row("@80", 3, 701, "open")["order"].clone());
+            }
+            serve_info(&listener, request, json!(orders)).await;
+        }
+    });
+    let (execution, _socket) = mock_account_execution(http_url).await;
+    let InstrumentAny::CryptoPerpetual(btc) = execution.instrument() else {
+        panic!("expected mock perpetual instrument");
+    };
+    let mut builder = btc.clone();
+    builder.id = InstrumentId::from("test:XYZ-USD-PERP.HYPERLIQUID");
+    builder.raw_symbol = Symbol::from(BUILDER_COIN);
+    let builder_id = builder.id;
+    execution
+        .signer
+        .cache_instrument(&InstrumentAny::CryptoPerpetual(builder));
+    let spot_id = InstrumentId::from("BTC-USDC-SPOT.HYPERLIQUID");
+    let spot = CurrencyPair::builder()
+        .instrument_id(spot_id)
+        .raw_symbol(Symbol::from("@80"))
+        .base_currency(Currency::BTC())
+        .quote_currency(Currency::USDC())
+        .price_precision(1)
+        .size_precision(3)
+        .price_increment(Price::from("0.1"))
+        .size_increment(Quantity::from("0.001"))
+        .ts_event(0.into())
+        .ts_init(0.into())
+        .build()
+        .unwrap();
+    execution
+        .signer
+        .cache_instrument(&InstrumentAny::CurrencyPair(spot));
+
+    let positions = execution.account_positions().await.unwrap();
+    assert_eq!(
+        positions
+            .iter()
+            .map(|position| position.instrument_id)
+            .collect::<Vec<_>>(),
+        [btc.id, builder_id, spot_id]
+    );
+    let orders = execution.account_open_orders().await.unwrap();
+    assert_eq!(
+        orders
+            .iter()
+            .map(|order| order.instrument_id)
+            .collect::<Vec<_>>(),
+        [btc.id, spot_id, builder_id]
+    );
+    server.await.unwrap();
+}
 
 #[tokio::test]
 async fn history_reads_the_configured_account_and_returns_50_latest_distinct_btc_orders() {
@@ -190,6 +353,7 @@ pub(super) async fn mock_account_execution(
     let (mut execution, _events) = mock_execution(ws_url).await;
     let socket = socket.await.unwrap();
     execution.account_address = USER.to_string();
+    execution.active_asset_info_url_override = Some(http_url.clone());
     execution.signer.set_base_info_url(http_url);
     (execution, socket)
 }

@@ -3,13 +3,14 @@ use std::{cmp::Reverse, io, num::NonZeroU32};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
     common::{
-        consts::HYPERLIQUID_TESTNET_INFO_URL,
+        consts::info_url,
         enums::{HyperliquidInfoRequestType, HyperliquidLeverageType},
     },
-    http::models::{AssetPosition, HyperliquidFills, LeverageInfo},
+    http::models::{AssetPosition, HyperliquidFills},
     websocket::messages::WsActiveAssetData,
 };
 use nautilus_model::{
+    enums::OrderSide,
     instruments::Instrument,
     reports::{FillReport, PositionStatusReport},
     types::{Money, Price},
@@ -58,11 +59,48 @@ impl TestnetExecution {
             .into());
         }
         btc_margin_settings_at(
-            HYPERLIQUID_TESTNET_INFO_URL,
+            self.active_asset_info_url(),
             self.account_address(),
             self.instrument().raw_symbol().as_str(),
         )
         .await
+    }
+
+    /// Returns the venue's maximum order size in base units for the selected perpetual and side.
+    pub async fn perp_trade_capacity(&self, side: OrderSide) -> Result<Decimal, QueryError> {
+        if !self.is_perpetual() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Perpetual trading capacity requires a perpetual instrument",
+            )
+            .into());
+        }
+        let (_, data) = active_asset_data_at(
+            self.active_asset_info_url(),
+            self.account_address(),
+            self.instrument().raw_symbol().as_str(),
+        )
+        .await?;
+        let [buy, sell] = data.max_trade_szs;
+        if buy < Decimal::ZERO || sell < Decimal::ZERO {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hyperliquid reported a negative maximum trade size",
+            )
+            .into());
+        }
+        Ok(match side {
+            OrderSide::Buy => buy,
+            OrderSide::Sell => sell,
+        })
+    }
+
+    fn active_asset_info_url(&self) -> &str {
+        #[cfg(any(test, feature = "recovery-fixture"))]
+        if let Some(url) = &self.active_asset_info_url_override {
+            return url;
+        }
+        info_url(self.network())
     }
 
     pub(in crate::hyperliquid) async fn mark_price(&self) -> Result<Option<Price>, QueryError> {
@@ -74,7 +112,7 @@ impl TestnetExecution {
             .into());
         }
         let (mark, _) = active_asset_data_at(
-            HYPERLIQUID_TESTNET_INFO_URL,
+            self.active_asset_info_url(),
             self.account_address(),
             self.instrument().raw_symbol().as_str(),
         )
@@ -88,7 +126,7 @@ impl TestnetExecution {
         start_ms: u64,
         end_ms: Option<u64>,
     ) -> Result<Vec<FillReport>, QueryError> {
-        self.fills_by_time_at(HYPERLIQUID_TESTNET_INFO_URL, start_ms, end_ms)
+        self.fills_by_time_at(info_url(self.network()), start_ms, end_ms)
             .await
     }
 
@@ -129,7 +167,7 @@ impl TestnetExecution {
             )
             .into());
         }
-        self.funding_history_at(HYPERLIQUID_TESTNET_INFO_URL, start_ms, end_ms)
+        self.funding_history_at(info_url(self.network()), start_ms, end_ms)
             .await
     }
 
@@ -190,7 +228,7 @@ impl TestnetExecution {
     /// Adds margin and unrealized P&L from the same clearinghouse snapshot.
     /// A separate active asset query provides the current mark when available.
     pub async fn position_details(&self) -> Result<Vec<PositionDetails>, QueryError> {
-        self.position_details_at(HYPERLIQUID_TESTNET_INFO_URL).await
+        self.position_details_at(self.active_asset_info_url()).await
     }
 
     async fn position_details_at(
@@ -244,7 +282,8 @@ async fn btc_margin_settings_at(
     user: &str,
     coin: &str,
 ) -> Result<(NonZeroU32, bool), QueryError> {
-    let (_, leverage) = active_asset_data_at(url, user, coin).await?;
+    let (_, data) = active_asset_data_at(url, user, coin).await?;
+    let leverage = data.leverage;
     let is_cross = is_cross(leverage.leverage_type).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -264,7 +303,7 @@ async fn active_asset_data_at(
     url: &str,
     user: &str,
     coin: &str,
-) -> Result<(Option<Price>, LeverageInfo), QueryError> {
+) -> Result<(Option<Price>, WsActiveAssetData), QueryError> {
     // NautilusTrader 0.69 provides the active asset model but omits the HTTP mark field.
     let response = post_info_at(
         url,
@@ -287,7 +326,7 @@ async fn active_asset_data_at(
         )
         .into());
     }
-    Ok((mark, active_asset.leverage))
+    Ok((mark, active_asset))
 }
 
 fn is_cross(mode: HyperliquidLeverageType) -> Option<bool> {
@@ -311,7 +350,7 @@ fn required_decimal(value: &Value, field: &str) -> Result<Decimal, QueryError> {
         })
 }
 
-fn time_range_request(
+pub(super) fn time_range_request(
     kind: HyperliquidInfoRequestType,
     user: &str,
     start_ms: u64,
@@ -331,11 +370,15 @@ fn time_range_request(
     Ok(body)
 }
 
-fn in_time_range(time: u64, start_ms: u64, end_ms: Option<u64>) -> bool {
+pub(super) fn in_time_range(time: u64, start_ms: u64, end_ms: Option<u64>) -> bool {
     time >= start_ms && end_ms.is_none_or(|end_ms| time <= end_ms)
 }
 
-async fn post_info_at(url: &str, body: Value, timeout_secs: u64) -> Result<Value, QueryError> {
+pub(super) async fn post_info_at(
+    url: &str,
+    body: Value,
+    timeout_secs: u64,
+) -> Result<Value, QueryError> {
     let http = HttpClient::builder()
         .redirect_policy(HttpRedirectPolicy::Reject)
         .timeout_secs(timeout_secs)

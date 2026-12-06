@@ -75,6 +75,10 @@ impl LiveExecution {
         selected
     }
 
+    pub(crate) fn instruments(&self) -> &[InstrumentAny] {
+        self.markets.instruments()
+    }
+
     pub fn request_recovery(&self) {
         self.recovery.send_replace(());
     }

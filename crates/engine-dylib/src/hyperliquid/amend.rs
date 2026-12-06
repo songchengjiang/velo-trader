@@ -25,6 +25,30 @@ use super::execution::{OrderIdentity, SubmitError, TestnetExecution};
 
 const OPEN_ORDERS_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// The exact replacement order built from the venue's open-order response.
+pub struct PreparedAmend<'a> {
+    execution: &'a TestnetExecution,
+    modify: HyperliquidExchangeModifyOrderRequest,
+    price: Price,
+    quantity: Quantity,
+    requested_order_id: String,
+    replacement_cloid: String,
+}
+
+impl PreparedAmend<'_> {
+    pub fn price(&self) -> Price {
+        self.price
+    }
+
+    pub fn quantity(&self) -> Quantity {
+        self.quantity
+    }
+
+    pub fn reduce_only(&self) -> bool {
+        self.modify.order.reduce_only
+    }
+}
+
 impl TestnetExecution {
     /// Replaces a selected-market limit order's price, remaining size, or both using a new CLOID.
     /// Returns the price and size sent in the venue-confirmed modify request.
@@ -35,6 +59,20 @@ impl TestnetExecution {
         quantity: Option<Quantity>,
         identity: &OrderIdentity,
     ) -> Result<(Price, Quantity), SubmitError> {
+        let amend = self
+            .prepare_amend_limit(order_id, price, quantity, identity)
+            .await?;
+        self.submit_amend(amend).await
+    }
+
+    /// Resolves the venue target and normalizes the replacement without sending an action.
+    pub async fn prepare_amend_limit(
+        &self,
+        order_id: &str,
+        price: Option<Price>,
+        quantity: Option<Quantity>,
+        identity: &OrderIdentity,
+    ) -> Result<PreparedAmend<'_>, SubmitError> {
         if price.is_none() && quantity.is_none() {
             return Err(SubmitError::new(
                 "invalid_order",
@@ -70,7 +108,7 @@ impl TestnetExecution {
             .transpose()?;
         if !self.socket.is_active() {
             return Err(execution_unavailable(
-                "Testnet order WebSocket is disconnected",
+                "Hyperliquid order WebSocket is disconnected",
             ));
         }
         let asset = self.asset_index()?;
@@ -99,7 +137,37 @@ impl TestnetExecution {
         let report = self
             .open_order_report(order, get_atomic_clock_realtime().get_time_ns())
             .map_err(|error| SubmitError::new("invalid_amend_order", error.to_string()))?;
-        let (action, price, quantity) = limit_change(asset, &report, price, quantity, identity)?;
+        let (modify, price, quantity) = limit_change(asset, &report, price, quantity, identity)?;
+        Ok(PreparedAmend {
+            execution: self,
+            modify,
+            price,
+            quantity,
+            requested_order_id: order_id.to_owned(),
+            replacement_cloid: identity.cloid.clone(),
+        })
+    }
+
+    /// Sends an already prepared replacement and returns its venue-confirmed price and quantity.
+    pub async fn submit_amend(
+        &self,
+        amend: PreparedAmend<'_>,
+    ) -> Result<(Price, Quantity), SubmitError> {
+        if !std::ptr::eq(self, amend.execution) {
+            return Err(SubmitError::new(
+                "invalid_amend_order",
+                "The replacement belongs to a different execution context",
+            ));
+        }
+        let PreparedAmend {
+            modify,
+            price,
+            quantity,
+            requested_order_id,
+            replacement_cloid,
+            ..
+        } = amend;
+        let action = HyperliquidExchangeAction::Modify { modify };
         let result = match self.socket.post_action_exec(&self.signer, &action).await {
             Ok(response) => check_amend_response(response),
             Err(ExchangeError::BadRequest(message)) if message.starts_with("API error: ") => {
@@ -116,8 +184,8 @@ impl TestnetExecution {
                 SubmitError::new(
                     error.code,
                     format!(
-                        "{} Check original order {order_id} and replacement CLOID {}.",
-                        error.message, identity.cloid
+                        "{} Check original order {requested_order_id} and replacement CLOID {replacement_cloid}.",
+                        error.message
                     ),
                 )
             } else {
@@ -160,7 +228,7 @@ fn limit_change(
     price: Option<Price>,
     quantity: Option<Quantity>,
     identity: &OrderIdentity,
-) -> Result<(HyperliquidExchangeAction, Price, Quantity), SubmitError> {
+) -> Result<(HyperliquidExchangeModifyOrderRequest, Price, Quantity), SubmitError> {
     if report.order_type != OrderType::Limit
         || report
             .trigger_price
@@ -215,23 +283,21 @@ fn limit_change(
             "The replacement must use a new matching CLOID",
         ));
     }
-    let action = HyperliquidExchangeAction::Modify {
-        modify: HyperliquidExchangeModifyOrderRequest {
-            oid,
-            order: HyperliquidExchangePlaceOrderRequest {
-                asset,
-                is_buy: side == OrderSide::Buy,
-                price: price.as_decimal().normalize(),
-                size: quantity.as_decimal().normalize(),
-                reduce_only: report.reduce_only,
-                kind: HyperliquidExchangeOrderKind::Limit {
-                    limit: HyperliquidExchangeLimitParams { tif },
-                },
-                cloid: Some(cloid),
+    let modify = HyperliquidExchangeModifyOrderRequest {
+        oid,
+        order: HyperliquidExchangePlaceOrderRequest {
+            asset,
+            is_buy: side == OrderSide::Buy,
+            price: price.as_decimal().normalize(),
+            size: quantity.as_decimal().normalize(),
+            reduce_only: report.reduce_only,
+            kind: HyperliquidExchangeOrderKind::Limit {
+                limit: HyperliquidExchangeLimitParams { tif },
             },
+            cloid: Some(cloid),
         },
     };
-    Ok((action, price, quantity))
+    Ok((modify, price, quantity))
 }
 
 fn check_amend_response(response: HyperliquidExchangeResponse) -> Result<(), SubmitError> {
@@ -274,7 +340,7 @@ fn rejected(reason: impl Into<String>) -> SubmitError {
 fn unknown() -> SubmitError {
     SubmitError::new(
         "amend_outcome_unknown",
-        "No definitive testnet amend result",
+        "No definitive Hyperliquid amend result",
     )
 }
 
@@ -314,12 +380,12 @@ mod tests {
             client_order_id,
             cloid: Cloid::from_client_order_id(client_order_id).to_hex(),
         };
-        let (action, price, quantity) =
+        let (modify, price, quantity) =
             limit_change(0, &report, Some(Price::from("45001")), None, &identity).unwrap();
         assert_eq!(price, Price::from("45001"));
         assert_eq!(quantity, Quantity::from("0.003"));
         assert_eq!(
-            serde_json::to_value(action).unwrap(),
+            serde_json::to_value(HyperliquidExchangeAction::Modify { modify }).unwrap(),
             json!({
                 "type": "modify", "oid": 12345,
                 "order": {
@@ -329,15 +395,15 @@ mod tests {
             })
         );
 
-        let (action, price, quantity) =
+        let (modify, price, quantity) =
             limit_change(0, &report, None, Some(Quantity::from("0.005")), &identity).unwrap();
         assert_eq!(price, Price::from("44000"));
         assert_eq!(quantity, Quantity::from("0.005"));
-        let action = serde_json::to_value(action).unwrap();
+        let action = serde_json::to_value(HyperliquidExchangeAction::Modify { modify }).unwrap();
         assert_eq!(action["order"]["p"], "44000");
         assert_eq!(action["order"]["s"], "0.005");
 
-        let (action, price, quantity) = limit_change(
+        let (modify, price, quantity) = limit_change(
             0,
             &report,
             Some(Price::from("46000")),
@@ -347,7 +413,7 @@ mod tests {
         .unwrap();
         assert_eq!(price, Price::from("46000"));
         assert_eq!(quantity, Quantity::from("0.001"));
-        let action = serde_json::to_value(action).unwrap();
+        let action = serde_json::to_value(HyperliquidExchangeAction::Modify { modify }).unwrap();
         assert_eq!(action["order"]["p"], "46000");
         assert_eq!(action["order"]["s"], "0.001");
     }

@@ -11,7 +11,7 @@ use velo_command::{
     protocol::{CommandError, ExchangeResult, TrailingStopPlacedResult, TwapPlacedResult},
 };
 
-use super::{absolute_price, command_error, exact_quantity, intent_error, require_quote};
+use super::{absolute_price, command_error, exact_quantity, percentage, require_quote};
 use crate::{
     command::{calculate_amount, invalid},
     journal::NativeOutcome,
@@ -22,6 +22,7 @@ pub(super) async fn submit(
     live: &LiveExecution,
     expression: &str,
     command: &CompiledCommand,
+    sizing: Option<percentage::Sizing>,
     quote: impl FnOnce() -> Option<QuoteTick>,
 ) -> Result<ExchangeResult, CommandError> {
     let execution = &live.execution;
@@ -40,8 +41,8 @@ pub(super) async fn submit(
                     "Native TWAP requires a perpetual or spot instrument",
                 ));
             }
-            let quantity = quantity_at_submission(instrument, *side, amount, quote)?;
-            let attempt = save_attempt(live, expression).await?;
+            let quantity = quantity_at_submission(instrument, *side, amount, sizing, quote)?;
+            let attempt = save_attempt(live, expression, reduce_only).await?;
             let response = execution
                 .submit_twap(*side, quantity, *minutes, reduce_only, *randomize)
                 .await;
@@ -67,12 +68,12 @@ pub(super) async fn submit(
                 .as_ref()
                 .map(|price| absolute_price(instrument, price))
                 .transpose()?;
-            let quantity = quantity_at_submission(instrument, *side, amount, quote)?;
+            let quantity = quantity_at_submission(instrument, *side, amount, sizing, quote)?;
             let (retracement_percent, retracement_price) = match &retracement {
                 TrailingRetracement::Percent(value) => (Some(*value), None),
                 TrailingRetracement::Price(value) => (None, Some(*value)),
             };
-            let attempt = save_attempt(live, expression).await?;
+            let attempt = save_attempt(live, expression, reduce_only).await?;
             let response = execution
                 .submit_trailing_stop(*side, quantity, retracement, activation_price, reduce_only)
                 .await;
@@ -94,14 +95,19 @@ pub(super) async fn submit(
     }
 }
 
-async fn save_attempt(live: &LiveExecution, expression: &str) -> Result<i64, CommandError> {
+async fn save_attempt(
+    live: &LiveExecution,
+    expression: &str,
+    reduce_only: bool,
+) -> Result<i64, CommandError> {
     live.journal
-        .record_native_attempt(
+        .admit_native_risk(
             live.execution.instrument().id().to_string(),
             expression.to_owned(),
+            reduce_only,
         )
         .await
-        .map_err(|error| intent_error(live, error))
+        .map_err(|error| live.admission_error(error))
 }
 
 async fn record_outcome(
@@ -134,8 +140,17 @@ fn quantity_at_submission(
     instrument: &dyn Instrument,
     side: OrderSide,
     amount: &Expr,
+    sizing: Option<percentage::Sizing>,
     quote: impl FnOnce() -> Option<QuoteTick>,
 ) -> Result<Quantity, CommandError> {
+    if let Some(sizing) = sizing {
+        return match sizing {
+            percentage::Sizing::Base(quantity) => Ok(quantity),
+            percentage::Sizing::Quote(_) => {
+                sizing.at_price(instrument, require_quote(quote())?.ask_price.as_decimal())
+            }
+        };
+    }
     match amount.unit {
         Unit::Quantity => exact_quantity(instrument, amount),
         Unit::QuoteAmount => {
@@ -188,7 +203,7 @@ mod tests {
         };
         let explicit = size("twap buy 0.01 over 5");
         assert_eq!(
-            quantity_at_submission(&instrument, OrderSide::Buy, &explicit, || {
+            quantity_at_submission(&instrument, OrderSide::Buy, &explicit, None, || {
                 panic!("explicit quantity requires no quote")
             })
             .unwrap(),
@@ -206,12 +221,12 @@ mod tests {
         let notional = size("twap buy 500$ over 10");
         for (side, expected) in [(OrderSide::Buy, "0.010"), (OrderSide::Sell, "0.012")] {
             assert_eq!(
-                quantity_at_submission(&instrument, side, &notional, || Some(quote)).unwrap(),
+                quantity_at_submission(&instrument, side, &notional, None, || Some(quote)).unwrap(),
                 Quantity::from(expected),
             );
         }
-        let error =
-            quantity_at_submission(&instrument, OrderSide::Buy, &notional, || None).unwrap_err();
+        let error = quantity_at_submission(&instrument, OrderSide::Buy, &notional, None, || None)
+            .unwrap_err();
         assert_eq!(error.code, "market_data_unavailable");
     }
 

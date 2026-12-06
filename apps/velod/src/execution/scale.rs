@@ -11,7 +11,7 @@ use velo_command::{
 };
 
 use super::{
-    absolute_price, command_error, exact_quantity, intent_error, record_ack, record_failure,
+    absolute_price, command_error, exact_quantity, percentage::Sizing, record_ack, record_failure,
 };
 use crate::{
     command::{calculate_amount, invalid},
@@ -22,9 +22,10 @@ pub(super) async fn submit(
     live: &LiveExecution,
     expression: &str,
     command: &CompiledCommand,
+    sizing: Option<Sizing>,
 ) -> Result<ScaleResult, CommandError> {
     let execution = &live.execution;
-    let orders = plan(command, execution.instrument())?;
+    let orders = plan(command, execution.instrument(), sizing)?;
     execution.validate_scale(&orders).map_err(command_error)?;
     let orders = orders
         .into_iter()
@@ -35,14 +36,11 @@ pub(super) async fn submit(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(command_error)?;
-    let ids: Vec<_> = orders
+    let intents = orders
         .iter()
-        .map(|(_, id)| (id.cloid.as_str(), id.client_order_id.as_str()))
-        .collect();
-    live.journal
-        .record_intents(&ids, expression)
-        .await
-        .map_err(|error| intent_error(live, error))?;
+        .map(|(order, identity)| live.risk_intent(expression, identity, order))
+        .collect::<Result<Vec<_>, _>>()?;
+    live.admit_orders(intents).await?;
 
     let receipts = match execution.submit_scale(&orders).await {
         Ok(receipts) if receipts.len() == orders.len() => receipts,
@@ -96,6 +94,7 @@ pub(super) async fn submit(
 fn plan(
     command: &CompiledCommand,
     instrument: &dyn Instrument,
+    sizing: Option<Sizing>,
 ) -> Result<Vec<TestnetOrder>, CommandError> {
     let Action::Scale {
         side,
@@ -149,10 +148,29 @@ fn plan(
         ));
     }
 
-    let sizes = match amount.unit {
-        Unit::Quantity => {
+    let currency = instrument.quote_currency();
+    let sizing = match sizing {
+        Some(sizing) => sizing,
+        None if amount.unit == Unit::Quantity => Sizing::Base(exact_quantity(instrument, amount)?),
+        None if amount.unit == Unit::QuoteAmount => {
+            let budget = amount
+                .literal()
+                .and_then(|value| Decimal::from_str_exact(value).ok())
+                .filter(|value| *value > Decimal::ZERO)
+                .ok_or_else(|| invalid("Enter an explicit positive quote budget"))?;
+            Money::from_decimal_exact(budget, currency).map_err(invalid)?;
+            Sizing::Quote(budget)
+        }
+        None => {
+            return Err(invalid(
+                "Enter an explicit base quantity, quote budget, or percentage",
+            ));
+        }
+    };
+    let sizes = match sizing {
+        Sizing::Base(quantity) => {
             let step = instrument.size_increment().raw();
-            let lots = exact_quantity(instrument, amount)?.raw() / step;
+            let lots = quantity.raw() / step;
             let count_raw = count as u128;
             if lots < count_raw {
                 return Err(invalid(
@@ -169,14 +187,7 @@ fn plan(
                 })
                 .collect()
         }
-        Unit::QuoteAmount => {
-            let budget = amount
-                .literal()
-                .and_then(|value| Decimal::from_str_exact(value).ok())
-                .filter(|value| *value > Decimal::ZERO)
-                .ok_or_else(|| invalid("Enter an explicit positive quote budget"))?;
-            let currency = instrument.quote_currency();
-            Money::from_decimal_exact(budget, currency).map_err(invalid)?;
+        Sizing::Quote(budget) => {
             let count = Decimal::from(count);
             let slice_budget = budget
                 .checked_div(count)
@@ -211,7 +222,6 @@ fn plan(
                 })
                 .collect::<Result<Vec<_>, _>>()?
         }
-        _ => return Err(invalid("Enter an explicit base quantity or quote budget")),
     };
 
     Ok(prices
@@ -240,7 +250,7 @@ mod tests {
     fn assigns_base_lots_without_oversizing_and_includes_both_endpoints() {
         let instrument = crate::command::instrument().unwrap();
         let command = compile("scale sell 0.010 into 3 from 51000 to 49001 reduce").unwrap();
-        let orders = plan(&command, &instrument).unwrap();
+        let orders = plan(&command, &instrument, None).unwrap();
         assert_eq!(
             orders
                 .iter()
@@ -263,7 +273,7 @@ mod tests {
     fn floors_quote_slices_and_rejects_unrepresentable_plans() {
         let instrument = crate::command::instrument().unwrap();
         let command = compile("scale buy 301$ into 3 from 49000 to 51000").unwrap();
-        let orders = plan(&command, &instrument).unwrap();
+        let orders = plan(&command, &instrument, None).unwrap();
         let total: Decimal = orders
             .iter()
             .map(|order| order.quantity.as_decimal() * order.price.unwrap().as_decimal())
@@ -276,7 +286,7 @@ mod tests {
             "scale buy 0.010 into 3 from -100 to -300 cubic 0.25",
         ] {
             assert!(
-                plan(&compile(expression).unwrap(), &instrument).is_err(),
+                plan(&compile(expression).unwrap(), &instrument, None).is_err(),
                 "{expression}"
             );
         }

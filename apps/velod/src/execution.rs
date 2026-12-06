@@ -2,6 +2,7 @@ mod account_operations;
 mod attached;
 mod gain_loss;
 mod native;
+mod percentage;
 mod position_protection;
 mod scale;
 
@@ -31,12 +32,98 @@ use velo_command::{
 use crate::{
     command::{calculate_amount, invalid},
     live::LiveExecution,
+    risk,
 };
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+// Account-wide orders and positions can require one request per perpetual DEX.
+const ACCOUNT_QUERY_TIMEOUT: Duration = Duration::from_secs(17);
 const CLOSE_POSITION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CANCEL_DETAILS: usize = 100;
 const MAX_CANCEL_MESSAGE_CHARS: usize = 70;
+
+pub(crate) enum AccountQuery<'a> {
+    Balance,
+    Positions,
+    Orders,
+    Order(&'a str),
+    History,
+    Fills {
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
+}
+
+impl<'a> AccountQuery<'a> {
+    pub(crate) fn from_action(action: &'a Action) -> Option<Self> {
+        let Action::Query {
+            target,
+            instrument: None,
+            order_id,
+            start_ms,
+            end_ms,
+            ..
+        } = action
+        else {
+            return None;
+        };
+        match target.as_str() {
+            "balance" | "balances" => Some(Self::Balance),
+            "positions" => Some(Self::Positions),
+            "orders" => Some(Self::Orders),
+            "order" => order_id.as_deref().map(Self::Order),
+            "history" => Some(Self::History),
+            "fills" => Some(Self::Fills {
+                start_ms: *start_ms,
+                end_ms: *end_ms,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn execute(
+        self,
+        live: &LiveExecution,
+    ) -> Result<ExchangeResult, CommandError> {
+        let execution = &live.execution;
+        let response = timeout(ACCOUNT_QUERY_TIMEOUT, async {
+            match self {
+                Self::Balance => execution
+                    .account_overview()
+                    .await
+                    .map(ExchangeResult::Account),
+                Self::Positions => execution
+                    .account_positions()
+                    .await
+                    .map(ExchangeResult::Positions),
+                Self::Orders => execution
+                    .account_open_orders()
+                    .await
+                    .map(ExchangeResult::Orders),
+                Self::Order(id) => execution
+                    .order_status_for_recovery(id)
+                    .await
+                    .map(ExchangeResult::OrderStatus),
+                Self::History => execution
+                    .account_order_history(live.instruments())
+                    .await
+                    .map(ExchangeResult::OrderHistory),
+                Self::Fills { start_ms, end_ms } => execution
+                    .account_fills(live.instruments(), start_ms, end_ms)
+                    .await
+                    .map(ExchangeResult::Fills),
+            }
+        })
+        .await
+        .map_err(|_| {
+            CommandError::new(
+                "exchange_query_timeout",
+                "Hyperliquid account query timed out",
+            )
+        })?;
+        response.map_err(|error| CommandError::new("exchange_query_failed", error.to_string()))
+    }
+}
 
 pub async fn execute(
     live: &LiveExecution,
@@ -70,6 +157,7 @@ pub async fn execute(
             "This command requires a perpetual market. For spot or outcomes use buy or sell.",
         ));
     }
+    let sizing = percentage::resolve(execution, command).await?;
     match &command.action {
         Action::Query { target, .. } if target == "quote" => {
             result.quote = Some(require_quote(quote())?);
@@ -79,7 +167,7 @@ pub async fn execute(
                 .await
                 .map_err(|_| {
                     CommandError::new(
-                        "testnet_query_timeout",
+                        "exchange_query_timeout",
                         "Hyperliquid TWAP history query timed out",
                     )
                 })?
@@ -169,11 +257,27 @@ pub async fn execute(
                 .map(|amount| exact_quantity(execution.instrument(), amount))
                 .transpose()?;
             let identity = execution.new_order_identity().map_err(command_error)?;
-            save_intent(live, expression, &identity).await?;
-            match execution
-                .amend_limit(order_id.as_str(), price, quantity, &identity)
+            let amendment = execution
+                .prepare_amend_limit(order_id.as_str(), price, quantity, &identity)
                 .await
-            {
+                .map_err(command_error)?;
+            let reduce_only = amendment.reduce_only();
+            let notional = if reduce_only {
+                None
+            } else {
+                Some(risk::notional(
+                    amendment.quantity().as_decimal(),
+                    amendment.price().as_decimal(),
+                )?)
+            };
+            live.admit_orders(vec![risk::intent(
+                expression,
+                &identity,
+                reduce_only,
+                notional,
+            )])
+            .await?;
+            match execution.submit_amend(amendment).await {
                 Ok((price, quantity)) => {
                     live.request_recovery();
                     result.exchange = Some(ExchangeResult::Amend(AmendResult {
@@ -221,11 +325,11 @@ pub async fn execute(
         }
         Action::Scale { .. } => {
             result.exchange = Some(ExchangeResult::Scale(
-                scale::submit(live, expression, command).await?,
+                scale::submit(live, expression, command, sizing).await?,
             ));
         }
         Action::NativeTwap { .. } | Action::TrailingStop { .. } => {
-            result.exchange = Some(native::submit(live, expression, command, quote).await?);
+            result.exchange = Some(native::submit(live, expression, command, sizing, quote).await?);
         }
         Action::Twap { .. } => {
             return Err(unsupported(
@@ -234,14 +338,10 @@ pub async fn execute(
         }
         _ if let Some(prices) = attached::requested(command) => {
             result.exchange =
-                Some(attached::submit(live, expression, command, prices, quote).await?);
+                Some(attached::submit(live, expression, command, prices, sizing, quote).await?);
         }
         _ => {
-            let order = prepare_order(command, execution.instrument(), |side, slippage| {
-                execution
-                    .market_price_with_slippage(&require_quote(quote())?, side, slippage)
-                    .map_err(invalid)
-            })?;
+            let order = prepare_live_order(command, execution, sizing, quote)?;
             result.exchange = Some(submit(live, expression, order).await?);
         }
     }
@@ -307,7 +407,8 @@ async fn submit(
     order: TestnetOrder,
 ) -> Result<ExchangeResult, CommandError> {
     let identity = live.execution.new_order_identity().map_err(command_error)?;
-    save_intent(live, expression, &identity).await?;
+    live.admit_orders(vec![live.risk_intent(expression, &identity, &order)?])
+        .await?;
     match live.execution.submit_with_identity(order, &identity).await {
         Ok(report) => {
             record_ack(live, &report).await;
@@ -318,33 +419,6 @@ async fn submit(
             Err(command_error(error))
         }
     }
-}
-
-async fn save_intent(
-    live: &LiveExecution,
-    expression: &str,
-    identity: &OrderIdentity,
-) -> Result<(), CommandError> {
-    if let Err(error) = live
-        .journal
-        .record_intent(
-            &identity.cloid,
-            identity.client_order_id.as_str(),
-            expression,
-        )
-        .await
-    {
-        return Err(intent_error(live, error));
-    }
-    Ok(())
-}
-
-fn intent_error(live: &LiveExecution, error: crate::journal::JournalError) -> CommandError {
-    live.journal_error("order_intent", error);
-    CommandError::new(
-        "order_journal_unavailable",
-        "Could not save the order intent. No order was submitted.",
-    )
 }
 
 async fn record_ack(live: &LiveExecution, report: &OrderStatusReport) {
@@ -391,7 +465,7 @@ async fn position_reports(
 fn position_unavailable(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(
         "position_data_unavailable",
-        format!("Could not read the current Hyperliquid testnet position: {error}"),
+        format!("Could not read the current Hyperliquid position: {error}"),
     )
 }
 
@@ -468,14 +542,7 @@ fn percentage_quantity(
         .ok_or_else(|| invalid("Enter a position percentage greater than 0 and at most 100"))?;
     let step = instrument.size_increment().raw();
     let position_lots = position.raw() / step;
-    let mut digits = percent.mantissa().unsigned_abs();
-    let mut lots = 0;
-    // Scale by 100 and the decimal places one digit at a time to floor exactly at a lot boundary.
-    for _ in 0..percent.scale() + 2 {
-        lots = (lots + position_lots * (digits % 10)) / 10;
-        digits /= 10;
-    }
-    lots += position_lots * digits;
+    let lots = percentage::floor_units(position_lots, percent);
     if lots == 0 {
         return Err(invalid(
             "The position percentage is too small for one instrument size increment",
@@ -564,28 +631,46 @@ async fn query(
         }
     })
     .await
-    .map_err(|_| {
-        CommandError::new(
-            "testnet_query_timeout",
-            "Hyperliquid testnet query timed out",
-        )
-    })?;
-    response.map_err(|error| CommandError::new("testnet_query_failed", error.to_string()))
+    .map_err(|_| CommandError::new("exchange_query_timeout", "Hyperliquid query timed out"))?;
+    response.map_err(|error| CommandError::new("exchange_query_failed", error.to_string()))
 }
 
 fn require_quote(quote: Option<QuoteTick>) -> Result<QuoteTick, CommandError> {
     quote.ok_or_else(|| {
         CommandError::new(
             "market_data_unavailable",
-            "A fresh Hyperliquid testnet quote is unavailable",
+            "A fresh Hyperliquid quote is unavailable",
         )
     })
 }
 
-fn prepare_order(
+fn prepare_live_order(
+    command: &CompiledCommand,
+    execution: &TestnetExecution,
+    sizing: Option<percentage::Sizing>,
+    quote: impl FnOnce() -> Option<QuoteTick>,
+) -> Result<TestnetOrder, CommandError> {
+    let instrument = execution.instrument();
+    prepare_order_with(
+        command,
+        instrument,
+        |side, slippage| {
+            execution
+                .market_price_with_slippage(&require_quote(quote())?, side, slippage)
+                .map_err(invalid)
+        },
+        |order, amount| match sizing {
+            Some(sizing) => sizing.for_order(execution, order),
+            None => explicit_order_quantity(instrument, order, amount),
+        },
+    )
+}
+
+fn prepare_order_with(
     command: &CompiledCommand,
     instrument: &dyn Instrument,
     market_price: impl FnOnce(OrderSide, Option<u32>) -> Result<Price, CommandError>,
+    quantity: impl FnOnce(&TestnetOrder, &Expr) -> Result<Quantity, CommandError>,
 ) -> Result<TestnetOrder, CommandError> {
     let (side, amount, order_type, price, trigger_price, time_in_force, post_only) = match &command
         .action
@@ -633,7 +718,7 @@ fn prepare_order(
             amount,
             price,
             limit_price,
-        } if amount.unit == Unit::Quantity => {
+        } if matches!(amount.unit, Unit::Quantity | Unit::Percent) => {
             let order_type = match (
                 matches!(command.action, Action::Stop { .. }),
                 limit_price.is_some(),
@@ -663,26 +748,37 @@ fn prepare_order(
             ));
         }
     };
+    let mut order = TestnetOrder {
+        side,
+        order_type,
+        quantity: Quantity::zero(instrument.size_precision()),
+        price,
+        trigger_price,
+        time_in_force,
+        post_only,
+        reduce_only: command.reduce_only,
+    };
+    order.quantity = quantity(&order, amount)?;
+    Ok(order)
+}
+
+fn explicit_order_quantity(
+    instrument: &dyn Instrument,
+    order: &TestnetOrder,
+    amount: &Expr,
+) -> Result<Quantity, CommandError> {
     if !matches!(amount.unit, Unit::QuoteAmount | Unit::Quantity) {
         return Err(invalid("Enter an explicit base quantity or quote amount"));
     }
     let amount_text = amount
         .literal()
         .ok_or_else(|| invalid("Enter a numeric order amount"))?;
-    let sizing_price = price
-        .or(trigger_price)
+    let sizing_price = order
+        .price
+        .or(order.trigger_price)
         .ok_or_else(|| invalid("An order price is required"))?;
     let (quantity, _) = calculate_amount(instrument, amount.unit, amount_text, sizing_price)?;
-    Ok(TestnetOrder {
-        side,
-        order_type,
-        quantity,
-        price,
-        trigger_price,
-        time_in_force,
-        post_only,
-        reduce_only: command.reduce_only,
-    })
+    Ok(quantity)
 }
 
 fn absolute_price(instrument: &dyn Instrument, expr: &Expr) -> Result<Price, CommandError> {
@@ -694,14 +790,14 @@ fn absolute_price(instrument: &dyn Instrument, expr: &Expr) -> Result<Price, Com
     let normalized = instrument.try_normalize_price(price).map_err(invalid)?;
     if !price.is_positive() || normalized != price {
         return Err(invalid(
-            "Enter a positive price on the testnet instrument's price grid",
+            "Enter a positive price on the instrument's price grid",
         ));
     }
     Ok(normalized)
 }
 
 fn unsupported(message: &'static str) -> CommandError {
-    CommandError::new("unsupported_testnet_command", message)
+    CommandError::new("unsupported_exchange_command", message)
 }
 
 #[cfg(test)]
@@ -709,6 +805,16 @@ mod tests {
     use super::*;
     use nautilus_model::identifiers::{AccountId, InstrumentId};
     use velo_command::dsl::compile;
+
+    fn prepare_order(
+        command: &CompiledCommand,
+        instrument: &dyn Instrument,
+        market_price: impl FnOnce(OrderSide, Option<u32>) -> Result<Price, CommandError>,
+    ) -> Result<TestnetOrder, CommandError> {
+        prepare_order_with(command, instrument, market_price, |order, amount| {
+            explicit_order_quantity(instrument, order, amount)
+        })
+    }
 
     #[test]
     fn prepares_only_plain_testnet_orders_with_explicit_quantities_or_amounts() {

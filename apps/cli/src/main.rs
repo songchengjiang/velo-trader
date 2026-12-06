@@ -14,14 +14,16 @@ use velo_command::{
     dsl::{Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, compile, help_for_expression},
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
-        AttachedProtectionState, Environment, ExchangeResult, Reply, Request, ScaleOrderOutcome,
+        AttachedProtectionState, CommandError, Environment, ExchangeResult, Reply, Request,
+        ScaleOrderOutcome,
     },
 };
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const TESTNET_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
-const TESTNET_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
+const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
 const INCOMPLETE_INPUT: &str = "incomplete_input";
+const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
 
 #[derive(Parser)]
 #[command(
@@ -31,7 +33,7 @@ const INCOMPLETE_INPUT: &str = "incomplete_input";
     after_help = "Type help at the velo> prompt or run velo help to list DSL commands."
 )]
 struct Options {
-    /// Select the environment used by velod.
+    /// Select the velod environment (paper, testnet, or mainnet).
     #[arg(long, default_value_t)]
     environment: Environment,
 
@@ -69,7 +71,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             .await?;
             let result = match reply {
                 Reply::CommandResult { result, .. } => result,
-                Reply::CommandError { error } => return Err(error.into()),
+                Reply::CommandError { error } => {
+                    return Err(terminal_command_error(options.environment, error).into());
+                }
             };
             instrument = Some(confirmed_instrument(result.exchange.as_ref())?.to_owned());
         }
@@ -133,7 +137,8 @@ async fn execute(
     expression: &str,
 ) -> Result<(), Box<dyn Error>> {
     let mut words = expression.split_whitespace();
-    if words.next() == Some("help") {
+    let verb = words.next();
+    if verb == Some("help") {
         let topic = words.next();
         if words.next().is_some() {
             return Err(
@@ -141,6 +146,17 @@ async fn execute(
             );
         }
         return Ok(show_help(topic)?);
+    }
+    if verb.is_some_and(|verb| verb.eq_ignore_ascii_case("use")) && words.next() == Some("--clear")
+    {
+        if words.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: use --clear").into());
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "velo: ok | use --clear")?;
+        stdout.flush()?;
+        *instrument = None;
+        return Ok(());
     }
     let reply = match send_command(
         environment,
@@ -174,7 +190,7 @@ async fn execute(
                 write_command_help(&mut stdout, item)?;
                 stdout.flush()?;
             }
-            return Err(error.into());
+            return Err(terminal_command_error(environment, error).into());
         }
     };
     let next_instrument = if matches!(&result.command.action, Action::Use { .. }) {
@@ -183,13 +199,7 @@ async fn execute(
         None
     };
     let incomplete = incomplete_exchange(result.exchange.as_ref());
-    let status = match (incomplete, simulated, environment) {
-        (Some(_), _, Environment::Testnet) => "incomplete (testnet)",
-        (Some(_), _, Environment::Paper) => "incomplete",
-        (None, true, _) => "ok (simulated)",
-        (None, false, Environment::Testnet) => "ok (testnet)",
-        (None, false, Environment::Paper) => "ok",
-    };
+    let status = command_status(environment, simulated, incomplete.is_some());
     let command = expression.replace(['\r', '\n'], " ");
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "velo: {status} | {command}")?;
@@ -202,6 +212,36 @@ async fn execute(
         *instrument = Some(symbol.to_owned());
     }
     Ok(())
+}
+
+fn command_status(environment: Environment, simulated: bool, incomplete: bool) -> &'static str {
+    match (environment, incomplete, simulated) {
+        (Environment::Testnet, true, _) => "incomplete (testnet)",
+        (Environment::Testnet, false, false) => "ok (testnet)",
+        (Environment::Mainnet, true, true) => "incomplete (simulated)",
+        (_, true, _) => "incomplete",
+        (_, false, true) => "ok (simulated)",
+        (_, false, false) => "ok",
+    }
+}
+
+fn terminal_command_error(environment: Environment, mut error: CommandError) -> CommandError {
+    if environment == Environment::Mainnet {
+        match error.code.as_str() {
+            "mainnet_execution_required" => {
+                error.code = "execution_required".into();
+                error.message = "Order and account commands require velod with --execute".into();
+            }
+            "mainnet_account_not_configured" => error.code = "account_not_configured".into(),
+            _ => {}
+        }
+        error.message = error
+            .message
+            .replace("--environment mainnet ", "")
+            .replace("Hyperliquid mainnet ", "Hyperliquid ")
+            .replace("Hyperliquid Mainnet ", "Hyperliquid ");
+    }
+    error
 }
 
 fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
@@ -223,18 +263,20 @@ fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
 }
 
 fn command_timeout(environment: Environment, expression: &str) -> Duration {
+    if environment == Environment::Paper {
+        return PAPER_COMMAND_TIMEOUT;
+    }
     let mut words = expression.split_whitespace();
-    match (environment, words.next()) {
-        (Environment::Paper, _) => PAPER_COMMAND_TIMEOUT,
-        (Environment::Testnet, Some("protect")) => TESTNET_PROTECTION_TIMEOUT,
-        (Environment::Testnet, Some("buy" | "sell" | "market" | "limit"))
+    match words.next() {
+        Some("protect") => EXCHANGE_PROTECTION_TIMEOUT,
+        Some("buy" | "sell" | "market" | "limit")
             if words.any(|word| {
                 matches!(word, "sl" | "tp") || word.starts_with("sl(") || word.starts_with("tp(")
             }) =>
         {
-            TESTNET_PROTECTION_TIMEOUT
+            EXCHANGE_PROTECTION_TIMEOUT
         }
-        (Environment::Testnet, _) => TESTNET_COMMAND_TIMEOUT,
+        _ => EXCHANGE_COMMAND_TIMEOUT,
     }
 }
 
@@ -311,6 +353,7 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
             }
             writeln!(stdout, "\nSession commands")?;
             writeln!(stdout, "  help [command]  Show usage and examples")?;
+            writeln!(stdout, "{CLEAR_SELECTION_HELP}")?;
             writeln!(stdout, "  exit or quit    Close the CLI")?;
             writeln!(stdout, "\nSyntax notes")?;
             for note in COMMAND_HELP_NOTES {
@@ -341,6 +384,9 @@ fn write_command_help(stdout: &mut impl Write, item: &CommandHelp) -> io::Result
     writeln!(stdout, "Examples")?;
     for example in item.examples {
         writeln!(stdout, "  {example}")?;
+    }
+    if item.name == "use" {
+        writeln!(stdout, "{CLEAR_SELECTION_HELP}")?;
     }
     Ok(())
 }
@@ -400,6 +446,21 @@ mod tests {
             Options::try_parse_from(["velo", "--environment", "testnet", "nuke", "--all"]).unwrap();
         assert_eq!(options.environment, Environment::Testnet);
         assert_eq!(options.command.join(" "), "nuke --all");
+        let clear = Options::try_parse_from(["velo", "use", "--clear"]).unwrap();
+        assert_eq!(clear.command.join(" "), "use --clear");
+        let mainnet = Options::try_parse_from([
+            "velo",
+            "--environment",
+            "mainnet",
+            "--instrument",
+            "ETH",
+            "query",
+            "quote",
+        ])
+        .unwrap();
+        assert_eq!(mainnet.environment, Environment::Mainnet);
+        assert_eq!(mainnet.instrument.as_deref(), Some("ETH"));
+        assert_eq!(mainnet.command.join(" "), "query quote");
         let scoped =
             Options::try_parse_from(["velo", "--instrument", "ETH", "query", "quote"]).unwrap();
         assert_eq!(scoped.instrument.as_deref(), Some("ETH"));
@@ -436,42 +497,93 @@ mod tests {
     }
 
     #[test]
-    fn only_testnet_protection_commands_get_the_longer_timeout() {
+    fn exchange_protection_commands_get_the_longer_timeout() {
+        for expression in [
+            "buy 500$ tp 4%",
+            "limit buy 500$ at 50000 sl 2%",
+            "buy 500$ sl 49000",
+            "limit buy 500$ at 50000 tp 53000",
+            "protect sl 5% tp 10%",
+            "protect stop 49000 take 53000",
+        ] {
+            assert_eq!(
+                command_timeout(Environment::Paper, expression),
+                PAPER_COMMAND_TIMEOUT
+            );
+            for environment in [Environment::Testnet, Environment::Mainnet] {
+                assert_eq!(
+                    command_timeout(environment, expression),
+                    EXCHANGE_PROTECTION_TIMEOUT
+                );
+            }
+        }
+        for environment in [Environment::Testnet, Environment::Mainnet] {
+            assert_eq!(
+                command_timeout(environment, "sell 0.010"),
+                EXCHANGE_COMMAND_TIMEOUT
+            );
+        }
+    }
+
+    #[test]
+    fn mainnet_status_uses_neutral_labels_and_keeps_simulation_visible() {
+        assert_eq!(command_status(Environment::Mainnet, false, false), "ok");
         assert_eq!(
-            command_timeout(Environment::Testnet, "buy 500$ tp 4%"),
-            TESTNET_PROTECTION_TIMEOUT
+            command_status(Environment::Mainnet, true, false),
+            "ok (simulated)"
         );
         assert_eq!(
-            command_timeout(Environment::Testnet, "limit buy 500$ at 50000 sl 2%"),
-            TESTNET_PROTECTION_TIMEOUT
+            command_status(Environment::Mainnet, false, true),
+            "incomplete"
         );
         assert_eq!(
-            command_timeout(Environment::Testnet, "buy 500$ sl 49000"),
-            TESTNET_PROTECTION_TIMEOUT
+            command_status(Environment::Mainnet, true, true),
+            "incomplete (simulated)"
         );
         assert_eq!(
-            command_timeout(Environment::Testnet, "limit buy 500$ at 50000 tp 53000"),
-            TESTNET_PROTECTION_TIMEOUT
+            command_status(Environment::Testnet, false, false),
+            "ok (testnet)"
         );
         assert_eq!(
-            command_timeout(Environment::Testnet, "sell 0.010"),
-            TESTNET_COMMAND_TIMEOUT
+            command_status(Environment::Testnet, true, false),
+            "ok (simulated)"
+        );
+        assert_eq!(command_status(Environment::Paper, false, false), "ok");
+    }
+
+    #[test]
+    fn terminal_errors_keep_actionable_guidance_without_the_mainnet_label() {
+        for (code, message, expected) in [
+            (
+                "mainnet_execution_required",
+                "Mainnet order and account commands require velod --environment mainnet --execute",
+                "execution_required: Order and account commands require velod with --execute",
+            ),
+            (
+                "mainnet_account_not_configured",
+                "Start velod with --environment mainnet --execute to query the Hyperliquid account",
+                "account_not_configured: Start velod with --execute to query the Hyperliquid account",
+            ),
+            (
+                "market_data_unavailable",
+                "A fresh Hyperliquid mainnet quote is unavailable for this instrument",
+                "market_data_unavailable: A fresh Hyperliquid quote is unavailable for this instrument",
+            ),
+        ] {
+            let error =
+                terminal_command_error(Environment::Mainnet, CommandError::new(code, message));
+            assert_eq!(error.to_string(), expected);
+        }
+        let error = terminal_command_error(
+            Environment::Testnet,
+            CommandError::new(
+                "execution_unavailable",
+                "Risk controls require velod --environment testnet --execute",
+            ),
         );
         assert_eq!(
-            command_timeout(Environment::Testnet, "protect sl 5% tp 10%"),
-            TESTNET_PROTECTION_TIMEOUT
-        );
-        assert_eq!(
-            command_timeout(Environment::Testnet, "protect stop 49000 take 53000"),
-            TESTNET_PROTECTION_TIMEOUT
-        );
-        assert_eq!(
-            command_timeout(Environment::Paper, "protect sl 5% tp 10%"),
-            PAPER_COMMAND_TIMEOUT
-        );
-        assert_eq!(
-            command_timeout(Environment::Paper, "buy 500$ sl 49000"),
-            PAPER_COMMAND_TIMEOUT
+            error.to_string(),
+            "execution_unavailable: Risk controls require velod --environment testnet --execute"
         );
     }
 }

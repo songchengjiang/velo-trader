@@ -21,6 +21,7 @@ pub enum Environment {
     #[default]
     Paper,
     Testnet,
+    Mainnet,
 }
 
 impl Environment {
@@ -28,6 +29,7 @@ impl Environment {
         match self {
             Self::Paper => "paper",
             Self::Testnet => "testnet",
+            Self::Mainnet => "mainnet",
         }
     }
 }
@@ -45,13 +47,14 @@ impl FromStr for Environment {
         match input {
             "paper" => Ok(Self::Paper),
             "testnet" => Ok(Self::Testnet),
+            "mainnet" => Ok(Self::Mainnet),
             _ => Err(UnknownEnvironment(input.to_owned())),
         }
     }
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
-#[error("unknown environment {0:?}. Expected paper or testnet")]
+#[error("unknown environment {0:?}. Expected paper, testnet, or mainnet")]
 pub struct UnknownEnvironment(String);
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -104,6 +107,7 @@ pub enum ExchangeResult {
     Instrument(InstrumentInfo),
     Instruments(InstrumentPage),
     RecoveryStatus(RecoveryStatus),
+    RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
     Order(OrderStatusReport),
     Scale(ScaleResult),
@@ -174,6 +178,14 @@ pub struct RecoveryStatus {
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+}
+
+/// Account admission settings. Limits use each instrument's quote currency.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RiskStatus {
+    pub paused: bool,
+    pub max_order_notional: Option<Decimal>,
+    pub max_market_exposure: Option<Decimal>,
 }
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -440,6 +452,43 @@ impl From<DslError> for CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_labels_round_trip_and_paper_is_the_default() {
+        assert_eq!(Environment::default(), Environment::Paper);
+        for (environment, label) in [
+            (Environment::Paper, "paper"),
+            (Environment::Testnet, "testnet"),
+            (Environment::Mainnet, "mainnet"),
+        ] {
+            assert_eq!(environment.to_string(), label);
+            assert_eq!(label.parse::<Environment>(), Ok(environment));
+            let value = serde_json::to_value(environment).unwrap();
+            assert_eq!(value, label);
+            assert_eq!(
+                serde_json::from_value::<Environment>(value).unwrap(),
+                environment
+            );
+        }
+    }
+
+    #[test]
+    fn risk_status_preserves_configured_decimal_limits() {
+        let limit = "9007199254740993.125".parse().unwrap();
+        let result = ExchangeResult::RiskStatus(RiskStatus {
+            paused: true,
+            max_order_notional: Some(limit),
+            max_market_exposure: None,
+        });
+        let body = serde_json::to_value(result).unwrap();
+        assert_eq!(body["kind"], "risk_status");
+        let ExchangeResult::RiskStatus(decoded) = serde_json::from_value(body).unwrap() else {
+            panic!("expected risk status");
+        };
+        assert!(decoded.paused);
+        assert_eq!(decoded.max_order_notional, Some(limit));
+        assert_eq!(decoded.max_market_exposure, None);
+    }
 
     #[test]
     fn request_instrument_is_optional_and_preserved() {

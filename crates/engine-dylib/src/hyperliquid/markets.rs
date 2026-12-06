@@ -24,34 +24,49 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use super::{HTTP_TIMEOUT_SECS, set_perp_max_leverage, testnet_info_step};
+use super::{HTTP_TIMEOUT_SECS, info_step, set_perp_max_leverage};
 
 type MarketError = Box<dyn Error + Send + Sync>;
 
-/// Snapshot of active, addressable instruments from Hyperliquid testnet metadata.
+/// Snapshot of active, addressable instruments from one Hyperliquid network.
 #[derive(Debug)]
 pub struct TestnetMarketCatalog {
+    network: HyperliquidEnvironment,
     instruments: Vec<InstrumentAny>,
 }
 
 impl TestnetMarketCatalog {
     #[cfg(feature = "recovery-fixture")]
-    pub(super) fn recovery_fixture(instrument: InstrumentAny) -> Self {
+    pub(super) fn recovery_fixture(
+        network: HyperliquidEnvironment,
+        instruments: Vec<InstrumentAny>,
+    ) -> Self {
         Self {
-            instruments: vec![instrument],
+            network,
+            instruments,
         }
     }
 
-    /// Discovers markets with a public client, without account credentials.
+    /// Discovers testnet markets without account credentials.
     pub async fn load() -> Result<Self, MarketError> {
-        let http =
-            HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, HTTP_TIMEOUT_SECS, None)?;
-        Self::load_with_client(&http).await
+        Self::load_for(HyperliquidEnvironment::Testnet).await
     }
 
-    async fn load_with_client(http: &HyperliquidHttpClient) -> Result<Self, MarketError> {
-        let mut definitions = testnet_info_step(
-            "Hyperliquid testnet market discovery",
+    /// Discovers markets on the selected public network without account credentials.
+    pub async fn load_for(network: HyperliquidEnvironment) -> Result<Self, MarketError> {
+        let http = HyperliquidHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+        let raw = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+        Self::load_with_clients(&http, &raw).await
+    }
+
+    async fn load_with_clients(
+        http: &HyperliquidHttpClient,
+        raw: &HyperliquidRawHttpClient,
+    ) -> Result<Self, MarketError> {
+        let network = raw.environment();
+        let mut definitions = info_step(
+            network,
+            &format!("Hyperliquid {network} market discovery"),
             http.request_instrument_defs(),
         )
         .await?;
@@ -62,12 +77,7 @@ impl TestnetMarketCatalog {
             // The adapter treats unavailable metadata endpoints as optional.
             // Check the public standard-perp endpoint separately for the default market
             // and to retain the underlying error when no family is available.
-            let raw = HyperliquidRawHttpClient::new(
-                HyperliquidEnvironment::Testnet,
-                HTTP_TIMEOUT_SECS,
-                None,
-            )?;
-            match standard_perp_definitions(&raw).await {
+            match standard_perp_definitions(raw).await {
                 Ok(standard) => {
                     definitions.retain(|def| {
                         def.is_hip3 || !matches!(def.market_type, HyperliquidMarketType::Perp)
@@ -78,10 +88,11 @@ impl TestnetMarketCatalog {
                 Err(_) => {}
             }
         }
-        Self::from_definitions(http, definitions)
+        Self::from_definitions(network, http, definitions)
     }
 
     fn from_definitions(
+        network: HyperliquidEnvironment,
         http: &HyperliquidHttpClient,
         mut definitions: Vec<HyperliquidInstrumentDef>,
     ) -> Result<Self, MarketError> {
@@ -109,11 +120,19 @@ impl TestnetMarketCatalog {
         if instruments.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "Hyperliquid testnet returned no active markets",
+                format!("Hyperliquid {network} returned no active markets"),
             )
             .into());
         }
-        Ok(Self { instruments })
+        Ok(Self {
+            network,
+            instruments,
+        })
+    }
+
+    /// The network that supplied the catalog's instrument metadata.
+    pub fn network(&self) -> HyperliquidEnvironment {
+        self.network
     }
 
     pub fn instruments(&self) -> &[InstrumentAny] {
@@ -129,10 +148,11 @@ impl TestnetMarketCatalog {
             .iter()
             .filter(|instrument| is_open(instrument, now) && matches_market(instrument, market));
         let Some(instrument) = matches.next() else {
+            let network = self.network;
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "Market '{market}' is unavailable in Hyperliquid testnet metadata. Use 'query instruments' for active markets."
+                    "Market '{market}' is unavailable in Hyperliquid {network} metadata. Use 'query instruments' for active markets."
                 ),
             ));
         };
@@ -149,8 +169,10 @@ impl TestnetMarketCatalog {
 async fn standard_perp_definitions(
     http: &HyperliquidRawHttpClient,
 ) -> Result<Vec<HyperliquidInstrumentDef>, MarketError> {
-    let response = testnet_info_step(
-        "Hyperliquid testnet standard perpetual metadata (meta)",
+    let network = http.environment();
+    let response = info_step(
+        network,
+        &format!("Hyperliquid {network} standard perpetual metadata (meta)"),
         http.send_info_request_raw(&InfoRequest::meta()),
     )
     .await?;
@@ -158,7 +180,7 @@ async fn standard_perp_definitions(
     if meta.collateral_token.is_some_and(|token| token != 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Unexpected collateral in Hyperliquid testnet standard perpetual metadata",
+            format!("Unexpected collateral in Hyperliquid {network} standard perpetual metadata"),
         )
         .into());
     }
@@ -223,18 +245,31 @@ pub(super) fn ensure_hyperliquid_instrument(instrument: &InstrumentAny) -> io::R
 
 /// Fetches the current top of book for a discovered market using the public testnet endpoint.
 pub async fn request_testnet_quote(instrument: &InstrumentAny) -> Result<QuoteTick, MarketError> {
-    static HTTP: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
-    let http = if let Some(http) = HTTP.get() {
-        http
-    } else {
-        let client = HyperliquidRawHttpClient::new(
-            HyperliquidEnvironment::Testnet,
-            HTTP_TIMEOUT_SECS,
-            None,
-        )?;
-        HTTP.get_or_init(|| client)
+    request_quote_for(HyperliquidEnvironment::Testnet, instrument).await
+}
+
+/// Fetches the current top of book from the selected public network.
+pub async fn request_quote_for(
+    network: HyperliquidEnvironment,
+    instrument: &InstrumentAny,
+) -> Result<QuoteTick, MarketError> {
+    request_quote(quote_client(network)?, instrument).await
+}
+
+fn quote_client(
+    network: HyperliquidEnvironment,
+) -> Result<&'static HyperliquidRawHttpClient, MarketError> {
+    static MAINNET: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
+    static TESTNET: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
+    let client = match network {
+        HyperliquidEnvironment::Mainnet => &MAINNET,
+        HyperliquidEnvironment::Testnet => &TESTNET,
     };
-    request_quote(http, instrument).await
+    if let Some(http) = client.get() {
+        return Ok(http);
+    }
+    let http = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+    Ok(client.get_or_init(|| http))
 }
 
 async fn request_quote(
@@ -243,8 +278,10 @@ async fn request_quote(
 ) -> Result<QuoteTick, MarketError> {
     ensure_hyperliquid_instrument(instrument)?;
     let coin = instrument.raw_symbol();
-    let book = testnet_info_step(
-        "Hyperliquid testnet order book",
+    let network = http.environment();
+    let book = info_step(
+        network,
+        &format!("Hyperliquid {network} order book"),
         http.info_l2_book(coin.as_str()),
     )
     .await?;

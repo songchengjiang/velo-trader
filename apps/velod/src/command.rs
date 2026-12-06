@@ -44,7 +44,7 @@ pub(crate) fn evaluate_compiled(
     let command = &result.command;
     let plain = command.condition.is_none() && !command.reduce_only && !command.edge;
     match &command.action {
-        Action::Limit { amount, price, .. } => {
+        Action::Limit { amount, price, .. } if amount.unit != Unit::Percent => {
             if let Some((amount_text, price_text)) = amount.literal().zip(price.literal()) {
                 result.limit = Some(calculate_limit(
                     instrument,
@@ -58,7 +58,7 @@ pub(crate) fn evaluate_compiled(
             result.quote = Some(require_market(environment, quote)?);
         }
         Action::Query { target, .. }
-            if environment == Environment::Testnet
+            if environment != Environment::Paper
                 && matches!(
                     target.as_str(),
                     "orders"
@@ -73,18 +73,12 @@ pub(crate) fn evaluate_compiled(
                         | "leverage"
                 ) =>
         {
-            return Err(CommandError::new(
-                "testnet_account_not_configured",
-                "Start velod with --environment testnet --execute to query the testnet account",
-            ));
+            return Err(unconfigured_account(environment, "query the account"));
         }
         Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. }
-            if environment == Environment::Testnet =>
+            if environment != Environment::Paper =>
         {
-            return Err(CommandError::new(
-                "testnet_account_not_configured",
-                "Start velod with --environment testnet --execute to change testnet margin settings",
-            ));
+            return Err(unconfigured_account(environment, "change margin settings"));
         }
         Action::Market {
             side,
@@ -127,6 +121,23 @@ pub(crate) fn compile_result(expression: &str) -> Result<CommandResult, CommandE
     })
 }
 
+pub(crate) fn unconfigured_account(environment: Environment, action: &str) -> CommandError {
+    let code = match environment {
+        Environment::Mainnet => "mainnet_account_not_configured",
+        Environment::Testnet => "testnet_account_not_configured",
+        Environment::Paper => {
+            return CommandError::new(
+                "account_not_configured",
+                "Account queries require an exchange account connection",
+            );
+        }
+    };
+    CommandError::new(
+        code,
+        format!("Start velod with --environment {environment} --execute to {action}"),
+    )
+}
+
 fn require_market(
     environment: Environment,
     quote: Option<QuoteTick>,
@@ -134,13 +145,13 @@ fn require_market(
     if environment == Environment::Paper {
         return Err(CommandError::new(
             "market_data_unavailable",
-            "Hyperliquid quotes require testnet mode",
+            "Hyperliquid quotes require testnet or mainnet mode",
         ));
     }
     quote.ok_or_else(|| {
         CommandError::new(
             "market_data_unavailable",
-            "A fresh Hyperliquid testnet quote is unavailable for this instrument",
+            format!("A fresh Hyperliquid {environment} quote is unavailable for this instrument"),
         )
     })
 }

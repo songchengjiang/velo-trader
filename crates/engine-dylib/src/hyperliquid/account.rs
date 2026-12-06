@@ -48,6 +48,7 @@ use super::{
 
 type QueryError = Box<dyn Error + Send + Sync>;
 
+mod activity;
 mod details;
 pub use details::{FundingPayment, PositionDetails};
 
@@ -55,6 +56,14 @@ const RECENT_FILL_LIMIT: usize = 50;
 const RECENT_ORDER_LIMIT: usize = 50;
 
 impl TestnetExecution {
+    /// Lists open orders across the account's supported spot and perpetual markets.
+    pub async fn account_open_orders(&self) -> Result<Vec<OrderStatusReport>, QueryError> {
+        Ok(self
+            .signer
+            .request_order_status_reports(self.account_address(), None)
+            .await?)
+    }
+
     /// Lists open orders for the configured account and selected instrument.
     pub async fn orders(&self) -> Result<Vec<OrderStatusReport>, QueryError> {
         let rows = self.selected_open_order_rows().await?;
@@ -66,14 +75,15 @@ impl TestnetExecution {
 
     pub(super) async fn frontend_open_orders(&self) -> Result<Value, QueryError> {
         if let Some(dex) = self.dex() {
-            return raw_info(&InfoRequest {
-                request_type: HyperliquidInfoRequestType::FrontendOpenOrders,
-                params: InfoRequestParams::OpenOrders(OpenOrdersParams {
-                    user: self.account_address.clone(),
-                    dex: Some(dex.to_owned()),
-                }),
-            })
-            .await;
+            return self
+                .account_info(&InfoRequest {
+                    request_type: HyperliquidInfoRequestType::FrontendOpenOrders,
+                    params: InfoRequestParams::OpenOrders(OpenOrdersParams {
+                        user: self.account_address.clone(),
+                        dex: Some(dex.to_owned()),
+                    }),
+                })
+                .await;
         }
         Ok(self
             .signer
@@ -183,6 +193,14 @@ impl TestnetExecution {
             .collect()
     }
 
+    /// Lists the account's perpetual positions and spot holdings across cached markets.
+    pub async fn account_positions(&self) -> Result<Vec<PositionStatusReport>, QueryError> {
+        Ok(self
+            .signer
+            .request_position_status_reports(self.account_address(), None)
+            .await?)
+    }
+
     /// Lists the configured account's positions in the selected perpetual instrument.
     pub async fn positions(&self) -> Result<Vec<PositionStatusReport>, QueryError> {
         let rows = self.selected_position_rows().await?;
@@ -192,16 +210,61 @@ impl TestnetExecution {
             .collect()
     }
 
+    /// Values current holdings in the selected instrument's quote currency.
+    pub async fn position_notional(&self) -> Result<Decimal, QueryError> {
+        if self.is_perpetual() {
+            return self.selected_position_rows().await?.iter().try_fold(
+                Decimal::ZERO,
+                |sum, row| {
+                    let value = row["position"]["positionValue"]
+                        .as_str()
+                        .and_then(|value| value.parse::<Decimal>().ok())
+                        .ok_or_else(|| io::Error::other("Missing Hyperliquid position value"))?;
+                    sum.checked_add(value.abs())
+                        .ok_or_else(|| io::Error::other("Position value is too large").into())
+                },
+            );
+        }
+
+        let base = self.instrument().base_currency().ok_or_else(|| {
+            io::Error::other("Selected market has no base currency for account valuation")
+        })?;
+        let account = self.account().await?;
+        let Some(balance) = account
+            .balances
+            .iter()
+            .find(|balance| balance.currency == base)
+        else {
+            return Ok(Decimal::ZERO);
+        };
+        let size = balance.total.as_decimal().abs();
+        if size.is_zero() {
+            return Ok(Decimal::ZERO);
+        }
+        let coin = self.instrument().raw_symbol();
+        let book = self.signer.info_l2_book(coin.as_str()).await?;
+        let ask = book
+            .levels
+            .get(1)
+            .and_then(|asks| asks.first())
+            .map(|level| level.px)
+            .filter(|price| book.coin == coin.inner() && *price > Decimal::ZERO)
+            .ok_or_else(|| io::Error::other("Selected spot market has no valid ask"))?;
+        size.checked_mul(ask)
+            .ok_or_else(|| io::Error::other("Position value is too large").into())
+    }
+
     async fn perp_clearinghouse_state(&self) -> Result<Value, QueryError> {
         if let Some(dex) = self.dex() {
-            return raw_info(&InfoRequest {
-                request_type: HyperliquidInfoRequestType::ClearinghouseState,
-                params: InfoRequestParams::ClearinghouseState(ClearinghouseStateParams {
-                    user: self.account_address.clone(),
-                    dex: Some(dex.to_owned()),
-                }),
-            })
-            .await;
+            return self
+                .account_info(&InfoRequest {
+                    request_type: HyperliquidInfoRequestType::ClearinghouseState,
+                    params: InfoRequestParams::ClearinghouseState(ClearinghouseStateParams {
+                        user: self.account_address.clone(),
+                        dex: Some(dex.to_owned()),
+                    }),
+                })
+                .await;
         }
         Ok(self
             .signer
@@ -245,6 +308,14 @@ impl TestnetExecution {
         )?)
     }
 
+    /// Returns wallet balances and the default perpetual clearinghouse according to account mode.
+    pub async fn account_overview(&self) -> Result<AccountState, QueryError> {
+        Ok(self
+            .signer
+            .request_account_state(self.account_address())
+            .await?)
+    }
+
     /// Returns the account's cash balances or selected perpetual DEX margin state.
     pub async fn account(&self) -> Result<AccountState, QueryError> {
         let user = self.account_address();
@@ -253,7 +324,7 @@ impl TestnetExecution {
             return Ok(self.account_snapshot(AccountType::Cash, balances, Vec::new()));
         }
         if self.dex().is_none() {
-            return Ok(self.signer.request_account_state(user).await?);
+            return self.account_overview().await;
         }
         let mode = self.signer.info_user_abstraction(user).await?;
         let currency = self.collateral_currency();
@@ -334,17 +405,36 @@ impl TestnetExecution {
                 }),
             };
             // The adapter's high-level CLOID lookup only covers open orders.
-            #[cfg(feature = "recovery-fixture")]
-            let info = match &self.recovery_fixture_info {
-                Some(client) => client.send_info_request_raw(&request).await?,
-                None => raw_info(&request).await?,
-            };
-            #[cfg(not(feature = "recovery-fixture"))]
-            let info = raw_info(&request).await?;
-            serde_json::from_value::<HyperliquidOrderStatus>(info)?
+            serde_json::from_value::<HyperliquidOrderStatus>(self.account_info(&request).await?)?
         };
         Ok(status.into_order())
     }
+
+    pub(super) async fn account_info(&self, request: &InfoRequest) -> Result<Value, QueryError> {
+        #[cfg(feature = "recovery-fixture")]
+        if let Some(client) = &self.recovery_fixture_info {
+            return Ok(client.send_info_request_raw(request).await?);
+        }
+        Ok(account_info_client(self.network())?
+            .send_info_request_raw(request)
+            .await?)
+    }
+}
+
+fn account_info_client(
+    network: HyperliquidEnvironment,
+) -> Result<&'static HyperliquidRawHttpClient, QueryError> {
+    static MAINNET: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
+    static TESTNET: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
+    let cache = match network {
+        HyperliquidEnvironment::Mainnet => &MAINNET,
+        HyperliquidEnvironment::Testnet => &TESTNET,
+    };
+    if let Some(client) = cache.get() {
+        return Ok(client);
+    }
+    let client = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+    Ok(cache.get_or_init(|| client))
 }
 
 fn parse_checked_fill(
@@ -360,21 +450,6 @@ fn parse_checked_fill(
         )
     })?;
     Ok(parse_fill_report(fill, instrument, account_id, ts_init)?)
-}
-
-pub(super) async fn raw_info(request: &InfoRequest) -> Result<Value, QueryError> {
-    static HTTP: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
-    let http = if let Some(http) = HTTP.get() {
-        http
-    } else {
-        let client = HyperliquidRawHttpClient::new(
-            HyperliquidEnvironment::Testnet,
-            HTTP_TIMEOUT_SECS,
-            None,
-        )?;
-        HTTP.get_or_init(|| client)
-    };
-    Ok(http.send_info_request_raw(request).await?)
 }
 
 fn perp_dex_balances(

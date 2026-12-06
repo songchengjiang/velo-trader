@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use super::{
     Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
     MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, RequiredCapability,
-    StrategyCommand, StrategyParameter, Unit,
+    StrategyCommand, StrategyParameter, UnaryOp, Unit,
     expr::require,
     lex::{Kind, Token, lex},
 };
@@ -72,11 +72,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 condition = Some(self.condition()?);
             } else {
-                return Err(DslError::new(
-                    "invalid_syntax",
-                    token.start,
-                    format!("Unexpected {:?}", token.text),
-                ));
+                return Err(unexpected(token));
             }
         }
         reduce_only |= matches!(
@@ -121,6 +117,14 @@ impl<'a> Parser<'a> {
             ActionKind::Cancel => Action::Cancel {
                 order_id: self.order_id()?,
             },
+            ActionKind::Halt => {
+                self.expect_end()?;
+                Action::Halt
+            }
+            ActionKind::Resume => {
+                self.expect_end()?;
+                Action::Resume
+            }
             ActionKind::Amend => self.amend()?,
             ActionKind::Protect => {
                 let amount = self
@@ -325,19 +329,26 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let has_argument = self
+            .peek()
+            .is_some_and(|token| !token.is("if") && !token.is("--edge"));
+        let mut instrument = match target.as_str() {
+            "instrument" if has_argument => Some(self.venue_symbol()?.to_owned()),
+            "balance" | "balances" | "positions" | "orders" | "history" | "fills" | "order"
+                if self.accept("for") =>
+            {
+                Some(self.venue_symbol()?.to_owned())
+            }
+            _ => None,
+        };
         let (start_ms, end_ms) = if matches!(target.as_str(), "fills" | "funding") {
             self.query_range()?
         } else {
             (None, None)
         };
-        let has_argument = self
-            .peek()
-            .is_some_and(|token| !token.is("if") && !token.is("--edge"));
-        let instrument = if target == "instrument" && has_argument {
-            Some(self.venue_symbol()?.to_owned())
-        } else {
-            None
-        };
+        if target == "fills" && instrument.is_none() && start_ms.is_some() && self.accept("for") {
+            instrument = Some(self.venue_symbol()?.to_owned());
+        }
         let page = if target == "instruments" && has_argument {
             let token = self.next("a positive page number")?;
             let page = token
@@ -668,13 +679,7 @@ impl<'a> Parser<'a> {
             .is_some()
             .then(|| self.position_size_literal())
             .transpose()?;
-        if let Some(token) = self.peek() {
-            return Err(DslError::new(
-                "invalid_syntax",
-                token.start,
-                format!("Unexpected {:?}", token.text),
-            ));
-        }
+        self.expect_end()?;
         Ok(Action::Close { amount })
     }
 
@@ -813,6 +818,9 @@ impl<'a> Parser<'a> {
         ) {
             require(&mut amount, Unit::Quantity, offset)?;
         }
+        if amount.unit == Unit::Percent {
+            validate_order_percentage(&amount, offset)?;
+        }
         Ok(amount)
     }
 
@@ -938,6 +946,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_end(&self) -> Result<(), DslError> {
+        match self.peek() {
+            Some(token) => Err(unexpected(token)),
+            None => Ok(()),
+        }
+    }
+
     fn expected(&self, expected: &str) -> DslError {
         let code = if self.peek().is_some() {
             "invalid_syntax"
@@ -950,6 +965,14 @@ impl<'a> Parser<'a> {
     pub(super) fn dependency(&mut self, name: String) {
         self.dependencies.insert(name);
     }
+}
+
+fn unexpected(token: Token<'_>) -> DslError {
+    DslError::new(
+        "invalid_syntax",
+        token.start,
+        format!("Unexpected {:?}", token.text),
+    )
 }
 
 fn order_side(token: Token<'_>) -> Option<OrderSide> {
@@ -989,11 +1012,31 @@ fn supports_reduce(action: &Action) -> bool {
 }
 
 fn validate_native_amount(amount: &Expr, offset: usize) -> Result<(), DslError> {
-    const MESSAGE: &str = "Expected a positive base-asset quantity or quote notional";
-    if !matches!(amount.unit, Unit::Quantity | Unit::QuoteAmount) {
-        return Err(DslError::new("invalid_argument", offset, MESSAGE));
+    require_positive_literal(
+        amount,
+        offset,
+        "Expected a positive base-asset quantity, quote notional, or percentage",
+    )
+}
+
+fn validate_order_percentage(amount: &Expr, offset: usize) -> Result<(), DslError> {
+    let invalid = match &amount.value {
+        Expression::Number { decimal } => !Decimal::from_str_exact(decimal)
+            .is_ok_and(|percent| percent > Decimal::ZERO && percent <= Decimal::ONE_HUNDRED),
+        Expression::Unary {
+            op: UnaryOp::Negate,
+            operand,
+        } => operand.literal().is_some(),
+        _ => false,
+    };
+    if invalid {
+        return Err(DslError::new(
+            "invalid_argument",
+            offset,
+            "Enter a positive order percentage up to 100%",
+        ));
     }
-    require_positive_literal(amount, offset, MESSAGE)
+    Ok(())
 }
 
 fn require_positive_literal(expr: &Expr, offset: usize, message: &str) -> Result<(), DslError> {

@@ -68,6 +68,8 @@ pub enum Action {
     CancelTwap {
         twap_id: u64,
     },
+    Halt,
+    Resume,
     Amend {
         order_id: ClientOrderId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +222,8 @@ pub struct StrategyParameter {
 pub enum ActionKind {
     Limit,
     Cancel,
+    Halt,
+    Resume,
     Amend,
     Protect,
     Close,
@@ -245,6 +249,8 @@ impl Action {
         match self {
             Self::Limit { .. } => ActionKind::Limit,
             Self::Cancel { .. } | Self::CancelAll | Self::CancelTwap { .. } => ActionKind::Cancel,
+            Self::Halt => ActionKind::Halt,
+            Self::Resume => ActionKind::Resume,
             Self::Amend { .. } => ActionKind::Amend,
             Self::Protect { .. } => ActionKind::Protect,
             Self::Close { .. } => ActionKind::Close,
@@ -279,6 +285,8 @@ impl ActionKind {
         match self {
             Self::Limit => "limit",
             Self::Cancel => "cancel",
+            Self::Halt => "halt",
+            Self::Resume => "resume",
             Self::Amend => "amend",
             Self::Protect => "protect",
             Self::Close => "close",
@@ -307,6 +315,8 @@ impl ActionKind {
             Self::Use | Self::Query => &[Read],
             Self::Limit
             | Self::Cancel
+            | Self::Halt
+            | Self::Resume
             | Self::Amend
             | Self::Protect
             | Self::Close
@@ -327,6 +337,8 @@ impl ActionKind {
 pub const BUILTIN_ACTIONS: &[ActionKind] = &[
     ActionKind::Limit,
     ActionKind::Cancel,
+    ActionKind::Halt,
+    ActionKind::Resume,
     ActionKind::Amend,
     ActionKind::Protect,
     ActionKind::Close,

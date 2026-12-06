@@ -18,11 +18,11 @@ use velo_command::{
     },
 };
 
-use crate::live::LiveExecution;
+use crate::{live::LiveExecution, risk};
 
 use super::{
-    CLOSE_POSITION_TIMEOUT, command_error, gain_loss, intent_error, invalid, position_unavailable,
-    prepare_order, record_ack, record_failure, require_quote, unsupported,
+    CLOSE_POSITION_TIMEOUT, command_error, gain_loss, invalid, percentage, position_unavailable,
+    prepare_live_order, record_ack, record_failure, require_quote, unsupported,
 };
 
 pub(super) struct Prices<'a> {
@@ -78,6 +78,7 @@ pub(super) async fn submit(
     expression: &str,
     command: &CompiledCommand,
     prices: Prices<'_>,
+    sizing: Option<percentage::Sizing>,
     quote: impl FnOnce() -> Option<QuoteTick>,
 ) -> Result<ExchangeResult, CommandError> {
     if command.reduce_only {
@@ -117,11 +118,7 @@ pub(super) async fn submit(
     } else {
         None
     };
-    let order = prepare_order(command, execution.instrument(), |side, slippage| {
-        execution
-            .market_price_with_slippage(&require_quote(market_quote)?, side, slippage)
-            .map_err(invalid)
-    })?;
+    let order = prepare_live_order(command, execution, sizing, || market_quote)?;
     let reference = match (market_quote, side) {
         (Some(quote), OrderSide::Buy) => quote.ask_price,
         (Some(quote), OrderSide::Sell) => quote.bid_price,
@@ -161,13 +158,13 @@ pub(super) async fn submit(
     }
 
     let parent = execution.new_order_identity().map_err(command_error)?;
-    let identities = std::iter::once(&parent)
-        .chain(legs.iter().map(|leg| &leg.identity))
-        .map(|identity| (identity.cloid.as_str(), identity.client_order_id.as_str()))
+    let intents = std::iter::once(live.risk_intent(expression, &parent, &order)?)
+        .chain(
+            legs.iter()
+                .map(|leg| risk::intent(expression, &leg.identity, true, None)),
+        )
         .collect::<Vec<_>>();
-    if let Err(error) = live.journal.record_intents(&identities, expression).await {
-        return Err(intent_error(live, error));
-    }
+    live.admit_orders(intents).await?;
 
     let (entry, outcomes) = if order.time_in_force == TimeInForce::Ioc {
         immediate_entry(live, order, parent, exit_side, &specs).await
