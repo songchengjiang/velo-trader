@@ -188,9 +188,11 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Query.as_str(),
-        syntax: "query instrument [symbol] | query instruments [page] | query <quote|orders|history|twap|positions|balance|leverage> | query <fills|funding> [from <unix-ms> [to <unix-ms>]] | query order <venue-order-id|0x-cloid>",
-        description: "Read instrument details, quotes, or testnet account data. List markets with query instruments or look up a case-insensitive symbol with query instrument <symbol> before selecting a market. Lists put perpetuals before spot, starting at page 1. Other queries require a selected instrument. Fills and funding accept a time range in Unix milliseconds. Individual order lookups accept a venue order ID or hexadecimal client order ID.",
+        syntax: "query <status|pending> | query instrument [symbol] | query instruments [page] | query <quote|orders|history|twap|positions|balance|leverage> | query <fills|funding> [from <unix-ms> [to <unix-ms>]] | query order <venue-order-id|0x-cloid>",
+        description: "Read service recovery status or unconfirmed account submissions with query status and query pending. These commands and instrument discovery work before selecting a market. Use the CLOID to look up an unconfirmed order, or check venue history for native orders without a CLOID. Other queries require a selected instrument. Instrument lists put perpetuals before spot, starting at page 1. Fills and funding accept a time range in Unix milliseconds.",
         examples: &[
+            "query status",
+            "query pending",
             "query quote",
             "query instrument",
             "query instrument eth",

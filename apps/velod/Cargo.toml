@@ -17,4 +17,8 @@ tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time"
 velo-command.workspace = true
 
 [dev-dependencies]
+engine-dylib = { workspace = true, features = ["recovery-fixture"] }
+futures-util = { version = "0.3", features = ["sink"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tokio-tungstenite = "0.30"

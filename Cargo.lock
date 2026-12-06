@@ -5437,6 +5437,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "engine-dylib",
+ "futures-util",
  "nautilus-model",
  "rusqlite",
  "rust_decimal",
@@ -5445,6 +5446,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "velo-command",
 ]
 

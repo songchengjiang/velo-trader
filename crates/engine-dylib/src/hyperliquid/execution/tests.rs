@@ -460,6 +460,8 @@ pub(in crate::hyperliquid) async fn mock_execution(
             account_id,
             instrument: InstrumentAny::CryptoPerpetual(instrument),
             socket: socket.clone(),
+            #[cfg(feature = "recovery-fixture")]
+            recovery_fixture_info: None,
         },
         TestnetExecutionEvents { socket },
     )

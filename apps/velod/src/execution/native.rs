@@ -1,4 +1,4 @@
-use engine_dylib::hyperliquid::{TestnetExecution, TrailingRetracement};
+use engine_dylib::hyperliquid::{SubmitError, TrailingRetracement};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
@@ -11,14 +11,20 @@ use velo_command::{
     protocol::{CommandError, ExchangeResult, TrailingStopPlacedResult, TwapPlacedResult},
 };
 
-use super::{absolute_price, command_error, exact_quantity, require_quote};
-use crate::command::{calculate_amount, invalid};
+use super::{absolute_price, command_error, exact_quantity, intent_error, require_quote};
+use crate::{
+    command::{calculate_amount, invalid},
+    journal::NativeOutcome,
+    live::LiveExecution,
+};
 
 pub(super) async fn submit(
-    execution: &TestnetExecution,
+    live: &LiveExecution,
+    expression: &str,
     command: &CompiledCommand,
     quote: impl FnOnce() -> Option<QuoteTick>,
 ) -> Result<ExchangeResult, CommandError> {
+    let execution = &live.execution;
     let instrument = execution.instrument();
     let reduce_only = command.reduce_only;
     match &command.action {
@@ -35,10 +41,11 @@ pub(super) async fn submit(
                 ));
             }
             let quantity = quantity_at_submission(instrument, *side, amount, quote)?;
-            let twap_id = execution
+            let attempt = save_attempt(live, expression).await?;
+            let response = execution
                 .submit_twap(*side, quantity, *minutes, reduce_only, *randomize)
-                .await
-                .map_err(command_error)?;
+                .await;
+            let twap_id = record_outcome(live, attempt, response).await?;
             Ok(ExchangeResult::TwapPlaced(TwapPlacedResult {
                 instrument: instrument.id(),
                 side: *side,
@@ -65,10 +72,11 @@ pub(super) async fn submit(
                 TrailingRetracement::Percent(value) => (Some(*value), None),
                 TrailingRetracement::Price(value) => (None, Some(*value)),
             };
-            let order_id = execution
+            let attempt = save_attempt(live, expression).await?;
+            let response = execution
                 .submit_trailing_stop(*side, quantity, retracement, activation_price, reduce_only)
-                .await
-                .map_err(command_error)?;
+                .await;
+            let order_id = record_outcome(live, attempt, response).await?;
             Ok(ExchangeResult::TrailingStopPlaced(
                 TrailingStopPlacedResult {
                     instrument: instrument.id(),
@@ -84,6 +92,42 @@ pub(super) async fn submit(
         }
         _ => Err(invalid("Expected a native TWAP or trailing stop")),
     }
+}
+
+async fn save_attempt(live: &LiveExecution, expression: &str) -> Result<i64, CommandError> {
+    live.journal
+        .record_native_attempt(
+            live.execution.instrument().id().to_string(),
+            expression.to_owned(),
+        )
+        .await
+        .map_err(|error| intent_error(live, error))
+}
+
+async fn record_outcome(
+    live: &LiveExecution,
+    attempt: i64,
+    response: Result<u64, SubmitError>,
+) -> Result<u64, CommandError> {
+    let outcome = match &response {
+        Ok(id) => NativeOutcome::Accepted(*id),
+        Err(error)
+            if matches!(
+                error.code,
+                "twap_order_outcome_unknown" | "trailing_stop_outcome_unknown"
+            ) =>
+        {
+            return Err(CommandError::new(
+                error.code,
+                format!("{} (request native-{attempt})", error.message),
+            ));
+        }
+        Err(error) => NativeOutcome::Rejected(error.code),
+    };
+    if let Err(error) = live.journal.record_native_outcome(attempt, outcome).await {
+        live.journal_error("native_order_outcome", error);
+    }
+    response.map_err(command_error)
 }
 
 fn quantity_at_submission(

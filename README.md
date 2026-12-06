@@ -177,6 +177,8 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 测试网下单模式会在启动目录建立 `.velo-testnet.sqlite3`，按账户保存订单与成交。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，回到该委托的市场，用返回的 CLOID 执行 `query order <0xCLOID>`。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
+`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求，最多显示 50 条。这两条命令在选品前就可用。普通委托可按原 CLOID 核对。原生 TWAP 和追踪止损在场所返回 ID 前使用本地请求编号，可按所列品种查询 `query twap` 或 `query history` 核对。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
+
 ## Windows 引擎替换验收
 
 `velod.exe` 在启动时加载 `engine_dylib.dll` 和锁定工具链的 Rust 标准库 DLL。`cargo run` 会配置开发环境的库搜索路径。直接启动构建产物时，将其所需的 DLL 放在同一目录。

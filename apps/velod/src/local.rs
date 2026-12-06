@@ -8,7 +8,7 @@ use velo_command::{
     ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
     protocol::{
         CommandError, CommandResult, Environment, ExchangeResult, InstrumentInfo, InstrumentPage,
-        MarketProduct, Reply, Request,
+        MarketProduct, PendingOrders, RecoveryStatus, Reply, Request,
     },
 };
 
@@ -92,6 +92,23 @@ async fn dispatch(
     markets: Option<&TestnetMarketCatalog>,
 ) -> Result<CommandResult, CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
+    if let Action::Query { target, .. } = &result.command.action {
+        let exchange = match target.as_str() {
+            "status" => Some(ExchangeResult::RecoveryStatus(match execution {
+                Some(live) => live.recovery_status().await?,
+                None => RecoveryStatus::default(),
+            })),
+            "pending" => Some(ExchangeResult::PendingOrders(match execution {
+                Some(live) => live.pending_orders().await?,
+                None => PendingOrders::default(),
+            })),
+            _ => None,
+        };
+        if exchange.is_some() {
+            result.exchange = exchange;
+            return Ok(result);
+        }
+    }
     let offline;
     let catalog = match markets {
         Some(markets) => markets.instruments(),
@@ -281,6 +298,34 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_queries_do_not_require_an_instrument_or_execution() {
+        let request = |expression: &str| Request {
+            expression: expression.into(),
+            instrument: None,
+        };
+        let status = dispatch(request("query status"), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            match status.exchange {
+                Some(ExchangeResult::RecoveryStatus(status)) => status,
+                other => panic!("expected recovery status, got {other:?}"),
+            },
+            RecoveryStatus::default(),
+        );
+        let pending = dispatch(request("query pending"), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            match pending.exchange {
+                Some(ExchangeResult::PendingOrders(pending)) => pending,
+                other => panic!("expected pending orders, got {other:?}"),
+            },
+            PendingOrders::default(),
+        );
+    }
 
     #[tokio::test]
     async fn market_commands_require_an_instrument() {

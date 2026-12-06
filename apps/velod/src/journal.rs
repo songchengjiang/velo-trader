@@ -13,9 +13,13 @@ use nautilus_model::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde_json::Value;
-use velo_command::dsl::{Action, compile};
+use velo_command::{
+    dsl::{Action, compile},
+    protocol::{PendingOrder, PendingOrders},
+};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const UNCONFIRMED_LIST_LIMIT: u32 = 50;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum JournalError {
@@ -39,6 +43,11 @@ pub(crate) enum JournalError {
 pub(crate) struct Journal {
     connection: Arc<Mutex<Connection>>,
     account: Arc<str>,
+}
+
+pub(crate) enum NativeOutcome {
+    Accepted(u64),
+    Rejected(&'static str),
 }
 
 struct OrderFact {
@@ -101,10 +110,26 @@ impl Journal {
                         PRIMARY KEY (account, instrument_id, trade_id)
                     );",
                 )?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            1 => {}
             SCHEMA_VERSION => {}
             other => return Err(JournalError::Schema(other)),
+        }
+        if version < SCHEMA_VERSION {
+            transaction.execute_batch(
+                "CREATE TABLE native_order_attempts (
+                    sequence INTEGER PRIMARY KEY,
+                    account TEXT NOT NULL,
+                    instrument TEXT NOT NULL,
+                    intent TEXT NOT NULL,
+                    venue_order_id TEXT,
+                    rejection TEXT
+                );
+                CREATE INDEX native_order_attempts_pending
+                ON native_order_attempts(account, sequence)
+                WHERE venue_order_id IS NULL AND rejection IS NULL;",
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
 
@@ -235,6 +260,82 @@ impl Journal {
                 params![account, cloid, code],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn record_native_attempt(
+        &self,
+        instrument: String,
+        intent: String,
+    ) -> Result<i64, JournalError> {
+        self.run(move |connection, account| {
+            connection.execute(
+                "INSERT INTO native_order_attempts (account, instrument, intent) VALUES (?1, ?2, ?3)",
+                params![account, instrument, intent],
+            )?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub(crate) async fn record_native_outcome(
+        &self,
+        sequence: i64,
+        outcome: NativeOutcome,
+    ) -> Result<(), JournalError> {
+        self.run(move |connection, account| {
+            let (venue_order_id, rejection) = match outcome {
+                NativeOutcome::Accepted(id) => (Some(id.to_string()), None),
+                NativeOutcome::Rejected(code) => (None, Some(code)),
+            };
+            connection.execute(
+                "UPDATE native_order_attempts SET venue_order_id = ?3, rejection = ?4
+                 WHERE account = ?1 AND sequence = ?2 AND venue_order_id IS NULL AND rejection IS NULL",
+                params![account, sequence, venue_order_id, rejection],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn unconfirmed_counts(&self) -> Result<(u32, u32), JournalError> {
+        self.run(|connection, account| Ok(count_unconfirmed(connection, account)?))
+            .await
+    }
+
+    pub(crate) async fn unconfirmed_orders(&self) -> Result<PendingOrders, JournalError> {
+        self.run(|connection, account| {
+            let transaction = connection.transaction()?;
+            let (regular, native) = count_unconfirmed(&transaction, account)?;
+            let orders = {
+                let mut statement = transaction.prepare(
+                    "SELECT request_id, cloid, instrument, intent FROM (
+                        SELECT 0 AS native, rowid AS sequence, client_order_id AS request_id,
+                            cloid, NULL AS instrument, intent
+                        FROM order_intents WHERE account = ?1 AND venue_order_id IS NULL AND rejection IS NULL
+                        UNION ALL
+                        SELECT 1, sequence, 'native-' || sequence, NULL, instrument, intent
+                        FROM native_order_attempts WHERE account = ?1 AND venue_order_id IS NULL AND rejection IS NULL
+                    ) ORDER BY native DESC, sequence LIMIT ?2",
+                )?;
+                statement
+                    .query_map(params![account, UNCONFIRMED_LIST_LIMIT], |row| {
+                        let intent: String = row.get(3)?;
+                        Ok(PendingOrder {
+                            request_id: row.get(0)?,
+                            cloid: row.get(1)?,
+                            instrument: row.get(2)?,
+                            intent: intent.chars().take(200).collect(),
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?
+            };
+            transaction.commit()?;
+            Ok(PendingOrders {
+                total: regular.saturating_add(native),
+                orders,
+            })
         })
         .await
     }
@@ -375,6 +476,16 @@ impl Journal {
         })
         .await?
     }
+}
+
+fn count_unconfirmed(connection: &Connection, account: &str) -> rusqlite::Result<(u32, u32)> {
+    connection.query_row(
+        "SELECT
+            (SELECT count(*) FROM order_intents WHERE account = ?1 AND venue_order_id IS NULL AND rejection IS NULL),
+            (SELECT count(*) FROM native_order_attempts WHERE account = ?1 AND venue_order_id IS NULL AND rejection IS NULL)",
+        [account],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 impl OrderState {
@@ -589,6 +700,61 @@ mod tests {
             .unwrap();
         assert_eq!(status, "CANCELED");
         assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), entry);
+    }
+
+    #[tokio::test]
+    async fn migration_preserves_unknowns_and_lists_native_attempts_without_a_cloid() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        journal
+            .record_intent(CLOID, CLIENT_ID, "buy 20$")
+            .await
+            .unwrap();
+        drop(journal);
+        let old_connection = Connection::open(&path).unwrap();
+        old_connection
+            .execute_batch("DROP TABLE native_order_attempts; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(old_connection);
+
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        let other = Journal::open(&path, "other-account").unwrap();
+        let native = journal
+            .record_native_attempt(INSTRUMENT.into(), "twap buy 100$ over 5".into())
+            .await
+            .unwrap();
+        let rejected = journal
+            .record_native_attempt(INSTRUMENT.into(), "trailing sell 0.01 by 1%".into())
+            .await
+            .unwrap();
+        journal
+            .record_native_outcome(rejected, NativeOutcome::Rejected("trailing_stop_rejected"))
+            .await
+            .unwrap();
+        assert_eq!(other.unconfirmed_counts().await.unwrap(), (0, 0));
+        drop(journal);
+
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        let snapshot = journal.unconfirmed_orders().await.unwrap();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.orders[0].request_id, format!("native-{native}"));
+        assert_eq!(snapshot.orders[0].instrument.as_deref(), Some(INSTRUMENT));
+        assert_eq!(snapshot.orders[0].cloid, None);
+        assert_eq!(snapshot.orders[1].request_id, CLIENT_ID);
+        assert_eq!(snapshot.orders[1].cloid.as_deref(), Some(CLOID));
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+        journal
+            .record_recovery(CLOID, &rest_order("open", "0.002", 2))
+            .await
+            .unwrap();
+        assert_eq!(journal.unconfirmed_counts().await.unwrap(), (0, 1));
+        journal
+            .record_native_outcome(native, NativeOutcome::Accepted(u64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(journal.unconfirmed_orders().await.unwrap().total, 0);
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
     }
 
     #[tokio::test]

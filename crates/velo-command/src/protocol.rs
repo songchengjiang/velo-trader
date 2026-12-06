@@ -103,6 +103,8 @@ pub struct CommandResult {
 pub enum ExchangeResult {
     Instrument(InstrumentInfo),
     Instruments(InstrumentPage),
+    RecoveryStatus(RecoveryStatus),
+    PendingOrders(PendingOrders),
     Order(OrderStatusReport),
     Scale(ScaleResult),
     ProtectedEntry(ProtectedEntryResult),
@@ -151,6 +153,43 @@ pub struct InstrumentPage {
     pub page: u32,
     pub page_size: u32,
     pub total: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryState {
+    #[default]
+    Disabled,
+    Initializing,
+    Ready,
+    WaitingForReconciliation,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RecoveryStatus {
+    pub state: RecoveryState,
+    pub pending_count: u32,
+    pub native_unconfirmed_count: u32,
+    pub account_configured: bool,
+    pub execution_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PendingOrders {
+    pub total: u32,
+    pub orders: Vec<PendingOrder>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PendingOrder {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<String>,
+    pub intent: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

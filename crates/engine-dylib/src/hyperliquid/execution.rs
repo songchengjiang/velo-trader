@@ -29,6 +29,8 @@ use super::{
     HTTP_TIMEOUT_SECS, TestnetMarketCatalog, WS_INIT_TIMEOUT, init_step, testnet_info_step,
 };
 
+#[cfg(feature = "recovery-fixture")]
+mod recovery_fixture;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -102,6 +104,8 @@ pub struct TestnetExecution {
     pub(super) account_id: AccountId,
     instrument: InstrumentAny,
     pub(super) socket: HyperliquidWebSocketClient,
+    #[cfg(feature = "recovery-fixture")]
+    pub(super) recovery_fixture_info: Option<HyperliquidRawHttpClient>,
 }
 
 impl TestnetExecution {
@@ -165,6 +169,8 @@ impl TestnetExecution {
                 account_id,
                 instrument,
                 socket: socket.clone(),
+                #[cfg(feature = "recovery-fixture")]
+                recovery_fixture_info: None,
             },
             TestnetExecutionEvents { socket },
             markets,
@@ -173,6 +179,10 @@ impl TestnetExecution {
 
     pub fn account_address(&self) -> &str {
         &self.account_address
+    }
+
+    pub fn execution_connected(&self) -> bool {
+        self.socket.is_active()
     }
 
     pub fn instrument(&self) -> &InstrumentAny {

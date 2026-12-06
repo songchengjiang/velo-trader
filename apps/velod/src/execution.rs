@@ -225,7 +225,7 @@ pub async fn execute(
             ));
         }
         Action::NativeTwap { .. } | Action::TrailingStop { .. } => {
-            result.exchange = Some(native::submit(execution, command, quote).await?);
+            result.exchange = Some(native::submit(live, expression, command, quote).await?);
         }
         Action::Twap { .. } => {
             return Err(unsupported(

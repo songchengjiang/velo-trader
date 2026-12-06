@@ -35,6 +35,13 @@ pub struct TestnetMarketCatalog {
 }
 
 impl TestnetMarketCatalog {
+    #[cfg(feature = "recovery-fixture")]
+    pub(super) fn recovery_fixture(instrument: InstrumentAny) -> Self {
+        Self {
+            instruments: vec![instrument],
+        }
+    }
+
     /// Discovers markets with a public client, without account credentials.
     pub async fn load() -> Result<Self, MarketError> {
         let http =

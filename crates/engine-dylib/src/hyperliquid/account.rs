@@ -334,7 +334,14 @@ impl TestnetExecution {
                 }),
             };
             // The adapter's high-level CLOID lookup only covers open orders.
-            serde_json::from_value::<HyperliquidOrderStatus>(raw_info(&request).await?)?
+            #[cfg(feature = "recovery-fixture")]
+            let info = match &self.recovery_fixture_info {
+                Some(client) => client.send_info_request_raw(&request).await?,
+                None => raw_info(&request).await?,
+            };
+            #[cfg(not(feature = "recovery-fixture"))]
+            let info = raw_info(&request).await?;
+            serde_json::from_value::<HyperliquidOrderStatus>(info)?
         };
         Ok(status.into_order())
     }

@@ -107,7 +107,7 @@ protect 50% sl 8% tp 15%
 
 ### 恢复未决委托
 
-执行模式在启动目录打开 Git 忽略的 `.velo-testnet.sqlite3`，按账户隔离记录。下单发送前先记录原 CLOID，之后保存下单回执及对账结果。服务启动、下单 WebSocket 重连或撤单后，通过 HTTP 按原 CLOID 跨市场对账未决委托并补查近期成交。查询到新状态时，服务输出 `order_recovered`。回执超时且暂时查不到时，保留未决记录以便继续查询，自动恢复始终使用原单号查单。手动查单时选回该订单所在市场。
+执行模式在启动目录打开 Git 忽略的 `.velo-testnet.sqlite3`，按账户隔离记录。普通委托发送前先记录原 CLOID，之后保存下单回执及对账结果。服务启动、下单 WebSocket 重连或撤单后，通过 HTTP 按原 CLOID 跨市场对账未决委托并补查近期成交。查询到新状态时，服务输出 `order_recovered`。回执超时且暂时查不到时，保留未决记录以便继续查询，自动恢复始终使用原单号查单。原生 TWAP 和追踪止损尚无场所 ID 时，可在 `query pending` 查看保留的本地请求编号和品种，通过场所历史核对。
 
 ## 构建与接线
 
@@ -118,13 +118,26 @@ protect 50% sl 8% tp 15%
 
 ## 两条验收路径
 
-在 `apps/velod/tests/step_07.rs` 创建离线用例，并把在线测试标记为 `#[ignore]`。下列命令为实现后的验收入口；CI 默认执行前两条。在线测试发现账户未配置、不可到达或限额不足时，应明确记录待验的具体步骤。
+离线回归包含在工作区测试中。在线验收使用 Node.js 22.13 或以上版本，从仓库根目录运行独立脚本。脚本通过实际 `velo` 与 `velod` 二进制执行命令，使用现有测试网凭据启动隔离 IPC 端点及订单日志。
 
-```sh
-cargo build --locked --release -p engine-dylib -p velod
-cargo test --locked --release -p velod --test step_07
-cargo test --locked --release -p velod --test step_07 testnet_order_lifecycle -- --ignored --exact
-cargo test --locked --release -p velod --test step_07 testnet_reduce_only -- --ignored --exact
+```powershell
+cargo test --locked --workspace
+cargo build --locked --workspace
+node scripts/acceptance-hyperliquid-testnet.mjs --execute --bin-dir target/debug
+```
+
+Windows 上先完成离线测试，再构建生产二进制。并行开展验收时，将同一次生产构建的 `velo.exe`、`velod.exe` 和 `engine_dylib.dll` 放到独立目录，并把该路径传给 `--bin-dir`。
+
+在线验收先确认 BTC 永续空仓、无挂单、无活动或未确认 TWAP，并检查测试 USDC 余额。常规委托和保护单用例按委托价计算的开仓名义额各限于 30 USDC，TWAP 按提交前报价估算的名义额限于 125 USDC。只用专用测试账户，验收期间保持该账户的 BTC 订单和仓位由脚本独占管理。脚本按本次订单编号撤单，并以成交记录核对剩余仓位。只有本次订单的成交净额与仓位相符时才发送只减仓平仓单。缺少归属证据或清理失败时，脚本记录已知编号并返回失败。
+
+默认依次运行限价挂单及重启、原生 TWAP、开仓与原生保护联动。可用 `--case lifecycle`、`--case twap` 或 `--case protection` 复跑单个场景。保护单默认等待自然行情 180 秒，可用 `--protection-wait-seconds` 设置等待时长。观察到一腿成交及另一腿以 `siblingFilledCanceled` 联动取消才算通过。未观察到这两个终态时，脚本保留最后一次查询和清理结果并返回状态码 `2`。任何运行或核对失败返回 `1`，全部选定场景通过返回 `0`。[Hyperliquid 订单终态](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
+
+脚本启动时打印脱敏证据文件 `target/hl-acceptance-*/acceptance.json`。证据包含源码修订、工作树状态、二进制 SHA-256、委托编号、场所状态和最终敞口，可在 Hyperliquid 测试网界面用相同编号核对。原始凭据只传给验收用的 `velod` 进程。订单日志留在隔离目录，用于核对丢失回执后的 CLOID。
+
+可用已生成的证据独立查询 Hyperliquid 测试网公开接口，核对委托号、终态、数量以及当前 BTC 仓位和活动委托。该入口只使用公开账户地址。
+
+```powershell
+node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json>
 ```
 
 | 路径 | 操作与通过条件 |
@@ -136,8 +149,15 @@ cargo test --locked --release -p velod --test step_07 testnet_reduce_only -- --i
 | 在线委托、重启、撤单 | 按当前最小约束选取预算内的限价和数量，用 post-only 下单；确认场所已收并按原客户单号查回，重启服务，再对该单撤余和验证终态。等待期间可能成交，应照实补记成交、费用和仓位；在预算内核对可用的只减仓路径，记录最终在场单和敞口 |
 | 独立在线只减仓 | 在专用测试账户中，核对可处置的实际单向仓位。初始为空时，使用操作者为此用例指定的测试名义额、价格边界和超时建立一笔可验证的仓位。按真实可减量、最小下单约束提交独立客户单号的 `reduce-only` 限价单，核对场所标志、成交、费用和净仓变化；从开仓到平仓的每一步都走 05/06。完成条件为场所证明仓位按预期减少且未反向，无未决挂单，最后余额和仓位一致。未得测试额度或缺少成交则记为未验证，保持对应能力关闭 |
 
-**随单保护单独验能力。** 在纸面适配器验证保护数量随开仓部分成交变化、断线后恢复和 `risk` 的计算；测试网适配器还需用锁定版本证明场所支持原生随单保护、触发语义、保护覆盖量和撤余后的终态。只有具备该能力的适配器才登记单独的在线测试 `testnet_attached_protection`，显式运行 `cargo test --locked --release -p velod --test step_07 testnet_attached_protection -- --ignored --exact`，并核对实际执行用例数及场所回报。普通挂撤或只减仓通过不能开启这项能力。若场所不支持或暂时无法验证，限价交易仍可按其证据交付，带原生止损的风险意图返回明确的能力缺失。
+**随单保护单独验能力。** 使用 `--case protection` 核对原生 GTC 主单成交、两腿状态、保护成交和联动撤销。场所未在等待窗口内触发时，在在线证据中保留已验证的主单与子单状态。将纸面或模拟适配器已覆盖的部分成交、断线恢复和保护计算与测试网结果分开记录。
 
 在线请求如果已发送但终态未知，保留原请求号、单号和未决清单，先查单并恢复。测试网未出现部分成交时，把现场观察与离线乱序样本的通过结果分别列出。若运行以全成或拒单告终，记录该路径并将尚未观察到的撤单回路列为待验；仅在上次已核清时用新的独立用例补测。若产生仓位，只在操作者已授权的测试账户限额内处理剩余测试仓位。
 
 使用 CLI 显式选择测试网 profile、绑定系统凭据引用、查询会话与场所能力，分别通过实际终端发单、查单、撤单并检查重启后仓位与余额。主钱包如需签署 Agent 授权，由用户通过已有的钱包完成；Velo 只接收交易凭据的受控引用、签名地址与授权状态。交接锁定版本、真实端点、终端运行记录、最后对账结果和未覆盖能力。若缺少可用测试账户，可并行做已就绪的 08、09；测试网必测项列为待验证，补齐证据后进入 10 的完整 CLI 验收。
+
+### 2026-12-06 测试网闭环结果
+
+- BTC 永续限价单 `66618119380` 挂单后重启 `velod`，按原 CLOID 查回同一 OID，随后确认撤销。
+- 原生 TWAP `21191` 获场所受理，随后撤销。历史状态为 `terminated`，成交量为 0 BTC。
+- 原生随单保护主单 `66618151743` 成交 0.00027 BTC。止盈单 `66618151744` 随自然行情触发并成交，止损单 `66618151745` 返回 `siblingFilledCanceled`。
+- 三个场景结束后，BTC 仓位、挂单和活动 TWAP 均为零。脱敏证据见本地 `target/hl-acceptance-Bz3BIo/acceptance.json`，官方接口独立核对见同目录的 `verification.json`。

@@ -10,7 +10,7 @@ use velo_command::{
     protocol::{
         AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CommandResult,
         ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind,
-        ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        RecoveryState, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
     },
 };
 
@@ -86,6 +86,59 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
                 page.page, page.total
             );
             write_instruments(output, &title, &page.instruments)
+        }
+        ExchangeResult::RecoveryStatus(status) => {
+            let state = match status.state {
+                RecoveryState::Disabled => "Disabled",
+                RecoveryState::Initializing => "Initializing",
+                RecoveryState::Ready => "Ready",
+                RecoveryState::WaitingForReconciliation => "Waiting for reconciliation",
+            };
+            table(
+                output,
+                "Service Status",
+                ["Field", "Value"],
+                [
+                    field("Recovery State", state),
+                    field("Account Configured", status.account_configured),
+                    field("Execution Connected", status.execution_connected),
+                    field("Unconfirmed Orders", status.pending_count),
+                    field("Unconfirmed Native Orders", status.native_unconfirmed_count),
+                    field(
+                        "Last Recovery Error",
+                        optional(status.last_error.as_deref()),
+                    ),
+                ],
+                "",
+            )
+        }
+        ExchangeResult::PendingOrders(pending) => {
+            let title = format!(
+                "Pending Orders ({} of {} shown)",
+                pending.orders.len(),
+                pending.total
+            );
+            table(
+                output,
+                &title,
+                ["Request ID", "CLOID", "Instrument", "Intent"],
+                pending.orders.iter().map(|order| {
+                    [
+                        order.request_id.clone(),
+                        optional(order.cloid.as_deref()),
+                        optional(order.instrument.as_deref()),
+                        order.intent.clone(),
+                    ]
+                }),
+                "No unconfirmed submissions",
+            )?;
+            if pending.orders.iter().any(|order| order.cloid.is_none()) {
+                writeln!(
+                    output,
+                    "  For a request without a CLOID, check 'query twap' or 'query history' for the selected market before submitting again."
+                )?;
+            }
+            Ok(())
         }
         ExchangeResult::Order(report) => write_order(output, report),
         ExchangeResult::Scale(result) => write_scale(output, result),
@@ -827,9 +880,75 @@ mod tests {
     use serde_json::json;
     use velo_command::protocol::{
         AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CommandError,
-        InstrumentPage, ProtectionLegResult, ScaleOrderResult, TrailingStopPlacedResult,
-        TwapCancelResult, TwapPlacedResult,
+        InstrumentPage, PendingOrder, PendingOrders, ProtectionLegResult, RecoveryStatus,
+        ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult, TwapPlacedResult,
     };
+
+    #[test]
+    fn shows_recovery_state_and_unconfirmed_submissions() {
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::RecoveryStatus(RecoveryStatus {
+                state: RecoveryState::WaitingForReconciliation,
+                pending_count: 2,
+                native_unconfirmed_count: 1,
+                account_configured: true,
+                execution_connected: false,
+                last_error: Some("Venue unavailable".into()),
+            }),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(
+            &rendered,
+            &["Recovery State", "Waiting for reconciliation"],
+        ));
+        assert!(has_row(&rendered, &["Execution Connected", "false"]));
+        assert!(has_row(&rendered, &["Unconfirmed Orders", "2"]));
+        assert!(has_row(&rendered, &["Unconfirmed Native Orders", "1"]));
+        assert!(has_row(
+            &rendered,
+            &["Last Recovery Error", "Venue unavailable"],
+        ));
+
+        let mut output = Vec::new();
+        let cloid = "0x00112233445566778899aabbccddeeff";
+        write_exchange(
+            &mut output,
+            &ExchangeResult::PendingOrders(PendingOrders {
+                total: 3,
+                orders: vec![
+                    PendingOrder {
+                        request_id: "r1".into(),
+                        cloid: Some(cloid.into()),
+                        instrument: None,
+                        intent: "buy 0.01".into(),
+                    },
+                    PendingOrder {
+                        request_id: "r2".into(),
+                        cloid: None,
+                        instrument: Some("BTC-USD-PERP.HYPERLIQUID".into()),
+                        intent: "twap buy 150$ over 10".into(),
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("Pending Orders (2 of 3 shown)"));
+        assert!(has_row(&rendered, &["r1", cloid, "-", "buy 0.01"]));
+        assert!(has_row(
+            &rendered,
+            &[
+                "r2",
+                "-",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "twap buy 150$ over 10"
+            ],
+        ));
+        assert!(rendered.contains("'query twap' or 'query history'"));
+    }
 
     #[test]
     fn instrument_list_shows_venue_symbol_and_pagination() {

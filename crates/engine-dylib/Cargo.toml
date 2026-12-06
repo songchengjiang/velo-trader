@@ -7,6 +7,9 @@ rust-version.workspace = true
 [lib]
 crate-type = ["dylib"]
 
+[features]
+recovery-fixture = []
+
 [dependencies]
 nautilus-common = { version = "=0.69.0", default-features = false }
 nautilus-core.workspace = true
