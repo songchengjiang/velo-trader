@@ -19,10 +19,12 @@ use nautilus_model::{
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, time::timeout};
 use velo_command::{
-    dsl::{COMMAND_HELP, compile},
+    dsl::{COMMAND_HELP, MarginMode, compile},
     ipc::{self, Endpoint, FRAME_VERSION, FrameError, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        CancelResult, CommandResult, Environment, ExchangeResult, MarketEstimate, Reply, Request,
+        CancelResult, CommandError, CommandResult, Environment, ExchangeResult, FundingPayment,
+        InstrumentInfo, MarginSettings, MarketEstimate, MarketProduct, PositionDetails, Reply,
+        Request,
     },
 };
 
@@ -110,6 +112,9 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
         None,
     )
     .with_price(quote.bid_price);
+    let mut historical_order = order.clone();
+    historical_order.order_status = OrderStatus::Canceled;
+    historical_order.post_only = true;
     let fill = FillReport::new(
         order.account_id,
         order.instrument_id,
@@ -168,6 +173,11 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             Some(ExchangeResult::Orders(vec![order])),
         ),
         (
+            "query history",
+            None,
+            Some(ExchangeResult::OrderHistory(vec![historical_order])),
+        ),
+        (
             "cancel 123456",
             None,
             Some(ExchangeResult::Cancel(CancelResult {
@@ -177,9 +187,34 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
         ("query fills", None, Some(ExchangeResult::Fills(vec![fill]))),
         ("query fills", None, Some(ExchangeResult::Fills(vec![]))),
         (
+            "query funding from 120 to 160",
+            None,
+            Some(ExchangeResult::Funding(vec![FundingPayment {
+                ts_ms: 155,
+                amount: "-0.01000000 USDC".parse().unwrap(),
+                position_size: "0.01000".parse().unwrap(),
+                funding_rate: "0.0000125".parse().unwrap(),
+            }])),
+        ),
+        (
+            "query leverage",
+            None,
+            Some(ExchangeResult::MarginSettings(MarginSettings {
+                leverage: 20,
+                mode: MarginMode::Isolated,
+            })),
+        ),
+        (
             "query positions",
             None,
-            Some(ExchangeResult::Positions(vec![position])),
+            Some(ExchangeResult::PositionDetails(vec![PositionDetails {
+                position,
+                mark_price: Some(quote.ask_price),
+                unrealized_pnl: Some("0.01000000 USDC".parse().unwrap()),
+                margin_used: Some("20.00000000 USDC".parse().unwrap()),
+                leverage: Some(20),
+                mode: Some(MarginMode::Isolated),
+            }])),
         ),
         (
             "query positions",
@@ -229,32 +264,50 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
                     &["44090.0", "0.00226", "99.64340000 USDC"],
                 );
             }
-            "query orders" => assert_table(
+            "query orders" | "query history" => assert_table(
                 &mut output,
-                "Open Orders",
+                if expression == "query orders" {
+                    "Open Orders"
+                } else {
+                    "Order History"
+                },
                 &[
                     "Instrument",
                     "Order ID",
+                    "CLOID",
                     "Side",
                     "Type",
+                    "TIF",
                     "Status",
                     "Qty",
                     "Filled",
                     "Limit",
                     "Trigger",
                     "Reduce",
+                    "Updated (ns)",
                 ],
                 &[
                     "BTC-USD-PERP.HYPERLIQUID",
                     "123456",
+                    "0x00112233445566778899aabbccddeeff",
                     "BUY",
                     "LIMIT",
-                    "ACCEPTED",
+                    if expression == "query orders" {
+                        "GTC"
+                    } else {
+                        "ALO"
+                    },
+                    if expression == "query orders" {
+                        "ACCEPTED"
+                    } else {
+                        "CANCELED"
+                    },
                     "0.01000",
                     "0.00000",
                     "44089.0",
                     "-",
                     "false",
+                    "124",
                 ],
             ),
             "cancel 123456" => assert_table(
@@ -291,6 +344,18 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
                     "126",
                 ],
             ),
+            "query funding from 120 to 160" => assert_table(
+                &mut output,
+                "Funding Payments",
+                &["Time (ms)", "Position Size", "Funding Rate", "Payment"],
+                &["155", "0.01000", "0.00125%", "-0.01000000 USDC"],
+            ),
+            "query leverage" => assert_table(
+                &mut output,
+                "Margin Settings",
+                &["Margin Mode", "Leverage"],
+                &["Isolated", "20x"],
+            ),
             "query positions" if empty_positions => {
                 assert_eq!(output.next().unwrap().trim(), "Positions");
                 assert_eq!(output.next().unwrap().trim(), "No open positions");
@@ -298,13 +363,29 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             "query positions" => assert_table(
                 &mut output,
                 "Positions",
-                &["Instrument", "Side", "Quantity", "Avg Open", "Liquidation"],
+                &[
+                    "Instrument",
+                    "Side",
+                    "Quantity",
+                    "Avg Open",
+                    "Mark",
+                    "Unrealized P&L",
+                    "Liquidation",
+                    "Margin Mode",
+                    "Leverage",
+                    "Margin Used",
+                ],
                 &[
                     "BTC-USD-PERP.HYPERLIQUID",
                     "LONG",
                     "0.01000",
                     "44089.0",
+                    "44090.0",
+                    "0.01000000 USDC",
                     "30000.0",
+                    "Isolated",
+                    "20x",
+                    "20.00000000 USDC",
                 ],
             ),
             _ => {}
@@ -316,11 +397,148 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
     assert_eq!(output.next(), None);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() {
+    let namespace = format!("step02-market-{}", std::process::id());
+    let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
+    let mut listener = ipc::LocalListener::bind(&endpoint).unwrap();
+    let start = || {
+        RunningCli(
+            cli_command(&namespace)
+                .args(["--environment", "testnet"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut first = start();
+    let mut second = start();
+    for (is_first, command, expected, confirmed) in [
+        (true, "use eth", None, Some("ETH")),
+        (true, "use missing", Some("ETH"), None),
+        (false, "query instrument btc", None, Some("BTC")),
+        (true, "query instrument bTc", Some("ETH"), Some("BTC")),
+        (true, "query instrument", Some("ETH"), Some("ETH")),
+    ] {
+        if is_first {
+            first.send(command);
+        } else {
+            second.send(command);
+        }
+        timeout(WAIT, async {
+            let mut stream = listener.accept().await.unwrap();
+            let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(request.expression, command);
+            assert_eq!(request.instrument.as_deref(), expected);
+            let reply = match confirmed {
+                Some(symbol) => Reply::CommandResult {
+                    simulated: false,
+                    result: CommandResult {
+                        command: compile(command).unwrap(),
+                        limit: None,
+                        quote: None,
+                        market_estimate: None,
+                        exchange: Some(ExchangeResult::Instrument(InstrumentInfo {
+                            symbol: symbol.into(),
+                            instrument: InstrumentId::from(
+                                format!("{symbol}-USD-PERP.HYPERLIQUID").as_str(),
+                            ),
+                            product: MarketProduct::Perpetual,
+                            price_increment: Price::from("0.1"),
+                            size_increment: Quantity::from("0.001"),
+                        })),
+                    },
+                },
+                None => Reply::CommandError {
+                    error: CommandError::new("unknown_instrument", "Unknown instrument"),
+                },
+            };
+            write_frame(&mut stream, &reply).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    first.send("exit");
+    second.send("exit");
+    assert_eq!(wait_for_exit(&mut first.0, "velo").code(), Some(1));
+    assert!(wait_for_exit(&mut second.0, "velo").success());
+}
+
+#[test]
+fn cli_requires_an_explicit_instrument_for_orders_and_market_queries() {
+    let service = RunningService::start();
+    let mut cli = RunningCli(
+        service
+            .cli_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    cli.send("query instruments");
+    let result = service.event("command_result");
+    assert_eq!(
+        result["result"]["exchange"]["data"]["instruments"][0]["symbol"],
+        "BTC"
+    );
+    cli.send("query instrument bTc");
+    let result = service.event("command_result");
+    assert_eq!(result["result"]["exchange"]["data"]["symbol"], "BTC");
+
+    for expression in ["query instrument", "query quote", LIMIT] {
+        cli.send(expression);
+        let error = service.event("command_error");
+        assert_eq!(
+            error["error"]["code"], "instrument_required",
+            "{expression}"
+        );
+    }
+
+    cli.send("use bTc");
+    let result = service.event("command_result");
+    assert_eq!(result["result"]["exchange"]["data"]["symbol"], "BTC");
+    cli.send("query instrument");
+    let result = service.event("command_result");
+    assert_eq!(result["result"]["exchange"]["data"]["symbol"], "BTC");
+    cli.send(LIMIT);
+    assert_limit(&service.event("command_result"), "BUY");
+
+    cli.send("exit");
+    assert_eq!(wait_for_exit(&mut cli.0, "velo").code(), Some(1));
+    let mut stderr = String::new();
+    cli.0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(stderr.matches("instrument_required").count(), 3, "{stderr}");
+    assert!(stderr.contains("use <symbol>"), "{stderr}");
+    assert!(stderr.contains("query instruments"), "{stderr}");
+
+    let output = service.cli(&[LIMIT]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("instrument_required"));
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "instrument_required"
+    );
+
+    let output = service.cli(&["--instrument", "BTC", LIMIT]);
+    assert_limit_table(&mut cli_success_lines(&output, LIMIT));
+    assert_limit(&service.event("command_result"), "BUY");
+    service.stop();
+}
+
 #[test]
 fn cli_sends_commands_and_velod_prints_results_and_errors() {
     let service = RunningService::start();
 
-    let output = service.cli(&["limit", "buy", "500$", "at", "50000"]);
+    let output = service.cli(&["--instrument", "BTC", "limit", "buy", "500$", "at", "50000"]);
     let mut cli_output = cli_success_lines(&output, LIMIT);
     assert_limit_table(&mut cli_output);
     assert_eq!(cli_output.next(), None);
@@ -343,7 +561,7 @@ fn cli_sends_commands_and_velod_prints_results_and_errors() {
         assert_eq!(service.event("command_error")["error"]["code"], code);
     }
 
-    let output = service.cli(&[LIMIT]);
+    let output = service.cli(&["--instrument", "BTC", LIMIT]);
     let mut cli_output = cli_success_lines(&output, LIMIT);
     assert_limit_table(&mut cli_output);
     assert_eq!(cli_output.next(), None);
@@ -366,6 +584,12 @@ fn cli_simulates_every_dsl_action() {
             "cancel",
             "/action/order_id",
             json!("12345678-9abc-42ef-8012-abcdef012345"),
+        ),
+        (
+            "cancel twap 123",
+            "cancel_twap",
+            "/action/twap_id",
+            json!(123),
         ),
         ("close", "close", "/reduce_only", json!(true)),
         (
@@ -413,6 +637,18 @@ fn cli_simulates_every_dsl_action() {
             json!("60"),
         ),
         (
+            "twap buy 0.025 over 5 randomize",
+            "native_twap",
+            "/action/minutes",
+            json!(5),
+        ),
+        (
+            "trailing sell 0.025 by 1.5% activate 50000 reduce",
+            "trailing_stop",
+            "/action/retracement/value/decimal",
+            json!("1.5"),
+        ),
+        (
             "strat set hl_grid @skew=0.35 @max_inv=20000$",
             "strategy",
             "/action/command/operation",
@@ -428,7 +664,7 @@ fn cli_simulates_every_dsl_action() {
     ];
 
     for (expression, kind, property, expected) in cases {
-        let output = service.cli(&[expression]);
+        let output = service.cli(&["--instrument", "BTC", expression]);
         assert_eq!(cli_success_lines(&output, expression).next(), None);
         let reply = service.event("command_result");
         assert_eq!(reply["simulated"], true, "{expression}: {reply}");
@@ -448,6 +684,7 @@ fn cli_session_accepts_more_commands_after_an_error() {
     let mut cli = RunningCli(
         service
             .cli_command()
+            .args(["--instrument", "BTC"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -456,6 +693,8 @@ fn cli_session_accepts_more_commands_after_an_error() {
     );
     let stdout = lines(cli.0.stdout.take().unwrap());
     let mut output = cli_output(&stdout);
+    let selection = service.event("command_result");
+    assert_eq!(selection["result"]["exchange"]["data"]["symbol"], "BTC");
 
     cli.send(LIMIT);
     assert_limit(&service.event("command_result"), "BUY");
@@ -501,6 +740,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
     let target = "x".repeat(4_000);
     let request = Request {
         expression: format!("query {target}"),
+        instrument: Some("BTC".into()),
     };
 
     timeout(WAIT, async {
@@ -521,6 +761,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
             &mut stream,
             &Request {
                 expression: LIMIT.into(),
+                instrument: Some("BTC".into()),
             },
         )
         .await
@@ -546,12 +787,16 @@ async fn malformed_frames_do_not_interrupt_following_commands() {
         drop(ipc::connect(&endpoint).await.unwrap());
 
         let mut truncated = ipc::connect(&endpoint).await.unwrap();
-        truncated.write_all(&[3, 0]).await.unwrap();
+        truncated
+            .write_all(&FRAME_VERSION.0.to_le_bytes())
+            .await
+            .unwrap();
         drop(truncated);
 
         for (length, major) in [
             (MAX_FRAME_BYTES as u32 + 1, FRAME_VERSION.0),
             (1, FRAME_VERSION.0 + 1),
+            (1, FRAME_VERSION.0 - 1),
         ] {
             let mut invalid = ipc::connect(&endpoint).await.unwrap();
             let mut header = [0; ipc::FRAME_HEADER_BYTES];
@@ -573,6 +818,7 @@ async fn malformed_frames_do_not_interrupt_following_commands() {
             &mut healthy,
             &Request {
                 expression: LIMIT.into(),
+                instrument: Some("BTC".into()),
             },
         )
         .await

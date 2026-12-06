@@ -11,7 +11,8 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
-use engine_dylib::hyperliquid::TestnetExecution;
+use engine_dylib::hyperliquid::{TestnetExecution, TestnetMarketCatalog};
+use nautilus_model::instruments::InstrumentAny;
 use thiserror::Error;
 use tokio::runtime::Builder;
 use tokio::sync::{oneshot, watch};
@@ -116,26 +117,35 @@ fn run(args: Args) -> Result<(), RunError> {
         let shutdown = wait_for_shutdown(signals, stdin_eof);
         tokio::pin!(shutdown);
         let reports = reporter.sender();
-        let execution = if let Some(credentials) = credentials {
+        let (execution, markets) = if let Some(credentials) = credentials {
             let connect =
                 TestnetExecution::connect(credentials.private_key, credentials.account_address);
-            let (execution, events) = tokio::select! {
+            let (execution, events, catalog) = tokio::select! {
                 result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
                 result = connect => result.map_err(RunError::Execution)?,
             };
+            let catalog = std::sync::Arc::new(catalog);
             let journal = journal::Journal::open(
                 std::path::Path::new(".velo-testnet.sqlite3"),
                 execution.account_address(),
             )
             .map_err(RunError::Journal)?;
-            Some(live::LiveExecution::start(
+            let live = live::LiveExecution::start(
                 execution,
                 events,
                 journal,
                 reports.clone(),
-            ))
+                catalog.clone(),
+            );
+            (Some(live), Some(catalog))
+        } else if args.environment == Environment::Testnet && !args.offline {
+            let catalog = tokio::select! {
+                result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
+                catalog = TestnetMarketCatalog::load() => catalog.map_err(RunError::Execution)?,
+            };
+            (None, Some(std::sync::Arc::new(catalog)))
         } else {
-            None
+            (None, None)
         };
         report(service.status()).map_err(RunError::Status)?;
         if execution.is_some() {
@@ -143,15 +153,26 @@ fn run(args: Args) -> Result<(), RunError> {
                 .map_err(RunError::Status)?;
         }
         if args.environment == Environment::Testnet && !args.offline {
-            let instrument = execution
-                .as_ref()
-                .map(|live| live.execution.instrument().clone());
+            let instrument =
+                markets
+                    .as_ref()
+                    .and_then(|catalog| match catalog.resolve("BTC").ok()? {
+                        InstrumentAny::CryptoPerpetual(perp) => Some(perp.clone()),
+                        _ => None,
+                    });
             let (quotes, market_data) = watch::channel(None);
             let (stop_feed, feed_shutdown) = oneshot::channel();
             let market_reports = reports.clone();
             let commands = async {
-                let result =
-                    local::run(listener, shutdown, Some(market_data), execution, reports).await;
+                let result = local::run(
+                    listener,
+                    shutdown,
+                    Some(market_data),
+                    execution,
+                    markets,
+                    reports,
+                )
+                .await;
                 let _ = stop_feed.send(());
                 result
             };
@@ -161,7 +182,7 @@ fn run(args: Args) -> Result<(), RunError> {
             );
             result.map_err(RunError::Ipc)
         } else {
-            local::run(listener, shutdown, None, None, reports)
+            local::run(listener, shutdown, None, None, markets, reports)
                 .await
                 .map_err(RunError::Ipc)
         }

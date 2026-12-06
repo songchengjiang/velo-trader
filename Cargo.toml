@@ -5,6 +5,7 @@ members = [
     "crates/engine-dylib",
     "crates/velo-command",
 ]
+exclude = ["vendor/nautilus-hyperliquid"]
 resolver = "3"
 
 [workspace.package]
@@ -24,6 +25,9 @@ tempfile = "3"
 thiserror = "2"
 tokio = "1"
 velo-command = { path = "crates/velo-command" }
+
+[patch.crates-io]
+nautilus-hyperliquid = { path = "vendor/nautilus-hyperliquid" }
 
 # Keep the Windows Rust dylib below the PE export limit in development builds.
 [profile.dev]

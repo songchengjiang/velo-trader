@@ -18,7 +18,8 @@ pub use platform::{LocalClient, LocalConnection, LocalListener, connect};
 
 use crate::protocol::Environment;
 
-pub const FRAME_VERSION: (u16, u16) = (3, 0);
+// Older daemons silently ignored a requested instrument, which could route an order to BTC.
+pub const FRAME_VERSION: (u16, u16) = (4, 0);
 pub const FRAME_HEADER_BYTES: usize = 8;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 

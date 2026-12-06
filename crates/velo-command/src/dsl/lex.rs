@@ -75,6 +75,14 @@ impl<'a> Lexer<'a> {
             b'.' if suffix.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => self.number(),
             b'\'' | b'"' => self.quoted(first)?,
             b'$' | b'@' => self.reference(first)?,
+            b'#' => {
+                self.offset += 1;
+                self.consume(identifier_byte);
+                if self.offset == start + 1 {
+                    return Err(self.missing_name("Expected an outcome symbol after #"));
+                }
+                (Kind::Symbol, &self.input[start..self.offset])
+            }
             b'-' if suffix.starts_with("--") => self.flag()?,
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 self.consume(identifier_byte);

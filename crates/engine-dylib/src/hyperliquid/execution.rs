@@ -5,32 +5,32 @@ use nautilus_hyperliquid::{
     common::{
         credential::Secrets,
         enums::{HyperliquidEnvironment, HyperliquidInfoRequestType},
-        parse::derive_market_order_price,
+        parse::{clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price},
     },
     http::{
         HyperliquidHttpClient,
         client::HyperliquidRawHttpClient,
         error::Error as ExchangeError,
-        models::Cloid,
+        models::{AssetId, Cloid},
         query::{InfoRequest, InfoRequestParams, SpotClearinghouseStateParams},
     },
     websocket::{HyperliquidWebSocketClient, NautilusWsMessage},
 };
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, OrderType, TimeInForce},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
     identifiers::{AccountId, ClientOrderId},
-    instruments::{CryptoPerpetual, Instrument, InstrumentAny},
+    instruments::{Instrument, InstrumentAny},
     reports::OrderStatusReport,
-    types::{Price, Quantity},
+    types::{Currency, Price, Quantity},
 };
 
 use super::{
-    HTTP_INIT_TIMEOUT, HTTP_TIMEOUT_SECS, WS_INIT_TIMEOUT, init_step, load_testnet_btc_perpetual,
+    HTTP_TIMEOUT_SECS, TestnetMarketCatalog, WS_INIT_TIMEOUT, init_step, testnet_info_step,
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const POST_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -60,6 +60,8 @@ impl TestnetExecutionEvents {
 pub struct TestnetOrder {
     pub side: OrderSide,
     pub order_type: OrderType,
+    pub time_in_force: TimeInForce,
+    pub post_only: bool,
     pub quantity: Quantity,
     pub price: Option<Price>,
     pub trigger_price: Option<Price>,
@@ -93,11 +95,12 @@ impl fmt::Display for SubmitError {
 
 impl Error for SubmitError {}
 
+#[derive(Clone)]
 pub struct TestnetExecution {
     pub(super) signer: HyperliquidHttpClient,
     pub(super) account_address: String,
     pub(super) account_id: AccountId,
-    instrument: CryptoPerpetual,
+    instrument: InstrumentAny,
     pub(super) socket: HyperliquidWebSocketClient,
 }
 
@@ -105,7 +108,8 @@ impl TestnetExecution {
     pub async fn connect(
         private_key: String,
         configured_address: String,
-    ) -> Result<(Self, TestnetExecutionEvents), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
+    {
         let environment = HyperliquidEnvironment::Testnet;
         let secrets = Secrets::from_private_key(&private_key, None, environment).map_err(|_| {
             io::Error::new(
@@ -133,17 +137,20 @@ impl TestnetExecution {
         signer.set_normalize_prices(false);
 
         let signer_address = signer.get_user_address()?;
-        let (_, instrument) = tokio::try_join!(
+        let (_, markets) = tokio::try_join!(
             verify_signer_account(signer_address, &account_address),
-            load_testnet_btc_perpetual(&signer),
+            TestnetMarketCatalog::load(),
         )?;
-        signer.cache_instrument(&InstrumentAny::CryptoPerpetual(instrument.clone()));
+        let instrument = markets.resolve("BTC")?.clone();
+        for market in markets.instruments() {
+            signer.cache_instrument(market);
+        }
         if signer
-            .get_asset_index(instrument.id.symbol.as_str())
+            .get_asset_index(instrument.id().symbol.as_str())
             .is_none()
         {
             return Err(
-                io::Error::other("BTC perpetual testnet asset index is unavailable").into(),
+                io::Error::other("Default BTC perpetual asset index is unavailable").into(),
             );
         }
 
@@ -160,6 +167,7 @@ impl TestnetExecution {
                 socket: socket.clone(),
             },
             TestnetExecutionEvents { socket },
+            markets,
         ))
     }
 
@@ -167,8 +175,42 @@ impl TestnetExecution {
         &self.account_address
     }
 
-    pub fn instrument(&self) -> &CryptoPerpetual {
+    pub fn instrument(&self) -> &InstrumentAny {
         &self.instrument
+    }
+
+    pub fn for_instrument(&self, instrument: &InstrumentAny) -> Self {
+        let mut execution = self.clone();
+        execution.instrument = instrument.clone();
+        execution
+    }
+
+    pub fn is_perpetual(&self) -> bool {
+        matches!(self.instrument, InstrumentAny::CryptoPerpetual(_))
+    }
+
+    pub fn dex(&self) -> Option<&str> {
+        match &self.instrument {
+            InstrumentAny::CryptoPerpetual(perp) => {
+                perp.raw_symbol.as_str().split_once(':').map(|(dex, _)| dex)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn collateral_currency(&self) -> Currency {
+        self.instrument.settlement_currency()
+    }
+
+    pub(super) fn asset_index(&self) -> Result<AssetId, SubmitError> {
+        self.signer
+            .get_asset_index(self.instrument.id().symbol.as_str())
+            .ok_or_else(|| {
+                SubmitError::new(
+                    "execution_unavailable",
+                    "The selected market's testnet asset index is unavailable",
+                )
+            })
     }
 
     pub fn market_price(
@@ -176,20 +218,62 @@ impl TestnetExecution {
         quote: &QuoteTick,
         side: OrderSide,
     ) -> Result<Price, Box<dyn Error + Send + Sync>> {
+        self.market_price_with_slippage(quote, side, None)
+    }
+
+    /// Computes the price bound for an IOC market order at the given best quote.
+    pub fn market_price_with_slippage(
+        &self,
+        quote: &QuoteTick,
+        side: OrderSide,
+        slippage_bps: Option<u32>,
+    ) -> Result<Price, Box<dyn Error + Send + Sync>> {
         if quote.instrument_id != self.instrument.id()
             || !quote.bid_price.is_positive()
             || !quote.ask_price.is_positive()
             || quote.bid_price > quote.ask_price
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid BTC quote").into());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid quote for the selected instrument",
+            )
+            .into());
         }
-        let price = Price::from_decimal(derive_market_order_price(
-            quote,
-            side == OrderSide::Buy,
-            self.instrument.price_precision(),
-            self.signer.market_order_slippage_bps(),
-        ))?;
-        Ok(self.instrument.try_normalize_price(price)?)
+        let is_buy = side == OrderSide::Buy;
+        let precision = self.instrument.price_precision();
+        let Some(slippage_bps) = slippage_bps else {
+            let price = Price::from_decimal(derive_market_order_price(
+                quote,
+                is_buy,
+                precision,
+                self.signer.market_order_slippage_bps(),
+            ))?;
+            return Ok(self.instrument.try_normalize_price(price)?);
+        };
+
+        let best = if is_buy {
+            quote.ask_price
+        } else {
+            quote.bid_price
+        };
+        let cap = derive_limit_from_trigger(best.as_decimal(), is_buy, slippage_bps);
+        if !cap.is_sign_positive() || cap.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Market slippage must leave a positive execution price",
+            )
+            .into());
+        }
+        let magnitude = cap.mantissa().unsigned_abs().ilog10() as i32 - cap.scale() as i32;
+        // Integer prices are always legal. At lower prices up to five significant digits can be used.
+        let precision = precision.min((4 - magnitude).max(0) as u8);
+        // A buy may spend less than its cap and a sell may accept more than its floor.
+        let price = Price::from_decimal(clamp_price_to_precision(cap, precision, !is_buy))?;
+        let price = self.instrument.try_normalize_price(price)?;
+        if (is_buy && price < best) || (!is_buy && price > best) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "The requested market slippage is too small to reach the best quote at a valid price").into());
+        }
+        Ok(price)
     }
 
     /// Allocates both order identifiers before any exchange dispatch.
@@ -213,17 +297,36 @@ impl TestnetExecution {
         order: TestnetOrder,
         identity: &OrderIdentity,
     ) -> Result<OrderStatusReport, SubmitError> {
-        let time_in_force = match (order.order_type, order.price, order.trigger_price) {
-            (OrderType::Market, Some(_), None) => TimeInForce::Ioc,
-            (OrderType::Limit, Some(_), None) | (OrderType::StopMarket, None, Some(_)) => {
-                TimeInForce::Gtc
-            }
+        match (
+            order.order_type,
+            order.time_in_force,
+            order.post_only,
+            order.price,
+            order.trigger_price,
+        ) {
+            (OrderType::Market, TimeInForce::Ioc, false, Some(_), None)
+            | (OrderType::Limit, TimeInForce::Gtc, _, Some(_), None)
+            | (OrderType::Limit, TimeInForce::Ioc, false, Some(_), None)
+            | (
+                OrderType::StopMarket | OrderType::MarketIfTouched,
+                TimeInForce::Gtc,
+                false,
+                None,
+                Some(_),
+            )
+            | (
+                OrderType::StopLimit | OrderType::LimitIfTouched,
+                TimeInForce::Gtc,
+                false,
+                Some(_),
+                Some(_),
+            ) => {}
             _ => {
                 return Err(SubmitError::invalid(
-                    "Invalid market, limit, or stop order parameters",
+                    "Invalid order prices, time in force, or post-only instruction",
                 ));
             }
-        };
+        }
         let quantity = self
             .instrument
             .try_normalize_qty(order.quantity)
@@ -233,11 +336,11 @@ impl TestnetExecution {
         }
         let price = order
             .price
-            .map(|value| self.exact_price(value))
+            .map(|value| self.exact_venue_price(value, "Order price"))
             .transpose()?;
         let trigger_price = order
             .trigger_price
-            .map(|value| self.exact_price(value))
+            .map(|value| self.exact_venue_price(value, "Trigger price"))
             .transpose()?;
         if !self.socket.is_active() {
             return Err(SubmitError::new(
@@ -259,16 +362,35 @@ impl TestnetExecution {
                 order.side,
                 order.order_type,
                 quantity,
-                time_in_force,
+                order.time_in_force,
                 price,
                 trigger_price,
-                false,
+                order.post_only,
                 order.reduce_only,
             )
             .await;
 
         match result {
-            Ok(Some(report)) => Ok(report.with_reduce_only(order.reduce_only)),
+            Ok(Some(report)) => {
+                let mut report = report
+                    .with_reduce_only(order.reduce_only)
+                    .with_post_only(order.post_only);
+                if trigger_price.is_some() {
+                    report = report.with_trigger_type(TriggerType::MarkPrice);
+                }
+                // The post reply's `filled` status includes partial IOC executions.
+                if order.time_in_force == TimeInForce::Ioc
+                    && matches!(
+                        report.order_status,
+                        OrderStatus::Filled | OrderStatus::PartiallyFilled
+                    )
+                    && report.filled_qty < report.quantity
+                {
+                    report.order_status = OrderStatus::Canceled;
+                    report = report.with_cancel_reason("Unfilled remainder canceled".to_owned());
+                }
+                Ok(report)
+            }
             Err(
                 error @ (ExchangeError::BadRequest(_)
                 | ExchangeError::RateLimit { .. }
@@ -293,13 +415,28 @@ impl TestnetExecution {
         }
     }
 
-    fn exact_price(&self, price: Price) -> Result<Price, SubmitError> {
+    pub(super) fn exact_price(&self, price: Price) -> Result<Price, SubmitError> {
         let price = self
             .instrument
             .try_normalize_price(price)
             .map_err(|error| SubmitError::invalid(error.to_string()))?;
         if !price.is_positive() {
             return Err(SubmitError::invalid("Price must be positive"));
+        }
+        Ok(price)
+    }
+
+    pub(super) fn exact_venue_price(
+        &self,
+        price: Price,
+        label: &str,
+    ) -> Result<Price, SubmitError> {
+        let price = self.exact_price(price)?;
+        let decimal = price.as_decimal().normalize();
+        if !decimal.fract().is_zero() && decimal.mantissa().unsigned_abs().ilog10() >= 5 {
+            return Err(SubmitError::invalid(format!(
+                "{label} must follow Hyperliquid's five-significant-digit price rule"
+            )));
         }
         Ok(price)
     }
@@ -327,9 +464,8 @@ async fn verify_signer_account(
             user: signer_address.clone(),
         }),
     };
-    let role = init_step(
+    let role = testnet_info_step(
         "Hyperliquid testnet signer account verification (userRole)",
-        HTTP_INIT_TIMEOUT,
         http.send_info_request_raw(&request),
     )
     .await?;

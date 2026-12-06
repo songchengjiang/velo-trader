@@ -2,16 +2,18 @@ use std::{fmt, str::FromStr};
 
 use nautilus_model::{
     data::QuoteTick,
+    enums::OrderSide,
     events::AccountState,
     identifiers::InstrumentId,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Price, Quantity},
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::dsl::{CompiledCommand, DslError};
+use crate::dsl::{CompiledCommand, DslError, MarginMode};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +57,8 @@ pub struct UnknownEnvironment(String);
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Request {
     pub expression: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -97,19 +101,257 @@ pub struct CommandResult {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ExchangeResult {
+    Instrument(InstrumentInfo),
+    Instruments(InstrumentPage),
     Order(OrderStatusReport),
+    Scale(ScaleResult),
+    ProtectedEntry(ProtectedEntryResult),
+    Amend(AmendResult),
     Cancel(CancelResult),
+    CancelBatch(CancelBatchResult),
+    TwapPlaced(TwapPlacedResult),
+    TwapHistory(Vec<TwapHistoryRow>),
+    TwapCancel(TwapCancelResult),
+    TrailingStopPlaced(TrailingStopPlacedResult),
     Orders(Vec<OrderStatusReport>),
+    OrderHistory(Vec<OrderStatusReport>),
+    Protection(Vec<ProtectionLegResult>),
     Fills(Vec<FillReport>),
+    Funding(Vec<FundingPayment>),
     Positions(Vec<PositionStatusReport>),
+    PositionDetails(Vec<PositionDetails>),
+    MarginSettings(MarginSettings),
+    MarginSettingsChange(MarginSettingsChange),
+    MarginAdjustment(MarginAdjustment),
     Account(AccountState),
     OrderStatus(Option<Value>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketProduct {
+    Perpetual,
+    Hip3,
+    Spot,
+    Outcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InstrumentInfo {
+    pub symbol: String,
+    pub instrument: InstrumentId,
+    pub product: MarketProduct,
+    pub price_increment: Price,
+    pub size_increment: Quantity,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct InstrumentPage {
+    pub instruments: Vec<InstrumentInfo>,
+    pub page: u32,
+    pub page_size: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PositionDetails {
+    pub position: PositionStatusReport,
+    pub mark_price: Option<Price>,
+    pub unrealized_pnl: Option<Money>,
+    pub margin_used: Option<Money>,
+    pub leverage: Option<u32>,
+    pub mode: Option<MarginMode>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FundingPayment {
+    pub ts_ms: u64,
+    pub amount: Money,
+    pub position_size: Decimal,
+    pub funding_rate: Decimal,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MarginSettings {
+    pub leverage: u32,
+    pub mode: MarginMode,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MarginSettingsChange {
+    pub requested: MarginSettings,
+    pub observed: Option<MarginSettings>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MarginAdjustment {
+    pub change: Money,
+    pub margin_used: Option<Money>,
 }
 
 /// Identifies an order whose cancellation was acknowledged by the venue.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CancelResult {
     pub order_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AmendResult {
+    pub order_id: String,
+    pub cloid: String,
+    pub limit_price: Price,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<Quantity>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ScaleResult {
+    pub instrument: InstrumentId,
+    pub orders: Vec<ScaleOrderResult>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ScaleOrderResult {
+    pub price: Price,
+    pub quantity: Quantity,
+    pub cloid: String,
+    pub outcome: ScaleOrderOutcome,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum ScaleOrderOutcome {
+    Accepted(OrderStatusReport),
+    Rejected(CommandError),
+    Unknown(CommandError),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TwapHistoryRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twap_id: Option<u64>,
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub size: Decimal,
+    pub executed_size: Decimal,
+    pub executed_notional: Decimal,
+    pub minutes: u32,
+    pub reduce_only: bool,
+    pub randomize: bool,
+    pub status: String,
+    pub status_description: String,
+    pub ts_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TwapCancelResult {
+    pub twap_id: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TwapPlacedResult {
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub quantity: Quantity,
+    pub twap_id: u64,
+    pub minutes: u32,
+    pub randomize: bool,
+    pub reduce_only: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TrailingStopPlacedResult {
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub quantity: Quantity,
+    pub order_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracement_percent: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracement_price: Option<Price>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_price: Option<Price>,
+    pub reduce_only: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CancelBatchResult {
+    pub canceled: usize,
+    pub rejected: usize,
+    pub unknown: usize,
+    pub not_sent: usize,
+    pub items: Vec<CancelBatchItem>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CancelBatchItem {
+    pub order_id: String,
+    pub status: CancelBatchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelBatchStatus {
+    Canceled,
+    Rejected,
+    Unknown,
+    NotSent,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionKind {
+    StopLoss,
+    TakeProfit,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProtectionLegResult {
+    pub kind: ProtectionKind,
+    pub cloid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_price: Option<Price>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<OrderStatusReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CommandError>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProtectedEntryResult {
+    pub entry_cloid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<OrderStatusReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_error: Option<CommandError>,
+    pub legs: Vec<AttachedProtectionLeg>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AttachedProtectionLeg {
+    pub kind: ProtectionKind,
+    pub cloid: String,
+    pub state: AttachedProtectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_price: Option<Price>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<OrderStatusReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CommandError>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachedProtectionState {
+    WaitingForFill,
+    WaitingForTrigger,
+    Working,
+    Finished,
+    NotPlaced,
+    Rejected,
+    Unknown,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -153,5 +395,24 @@ impl From<DslError> for CommandError {
             message: error.message,
             offset: Some(error.offset),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_instrument_is_optional_and_preserved() {
+        let body = serde_json::json!({"expression": "query quote"});
+        let mut request: Request = serde_json::from_value(body.clone()).unwrap();
+        assert!(request.instrument.is_none());
+        assert_eq!(serde_json::to_value(&request).unwrap(), body);
+
+        request.instrument = Some("dex:COIN".into());
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!(body["instrument"], "dex:COIN");
+        let decoded: Request = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded.instrument.as_deref(), Some("dex:COIN"));
     }
 }

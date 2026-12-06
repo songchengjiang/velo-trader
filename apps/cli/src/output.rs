@@ -6,8 +6,12 @@ use std::{
 use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Money};
 use serde_json::Value;
 use velo_command::{
-    dsl::Action,
-    protocol::{CommandResult, ExchangeResult},
+    dsl::{Action, MarginMode},
+    protocol::{
+        AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CommandResult,
+        ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind,
+        ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+    },
 };
 
 pub fn write_result(output: &mut impl Write, result: &CommandResult) -> io::Result<()> {
@@ -72,7 +76,37 @@ pub fn write_result(output: &mut impl Write, result: &CommandResult) -> io::Resu
 
 fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Result<()> {
     match exchange {
+        ExchangeResult::Instrument(info) => {
+            write_instruments(output, "Instrument", std::slice::from_ref(info))
+        }
+        ExchangeResult::Instruments(page) => {
+            let page_count = page.total.div_ceil(page.page_size.max(1)).max(1);
+            let title = format!(
+                "Instruments (page {} of {page_count}, {} total)",
+                page.page, page.total
+            );
+            write_instruments(output, &title, &page.instruments)
+        }
         ExchangeResult::Order(report) => write_order(output, report),
+        ExchangeResult::Scale(result) => write_scale(output, result),
+        ExchangeResult::ProtectedEntry(result) => write_protected_entry(output, result),
+        ExchangeResult::Amend(receipt) => table(
+            output,
+            "Amend Receipt",
+            [
+                "Original Order ID",
+                "Client Order ID",
+                "Limit Price",
+                "New Quantity",
+            ],
+            [[
+                receipt.order_id.clone(),
+                receipt.cloid.clone(),
+                receipt.limit_price.to_string(),
+                optional(receipt.quantity),
+            ]],
+            "",
+        ),
         ExchangeResult::Cancel(cancel) => table(
             output,
             "Cancel Receipt",
@@ -80,36 +114,98 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             [[cancel.order_id.clone(), "CANCELED".into()]],
             "",
         ),
-        ExchangeResult::Orders(orders) => table(
+        ExchangeResult::CancelBatch(batch) => write_cancel_batch(output, batch),
+        ExchangeResult::TwapPlaced(receipt) => table(
             output,
-            "Open Orders",
+            "TWAP Order Receipt",
+            ["Field", "Value"],
             [
-                "Instrument",
-                "Order ID",
-                "Side",
-                "Type",
-                "Status",
-                "Qty",
-                "Filled",
-                "Limit",
-                "Trigger",
-                "Reduce",
+                field("TWAP ID", receipt.twap_id),
+                field("Instrument", receipt.instrument),
+                field("Side", receipt.side),
+                field("Quantity", receipt.quantity),
+                field("Minutes", receipt.minutes),
+                field("Randomize", receipt.randomize),
+                field("Reduce Only", receipt.reduce_only),
+                field("Status", "RUNNING"),
             ],
-            orders.iter().map(|order| {
+            "",
+        ),
+        ExchangeResult::TwapHistory(history) => write_twap_history(output, history),
+        ExchangeResult::TwapCancel(receipt) => table(
+            output,
+            "TWAP Cancel Receipt",
+            ["TWAP ID", "Status"],
+            [[receipt.twap_id.to_string(), "CANCELED".into()]],
+            "",
+        ),
+        ExchangeResult::TrailingStopPlaced(receipt) => {
+            let retracement = receipt.retracement_percent.map_or_else(
+                || optional(receipt.retracement_price),
+                |percent| format!("{percent}%"),
+            );
+            table(
+                output,
+                "Trailing Stop Receipt",
+                ["Field", "Value"],
                 [
-                    order.instrument_id.to_string(),
-                    order.venue_order_id.to_string(),
-                    optional(order.order_side),
-                    order.order_type.to_string(),
-                    order.order_status.to_string(),
-                    order.quantity.to_string(),
-                    order.filled_qty.to_string(),
-                    optional(order.price),
-                    optional(order.trigger_price),
-                    order.reduce_only.to_string(),
+                    field("Order ID", receipt.order_id),
+                    field("Instrument", receipt.instrument),
+                    field("Side", receipt.side),
+                    field("Quantity", receipt.quantity),
+                    field("Retracement", retracement),
+                    field("Activation Price", optional(receipt.activation_price)),
+                    field("Reduce Only", receipt.reduce_only),
+                    field("Status", "ACCEPTED"),
+                ],
+                "",
+            )
+        }
+        ExchangeResult::Orders(orders) => {
+            write_orders(output, "Open Orders", orders, "No open orders")
+        }
+        ExchangeResult::OrderHistory(orders) => {
+            write_orders(output, "Order History", orders, "No order history")
+        }
+        ExchangeResult::Protection(legs) => table(
+            output,
+            "Protection Orders",
+            [
+                "Leg",
+                "Client Order ID",
+                "Order ID",
+                "Status",
+                "Trigger",
+                "Quantity",
+                "Message",
+            ],
+            legs.iter().map(|leg| {
+                let order = leg.order.as_ref();
+                let status = match (&leg.error, order) {
+                    (Some(error), _) => error.code.clone(),
+                    (_, Some(order)) => order.order_status.to_string(),
+                    (None, None) => "UNKNOWN".into(),
+                };
+                [
+                    protection_name(leg.kind).into(),
+                    leg.cloid.clone(),
+                    optional(order.map(|report| report.venue_order_id)),
+                    status,
+                    optional(
+                        leg.trigger_price
+                            .or_else(|| order.and_then(|report| report.trigger_price)),
+                    ),
+                    optional(order.map(|report| {
+                        if report.quantity.is_zero() {
+                            "Full position".to_string()
+                        } else {
+                            report.quantity.to_string()
+                        }
+                    })),
+                    optional(leg.error.as_ref().map(|error| error.message.as_str())),
                 ]
             }),
-            "No open orders",
+            "No protection orders",
         ),
         ExchangeResult::Fills(fills) => table(
             output,
@@ -138,6 +234,25 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             }),
             "No fills",
         ),
+        ExchangeResult::Funding(payments) => table(
+            output,
+            "Funding Payments",
+            ["Time (ms)", "Position Size", "Funding Rate", "Payment"],
+            payments.iter().map(|payment| {
+                [
+                    payment.ts_ms.to_string(),
+                    payment.position_size.to_string(),
+                    optional(
+                        payment
+                            .funding_rate
+                            .checked_mul(100.into())
+                            .map(|rate| format!("{}%", rate.normalize())),
+                    ),
+                    payment.amount.to_string(),
+                ]
+            }),
+            "No funding payments",
+        ),
         ExchangeResult::Positions(positions) => table(
             output,
             "Positions",
@@ -153,10 +268,388 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             }),
             "No open positions",
         ),
+        ExchangeResult::PositionDetails(positions) => table(
+            output,
+            "Positions",
+            [
+                "Instrument",
+                "Side",
+                "Quantity",
+                "Avg Open",
+                "Mark",
+                "Unrealized P&L",
+                "Liquidation",
+                "Margin Mode",
+                "Leverage",
+                "Margin Used",
+            ],
+            positions.iter().map(|detail| {
+                let position = &detail.position;
+                [
+                    position.instrument_id.to_string(),
+                    position.position_side.to_string(),
+                    position.quantity.to_string(),
+                    optional(position.avg_px_open),
+                    optional(detail.mark_price),
+                    optional(detail.unrealized_pnl),
+                    optional(position.liquidation_price),
+                    optional(detail.mode.map(margin_mode)),
+                    optional(detail.leverage.map(|leverage| format!("{leverage}x"))),
+                    optional(detail.margin_used),
+                ]
+            }),
+            "No open positions",
+        ),
+        ExchangeResult::MarginSettings(settings) => table(
+            output,
+            "Margin Settings",
+            ["Margin Mode", "Leverage"],
+            [[
+                margin_mode(settings.mode).into(),
+                format!("{}x", settings.leverage),
+            ]],
+            "",
+        ),
+        ExchangeResult::MarginSettingsChange(change) => table(
+            output,
+            "Margin Settings Receipt",
+            [
+                "Requested Mode",
+                "Requested Leverage",
+                "Observed Mode",
+                "Observed Leverage",
+                "Readback",
+            ],
+            [[
+                margin_mode(change.requested.mode).into(),
+                format!("{}x", change.requested.leverage),
+                optional(change.observed.map(|settings| margin_mode(settings.mode))),
+                optional(
+                    change
+                        .observed
+                        .map(|settings| format!("{}x", settings.leverage)),
+                ),
+                if change.observed == Some(change.requested) {
+                    "Confirmed".into()
+                } else {
+                    "Pending".into()
+                },
+            ]],
+            "",
+        ),
+        ExchangeResult::MarginAdjustment(adjustment) => table(
+            output,
+            "Isolated Margin Receipt",
+            ["Margin Change", "Observed Margin Used"],
+            [[
+                adjustment.change.to_string(),
+                optional(adjustment.margin_used),
+            ]],
+            "",
+        ),
         ExchangeResult::Account(account) => write_account(output, account),
         ExchangeResult::OrderStatus(Some(status)) => write_order_status(output, status),
         ExchangeResult::OrderStatus(None) => writeln!(output, "  Order Status\n  Order not found"),
     }
+}
+
+fn write_instruments(
+    output: &mut impl Write,
+    title: &str,
+    instruments: &[InstrumentInfo],
+) -> io::Result<()> {
+    table(
+        output,
+        title,
+        ["Symbol", "Instrument", "Product", "Price Step", "Size Step"],
+        instruments.iter().map(|info| {
+            let product = match info.product {
+                MarketProduct::Perpetual => "Perpetual",
+                MarketProduct::Hip3 => "HIP-3",
+                MarketProduct::Spot => "Spot",
+                MarketProduct::Outcome => "Outcome",
+            };
+            [
+                info.symbol.clone(),
+                info.instrument.to_string(),
+                product.into(),
+                info.price_increment.to_string(),
+                info.size_increment.to_string(),
+            ]
+        }),
+        "No instruments",
+    )
+}
+
+fn margin_mode(mode: MarginMode) -> &'static str {
+    match mode {
+        MarginMode::Cross => "Cross",
+        MarginMode::Isolated => "Isolated",
+    }
+}
+
+fn write_protected_entry(output: &mut impl Write, result: &ProtectedEntryResult) -> io::Result<()> {
+    let entry = result.entry.as_ref();
+    table(
+        output,
+        "Entry Order",
+        [
+            "Client Order ID",
+            "Order ID",
+            "Status",
+            "Quantity",
+            "Filled",
+            "Avg Fill",
+            "Message",
+        ],
+        [[
+            result.entry_cloid.clone(),
+            optional(entry.map(|report| report.venue_order_id)),
+            match (&result.entry_error, entry) {
+                (Some(error), _) => error.code.clone(),
+                (_, Some(entry)) => entry.order_status.to_string(),
+                (None, None) => "UNKNOWN".into(),
+            },
+            optional(entry.map(|report| report.quantity)),
+            optional(entry.map(|report| report.filled_qty)),
+            optional(entry.and_then(|report| report.avg_px)),
+            optional(result.entry_error.as_ref().map(|error| &error.message)),
+        ]],
+        "",
+    )?;
+    table(
+        output,
+        "Attached Protection",
+        [
+            "Leg",
+            "Client Order ID",
+            "Order ID",
+            "State",
+            "Trigger",
+            "Quantity",
+            "Message",
+        ],
+        result.legs.iter().map(|leg| {
+            let order = leg.order.as_ref();
+            let state = match leg.state {
+                AttachedProtectionState::WaitingForFill => "WAITING FOR FILL".into(),
+                AttachedProtectionState::WaitingForTrigger => "ARMED".into(),
+                AttachedProtectionState::Working => "WORKING".into(),
+                AttachedProtectionState::Finished => order.map_or_else(
+                    || "FINISHED".into(),
+                    |report| report.order_status.to_string(),
+                ),
+                AttachedProtectionState::NotPlaced => "NOT PLACED".into(),
+                AttachedProtectionState::Rejected => "REJECTED".into(),
+                AttachedProtectionState::Unknown => "UNKNOWN".into(),
+            };
+            [
+                protection_name(leg.kind).into(),
+                leg.cloid.clone(),
+                optional(order.map(|report| report.venue_order_id)),
+                state,
+                optional(
+                    leg.trigger_price
+                        .or_else(|| order.and_then(|report| report.trigger_price)),
+                ),
+                optional(order.map(|report| report.quantity)),
+                optional(leg.error.as_ref()),
+            ]
+        }),
+        "No attached protection orders",
+    )
+}
+
+fn protection_name(kind: ProtectionKind) -> &'static str {
+    match kind {
+        ProtectionKind::StopLoss => "Stop Loss",
+        ProtectionKind::TakeProfit => "Take Profit",
+    }
+}
+
+fn write_cancel_batch(output: &mut impl Write, batch: &CancelBatchResult) -> io::Result<()> {
+    let total = batch.canceled + batch.rejected + batch.unknown + batch.not_sent;
+    let omitted = total.saturating_sub(batch.items.len());
+    table(
+        output,
+        "Cancel Summary",
+        [
+            "Total", "Canceled", "Rejected", "Unknown", "Not Sent", "Omitted",
+        ],
+        [[
+            total.to_string(),
+            batch.canceled.to_string(),
+            batch.rejected.to_string(),
+            batch.unknown.to_string(),
+            batch.not_sent.to_string(),
+            omitted.to_string(),
+        ]],
+        "",
+    )?;
+    table(
+        output,
+        "Cancel Results",
+        ["Order ID", "Status", "Message"],
+        batch.items.iter().map(|item| {
+            let status = match item.status {
+                CancelBatchStatus::Canceled => "CANCELED",
+                CancelBatchStatus::Rejected => "REJECTED",
+                CancelBatchStatus::Unknown => "UNKNOWN",
+                CancelBatchStatus::NotSent => "NOT SENT",
+            };
+            [
+                item.order_id.clone(),
+                status.into(),
+                optional(item.message.as_deref()),
+            ]
+        }),
+        if total == 0 {
+            "No open orders"
+        } else {
+            "No order details returned"
+        },
+    )
+}
+
+fn write_orders(
+    output: &mut impl Write,
+    title: &str,
+    orders: &[OrderStatusReport],
+    empty: &str,
+) -> io::Result<()> {
+    table(
+        output,
+        title,
+        [
+            "Instrument",
+            "Order ID",
+            "CLOID",
+            "Side",
+            "Type",
+            "TIF",
+            "Status",
+            "Qty",
+            "Filled",
+            "Limit",
+            "Trigger",
+            "Reduce",
+            "Updated (ns)",
+        ],
+        orders.iter().map(|order| {
+            [
+                order.instrument_id.to_string(),
+                order.venue_order_id.to_string(),
+                optional(order.client_order_id),
+                optional(order.order_side),
+                order.order_type.to_string(),
+                time_in_force(order),
+                order.order_status.to_string(),
+                order.quantity.to_string(),
+                order.filled_qty.to_string(),
+                optional(order.price),
+                optional(order.trigger_price),
+                order.reduce_only.to_string(),
+                order.ts_last.to_string(),
+            ]
+        }),
+        empty,
+    )
+}
+
+fn time_in_force(order: &OrderStatusReport) -> String {
+    if order.post_only {
+        "ALO".into()
+    } else {
+        order.time_in_force.to_string()
+    }
+}
+
+fn write_scale(output: &mut impl Write, result: &ScaleResult) -> io::Result<()> {
+    table(
+        output,
+        &format!("Scale Order Results ({})", result.instrument),
+        [
+            "Limit Price",
+            "Quantity",
+            "CLOID",
+            "Order ID",
+            "Status",
+            "Filled",
+            "Message",
+        ],
+        result.orders.iter().map(|order| {
+            let (id, status, filled, message) = match &order.outcome {
+                ScaleOrderOutcome::Accepted(report) => (
+                    report.venue_order_id.to_string(),
+                    report.order_status.to_string(),
+                    report.filled_qty.to_string(),
+                    "-",
+                ),
+                ScaleOrderOutcome::Rejected(error) => (
+                    "-".into(),
+                    "REJECTED".into(),
+                    "-".into(),
+                    error.message.as_str(),
+                ),
+                ScaleOrderOutcome::Unknown(error) => (
+                    "-".into(),
+                    "UNKNOWN".into(),
+                    "-".into(),
+                    error.message.as_str(),
+                ),
+            };
+            [
+                order.price.to_string(),
+                order.quantity.to_string(),
+                order.cloid.clone(),
+                id,
+                status,
+                filled,
+                message.into(),
+            ]
+        }),
+        "No order results",
+    )
+}
+
+fn write_twap_history(output: &mut impl Write, history: &[TwapHistoryRow]) -> io::Result<()> {
+    table(
+        output,
+        "TWAP History",
+        [
+            "TWAP ID",
+            "Instrument",
+            "Side",
+            "Size",
+            "Executed",
+            "Executed Notional",
+            "Minutes",
+            "Reduce",
+            "Randomize",
+            "Status",
+            "Time (ms)",
+            "Message",
+        ],
+        history.iter().map(|row| {
+            [
+                optional(row.twap_id),
+                row.instrument.to_string(),
+                row.side.to_string(),
+                row.size.to_string(),
+                row.executed_size.to_string(),
+                row.executed_notional.to_string(),
+                row.minutes.to_string(),
+                row.reduce_only.to_string(),
+                row.randomize.to_string(),
+                row.status.clone(),
+                row.ts_ms.to_string(),
+                optional(
+                    (!row.status_description.is_empty()).then_some(row.status_description.as_str()),
+                ),
+            ]
+        }),
+        "No TWAP history",
+    )
 }
 
 fn write_order(output: &mut impl Write, order: &OrderStatusReport) -> io::Result<()> {
@@ -176,7 +669,7 @@ fn write_order(output: &mut impl Write, order: &OrderStatusReport) -> io::Result
             field("Average Fill Price", optional(order.avg_px)),
             field("Limit Price", optional(order.price)),
             field("Trigger Price", optional(order.trigger_price)),
-            field("Time in Force", order.time_in_force),
+            field("Time in Force", time_in_force(order)),
             field("Reduce Only", order.reduce_only),
             field("Updated (ns)", order.ts_last),
         ],
@@ -326,13 +819,47 @@ fn line<const N: usize>(
 mod tests {
     use super::*;
     use nautilus_model::{
-        enums::{AccountType, LiquiditySide, OrderSide},
+        enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
         identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
         reports::FillReport,
         types::{AccountBalance, MarginBalance, Price, Quantity},
     };
     use serde_json::json;
-    use velo_command::protocol::CancelResult;
+    use velo_command::protocol::{
+        AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CommandError,
+        InstrumentPage, ProtectionLegResult, ScaleOrderResult, TrailingStopPlacedResult,
+        TwapCancelResult, TwapPlacedResult,
+    };
+
+    #[test]
+    fn instrument_list_shows_venue_symbol_and_pagination() {
+        let result = ExchangeResult::Instruments(InstrumentPage {
+            instruments: vec![InstrumentInfo {
+                symbol: "ETH".into(),
+                instrument: InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+                product: MarketProduct::Perpetual,
+                price_increment: Price::from("0.1"),
+                size_increment: Quantity::from("0.001"),
+            }],
+            page: 2,
+            page_size: 50,
+            total: 51,
+        });
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("Instruments (page 2 of 2, 51 total)"));
+        assert!(has_row(
+            &rendered,
+            &[
+                "ETH",
+                "ETH-USD-PERP.HYPERLIQUID",
+                "Perpetual",
+                "0.1",
+                "0.001"
+            ]
+        ));
+    }
 
     #[test]
     fn cancellation_receipt_lists_the_confirmed_order() {
@@ -348,6 +875,449 @@ mod tests {
             &String::from_utf8(output).unwrap(),
             &["0x00112233445566778899aabbccddeeff", "CANCELED"],
         ));
+    }
+
+    #[test]
+    fn batch_cancel_shows_outcomes_and_omitted_rows() {
+        let result = ExchangeResult::CancelBatch(CancelBatchResult {
+            canceled: 3,
+            rejected: 1,
+            unknown: 1,
+            not_sent: 1,
+            items: vec![
+                CancelBatchItem {
+                    order_id: "987654".into(),
+                    status: CancelBatchStatus::Canceled,
+                    message: None,
+                },
+                CancelBatchItem {
+                    order_id: "987655".into(),
+                    status: CancelBatchStatus::Unknown,
+                    message: Some("Response timed out".into()),
+                },
+                CancelBatchItem {
+                    order_id: "987656".into(),
+                    status: CancelBatchStatus::NotSent,
+                    message: None,
+                },
+            ],
+        });
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(&rendered, &["6", "3", "1", "1", "1", "3"]));
+        assert!(has_row(&rendered, &["987654", "CANCELED", "-"]));
+        assert!(has_row(
+            &rendered,
+            &["987655", "UNKNOWN", "Response timed out"]
+        ));
+        assert!(has_row(&rendered, &["987656", "NOT SENT", "-"]));
+        assert!(crate::incomplete_exchange(Some(&result)).is_some());
+    }
+
+    #[test]
+    fn amend_receipt_keeps_the_original_order_id_and_new_client_id() {
+        let cloid = "0x00112233445566778899aabbccddeeff";
+        let result = ExchangeResult::Amend(AmendResult {
+            order_id: "9007199254740993".into(),
+            cloid: cloid.into(),
+            limit_price: Price::from("50000.5"),
+            quantity: Some(Quantity::from("0.003")),
+        });
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        assert!(has_row(
+            &String::from_utf8(output).unwrap(),
+            &["9007199254740993", cloid, "50000.5", "0.003"]
+        ));
+    }
+
+    #[test]
+    fn scale_receipt_lists_each_order_and_identifies_unconfirmed_orders() {
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let quantity = Quantity::from("0.010");
+        let accepted = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            instrument,
+            None,
+            VenueOrderId::new("123456"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            quantity,
+            Quantity::zero(3),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let order = |price, cloid: &str, outcome| ScaleOrderResult {
+            price: Price::from(price),
+            quantity,
+            cloid: cloid.into(),
+            outcome,
+        };
+        let first_cloid = "0x00112233445566778899aabbccddeeff";
+        let second_cloid = "0x11112233445566778899aabbccddeeff";
+        let third_cloid = "0x22112233445566778899aabbccddeeff";
+        let result = ExchangeResult::Scale(ScaleResult {
+            instrument,
+            orders: vec![
+                order("40000", first_cloid, ScaleOrderOutcome::Accepted(accepted)),
+                order(
+                    "41000",
+                    second_cloid,
+                    ScaleOrderOutcome::Rejected(CommandError::new(
+                        "order_rejected",
+                        "Insufficient margin",
+                    )),
+                ),
+                order(
+                    "42000",
+                    third_cloid,
+                    ScaleOrderOutcome::Unknown(CommandError::new(
+                        "order_outcome_unknown",
+                        "Response timed out",
+                    )),
+                ),
+            ],
+        });
+        let frame = serde_json::to_vec(&result).unwrap();
+        let mut result: ExchangeResult = serde_json::from_slice(&frame).unwrap();
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("Scale Order Results (BTC-USD-PERP.HYPERLIQUID)"));
+        for row in [
+            [
+                "40000",
+                "0.010",
+                first_cloid,
+                "123456",
+                "ACCEPTED",
+                "0.000",
+                "-",
+            ],
+            [
+                "41000",
+                "0.010",
+                second_cloid,
+                "-",
+                "REJECTED",
+                "-",
+                "Insufficient margin",
+            ],
+            [
+                "42000",
+                "0.010",
+                third_cloid,
+                "-",
+                "UNKNOWN",
+                "-",
+                "Response timed out",
+            ],
+        ] {
+            assert!(has_row(&rendered, &row));
+        }
+        assert!(
+            crate::incomplete_exchange(Some(&result))
+                .unwrap()
+                .contains("query order <CLOID>")
+        );
+
+        let ExchangeResult::Scale(scale) = &mut result else {
+            unreachable!();
+        };
+        scale.orders.truncate(2);
+        assert_eq!(
+            crate::incomplete_exchange(Some(&result)),
+            Some("Some scale orders were rejected")
+        );
+    }
+
+    #[test]
+    fn twap_tables_show_history_status_and_the_confirmed_cancel_id() {
+        let twap_id = 9_007_199_254_740_993;
+        let instrument = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::TwapHistory(vec![TwapHistoryRow {
+                twap_id: Some(twap_id),
+                instrument,
+                side: OrderSide::Buy,
+                size: "0.10".parse().unwrap(),
+                executed_size: "0.01".parse().unwrap(),
+                executed_notional: "38.00".parse().unwrap(),
+                minutes: 10,
+                reduce_only: false,
+                randomize: true,
+                status: "activated".into(),
+                status_description: String::new(),
+                ts_ms: 1_700_000_000_000,
+            }]),
+        )
+        .unwrap();
+        write_exchange(&mut output, &ExchangeResult::TwapHistory(vec![])).unwrap();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::TwapCancel(TwapCancelResult { twap_id }),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("No TWAP history"));
+        assert!(has_row(
+            &rendered,
+            &[
+                "9007199254740993",
+                "ETH-USD-PERP.HYPERLIQUID",
+                "BUY",
+                "0.10",
+                "0.01",
+                "38.00",
+                "10",
+                "false",
+                "true",
+                "activated",
+                "1700000000000",
+                "-"
+            ]
+        ));
+        assert!(has_row(&rendered, &["9007199254740993", "CANCELED"]));
+    }
+
+    #[test]
+    fn native_order_receipts_keep_venue_ids_and_retracement_units() {
+        let venue_id = 9_007_199_254_740_993;
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let quantity = Quantity::from("0.010");
+        let mut output = Vec::new();
+        let twap = ExchangeResult::TwapPlaced(TwapPlacedResult {
+            instrument,
+            side: OrderSide::Buy,
+            quantity,
+            twap_id: venue_id,
+            minutes: 15,
+            randomize: true,
+            reduce_only: false,
+        });
+        write_exchange(&mut output, &twap).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(&rendered, &["TWAP ID", "9007199254740993"]));
+        assert!(has_row(&rendered, &["Minutes", "15"]));
+        assert!(has_row(&rendered, &["Randomize", "true"]));
+        assert!(has_row(&rendered, &["Status", "RUNNING"]));
+
+        for (percent, distance, activation_price, expected_retracement, expected_activation) in [
+            (Some("1.25".parse().unwrap()), None, None, "1.25%", "-"),
+            (
+                None,
+                Some(Price::from("500")),
+                Some(Price::from("52000")),
+                "500",
+                "52000",
+            ),
+        ] {
+            let trailing = ExchangeResult::TrailingStopPlaced(TrailingStopPlacedResult {
+                instrument,
+                side: OrderSide::Sell,
+                quantity,
+                order_id: venue_id,
+                retracement_percent: percent,
+                retracement_price: distance,
+                activation_price,
+                reduce_only: true,
+            });
+            let wire = serde_json::to_vec(&trailing).unwrap();
+            let trailing = serde_json::from_slice(&wire).unwrap();
+            let mut output = Vec::new();
+            write_exchange(&mut output, &trailing).unwrap();
+            let rendered = String::from_utf8(output).unwrap();
+            assert!(has_row(&rendered, &["Order ID", "9007199254740993"]));
+            assert!(has_row(&rendered, &["Retracement", expected_retracement]));
+            assert!(has_row(
+                &rendered,
+                &["Activation Price", expected_activation]
+            ));
+            assert!(has_row(&rendered, &["Reduce Only", "true"]));
+        }
+    }
+
+    #[test]
+    fn protection_table_preserves_both_legs_when_one_outcome_is_unknown() {
+        let stop = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            None,
+            VenueOrderId::new("123456"),
+            Some(OrderSide::Sell),
+            OrderType::StopMarket,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.010"),
+            Quantity::zero(3),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        )
+        .with_trigger_price(Price::from("49000"));
+        let stop_cloid = "0x00112233445566778899aabbccddeeff";
+        let take_cloid = "0x1234567890abcdef1234567890abcdef";
+        let result = ExchangeResult::Protection(vec![
+            ProtectionLegResult {
+                kind: ProtectionKind::StopLoss,
+                cloid: stop_cloid.into(),
+                trigger_price: None,
+                order: Some(stop),
+                error: None,
+            },
+            ProtectionLegResult {
+                kind: ProtectionKind::TakeProfit,
+                cloid: take_cloid.into(),
+                trigger_price: Some(Price::from("53000")),
+                order: None,
+                error: Some(CommandError::new(
+                    "order_outcome_unknown",
+                    "Response timed out",
+                )),
+            },
+        ]);
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "Stop Loss",
+                stop_cloid,
+                "123456",
+                "ACCEPTED",
+                "49000",
+                "0.010",
+                "-"
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "Take Profit",
+                take_cloid,
+                "-",
+                "order_outcome_unknown",
+                "53000",
+                "-",
+                "Response timed out"
+            ]
+        ));
+        assert!(crate::incomplete_exchange(Some(&result)).is_some());
+    }
+
+    #[test]
+    fn attached_protection_distinguishes_waiting_armed_finished_and_unknown() {
+        let entry = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            None,
+            VenueOrderId::new("123456"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.010"),
+            Quantity::zero(3),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let mut result = ExchangeResult::ProtectedEntry(ProtectedEntryResult {
+            entry_cloid: "entry-cloid".into(),
+            entry: Some(entry),
+            entry_error: None,
+            legs: vec![
+                AttachedProtectionLeg {
+                    kind: ProtectionKind::StopLoss,
+                    cloid: "stop-cloid".into(),
+                    state: AttachedProtectionState::WaitingForFill,
+                    trigger_price: Some(Price::from("49000")),
+                    order: None,
+                    error: None,
+                },
+                AttachedProtectionLeg {
+                    kind: ProtectionKind::TakeProfit,
+                    cloid: "take-cloid".into(),
+                    state: AttachedProtectionState::WaitingForTrigger,
+                    trigger_price: Some(Price::from("53000")),
+                    order: None,
+                    error: None,
+                },
+            ],
+        });
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "entry-cloid",
+                "123456",
+                "ACCEPTED",
+                "0.010",
+                "0.000",
+                "-",
+                "-"
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "Stop Loss",
+                "stop-cloid",
+                "-",
+                "WAITING FOR FILL",
+                "49000",
+                "-",
+                "-"
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &["Take Profit", "take-cloid", "-", "ARMED", "53000", "-", "-"]
+        ));
+        assert!(crate::incomplete_exchange(Some(&result)).is_none());
+
+        let ExchangeResult::ProtectedEntry(entry) = &mut result else {
+            unreachable!()
+        };
+        entry.legs[1].state = AttachedProtectionState::Unknown;
+        assert!(crate::incomplete_exchange(Some(&result)).is_some());
+
+        let ExchangeResult::ProtectedEntry(entry) = &mut result else {
+            unreachable!()
+        };
+        let mut report = entry.entry.as_ref().unwrap().clone();
+        report.venue_order_id = VenueOrderId::new("123457");
+        report.order_status = OrderStatus::Filled;
+        report.trigger_price = Some(Price::from("53000"));
+        entry.legs[1].state = AttachedProtectionState::Finished;
+        entry.legs[1].order = Some(report);
+        let mut output = Vec::new();
+        write_exchange(&mut output, &result).unwrap();
+        assert!(has_row(
+            &String::from_utf8(output).unwrap(),
+            &[
+                "Take Profit",
+                "take-cloid",
+                "123457",
+                "FILLED",
+                "53000",
+                "0.010",
+                "-"
+            ]
+        ));
+        assert!(crate::incomplete_exchange(Some(&result)).is_none());
     }
 
     #[test]

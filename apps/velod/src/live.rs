@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use engine_dylib::hyperliquid::{TestnetExecution, TestnetExecutionEvents};
+use engine_dylib::hyperliquid::{TestnetExecution, TestnetExecutionEvents, TestnetMarketCatalog};
+use nautilus_model::instruments::InstrumentAny;
 use tokio::{
-    sync::watch,
+    sync::{Mutex, watch},
     time::{sleep, timeout},
 };
 
@@ -14,9 +15,13 @@ use crate::{
 const RECOVERY_RETRY: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
 pub struct LiveExecution {
     pub execution: TestnetExecution,
     pub journal: Journal,
+    pub protection_update: Arc<Mutex<()>>,
+    pub margin_update: Arc<Mutex<()>>,
+    markets: Arc<TestnetMarketCatalog>,
     recovery: watch::Sender<()>,
     reports: Reports,
 }
@@ -27,11 +32,15 @@ impl LiveExecution {
         mut events: TestnetExecutionEvents,
         journal: Journal,
         reports: Reports,
+        markets: Arc<TestnetMarketCatalog>,
     ) -> Arc<Self> {
         let (recovery, requests) = watch::channel(());
         let live = Arc::new(Self {
             execution,
             journal,
+            protection_update: Arc::new(Mutex::new(())),
+            margin_update: Arc::new(Mutex::new(())),
+            markets,
             recovery,
             reports,
         });
@@ -43,6 +52,12 @@ impl LiveExecution {
         });
         tokio::spawn(Arc::clone(&live).recover(requests));
         live
+    }
+
+    pub fn for_instrument(&self, instrument: &InstrumentAny) -> Self {
+        let mut selected = self.clone();
+        selected.execution = self.execution.for_instrument(instrument);
+        selected
     }
 
     pub fn request_recovery(&self) {
@@ -84,7 +99,12 @@ impl LiveExecution {
         };
         let mut complete = true;
         for cloid in pending {
-            match timeout(REQUEST_TIMEOUT, self.execution.order_status(&cloid)).await {
+            match timeout(
+                REQUEST_TIMEOUT,
+                self.execution.order_status_for_recovery(&cloid),
+            )
+            .await
+            {
                 Ok(Ok(Some(status))) => match self.journal.record_recovery(&cloid, &status).await {
                     Ok(true) => self.status(ExecutionStatus::OrderRecovered { cloid, status }),
                     Ok(false) => {}
@@ -111,7 +131,13 @@ impl LiveExecution {
     }
 
     async fn recover_fills(&self) -> bool {
-        match timeout(REQUEST_TIMEOUT, self.execution.recent_fills_for_recovery()).await {
+        match timeout(
+            REQUEST_TIMEOUT,
+            self.execution
+                .account_fills_for_recovery(self.markets.instruments()),
+        )
+        .await
+        {
             Ok(Ok(fills)) => {
                 for fill in fills {
                     if let Err(error) = self.journal.record_fill(&fill).await {

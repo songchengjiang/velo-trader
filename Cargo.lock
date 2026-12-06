@@ -1938,7 +1938,9 @@ dependencies = [
  "nautilus-core",
  "nautilus-hyperliquid",
  "nautilus-model",
+ "nautilus-network",
  "nautilus-system",
+ "rust_decimal",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -3244,8 +3246,6 @@ dependencies = [
 [[package]]
 name = "nautilus-hyperliquid"
 version = "0.69.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a556930fd3a3c2a7312b15ab387f36bf2475d0da375c8642d90ece183da837b"
 dependencies = [
  "ahash",
  "alloy",
@@ -5422,6 +5422,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nautilus-model",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2",

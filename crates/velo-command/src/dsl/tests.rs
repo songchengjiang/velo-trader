@@ -7,6 +7,7 @@ fn limit_and_cancel_keep_upstream_direction_and_identifier() {
         side,
         amount,
         price,
+        ..
     } = parsed.action
     else {
         panic!("expected a limit order");
@@ -36,20 +37,765 @@ fn limit_and_cancel_keep_upstream_direction_and_identifier() {
 }
 
 #[test]
-fn queries_fills_as_read_only() {
-    let parsed = compile("query fills").unwrap();
-    assert_eq!(
-        parsed.action,
-        Action::Query {
-            target: "fills".into(),
-            order_id: None,
-        },
-    );
-    assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
+fn entry_orders_accept_either_or_both_protection_prices_in_any_order() {
+    for (input, stop_loss, take_profit) in [
+        ("buy 500$ sl 49000", Some("49000"), None),
+        ("sell 0.010 tp 49000", None, Some("49000")),
+        (
+            "market sell 0.010 tp 49000 sl 53000",
+            Some("53000"),
+            Some("49000"),
+        ),
+        (
+            "limit buy 500$ at 50000 sl 49000 tp 53000",
+            Some("49000"),
+            Some("53000"),
+        ),
+        (
+            "limit sell 0.010 at 50000 tp 49000 sl 53000",
+            Some("53000"),
+            Some("49000"),
+        ),
+    ] {
+        let compiled = compile(input).unwrap();
+        let (sl, tp) = match &compiled.action {
+            Action::Market { sl, tp, .. } | Action::Limit { sl, tp, .. } => (sl, tp),
+            _ => panic!("expected an entry order"),
+        };
+        assert_eq!(sl.as_ref().and_then(Expr::literal), stop_loss);
+        assert_eq!(tp.as_ref().and_then(Expr::literal), take_profit);
+        assert!(sl.iter().chain(tp).all(|price| price.unit == Unit::Price));
+        assert_eq!(compiled.required_capabilities, [RequiredCapability::Trade]);
+        assert!(!compiled.reduce_only);
+    }
 }
 
 #[test]
-fn close_defaults_to_the_position_size_and_accepts_a_positive_btc_quantity() {
+fn sl_and_tp_encode_absolute_prices_and_percentages_in_their_respective_legs() {
+    let price = |lit: &'static str| Some((Unit::Price, lit));
+    let percent = |lit: &'static str| Some((Unit::Percent, lit));
+    for (input, expected_sl, expected_tp) in [
+        ("buy 500$ tp 4% sl 2.5%", percent("2.5"), percent("4")),
+        ("sell 0.010 tp +4%", None, percent("4")),
+        (
+            "market sell 0.010 sl 1.50% tp 49000",
+            percent("1.50"),
+            price("49000"),
+        ),
+        (
+            "limit sell 0.010 at 50000 tp 49000 sl .75%",
+            percent(".75"),
+            price("49000"),
+        ),
+        ("protect tp 4% sl 49000", price("49000"), percent("4")),
+        ("protect sl 2.5% tp 4%", percent("2.5"), percent("4")),
+        (
+            "protect take 53000 stop 49000",
+            price("49000"),
+            price("53000"),
+        ),
+    ] {
+        let compiled = compile(input).unwrap();
+        let (sl, tp) = match &compiled.action {
+            Action::Market { sl, tp, .. } | Action::Limit { sl, tp, .. } => {
+                (sl.as_ref(), tp.as_ref())
+            }
+            Action::Protect { stop, take, .. } => (Some(stop), Some(take)),
+            _ => panic!("expected an entry or protection command"),
+        };
+        assert_eq!(
+            sl.map(|expr| (expr.unit, expr.literal().unwrap())),
+            expected_sl
+        );
+        assert_eq!(
+            tp.map(|expr| (expr.unit, expr.literal().unwrap())),
+            expected_tp
+        );
+    }
+}
+
+#[test]
+fn protection_requires_positive_percentages_and_one_modifier_per_leg() {
+    for input in [
+        "sell 0.010 sl -2%",
+        "market buy 500$ tp 0.00%",
+        "market buy 500$ tp -(2%)",
+        "limit buy 500$ at 50000 sl 2% sl 49000",
+        "protect tp 2% tp 53000 sl 49000",
+        "protect sl 2% stop 49000 take 53000",
+        "buy 500$ stop 49000 tp 2%",
+    ] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "invalid_argument",
+            "{input}"
+        );
+    }
+    for input in ["buy 500$ tp", "protect tp 4% sl", "protect sl 2%"] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "incomplete_input",
+            "{input}"
+        );
+        assert!(
+            help_for_expression(input)
+                .unwrap()
+                .syntax
+                .contains("tp <price|percent>")
+        );
+    }
+    assert!(compile("buy 500$ gain 2%").is_err());
+    assert!(compile("protect loss 2% gain 4%").is_err());
+}
+
+#[test]
+fn attached_modifiers_require_prices_and_cannot_repeat_or_mix_with_legacy_stop() {
+    for input in [
+        "buy 500$ sl",
+        "sell 0.010 tp",
+        "market buy 500$ tp 53000 sl",
+        "limit buy 500$ at 50000 sl 49000 tp",
+    ] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "incomplete_input",
+            "{input}"
+        );
+        assert!(
+            help_for_expression(input)
+                .unwrap()
+                .syntax
+                .contains("sl <price|percent>")
+        );
+    }
+
+    for input in [
+        "buy 500$ sl 49000 sl 48000",
+        "limit buy 500$ at 50000 tp 53000 tp 54000",
+        "buy 500$ stop 49000 tp 53000",
+        "buy 500$ sl 49000 stop 48000",
+        "buy risk 100$ stop 49000 sl 48000",
+        "buy risk 100$ tp 53000",
+    ] {
+        assert!(compile(input).is_err(), "{input}");
+    }
+
+    assert!(matches!(
+        compile("buy 500$ stop 49000").unwrap().action,
+        Action::Market {
+            stop: Some(_),
+            sl: None,
+            tp: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        compile("buy risk 100$ stop 49000").unwrap().action,
+        Action::Market {
+            risk: true,
+            stop: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        compile("stop sell 0.010 at 49000").unwrap().action,
+        Action::Stop { .. }
+    ));
+    assert!(matches!(
+        compile("protect stop 49000 take 53000").unwrap().action,
+        Action::Protect { .. }
+    ));
+}
+
+#[test]
+fn older_actions_decode_without_new_order_modifiers() {
+    for input in [
+        "buy 500$",
+        "limit buy 500$ at 50000",
+        "stop sell 0.010 at 49000",
+        "amend 123456 at 50000",
+    ] {
+        let action = compile(input).unwrap().action;
+        let wire = serde_json::to_value(&action).unwrap();
+        for field in [
+            "sl",
+            "tp",
+            "time_in_force",
+            "post_only",
+            "slippage_bps",
+            "limit_price",
+        ] {
+            assert!(wire.get(field).is_none(), "{input}: {field}");
+        }
+        assert_eq!(serde_json::from_value::<Action>(wire).unwrap(), action);
+    }
+    let amend = serde_json::from_str::<Action>(r#"{"kind":"amend","order_id":"123456","price":{"unit":"price","value":{"kind":"number","decimal":"50000"}}}"#).unwrap();
+    assert!(matches!(
+        amend,
+        Action::Amend {
+            price: Some(_),
+            amount: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn limits_parse_time_in_force_alongside_entry_modifiers() {
+    for (suffix, tif, post_only) in [
+        ("", None, false),
+        ("tif gtc", Some(TimeInForce::Gtc), false),
+        ("tif ioc", Some(TimeInForce::Ioc), false),
+        ("tif alo", Some(TimeInForce::Gtc), true),
+    ] {
+        let action = compile(&format!(
+            "limit buy 0.010 at 50000 sl 49000 {suffix} tp 53000"
+        ))
+        .unwrap()
+        .action;
+        let Action::Limit {
+            time_in_force,
+            post_only: actual_post_only,
+            sl,
+            tp,
+            ..
+        } = action
+        else {
+            panic!("expected limit order");
+        };
+        assert_eq!(time_in_force, tif);
+        assert_eq!(actual_post_only, post_only);
+        assert_eq!(sl.as_ref().and_then(Expr::literal), Some("49000"));
+        assert_eq!(tp.as_ref().and_then(Expr::literal), Some("53000"));
+    }
+    assert!(compile("limit buy 0.01 at 50000 tif fok").is_err());
+    assert!(compile("limit buy 0.01 at 50000 tif gtc tif alo").is_err());
+}
+
+#[test]
+fn market_slippage_keeps_exact_whole_basis_points() {
+    for (expression, bps) in [
+        ("buy 500$", None),
+        ("buy 500$ slippage 0bps", Some(0)),
+        ("sell 0.01 sl 51000 slippage 50.0bps tp 49000", Some(50)),
+        ("market buy 500$ slippage .5000%", Some(50)),
+        ("buy 500$ slippage .01%", Some(1)),
+        ("buy 500$ slippage 100.000%", Some(10_000)),
+        ("sell 0.01 slippage 10000bps", Some(10_000)),
+    ] {
+        let Action::Market { slippage_bps, .. } = compile(expression).unwrap().action else {
+            panic!("expected market order");
+        };
+        assert_eq!(slippage_bps, bps, "{expression}");
+    }
+
+    for invalid in [
+        "50",
+        "-1bps",
+        "0.1bps",
+        "0.001%",
+        "100.01%",
+        "10001bps",
+        "4294967296bps",
+        "0bps slippage 50bps",
+    ] {
+        assert!(
+            compile(&format!("buy 500$ slippage {invalid}")).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn stop_and_take_share_optional_trigger_limit_prices() {
+    for (name, trigger, kind) in [
+        ("stop", "49000", ActionKind::Stop),
+        ("take", "53000", ActionKind::Take),
+    ] {
+        for (suffix, expected_limit) in [("", None), ("limit 50000", Some("50000"))] {
+            let command =
+                compile(&format!("{name} sell 0.010 at {trigger} {suffix} reduce")).unwrap();
+            assert_eq!(command.action.kind(), kind);
+            assert_eq!(command.required_capabilities, [RequiredCapability::Trade]);
+            assert!(command.reduce_only);
+            let (price, limit_price) = match &command.action {
+                Action::Stop {
+                    price, limit_price, ..
+                }
+                | Action::Take {
+                    price, limit_price, ..
+                } => (price, limit_price),
+                _ => unreachable!(),
+            };
+            assert_eq!(price.literal(), Some(trigger));
+            assert_eq!(limit_price.as_ref().and_then(Expr::literal), expected_limit);
+        }
+    }
+    assert!(compile("take sell at 53000").is_err());
+}
+
+#[test]
+fn cancel_all_and_amend_use_trade_capability() {
+    let cancel = compile("cancel all").unwrap();
+    assert_eq!(cancel.action, Action::CancelAll);
+    assert_eq!(cancel.action.kind(), ActionKind::Cancel);
+    assert_eq!(cancel.required_capabilities, [RequiredCapability::Trade]);
+    assert!(compile("cancel all 123456").is_err());
+
+    for id in ["18446744073709551615", "0x00112233445566778899aabbccddeeff"] {
+        let amend = compile(&format!("amend {id} at 50000.5")).unwrap();
+        let Action::Amend {
+            order_id,
+            price: Some(price),
+            amount: None,
+        } = amend.action
+        else {
+            panic!("expected amend");
+        };
+        assert_eq!(order_id, ClientOrderId::from(id));
+        assert_eq!(price.unit, Unit::Price);
+        assert_eq!(price.literal(), Some("50000.5"));
+        assert_eq!(amend.required_capabilities, [RequiredCapability::Trade]);
+    }
+}
+
+#[test]
+fn distinguishes_twap_cancellation_from_order_ids() {
+    let cancel = compile("cancel twap 9007199254740993").unwrap();
+    assert_eq!(
+        cancel.action,
+        Action::CancelTwap {
+            twap_id: 9_007_199_254_740_993
+        }
+    );
+    assert_eq!(cancel.action.kind(), ActionKind::Cancel);
+    assert_eq!(cancel.required_capabilities, [RequiredCapability::Trade]);
+    let query = compile("query twap").unwrap();
+    assert!(matches!(query.action, Action::Query { target, .. } if target == "twap"));
+    assert_eq!(query.required_capabilities, [RequiredCapability::Read]);
+    assert_eq!(compile("cancel twap").unwrap_err().code, "incomplete_input");
+    for expression in [
+        "cancel twap 0",
+        "cancel twap 12.0",
+        "cancel twap 12%",
+        "cancel twap 18446744073709551616",
+        "cancel twap 12 34",
+    ] {
+        assert!(compile(expression).is_err(), "{expression}");
+    }
+}
+
+#[test]
+fn distinguishes_native_twap_from_simulated_slices() {
+    let native = compile("twap buy 150$ over 30 randomize reduce").unwrap();
+    let Action::NativeTwap {
+        side,
+        amount,
+        minutes: 30,
+        randomize: true,
+    } = &native.action
+    else {
+        panic!("expected a native TWAP");
+    };
+    assert_eq!(*side, OrderSide::Buy);
+    assert_eq!(amount.unit, Unit::QuoteAmount);
+    assert_eq!(amount.literal(), Some("150"));
+    assert!(native.reduce_only);
+    assert_eq!(native.required_capabilities, [RequiredCapability::Trade]);
+
+    let legacy = compile("twap buy 500$ into 4 over 60").unwrap();
+    let serialized = serde_json::to_value(legacy).unwrap();
+    assert_eq!(serialized["action"]["kind"], "twap");
+    assert!(matches!(
+        serde_json::from_value::<CompiledCommand>(serialized)
+            .unwrap()
+            .action,
+        Action::Twap { .. }
+    ));
+    assert!(matches!(
+        compile("twap buy 0.010 over 10080").unwrap().action,
+        Action::NativeTwap {
+            minutes: 10080,
+            randomize: false,
+            ..
+        }
+    ));
+
+    for input in [
+        "twap buy 150$ over 4",
+        "twap buy 150$ over 10081",
+        "twap buy 150$ over 5.5",
+        "twap buy 150$ over 5%",
+        "twap buy 30% over 5",
+        "twap buy 0 over 5",
+        "twap buy -0.01 over 5",
+        "twap buy 150$ over 5 randomize randomize",
+    ] {
+        assert!(compile(input).is_err(), "{input}");
+    }
+    assert_eq!(
+        compile("twap buy 150$ over").unwrap_err().code,
+        "incomplete_input"
+    );
+}
+
+#[test]
+fn trailing_stop_accepts_price_distance_or_percentage_and_optional_activation() {
+    let percent = compile("trailing sell 0.010 by 2.5% reduce").unwrap();
+    let Action::TrailingStop {
+        side: OrderSide::Sell,
+        amount,
+        retracement,
+        activation_price: None,
+    } = &percent.action
+    else {
+        panic!("expected a trailing stop");
+    };
+    assert_eq!(amount.unit, Unit::Quantity);
+    assert_eq!(amount.literal(), Some("0.010"));
+    assert_eq!(retracement.unit, Unit::Percent);
+    assert_eq!(retracement.literal(), Some("2.5"));
+    assert!(percent.reduce_only);
+    assert_eq!(percent.required_capabilities, [RequiredCapability::Trade]);
+
+    let absolute = compile("trailing buy 200$ by 500 activate 52000").unwrap();
+    let Action::TrailingStop {
+        side: OrderSide::Buy,
+        amount,
+        retracement,
+        activation_price: Some(activation),
+    } = &absolute.action
+    else {
+        panic!("expected an activated trailing stop");
+    };
+    assert_eq!(amount.unit, Unit::QuoteAmount);
+    assert_eq!(retracement.unit, Unit::Price);
+    assert_eq!(retracement.literal(), Some("500"));
+    assert_eq!(activation.unit, Unit::Price);
+    assert_eq!(activation.literal(), Some("52000"));
+    assert!(!absolute.reduce_only);
+
+    for input in [
+        "trailing buy 25% by 2%",
+        "trailing buy 0.010 by 0",
+        "trailing buy 0.010 by -2%",
+        "trailing buy 0.010 by 20bps",
+        "trailing buy 0.010 by $mid",
+        "trailing buy 0.010 by 2% activate 0",
+        "trailing buy 0.010 by 2% activate 5%",
+    ] {
+        assert!(compile(input).is_err(), "{input}");
+    }
+    assert_eq!(
+        compile("trailing sell 0.010 by 2% activate")
+            .unwrap_err()
+            .code,
+        "incomplete_input"
+    );
+}
+
+#[test]
+fn amend_accepts_either_change_and_both_orders_of_modifiers() {
+    let amend_size = compile("amend 123456 size 0.01000").unwrap();
+    let Action::Amend {
+        price: None,
+        amount: Some(amount),
+        ..
+    } = amend_size.action
+    else {
+        panic!("expected size-only amend");
+    };
+    assert_eq!(amount.unit, Unit::Quantity);
+    assert_eq!(amount.literal(), Some("0.01000"));
+
+    let both = compile("amend 123456 at 50000 size 0.01000").unwrap();
+    assert_eq!(both, compile("amend 123456 size 0.01000 at 50000").unwrap());
+    let Action::Amend {
+        price: Some(price),
+        amount: Some(amount),
+        ..
+    } = both.action
+    else {
+        panic!("expected price and size amend");
+    };
+    assert_eq!(price.literal(), Some("50000"));
+    assert_eq!(amount.literal(), Some("0.01000"));
+
+    for invalid in [
+        "size 0",
+        "size -0.01",
+        "size 500$",
+        "size 50%",
+        "size 0.01 size 0.02",
+        "at 50000 at 51000",
+    ] {
+        assert!(
+            compile(&format!("amend 123456 {invalid}")).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn protect_uses_two_prices_and_is_reduce_only() {
+    let protect = compile("protect stop 49000 take 53000").unwrap();
+    assert_eq!(compile("protect sl 49000 tp 53000").unwrap(), protect);
+    let Action::Protect { amount, stop, take } = protect.action else {
+        panic!("expected a protection pair");
+    };
+    assert!(amount.is_none());
+    assert_eq!(stop.unit, Unit::Price);
+    assert_eq!(take.unit, Unit::Price);
+    assert_eq!(stop.literal(), Some("49000"));
+    assert_eq!(take.literal(), Some("53000"));
+    assert_eq!(protect.required_capabilities, [RequiredCapability::Trade]);
+    assert!(protect.reduce_only);
+    assert!(compile("protect stop 49000 take 2%").is_err());
+}
+
+#[test]
+fn protect_accepts_a_fixed_positive_btc_quantity_before_the_canonical_legs() {
+    let fixed = compile("protect 0.01000 tp 10% sl 49000").unwrap();
+    let Action::Protect {
+        amount: Some(amount),
+        stop,
+        take,
+    } = fixed.action
+    else {
+        panic!("expected fixed-size protection");
+    };
+    assert_eq!(amount.unit, Unit::Quantity);
+    assert_eq!(amount.literal(), Some("0.01000"));
+    assert_eq!(take.unit, Unit::Percent);
+    assert_eq!(take.literal(), Some("10"));
+    assert_eq!(stop.literal(), Some("49000"));
+    assert!(fixed.reduce_only);
+
+    for expression in [
+        "protect 0 sl 5% tp 10%",
+        "protect -0.01 sl 5% tp 10%",
+        "protect 0.01$ sl 5% tp 10%",
+        "protect 0.01 + 0.02 sl 5% tp 10%",
+        "protect sl 5% tp 10% 0.01",
+        "protect 0.01 stop 49000 take 53000",
+    ] {
+        assert!(compile(expression).is_err(), "{expression}");
+    }
+}
+
+#[test]
+fn protect_accepts_a_position_percentage_separate_from_trigger_percentages() {
+    for amount in ["25", ".25", "100", "000100.000"] {
+        let command = compile(&format!("protect {amount}% tp 10% sl 5%")).unwrap();
+        let Action::Protect {
+            amount: Some(size),
+            stop,
+            take,
+        } = &command.action
+        else {
+            panic!("expected percentage-sized protection");
+        };
+        assert_eq!(size.unit, Unit::Percent);
+        assert_eq!(size.literal(), Some(amount));
+        assert_eq!(stop.literal(), Some("5"));
+        assert_eq!(take.literal(), Some("10"));
+        assert!(command.reduce_only);
+    }
+
+    for expression in [
+        "protect 0% sl 5% tp 10%",
+        "protect .00% sl 5% tp 10%",
+        "protect -25% sl 5% tp 10%",
+        "protect 101% sl 5% tp 10%",
+        "protect 100.00000000000000001% sl 5% tp 10%",
+        "protect 25% + 25% sl 5% tp 10%",
+        "protect 25% stop 49000 take 53000",
+    ] {
+        assert!(compile(expression).is_err(), "{expression}");
+    }
+}
+
+#[test]
+fn protect_actions_roundtrip_with_and_without_a_position_percentage() {
+    let action = compile("protect sl 49000 tp 53000").unwrap().action;
+    let wire = serde_json::to_value(&action).unwrap();
+    assert!(wire.get("amount").is_none());
+    assert_eq!(serde_json::from_value::<Action>(wire).unwrap(), action);
+
+    let action = compile("protect 25% sl 5% tp 10%").unwrap().action;
+    let wire = serde_json::to_value(&action).unwrap();
+    assert_eq!(wire["amount"]["unit"], "percent");
+    assert_eq!(serde_json::from_value::<Action>(wire).unwrap(), action);
+}
+
+#[test]
+fn incomplete_order_expressions_have_contextual_help() {
+    for (expression, command) in [
+        ("cancel", "cancel"),
+        ("amend", "amend"),
+        ("amend 123456", "amend"),
+        ("amend 123456 at", "amend"),
+        ("amend 123456 size", "amend"),
+        ("limit buy 0.01 at 50000 tif", "limit"),
+        ("buy 500$ slippage", "buy"),
+        ("stop sell 0.01 at 49000 limit", "stop"),
+        ("take sell 0.01 at 53000 limit", "take"),
+        ("protect", "protect"),
+        ("protect stop", "protect"),
+        ("protect stop 49000", "protect"),
+        ("protect stop 49000 take", "protect"),
+        ("protect sl 49000 tp", "protect"),
+        ("protect 0.01", "protect"),
+        ("protect 0.01 sl 5% tp", "protect"),
+        ("protect 25%", "protect"),
+        ("protect 25% tp 10% sl", "protect"),
+        ("leverage", "leverage"),
+        ("margin", "margin"),
+        ("margin add", "margin"),
+        ("query fills from", "query"),
+        ("query funding from 1735689600000 to", "query"),
+    ] {
+        assert_eq!(compile(expression).unwrap_err().code, "incomplete_input");
+        assert_eq!(help_for_expression(expression).unwrap().name, command);
+    }
+}
+
+#[test]
+fn queries_fills_funding_history_and_leverage_as_read_only() {
+    for target in ["fills", "funding", "history", "leverage"] {
+        let parsed = compile(&format!("query {target}")).unwrap();
+        assert_eq!(
+            parsed.action,
+            Action::Query {
+                target: target.into(),
+                instrument: None,
+                order_id: None,
+                start_ms: None,
+                end_ms: None,
+                page: None,
+            },
+        );
+        assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
+    }
+}
+
+#[test]
+fn funding_and_fill_queries_accept_positive_unix_millisecond_ranges() {
+    for target in ["fills", "funding"] {
+        for (suffix, expected_end_ms) in [
+            ("", None),
+            ("to 1735776000000", Some(1_735_776_000_000)),
+            ("to 1735689600000", Some(1_735_689_600_000)),
+        ] {
+            let parsed = compile(&format!("query {target} from 1735689600000 {suffix}")).unwrap();
+            assert_eq!(
+                parsed.action,
+                Action::Query {
+                    target: target.into(),
+                    instrument: None,
+                    order_id: None,
+                    start_ms: Some(1_735_689_600_000),
+                    end_ms: expected_end_ms,
+                    page: None,
+                }
+            );
+            let wire = serde_json::to_value(&parsed.action).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Action>(wire).unwrap(),
+                parsed.action
+            );
+        }
+    }
+
+    for expression in [
+        "query fills to 1735689600000",
+        "query funding from 0",
+        "query fills from -1",
+        "query funding from 1.0",
+        "query fills from 18446744073709551616",
+        "query funding from 100 to 99",
+        "query fills from 100 to 0",
+        "query history from 1735689600000",
+        "query leverage from 1735689600000",
+        "query order 123456 from 1735689600000",
+    ] {
+        assert!(compile(expression).is_err(), "{expression}");
+    }
+}
+
+#[test]
+fn leverage_and_margin_settings_have_trade_capability() {
+    for (input, action) in [
+        (
+            "leverage 10",
+            Action::Leverage {
+                leverage: 10,
+                mode: None,
+            },
+        ),
+        (
+            "leverage 20 cross",
+            Action::Leverage {
+                leverage: 20,
+                mode: Some(MarginMode::Cross),
+            },
+        ),
+        (
+            "leverage 5 isolated",
+            Action::Leverage {
+                leverage: 5,
+                mode: Some(MarginMode::Isolated),
+            },
+        ),
+        (
+            "margin cross",
+            Action::Margin {
+                mode: MarginMode::Cross,
+            },
+        ),
+        (
+            "margin isolated",
+            Action::Margin {
+                mode: MarginMode::Isolated,
+            },
+        ),
+    ] {
+        let compiled = compile(input).unwrap();
+        assert_eq!(compiled.action, action);
+        assert_eq!(compiled.required_capabilities, [RequiredCapability::Trade]);
+    }
+
+    for (input, expected_add, expected_amount) in [
+        ("margin add 50$", true, "50"),
+        ("margin remove 0.25$", false, "0.25"),
+    ] {
+        let compiled = compile(input).unwrap();
+        assert_eq!(compiled.action.kind(), ActionKind::Margin);
+        let Action::IsolatedMargin { add, amount } = compiled.action else {
+            panic!("expected isolated margin adjustment");
+        };
+        assert_eq!(add, expected_add);
+        assert_eq!(amount.unit, Unit::QuoteAmount);
+        assert_eq!(amount.literal(), Some(expected_amount));
+        assert_eq!(compiled.required_capabilities, [RequiredCapability::Trade]);
+    }
+
+    for input in [
+        "leverage 0",
+        "leverage 1.5",
+        "leverage 4294967296",
+        "leverage 5 portfolio",
+        "margin add 0$",
+        "margin remove -10$",
+        "margin add 50",
+        "margin isolated add 50$",
+    ] {
+        assert!(compile(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn close_accepts_full_btc_size_or_a_position_percentage() {
     let full = compile("close").unwrap();
     assert_eq!(full.action, Action::Close { amount: None });
     assert_eq!(full.required_capabilities, [RequiredCapability::Trade]);
@@ -66,11 +812,25 @@ fn close_defaults_to_the_position_size_and_accepts_a_positive_btc_quantity() {
     assert_eq!(amount.unit, Unit::Quantity);
     assert_eq!(amount.literal(), Some("0.01000"));
 
+    let ratio = compile("close 25.5%").unwrap();
+    assert!(ratio.reduce_only);
+    let Action::Close {
+        amount: Some(amount),
+    } = ratio.action
+    else {
+        panic!("expected percentage-sized close");
+    };
+    assert_eq!(amount.unit, Unit::Percent);
+    assert_eq!(amount.literal(), Some("25.5"));
+    assert!(compile("close 100%").is_ok());
+
     for invalid in [
         "close 0.0",
         "close -0.01",
         "close 10$",
-        "close 50%",
+        "close 0%",
+        "close -50%",
+        "close 100.000000000000001%",
         "close $size",
         "close 0.01 + 0.02",
         "close 0.01 if $mid > 50000",
@@ -87,7 +847,11 @@ fn queries_single_orders_by_venue_id_or_client_order_id() {
             parsed.action,
             Action::Query {
                 target: "order".into(),
+                instrument: None,
                 order_id: Some(id.into()),
+                start_ms: None,
+                end_ms: None,
+                page: None,
             },
         );
         assert_eq!(parsed.required_capabilities, [RequiredCapability::Read]);
@@ -99,6 +863,93 @@ fn queries_single_orders_by_venue_id_or_client_order_id() {
 
     let legacy = serde_json::from_str::<Action>(r#"{"kind":"query","target":"quote"}"#).unwrap();
     assert_eq!(legacy, compile("query quote").unwrap().action);
+}
+
+#[test]
+fn instrument_selection_preserves_venue_symbols() {
+    for symbol in ["BTC", "dex:COIN", "@123", "#42", "TOKEN/QUOTE", "kPEPE"] {
+        let command = compile(&format!("use {symbol}")).unwrap();
+        assert_eq!(
+            command.action,
+            Action::Use {
+                symbol: symbol.to_owned()
+            }
+        );
+        assert_eq!(command.required_capabilities, [RequiredCapability::Read]);
+    }
+    assert_eq!(compile("use").unwrap_err().code, "incomplete_input");
+    assert_eq!(help_for_expression("use").unwrap().name, "use");
+    assert!(compile("use BTC ETH").is_err());
+}
+
+#[test]
+fn only_instrument_lists_accept_a_positive_page() {
+    for (input, target, expected_page) in [
+        ("query instrument", "instrument", None),
+        ("query instruments", "instruments", None),
+        ("query instruments 2", "instruments", Some(2)),
+    ] {
+        let command = compile(input).unwrap();
+        assert_eq!(
+            command.action,
+            Action::Query {
+                target: target.into(),
+                instrument: None,
+                order_id: None,
+                start_ms: None,
+                end_ms: None,
+                page: expected_page,
+            }
+        );
+        assert_eq!(command.required_capabilities, [RequiredCapability::Read]);
+    }
+    for input in [
+        "query instruments 0",
+        "query instruments -2",
+        "query instruments 2.5",
+        "query instruments 4294967296",
+        "query instruments 2 3",
+        "query quote 2",
+    ] {
+        assert!(compile(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn instrument_queries_accept_venue_symbols_and_full_instrument_ids() {
+    for symbol in [
+        "0g",
+        "bTc",
+        "DeX:Coin",
+        "@123",
+        "hype/uSdC",
+        "eTh-Usd-Perp.Hyperliquid",
+    ] {
+        let command = compile(&format!("query instrument {symbol}")).unwrap();
+        assert_eq!(
+            command.action,
+            Action::Query {
+                target: "instrument".into(),
+                instrument: Some(symbol.into()),
+                order_id: None,
+                start_ms: None,
+                end_ms: None,
+                page: None,
+            }
+        );
+        assert_eq!(command.required_capabilities, [RequiredCapability::Read]);
+        let wire = serde_json::to_value(&command.action).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Action>(wire).unwrap(),
+            command.action
+        );
+    }
+    assert!(compile("query instrument BTC ETH").is_err());
+    let current = compile("query instrument").unwrap().action;
+    assert_eq!(
+        serde_json::to_value(current).unwrap(),
+        serde_json::json!({ "kind": "query", "target": "instrument" })
+    );
 }
 
 #[test]

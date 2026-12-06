@@ -1,10 +1,16 @@
 use std::collections::BTreeSet;
 
-use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId, types::Quantity};
+use nautilus_model::{
+    enums::{OrderSide, TimeInForce},
+    identifiers::ClientOrderId,
+    types::Quantity,
+};
+use rust_decimal::Decimal;
 
 use super::{
     Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
-    RequiredCapability, StrategyCommand, StrategyParameter, Unit,
+    MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, RequiredCapability,
+    StrategyCommand, StrategyParameter, Unit,
     expr::require,
     lex::{Kind, Token, lex},
 };
@@ -75,9 +81,9 @@ impl<'a> Parser<'a> {
         }
         reduce_only |= matches!(
             &action,
-            Action::Close { .. } | Action::Stop { amount: None, .. }
+            Action::Close { .. } | Action::Protect { .. } | Action::Stop { amount: None, .. }
         );
-        let mut required_capabilities = action.kind().required_capabilities().to_vec();
+        let mut required_capabilities = action.required_capabilities().to_vec();
         if edge {
             required_capabilities.push(RequiredCapability::Edge);
         }
@@ -94,25 +100,50 @@ impl<'a> Parser<'a> {
 
     fn action(&mut self, kind: ActionKind) -> Result<Action, DslError> {
         Ok(match kind {
-            ActionKind::Limit => {
-                let side = self.side()?;
-                let amount = self.amount(false)?;
-                self.expect("at")?;
-                Action::Limit {
-                    side,
+            ActionKind::Limit => self.limit()?,
+            ActionKind::Cancel if self.accept("all") => Action::CancelAll,
+            ActionKind::Cancel if self.accept("twap") => {
+                let token = self.next("a numeric TWAP ID")?;
+                let twap_id = token
+                    .text
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&id| id > 0 && token.kind == Kind::Number(Unit::Scalar))
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            token.start,
+                            "Expected a positive TWAP ID",
+                        )
+                    })?;
+                Action::CancelTwap { twap_id }
+            }
+            ActionKind::Cancel => Action::Cancel {
+                order_id: self.order_id()?,
+            },
+            ActionKind::Amend => self.amend()?,
+            ActionKind::Protect => {
+                let amount = self
+                    .peek()
+                    .is_some_and(|token| {
+                        matches!(token.kind, Kind::Number(_)) || token.is("-") || token.is("+")
+                    })
+                    .then(|| self.position_size_literal())
+                    .transpose()?;
+                let (mut stop, mut take) = (None, None);
+                while self.protection_modifier(&mut stop, &mut take, amount.is_none())? {}
+                Action::Protect {
                     amount,
-                    price: self.price(false)?,
+                    stop: stop.ok_or_else(|| self.expected("sl <price|percent>"))?,
+                    take: take.ok_or_else(|| self.expected("tp <price|percent>"))?,
                 }
             }
-            ActionKind::Cancel => {
-                let offset = self.offset();
-                let id = self.identifier("a venue order ID or client order ID")?;
-                let order_id = ClientOrderId::new_checked(id).map_err(|error| {
-                    DslError::new("invalid_argument", offset, error.to_string())
-                })?;
-                Action::Cancel { order_id }
-            }
             ActionKind::Close => self.close()?,
+            ActionKind::Leverage => self.leverage()?,
+            ActionKind::Margin => self.margin()?,
+            ActionKind::Use => Action::Use {
+                symbol: self.venue_symbol()?.to_owned(),
+            },
             ActionKind::Query => self.query()?,
             ActionKind::Market => {
                 let side = self.side()?;
@@ -121,11 +152,23 @@ impl<'a> Parser<'a> {
             ActionKind::Stop => {
                 let side = self.side()?;
                 let amount = (!self.at("at")).then(|| self.amount(false)).transpose()?;
-                self.expect("at")?;
+                let (price, limit_price) = self.trigger_prices()?;
                 Action::Stop {
                     side,
                     amount,
-                    price: self.price(false)?,
+                    price,
+                    limit_price,
+                }
+            }
+            ActionKind::Take => {
+                let side = self.side()?;
+                let amount = self.amount(false)?;
+                let (price, limit_price) = self.trigger_prices()?;
+                Action::Take {
+                    side,
+                    amount,
+                    price,
+                    limit_price,
                 }
             }
             ActionKind::Chase => {
@@ -168,19 +211,8 @@ impl<'a> Parser<'a> {
                     irregular: self.accept("irregular"),
                 }
             }
-            ActionKind::Twap => {
-                let (side, amount, slices) = self.sliced()?;
-                let duration = self
-                    .accept("over")
-                    .then(|| self.typed(Unit::Scalar))
-                    .transpose()?;
-                Action::Twap {
-                    side,
-                    amount,
-                    slices,
-                    duration,
-                }
-            }
+            ActionKind::Twap => self.twap()?,
+            ActionKind::Trailing => self.trailing()?,
             ActionKind::Strategy => Action::Strategy {
                 command: self.strategy()?,
             },
@@ -197,6 +229,79 @@ impl<'a> Parser<'a> {
                 all: self.accept("--all"),
             },
         })
+    }
+
+    fn limit(&mut self) -> Result<Action, DslError> {
+        let side = self.side()?;
+        let amount = self.amount(false)?;
+        self.expect("at")?;
+        let price = self.price(false)?;
+        let (mut sl, mut tp) = (None, None);
+        let mut time_in_force = None;
+        let mut post_only = false;
+        while let Some(token) = self.peek() {
+            if token.is("tif") && time_in_force.is_none() {
+                self.advance();
+                let token = self.next("gtc, ioc, or alo")?;
+                post_only = token.is("alo");
+                time_in_force = Some(if token.is("gtc") || post_only {
+                    TimeInForce::Gtc
+                } else if token.is("ioc") {
+                    TimeInForce::Ioc
+                } else {
+                    return Err(DslError::new(
+                        "invalid_argument",
+                        token.start,
+                        "Expected gtc, ioc, or alo",
+                    ));
+                });
+            } else if !self.protection_modifier(&mut sl, &mut tp, false)? {
+                break;
+            }
+        }
+        Ok(Action::Limit {
+            side,
+            amount,
+            price,
+            time_in_force,
+            post_only,
+            sl,
+            tp,
+        })
+    }
+
+    fn amend(&mut self) -> Result<Action, DslError> {
+        let order_id = self.order_id()?;
+        let (mut price, mut amount) = (None, None);
+        while let Some(token) = self.peek() {
+            if token.is("at") && price.is_none() {
+                self.advance();
+                price = Some(self.price(false)?);
+            } else if token.is("size") && amount.is_none() {
+                self.advance();
+                amount = Some(self.quantity_literal()?);
+            } else {
+                break;
+            }
+        }
+        if price.is_none() && amount.is_none() {
+            return Err(self.expected("at <price> or size <quantity>"));
+        }
+        Ok(Action::Amend {
+            order_id,
+            price,
+            amount,
+        })
+    }
+
+    fn trigger_prices(&mut self) -> Result<(Expr, Option<Expr>), DslError> {
+        self.expect("at")?;
+        let trigger = self.price(false)?;
+        let limit = self
+            .accept("limit")
+            .then(|| self.price(false))
+            .transpose()?;
+        Ok((trigger, limit))
     }
 
     fn query(&mut self) -> Result<Action, DslError> {
@@ -220,7 +325,142 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(Action::Query { target, order_id })
+        let (start_ms, end_ms) = if matches!(target.as_str(), "fills" | "funding") {
+            self.query_range()?
+        } else {
+            (None, None)
+        };
+        let has_argument = self
+            .peek()
+            .is_some_and(|token| !token.is("if") && !token.is("--edge"));
+        let instrument = if target == "instrument" && has_argument {
+            Some(self.venue_symbol()?.to_owned())
+        } else {
+            None
+        };
+        let page = if target == "instruments" && has_argument {
+            let token = self.next("a positive page number")?;
+            let page = token
+                .text
+                .parse::<u32>()
+                .ok()
+                .filter(|&page| page > 0 && token.kind == Kind::Number(Unit::Scalar))
+                .ok_or_else(|| {
+                    DslError::new(
+                        "invalid_argument",
+                        token.start,
+                        "Expected a positive page number",
+                    )
+                })?;
+            Some(page)
+        } else {
+            None
+        };
+
+        Ok(Action::Query {
+            target,
+            instrument,
+            order_id,
+            start_ms,
+            end_ms,
+            page,
+        })
+    }
+
+    fn query_range(&mut self) -> Result<(Option<u64>, Option<u64>), DslError> {
+        let start_ms = self.accept("from").then(|| self.unix_ms()).transpose()?;
+        let offset = self.offset();
+        if start_ms.is_none() && self.at("to") {
+            return Err(DslError::new(
+                "invalid_argument",
+                offset,
+                "Specify from <unix-ms> before to <unix-ms>",
+            ));
+        }
+        let end_ms = self.accept("to").then(|| self.unix_ms()).transpose()?;
+        if start_ms.zip(end_ms).is_some_and(|(start, end)| start > end) {
+            return Err(DslError::new(
+                "invalid_argument",
+                offset,
+                "The end timestamp must be at or after the start timestamp",
+            ));
+        }
+        Ok((start_ms, end_ms))
+    }
+
+    fn unix_ms(&mut self) -> Result<u64, DslError> {
+        let message = "a positive Unix timestamp in milliseconds";
+        let token = self.next(message)?;
+        token
+            .text
+            .parse::<u64>()
+            .ok()
+            .filter(|&value| value > 0 && token.kind == Kind::Number(Unit::Scalar))
+            .ok_or_else(|| {
+                DslError::new(
+                    "invalid_argument",
+                    token.start,
+                    format!("Expected {message}"),
+                )
+            })
+    }
+
+    fn leverage(&mut self) -> Result<Action, DslError> {
+        let token = self.next("a positive integer leverage")?;
+        let leverage = token
+            .text
+            .parse::<u32>()
+            .ok()
+            .filter(|&value| value > 0 && token.kind == Kind::Number(Unit::Scalar))
+            .ok_or_else(|| {
+                DslError::new(
+                    "invalid_argument",
+                    token.start,
+                    "Expected a positive integer leverage",
+                )
+            })?;
+        let mode = self.peek().and_then(margin_mode);
+        if mode.is_some() {
+            self.advance();
+        }
+        Ok(Action::Leverage { leverage, mode })
+    }
+
+    fn margin(&mut self) -> Result<Action, DslError> {
+        let token = self.next("cross, isolated, add, or remove")?;
+        if let Some(mode) = margin_mode(token) {
+            return Ok(Action::Margin { mode });
+        }
+        let add = token.is("add");
+        if !add && !token.is("remove") {
+            return Err(DslError::new(
+                "invalid_argument",
+                token.start,
+                "Expected cross, isolated, add, or remove",
+            ));
+        }
+        let amount = self.next("a positive USDC amount such as 50$")?;
+        if amount.kind != Kind::Number(Unit::QuoteAmount)
+            || !amount
+                .text
+                .bytes()
+                .any(|digit| matches!(digit, b'1'..=b'9'))
+        {
+            return Err(DslError::new(
+                "invalid_argument",
+                amount.start,
+                "Expected a positive USDC amount such as 50$",
+            ));
+        }
+        Ok(Action::IsolatedMargin {
+            add,
+            amount: Expr {
+                unit: Unit::QuoteAmount,
+                value: Expression::Number {
+                    decimal: amount.text.to_owned(),
+                },
+            },
+        })
     }
 
     fn strategy(&mut self) -> Result<StrategyCommand, DslError> {
@@ -289,19 +529,157 @@ impl<'a> Parser<'a> {
 
     fn market(&mut self, side: OrderSide) -> Result<Action, DslError> {
         let (amount, risk, stop) = self.sized_order()?;
+        let protection_offset = self.offset();
+        let (mut sl, mut tp) = (None, None);
+        let mut slippage_bps = None;
+        while let Some(token) = self.peek() {
+            if token.is("slippage") && slippage_bps.is_none() {
+                self.advance();
+                let value = self.next("slippage as a percentage or in basis points")?;
+                slippage_bps = Some(parse_slippage_bps(value).ok_or_else(|| {
+                    DslError::new(
+                        "invalid_argument",
+                        value.start,
+                        "Slippage must be 0 to 10000 whole basis points, such as 0.5% or 50bps",
+                    )
+                })?);
+            } else if !self.protection_modifier(&mut sl, &mut tp, false)? {
+                break;
+            }
+        }
+        if (risk || stop.is_some()) && (sl.is_some() || tp.is_some()) {
+            return Err(DslError::new(
+                "invalid_argument",
+                protection_offset,
+                "Use sl and tp with a plain entry amount. Risk sizing and legacy stop use their own syntax.",
+            ));
+        }
         Ok(Action::Market {
             side,
             amount,
             risk,
             stop,
+            slippage_bps,
+            sl,
+            tp,
+        })
+    }
+
+    fn protection_modifier(
+        &mut self,
+        sl: &mut Option<Expr>,
+        tp: &mut Option<Expr>,
+        allow_legacy_labels: bool,
+    ) -> Result<bool, DslError> {
+        let Some(token) = self.peek() else {
+            return Ok(false);
+        };
+        let (protection, leg) = if token.is("sl") || (allow_legacy_labels && token.is("stop")) {
+            (sl, "stop-loss")
+        } else if token.is("tp") || (allow_legacy_labels && token.is("take")) {
+            (tp, "take-profit")
+        } else {
+            return Ok(false);
+        };
+        if protection.is_some() {
+            return Err(DslError::new(
+                "invalid_argument",
+                token.start,
+                format!("Duplicate {leg} modifier"),
+            ));
+        }
+        self.advance();
+        *protection = Some(if token.is("sl") || token.is("tp") {
+            self.protection_price()?
+        } else {
+            self.price(false)?
+        });
+        Ok(true)
+    }
+
+    fn position_size_literal(&mut self) -> Result<Expr, DslError> {
+        let Some(token) = self
+            .peek()
+            .filter(|token| token.kind == Kind::Number(Unit::Percent))
+        else {
+            return self.quantity_literal();
+        };
+        let (whole, fraction) = token.text.split_once('.').unwrap_or((token.text, ""));
+        let whole = whole.trim_start_matches('0');
+        let has_fraction = fraction.bytes().any(|digit| digit != b'0');
+        let zero = whole.is_empty() && !has_fraction;
+        let exceeds_full = whole.len() > 2 && (whole != "100" || has_fraction);
+        if zero || exceeds_full {
+            return Err(DslError::new(
+                "invalid_argument",
+                token.start,
+                "Enter a positive position percentage up to 100%",
+            ));
+        }
+        self.advance();
+        Ok(Expr {
+            unit: Unit::Percent,
+            value: Expression::Number {
+                decimal: token.text.to_owned(),
+            },
+        })
+    }
+
+    fn protection_price(&mut self) -> Result<Expr, DslError> {
+        let number_position = self.position + usize::from(self.at("+") || self.at("-"));
+        let Some(token) = self
+            .tokens
+            .get(number_position)
+            .copied()
+            .filter(|token| token.kind == Kind::Number(Unit::Percent))
+        else {
+            let offset = self.offset();
+            let price = self.price(false)?;
+            if matches!(&price.value, Expression::RelativePrice { offset } if offset.unit == Unit::Percent)
+            {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    offset,
+                    "Expected a positive percentage such as 2%",
+                ));
+            }
+            return Ok(price);
+        };
+        if self.at("-") || !token.text.bytes().any(|digit| matches!(digit, b'1'..=b'9')) {
+            return Err(DslError::new(
+                "invalid_argument",
+                self.offset(),
+                "Expected a positive percentage such as 2%",
+            ));
+        }
+        self.accept("+");
+        self.advance();
+        Ok(Expr {
+            unit: Unit::Percent,
+            value: Expression::Number {
+                decimal: token.text.to_owned(),
+            },
         })
     }
 
     fn close(&mut self) -> Result<Action, DslError> {
-        let Some(token) = self.peek() else {
-            return Ok(Action::Close { amount: None });
-        };
-        self.advance();
+        let amount = self
+            .peek()
+            .is_some()
+            .then(|| self.position_size_literal())
+            .transpose()?;
+        if let Some(token) = self.peek() {
+            return Err(DslError::new(
+                "invalid_syntax",
+                token.start,
+                format!("Unexpected {:?}", token.text),
+            ));
+        }
+        Ok(Action::Close { amount })
+    }
+
+    fn quantity_literal(&mut self) -> Result<Expr, DslError> {
+        let token = self.next("a positive base-asset quantity")?;
         if token.kind != Kind::Number(Unit::Scalar)
             || !token
                 .text
@@ -311,23 +689,14 @@ impl<'a> Parser<'a> {
             return Err(DslError::new(
                 "invalid_argument",
                 token.start,
-                "Expected a positive BTC quantity",
+                "Expected a positive base-asset quantity",
             ));
         }
-        if let Some(token) = self.peek() {
-            return Err(DslError::new(
-                "invalid_syntax",
-                token.start,
-                format!("Unexpected {:?}", token.text),
-            ));
-        }
-        Ok(Action::Close {
-            amount: Some(Expr {
-                unit: Unit::Quantity,
-                value: Expression::Number {
-                    decimal: token.text.to_owned(),
-                },
-            }),
+        Ok(Expr {
+            unit: Unit::Quantity,
+            value: Expression::Number {
+                decimal: token.text.to_owned(),
+            },
         })
     }
 
@@ -349,6 +718,86 @@ impl<'a> Parser<'a> {
         let amount = self.amount(false)?;
         self.expect("into")?;
         Ok((side, amount, self.typed(Unit::Scalar)?))
+    }
+
+    fn twap(&mut self) -> Result<Action, DslError> {
+        let side = self.side()?;
+        let amount_offset = self.offset();
+        let amount = self.amount(false)?;
+        if self.accept("into") {
+            let slices = self.typed(Unit::Scalar)?;
+            let duration = self
+                .accept("over")
+                .then(|| self.typed(Unit::Scalar))
+                .transpose()?;
+            return Ok(Action::Twap {
+                side,
+                amount,
+                slices,
+                duration,
+            });
+        }
+
+        if !self.accept("over") {
+            return Err(self.expected("over <minutes> or into <slices>"));
+        }
+        validate_native_amount(&amount, amount_offset)?;
+        let token = self.next("5 to 10080 whole minutes")?;
+        let minutes = token
+            .text
+            .parse::<u32>()
+            .ok()
+            .filter(|minutes| {
+                token.kind == Kind::Number(Unit::Scalar)
+                    && (MIN_NATIVE_TWAP_MINUTES..=MAX_NATIVE_TWAP_MINUTES).contains(minutes)
+            })
+            .ok_or_else(|| {
+                DslError::new(
+                    "invalid_argument",
+                    token.start,
+                    "Expected 5 to 10080 whole minutes",
+                )
+            })?;
+        Ok(Action::NativeTwap {
+            side,
+            amount,
+            minutes,
+            randomize: self.accept("randomize"),
+        })
+    }
+
+    fn trailing(&mut self) -> Result<Action, DslError> {
+        let side = self.side()?;
+        let amount_offset = self.offset();
+        let amount = self.amount(false)?;
+        validate_native_amount(&amount, amount_offset)?;
+        self.expect("by")?;
+
+        let retracement_offset = self.offset();
+        let mut retracement = self.expression()?;
+        if retracement.unit != Unit::Percent {
+            require(&mut retracement, Unit::Price, retracement_offset)?;
+        }
+        require_positive_literal(
+            &retracement,
+            retracement_offset,
+            "Expected a positive retracement percentage or price distance",
+        )?;
+
+        let activation_price = if self.accept("activate") {
+            let offset = self.offset();
+            let price = self.typed(Unit::Price)?;
+            require_positive_literal(&price, offset, "Expected a positive activation price")?;
+            Some(price)
+        } else {
+            None
+        };
+        Ok(Action::TrailingStop {
+            side,
+            amount,
+            retracement,
+            activation_price,
+        })
     }
 
     fn amount(&mut self, risk: bool) -> Result<Expr, DslError> {
@@ -409,6 +858,24 @@ impl<'a> Parser<'a> {
         let token = self.next("buy or sell")?;
         order_side(token)
             .ok_or_else(|| DslError::new("invalid_argument", token.start, "Expected buy or sell"))
+    }
+
+    fn order_id(&mut self) -> Result<ClientOrderId, DslError> {
+        let offset = self.offset();
+        let id = self.identifier("a venue order ID or client order ID")?;
+        ClientOrderId::new_checked(id)
+            .map_err(|error| DslError::new("invalid_argument", offset, error.to_string()))
+    }
+
+    fn venue_symbol(&mut self) -> Result<&'a str, DslError> {
+        if let Some(token) = self.peek().filter(|token| {
+            token.kind == Kind::Variable
+                || (token.kind == Kind::Symbol && token.text.starts_with('#'))
+        }) {
+            self.advance();
+            return Ok(&self.input[token.start..token.end]);
+        }
+        self.identifier("a venue symbol such as BTC")
     }
 
     fn identifier(&mut self, expected: &str) -> Result<&'a str, DslError> {
@@ -495,15 +962,72 @@ fn order_side(token: Token<'_>) -> Option<OrderSide> {
     }
 }
 
+fn margin_mode(token: Token<'_>) -> Option<MarginMode> {
+    if token.is("cross") {
+        Some(MarginMode::Cross)
+    } else if token.is("isolated") {
+        Some(MarginMode::Isolated)
+    } else {
+        None
+    }
+}
+
 fn supports_reduce(action: &Action) -> bool {
     matches!(
         action,
         Action::Limit { .. }
             | Action::Market { .. }
             | Action::Stop { .. }
+            | Action::Take { .. }
             | Action::Chase { .. }
             | Action::Scale { .. }
             | Action::Swarm { .. }
             | Action::Twap { .. }
+            | Action::NativeTwap { .. }
+            | Action::TrailingStop { .. }
     )
+}
+
+fn validate_native_amount(amount: &Expr, offset: usize) -> Result<(), DslError> {
+    const MESSAGE: &str = "Expected a positive base-asset quantity or quote notional";
+    if !matches!(amount.unit, Unit::Quantity | Unit::QuoteAmount) {
+        return Err(DslError::new("invalid_argument", offset, MESSAGE));
+    }
+    require_positive_literal(amount, offset, MESSAGE)
+}
+
+fn require_positive_literal(expr: &Expr, offset: usize, message: &str) -> Result<(), DslError> {
+    if expr
+        .literal()
+        .and_then(|literal| Decimal::from_str_exact(literal).ok())
+        .is_some_and(|decimal| decimal > Decimal::ZERO)
+    {
+        Ok(())
+    } else {
+        Err(DslError::new("invalid_argument", offset, message))
+    }
+}
+
+fn parse_slippage_bps(token: Token<'_>) -> Option<u32> {
+    let (whole, fraction) = token.text.split_once('.').unwrap_or((token.text, ""));
+    let whole = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u32>().ok()?
+    };
+    let fraction = fraction.trim_end_matches('0');
+    let bps = match token.kind {
+        Kind::Number(Unit::Percent) => {
+            let hundredths = match fraction.as_bytes() {
+                [] => 0,
+                [first] => u32::from(*first - b'0') * 10,
+                [first, second] => u32::from(*first - b'0') * 10 + u32::from(*second - b'0'),
+                _ => return None,
+            };
+            whole.checked_mul(100)?.checked_add(hundredths)?
+        }
+        Kind::Number(Unit::BasisPoints) if fraction.is_empty() => whole,
+        _ => return None,
+    };
+    (bps <= 10_000).then_some(bps)
 }

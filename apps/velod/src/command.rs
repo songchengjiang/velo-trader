@@ -13,28 +13,64 @@ use velo_command::{
     protocol::{CommandError, CommandResult, Environment, LimitResult, MarketEstimate},
 };
 
+#[cfg(test)]
 pub fn evaluate(
     expression: &str,
     environment: Environment,
     market: Option<(&CryptoPerpetual, QuoteTick)>,
 ) -> Result<CommandResult, CommandError> {
-    let mut result = compile_result(expression)?;
+    match market {
+        Some((instrument, quote)) => evaluate_compiled(
+            compile_result(expression)?,
+            environment,
+            instrument,
+            Some(quote),
+        ),
+        None => evaluate_compiled(
+            compile_result(expression)?,
+            environment,
+            &instrument()?,
+            None,
+        ),
+    }
+}
+
+pub(crate) fn evaluate_compiled(
+    mut result: CommandResult,
+    environment: Environment,
+    instrument: &dyn Instrument,
+    quote: Option<QuoteTick>,
+) -> Result<CommandResult, CommandError> {
     let command = &result.command;
     let plain = command.condition.is_none() && !command.reduce_only && !command.edge;
     match &command.action {
         Action::Limit { amount, price, .. } => {
             if let Some((amount_text, price_text)) = amount.literal().zip(price.literal()) {
-                result.limit = Some(calculate_limit(amount.unit, amount_text, price_text)?);
+                result.limit = Some(calculate_limit(
+                    instrument,
+                    amount.unit,
+                    amount_text,
+                    price_text,
+                )?);
             }
         }
         Action::Query { target, .. } if plain && target == "quote" => {
-            result.quote = Some(require_market(environment, market)?.1);
+            result.quote = Some(require_market(environment, quote)?);
         }
         Action::Query { target, .. }
             if environment == Environment::Testnet
                 && matches!(
                     target.as_str(),
-                    "orders" | "positions" | "balance" | "balances" | "order" | "fills"
+                    "orders"
+                        | "positions"
+                        | "balance"
+                        | "balances"
+                        | "order"
+                        | "fills"
+                        | "history"
+                        | "twap"
+                        | "funding"
+                        | "leverage"
                 ) =>
         {
             return Err(CommandError::new(
@@ -42,14 +78,23 @@ pub fn evaluate(
                 "Start velod with --environment testnet --execute to query the testnet account",
             ));
         }
+        Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. }
+            if environment == Environment::Testnet =>
+        {
+            return Err(CommandError::new(
+                "testnet_account_not_configured",
+                "Start velod with --environment testnet --execute to change testnet margin settings",
+            ));
+        }
         Action::Market {
             side,
             amount,
             risk: false,
             stop: None,
+            ..
         } if plain && environment == Environment::Testnet && amount.unit != Unit::Percent => {
             if let Some(amount_text) = amount.literal() {
-                let (instrument, quote) = require_market(environment, market)?;
+                let quote = require_market(environment, quote)?;
                 let reference_price = match side {
                     OrderSide::Buy => quote.ask_price,
                     OrderSide::Sell => quote.bid_price,
@@ -84,35 +129,35 @@ pub(crate) fn compile_result(expression: &str) -> Result<CommandResult, CommandE
 
 fn require_market(
     environment: Environment,
-    market: Option<(&CryptoPerpetual, QuoteTick)>,
-) -> Result<(&CryptoPerpetual, QuoteTick), CommandError> {
+    quote: Option<QuoteTick>,
+) -> Result<QuoteTick, CommandError> {
     if environment == Environment::Paper {
         return Err(CommandError::new(
             "market_data_unavailable",
             "Hyperliquid quotes require testnet mode",
         ));
     }
-    market.ok_or_else(|| {
+    quote.ok_or_else(|| {
         CommandError::new(
             "market_data_unavailable",
-            "A fresh Hyperliquid testnet BTC quote is unavailable",
+            "A fresh Hyperliquid testnet quote is unavailable for this instrument",
         )
     })
 }
 
 fn calculate_limit(
+    instrument: &dyn Instrument,
     unit: Unit,
     amount_text: &str,
     price_text: &str,
 ) -> Result<LimitResult, CommandError> {
-    let instrument = instrument()?;
     let limit_price = instrument
         .try_normalize_price(price_text.parse::<Price>().map_err(invalid)?)
         .map_err(invalid)?;
     if !limit_price.is_positive() {
         return Err(invalid("Limit price must be positive"));
     }
-    let (quantity, notional) = calculate_amount(&instrument, unit, amount_text, limit_price)?;
+    let (quantity, notional) = calculate_amount(instrument, unit, amount_text, limit_price)?;
     Ok(LimitResult {
         instrument: instrument.id(),
         quantity,
@@ -122,7 +167,7 @@ fn calculate_limit(
 }
 
 pub(crate) fn calculate_amount(
-    instrument: &CryptoPerpetual,
+    instrument: &dyn Instrument,
     unit: Unit,
     amount_text: &str,
     price: Price,

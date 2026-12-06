@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,6 +13,7 @@ use nautilus_model::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use velo_command::dsl::{Action, compile};
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -118,15 +120,33 @@ impl Journal {
         client_order_id: &str,
         intent: &str,
     ) -> Result<(), JournalError> {
-        let cloid = cloid.to_owned();
-        let client_order_id = client_order_id.to_owned();
+        self.record_intents(&[(cloid, client_order_id)], intent)
+            .await
+    }
+
+    pub(crate) async fn record_intents(
+        &self,
+        identities: &[(&str, &str)],
+        intent: &str,
+    ) -> Result<(), JournalError> {
+        let identities = identities
+            .iter()
+            .map(|(cloid, client_order_id)| (cloid.to_string(), client_order_id.to_string()))
+            .collect::<Vec<_>>();
         let intent = intent.to_owned();
         self.run(move |connection, account| {
-            connection.execute(
-                "INSERT INTO order_intents (account, cloid, client_order_id, intent)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![account, cloid, client_order_id, intent],
-            )?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut insert = transaction.prepare(
+                    "INSERT INTO order_intents (account, cloid, client_order_id, intent)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (cloid, client_order_id) in &identities {
+                    insert.execute(params![account, cloid, client_order_id, intent])?;
+                }
+            }
+            transaction.commit()?;
             Ok(())
         })
         .await
@@ -232,6 +252,32 @@ impl Journal {
             Ok(statement
                 .query_map([account], |row| row.get(0))?
                 .collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn full_position_protection_cloids(
+        &self,
+    ) -> Result<HashSet<String>, JournalError> {
+        self.run(|connection, account| {
+            let mut statement = connection.prepare(
+                "SELECT cloid, intent FROM order_intents
+                 WHERE account = ?1 AND rejection IS NULL
+                 AND ltrim(intent, char(9, 10, 11, 12, 13, 32)) LIKE 'protect%'",
+            )?;
+            let rows = statement.query_map([account], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut cloids = HashSet::new();
+            for row in rows {
+                let (cloid, intent) = row?;
+                if compile(&intent).is_ok_and(|command| {
+                    matches!(command.action, Action::Protect { amount: None, .. })
+                }) {
+                    cloids.insert(cloid);
+                }
+            }
+            Ok(cloids)
         })
         .await
     }
@@ -403,6 +449,94 @@ mod tests {
     const CLOID: &str = "0x00112233445566778899aabbccddeeff";
     const CLIENT_ID: &str = "our-client-order-id";
     const INSTRUMENT: &str = "BTC-USD-PERP.HYPERLIQUID";
+
+    #[tokio::test]
+    async fn grouped_order_intents_are_recorded_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), ACCOUNT).unwrap();
+        journal
+            .record_intent(CLOID, CLIENT_ID, "buy 20$")
+            .await
+            .unwrap();
+        let stop = ("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "protection-stop");
+        let take = ("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "protection-take");
+        assert!(
+            journal
+                .record_intents(&[stop, (CLOID, CLIENT_ID)], "protect")
+                .await
+                .is_err()
+        );
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+        journal
+            .record_intents(&[stop, take], "\tprotect 0.01 sl 49000 tp 51000")
+            .await
+            .unwrap();
+        assert_eq!(journal.pending().await.unwrap(), [CLOID, stop.0, take.0]);
+        assert!(
+            journal
+                .full_position_protection_cloids()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_position_protection_recovers_only_unrejected_no_size_intents_for_the_account() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        let mut expected = HashSet::new();
+        for (index, (intent, is_full)) in [
+            ("\tprotect sl 49000 tp 51000", true),
+            ("protect tp 10% sl 5%", true),
+            ("protect stop 49000 take 51000", true),
+            ("protect 0.01 sl 49000 tp 51000", false),
+            ("protect 25% sl 5% tp 10%", false),
+            ("protect 100% sl 5% tp 10%", false),
+            ("buy 100$ sl 5% tp 10%", false),
+            ("protect", false),
+            ("protection sl 49000 tp 51000", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cloid = format!("0x{index:032x}");
+            journal
+                .record_intent(&cloid, &format!("protection-{index}"), intent)
+                .await
+                .unwrap();
+            if is_full {
+                expected.insert(cloid);
+            }
+        }
+
+        journal
+            .record_intent(CLOID, CLIENT_ID, "protect sl 49000 tp 51000")
+            .await
+            .unwrap();
+        journal
+            .record_rejection(CLOID, "venue_rejected")
+            .await
+            .unwrap();
+        let other = Journal::open(&path, "other-account").unwrap();
+        other
+            .record_intent(CLOID, CLIENT_ID, "protect sl 49000 tp 51000")
+            .await
+            .unwrap();
+        assert_eq!(
+            other.full_position_protection_cloids().await.unwrap(),
+            [CLOID.to_owned()].into()
+        );
+        drop(other);
+        drop(journal);
+
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        assert_eq!(
+            journal.full_position_protection_cloids().await.unwrap(),
+            expected
+        );
+    }
 
     #[tokio::test]
     async fn restart_keeps_unknown_intents_pending_for_lookup() {

@@ -4,42 +4,110 @@
 
 ## 公开行情模拟
 
-`velod --environment testnet` 使用 NautilusTrader 0.69.0 的 Hyperliquid 适配器，通过测试网公开 HTTP API 获取 BTC 永续合约规格，再通过官方 WebSocket 订阅该合约的最优买卖报价。`process_ready` 表示本地命令端点已就绪，`market_data_ready` 表示已收到可用报价。连接失败时服务输出 `market_data_unavailable` 并重试。WebSocket 适配器处理重连与重订阅，服务会丢弃已失效的报价并等待下一笔更新。测试网仅在最优报价变化时推送，报价收到后保留 30 秒。[测试网 WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket) · [BBO 订阅规则](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
+`velod --environment testnet` 使用 NautilusTrader 0.69.0 的 Hyperliquid 适配器，通过测试网公开 HTTP API 加载市场目录和规格，并通过官方 WebSocket 订阅 BTC 永续的最优买卖报价。`process_ready` 表示本地命令端点已就绪，`market_data_ready` 表示已收到可用 BTC 报价。连接失败时服务输出 `market_data_unavailable` 并重试。WebSocket 适配器处理重连与重订阅，BTC 报价收到后保留 30 秒。其他品种在行情查询或市价委托需要报价时读取公共盘口，BTC 缓存报价不可用时也可读取该盘口。[测试网 WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket) · [BBO 订阅规则](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
 
-在同一环境的 CLI 中运行 `query quote`，可在行情表中查看品种、买卖报价及数量和纳秒级行情时间戳。`buy 500$` 和 `sell 0.01` 显示市价估算表，采用买入卖一价或卖出买一价估算数量和名义金额。`velod` 将报价和估算分别记录为 JSON 的 `result.quote` 和 `result.market_estimate`。行情缺失时，这些命令返回 `market_data_unavailable`。市价估算在本地完成，也无需账户凭据。[启动命令及示例](../../README.md#hyperliquid-测试网行情模拟)
+在同一环境的 CLI 中用 `use BTC` 选中 BTC 永续，再运行 `query quote`。行情表显示品种、买卖报价及数量和纳秒级行情时间戳。`buy 500$` 和 `sell 0.01` 显示市价估算表，采用买入卖一价或卖出买一价估算数量和名义金额。`velod` 将报价和估算分别记录为 JSON 的 `result.quote` 和 `result.market_estimate`。行情缺失时，这些命令返回 `market_data_unavailable`。市价估算在本地完成，也无需账户凭据。[启动命令及示例](../../README.md#hyperliquid-测试网行情模拟)
+
+## 选择市场
+
+测试网目录以 Hyperliquid 当时发布的数据为准。`query instruments [页码]` 将标准永续和 HIP-3 永续排在现货前面，默认查看第 1 页，每页最多 50 项。表格中的 `Symbol` 是交易所原生代码，例如标准永续 `BTC`、HIP-3 的 `dex:coin` 或部分现货的 `@编号`。使用实际列出的代码，场所没有发布的市场会返回不可用。[Hyperliquid 资产 ID](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids)
+
+CLI 默认以未选品种的状态启动。这时可以运行 `query instruments [页码]`，也可以用 `query instrument bTc` 按名称查询 BTC 永续及价格、数量最小步长。品种名称忽略大小写。用 `use <symbol>` 选中品种后，再运行下单命令及针对当前品种的查询，包括省略品种的 `query instrument`。未选品种时，这些命令会提示先选择品种。交互启动或运行单次命令时，可以在命令前传入 `--instrument <symbol>` 指定品种。`paper` 和 `velod --environment testnet --offline` 只提供 BTC 永续。多市场接入使用本地 IPC v4，升级时从同一构建版本重新启动 CLI 和 `velod`。
+
+买卖、撤单、改单及订单、成交、资金费、仓位和杠杆查询使用当前选择。单笔订单的 OID 或 CLOID 需要与所选市场匹配。`cancel all` 的范围是所选市场的挂单。下单金额的 `$` 表示品种报价币种的名义金额，永续的保证金和结算币种由交易所规格决定。BTC 永续的 `500$` 表示 500 USDC 的名义金额。
+
+`query balance` 在现货和结果市场显示交易账户的现金余额，在永续市场查询相应账户或抵押品余额。HIP-3 的余额来源也取决于账户的抵押模式。现货和结果资产的持有量通过 `query balance` 查看，使用买卖调整。`close`、`protect`、`reduce`、随单保护、杠杆、保证金操作及资金费查询适用于永续市场。
 
 ## 测试网委托与查询
 
 在仓库根目录的本地 `.env` 中填写已获授权的测试网 API 钱包私钥 `HYPERLIQUID_TESTNET_PK` 和实际交易账户的公开地址 `HYPERLIQUID_ACCOUNT_ADDRESS`。从该目录通过 `velod --environment testnet --execute` 开启测试网委托。服务每次启动都会读取当前目录的 `.env`，已设置的同名进程环境变量优先。CLI 用 `--environment testnet` 连接服务。普通 `testnet` 和 `paper` 启动方式执行模拟。[启动步骤](../../README.md#hyperliquid-测试网下单) · [Hyperliquid API 钱包](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
 
-委托和撤单由 NautilusTrader 适配器签名后经已连接的 WebSocket 发送至官方测试网。报价走 WebSocket，账户查询通过同一适配器的 HTTP `/info` 读取快照。CLI 显示 `ok (testnet)` 和结果表，覆盖订单与撤单回执、订单、成交、仓位、余额和保证金查询。查询没有记录时，CLI 会显示提示。`velod` 输出完整 JSON，成交以回执及查单状态为准。[官方 WebSocket 请求](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/post-requests) · [官方订单查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
+委托和撤单由 NautilusTrader 适配器签名后经已连接的 WebSocket 发送至官方测试网。账户查询使用 HTTP `/info` 读取快照。CLI 显示 `ok (testnet)` 和结果表，覆盖订单与撤单回执、订单、成交、仓位、余额和保证金查询。查询没有记录时，CLI 会显示提示。`velod` 输出完整 JSON，成交以回执及查单状态为准。[官方 WebSocket 请求](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/post-requests) · [官方订单查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
 
-执行模式启动时，账户认证和 BTC 合约规格加载各有 12 秒超时，下单 WebSocket 握手超时为 17 秒。`testnet_execution_ready` 表示执行通道和本地交易记录已就绪。市价单和平仓还需要可用报价，以 `market_data_ready` 确认行情已开始接收。
+执行模式启动时加载测试网市场目录并验证交易账户，下单 WebSocket 握手超时为 17 秒。`testnet_execution_ready` 表示执行通道和本地交易记录已就绪。市价单和平仓还需要所选市场的有效报价。以下委托价格和数量以 BTC 永续为例。
 
 | 动作 | 命令示例和行为 |
 | --- | --- |
-| 市价买卖 | `buy 500$`、`sell 0.01`、`market buy 0.01`。适配器使用最新买卖报价生成带价格边界的 IOC 委托 |
-| 限价买卖 | `limit buy 0.01 at 40000`、`limit sell 500$ at 50000`。数值限价使用 GTC |
-| 止损 | `stop sell 0.01 at 40000 reduce`。使用显式 BTC 数量和数值触发价，触发后执行市价止损 |
-| 平仓 | `close` 或 `close 0.001`。从 BTC 仓位决定买卖方向，提交只减仓 IOC 市价单 |
-| 行情与账户 | `query quote`、`query orders`、`query positions`、`query balance`。挂单和仓位查询限于 BTC 永续 |
-| 单笔订单 | `query order <OID>` 或 `query order <0xCLOID>`。支持查询已结束的委托 |
-| 单笔撤单 | `cancel <OID>` 或 `cancel <0xCLOID>`。只针对 BTC 永续委托，场所确认撤单后显示 `CANCELED` |
-| 成交明细 | `query fills`。从近期成交中筛选 BTC 永续，按时间从新到旧列出最多 50 笔。价格、数量和手续费保留上游类型的精度，空结果显示 `No fills` |
+| 市价买卖 | `buy 500$`、`sell 0.01`、`market buy 0.01 slippage 0.5%`。适配器使用最新买卖报价生成带价格边界的 IOC 委托。滑点也可写为 `50bps` |
+| 限价买卖 | `limit buy 0.01 at 40000 tif alo`。可选择 GTC、IOC 或 ALO（Post Only）；默认 GTC |
+| 独立止损与止盈 | `stop sell 0.01 at 40000 reduce` 或 `take sell 0.01 at 53000 limit 52990 reduce`。使用显式品种数量和绝对触发价。填写限价时，触发后按该限价委托。省略限价时按市价执行 |
+| 阶梯限价 | `scale buy 0.03 into 3 from 45000 to 47000`。按价格区间生成 2 至 20 个 GTC 限价单，通过交易所批量接口一次提交 |
+| 原生 TWAP | `twap buy 0.03 over 10 randomize`。交易所执行切片，返回原生 TWAP ID |
+| TWAP 管理 | `query twap` 查看所选市场的原生 TWAP 历史。用 `cancel twap <TWAP ID>` 撤销指定的原生 TWAP |
+| 追踪止损 | `trailing sell 0.01 by 1.5% activate 52500 reduce`。永续回撤触发使交易所按市价执行，返回普通订单号 |
+| 平仓 | `close` 或 `close 0.001`。从所选永续的仓位决定买卖方向，提交只减仓 IOC 市价单 |
+| 行情与账户 | `query quote`、`query orders`、`query positions`、`query balance`。挂单和永续仓位按品种查询，余额按市场类型查询 |
+| 单笔订单 | `query order <OID>` 或 `query order <0xCLOID>`。支持查询所选市场已结束的委托 |
+| 委托历史 | `query history`。按最后更新时间从新到旧显示当前账户在所选市场最多 50 条委托。包括交易所记录中已结束的委托及其状态 |
+| 单笔撤单 | `cancel <OID>` 或 `cancel <0xCLOID>`。撤销所选市场内的单笔委托，场所确认后显示 `CANCELED` |
+| 批量撤单 | `cancel all`。批量撤销当前账户在所选市场的活动委托，包含触发单。逐单区分已撤、拒绝、未知和未发送 |
+| 限价改单 | `amend <OID或CLOID> at <价格> size <数量>`。可只改价格或只改数量，`size` 指换单后的剩余数量。回执提供新 CLOID |
+| 仓位止盈止损 | `protect [合约数量或仓位百分比] sl <止损价或百分比> tp <止盈价或百分比>`。省略数量时创建或更新随净仓变化的全仓保护，填写数量或仓位百分比时每次新增一组固定数量保护 |
+| 随单止盈止损 | `buy 500$ sl <止损价> tp <止盈价>` 或 `limit sell 0.01 at <限价> sl <止损价> tp <止盈价>`。可单独指定任一项 |
+| 成交明细 | `query fills`。从近期成交中筛选所选市场，按时间从新到旧列出最多 50 笔。价格、数量和手续费保留上游类型的精度，空结果显示 `No fills` |
 
-支持的买卖命令可加 `reduce`。拆单、条件、`risk`、随单止损、`--edge`、百分比和符号表达式在执行模式返回诊断。独立止损单需要显式数量。下单结果不确定时，用回执中的 CLOID 执行 `query order <0xCLOID>` 核对原委托。撤单被拒或结果未知时，按原 OID 或 CLOID 查单确认实际状态。
+支持的永续买卖命令可加 `reduce`。指定切片数的本地 `twap ... into ...`、追价、阶梯单的 `cubic` 权重、条件、`risk`、旧 `stop` 后缀、`--edge`、买卖命令中的百分比委托数量和符号表达式在执行模式返回诊断。独立止损和止盈单均需要显式品种数量。下单结果不确定时，在该委托的市场用回执中的 CLOID 执行 `query order <0xCLOID>` 核对。撤单被拒或结果未知时，按原 OID 或 CLOID 查单确认状态。
 
 在获授权的测试账户中提交预算内的 BTC 永续限价单，从 `query orders` 取得该单的 OID。输入 `cancel <OID>` 后执行 `query order <OID>` 核对终态，再用 `query fills` 检查成交明细。若撤单前已有成交，按成交记录核对数量和手续费。[官方撤单接口](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#cancel-order-s) · [官方成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills)
 
 委托校验并写入本地交易记录后，通过已连接的 WebSocket 提交。服务的 JSON 由独立线程写入终端。输出持续阻塞且队列已满时，服务丢弃超出队列容量的终端日志，恢复后以 `output_dropped` 报告次数。CLI 仍根据交易所回执显示结果。
 
+### 阶梯限价、原生 TWAP 与追踪止损
+
+`scale buy 0.03 into 3 from 45000 to 47000` 在所选市场一次提交 3 笔 GTC 限价买单。两端价格须填写符合场所报价精度的正数，范围内必须能生成 2 至 20 个不同价位。填写合约数量时，按数量步长均分，多出的最小单位从第一档起分配。填写报价币名义金额（如 `300$`）时，按各档均分的预算、各档价格和数量步长向下换算。永续可加 `reduce`。每档使用独立 CLOID，CLI 逐档显示订单状态及成交数量。部分档位被拒绝或未确认时，其他档位仍可能在场或已成交。对未确认项，用 `query order <CLOID>` 核对实际状态。[Hyperliquid 阶梯单与限价单](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/order-types) · [原生批量委托格式](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#place-an-order)
+
+`twap <buy|sell> <数量或金额$> over <分钟> [randomize] [reduce]` 提交原生 TWAP。期限为 5 到 10080 分钟，切片由 Hyperliquid 调度。加入 `randomize` 随机调整切片数量。回执确认后显示 TWAP ID。用 `query twap` 查看当前账户在所选市场最近最多 50 条记录，用 `cancel twap <TWAP ID>` 撤销。[原生 TWAP 提交](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#place-a-twap-order) · [原生 TWAP 撤销](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#cancel-a-twap-order)
+
+`trailing <buy|sell> <数量或金额$> by <百分比或价差> [activate <激活价>] [reduce]` 提交永续追踪止损。回撤百分比基于交易所标记价格。绝对回撤值使用该合约的报价单位。交易所触发后以市价执行。按回执订单号运行 `query order <OID>` 或 `cancel <OID>`。[追踪止损接口](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#place-a-trailing-stop-order)
+
+这两种原生委托提交固定合约数量。使用报价币金额时，买入按卖一换算、卖出按买一换算，向下取整到数量步长。交易所执行价格决定实际成交金额。适配器沿用 NautilusTrader 0.69.0 的签名和 WebSocket 通道，两种动作的协议补丁随项目固定。若提交回执未确认，用 TWAP 历史或当前挂单核对后再决定是否重试。
+
 ### 平仓
 
-`close` 先查询当前 BTC 永续仓位，再使用有效报价提交只减仓 IOC 市价单。省略数量时按当前仓位数量提交。指定数量时须符合最小数量步长，且至多等于当前仓位。通过回执和 `query positions` 核对实际成交以及剩余仓位。
+`close` 先查询所选永续仓位，再使用有效报价提交只减仓 IOC 市价单。省略数量时按当前仓位数量提交。指定合约数量时须符合最小数量步长，且至多等于当前仓位。`close 25%` 按当前仓位的 25% 换算并向下取整到合约数量步长。百分比大于 0% 且不超过 100%，取整为零时提示修改参数。通过回执和 `query positions` 核对实际成交以及剩余仓位。
+
+### 仓位和账户操作
+
+- `query positions` 查询所选永续的仓位、开仓均价、标记价、未实现盈亏、强平价、全仓或逐仓方式、杠杆和已用保证金。交易所暂时没有提供的字段显示为 `-`。
+- `query leverage` 查询所选永续当前杠杆和保证金方式，空仓也可用。`leverage 10` 沿用当前方式，`leverage 10 isolated` 同时指定逐仓。`margin cross` 和 `margin isolated` 切换方式并沿用当前杠杆。成功回执展示请求值与回读值。[更新杠杆](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-leverage)
+- `margin add 50$` 和 `margin remove 50$` 适用于以 USDC 抵押的永续，金额最多精确到六位 USDC 小数。CLI 显示交易所确认的调整额及查询到的已用保证金。结果未知时，用 `query positions` 核对。[调整逐仓保证金](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-isolated-margin)
+- `query fills from <Unix毫秒> [to <Unix毫秒>]` 与 `query funding from <Unix毫秒> [to <Unix毫秒>]` 查询所选市场的成交或永续资金费。CLI 显示交易所响应范围内最近最多 50 条。无参数的 `query fills` 沿用近期成交，`query funding` 默认查最近 7 天。[成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills-by-time) · [资金费查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
+
+### 批撤、改单与仓位保护
+
+`cancel all` 使用按账户和所选市场筛选的挂单快照，最多每 100 笔发送一组原生撤单请求。CLI 保留完整计数，最多显示 100 笔明细并优先展示失败和未决项。通过 `query orders` 核对撤单后的挂单。[原生批量撤单](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#cancel-order-s)
+
+`amend` 支持在场且无随单保护的 GTC 或 post-only 限价单。省略价格时沿用旧限价，省略 `size` 时使用查询到的剩余数量。改后单号和实际生效属性以新 CLOID 的查单结果为准。[原生改单](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order)
+
+`protect sl 5% tp 10%` 创建或更新 Hyperliquid 的全仓保护，目标数量随所选永续的净仓变化。更新只针对现有全仓保护单。服务保留匹配的市价触发单，并按订单号撤销需要变更的委托。确认撤单后，服务重新查询活动委托和仓位，再补齐缺少的全仓保护单。替换后的保护单可能有新的订单号。固定数量保护和随开仓单保护各自保留。仓位保护使用交易所标记价格触发。[仓位止盈止损](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/take-profit-and-stop-loss-orders-tp-sl)
+
+填写合约数量或仓位百分比时，每次执行都会新增一组固定数量的只减仓止损单和止盈单。数量须符合合约步长，且至多等于当前净仓。仓位百分比须大于 `0%` 且至多为 `100%`，按提交时的净仓和合约数量步长向下取整，取整为零时拒绝命令。填写 `100%` 会新增一组固定为当时净仓数量的保护单。`sl` 和 `tp` 可以是绝对触发价，也可以是按 Gain／Loss 收益率换算的百分比。
+
+若当前净仓为 `0.04 BTC`，且两次提交之间仓位保持不变，以下命令分别新增 `0.01 BTC` 和 `0.02 BTC` 的固定保护。两组委托都作用于同一个 BTC 净仓。委托触发后的成交及剩余委托状态以交易所回执为准。
+
+```text
+protect 25% sl 5% tp 10%
+protect 50% sl 8% tp 15%
+```
+
+测试网 CLI 最长等待 32 秒接收 `protect` 的回复。用 `query orders` 核对活动保护单，也可按回执提供的 OID 或 CLOID 查询单笔委托。
+
+### 随开仓单设置止盈止损
+
+在普通的 `buy`、`sell`、`market` 或 `limit` 开仓命令后，可用 `sl`、`tp` 指定一项或两项保护，顺序任意。适用于空仓或同方向加仓。直接填数字表示绝对触发价，带 `%` 时按收益率换算。多单止损低于入场参考价，止盈高于入场参考价，做空时相反。CLI 分别显示开仓和各条保护单的 CLOID 与状态。
+
+- **市价或 IOC 限价开仓**按确认的实际成交数量提交只减仓保护单。两次发送分别确认。开仓没有确认成交量时，保护单状态为 `NOT PLACED`。若开仓成交后保护请求失败或进程中断，可按 CLOID 核对仓位和活动保护单，再用 `protect` 补挂。
+- **GTC 或 ALO 限价开仓**把开仓单和保护单一起作为交易所原生随单保护提交。保护单等待父单成交时显示 `WAITING FOR FILL`。如果父单部分成交后手动撤销余量，交易所会同时撤掉子保护单，剩余仓位可用 `protect` 设置保护。[Hyperliquid 随单保护规则](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/take-profit-and-stop-loss-orders-tp-sl#tp-sl-associated-with-a-parent-order-a-k-a-one-cancels-other-oco)
+
+### Gain 和 Loss 百分比
+
+`sl 5% tp 10%` 可以跟在市价开仓、限价开仓或 `protect` 后面。带 `%` 时，`sl` 使用 Hyperliquid 的 Loss 口径，`tp` 使用 Gain 口径。触发价相对基准价的变动幅度等于设定百分比除以所选永续的当前杠杆。市价开仓使用下单时的买一卖一中间价，限价开仓使用委托价，已有仓位使用按成交量加权的开仓均价。CLI 显示按交易所精度向下取整后的触发价格。[Hyperliquid 价格精度](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) · [开仓均价](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/entry-price-and-pnl)
+
+在 10 倍杠杆、参考价 `50000` 的多仓示例里，`tp 10%` 对应止盈触发价 `50500`，`sl 5%` 对应止损触发价 `49750`。做空时方向相反。直接输入数字时使用绝对触发价，可与百分比混用，例如 `protect sl 49000 tp 10%`。实际成交价与费用以交易所回执为准。
 
 ### 恢复未决委托
 
-执行模式在启动目录打开 Git 忽略的 `.velo-testnet.sqlite3`，按账户隔离记录。下单发送前先记录原 CLOID，之后保存下单回执及对账结果。服务启动、下单 WebSocket 重连或撤单后，通过 HTTP 按原 CLOID 对账未决委托并补查近期成交。查询到新状态时，服务输出 `order_recovered`。回执超时且暂时查不到时，保留未决记录以便继续查询，自动恢复始终使用原单号查单。
+执行模式在启动目录打开 Git 忽略的 `.velo-testnet.sqlite3`，按账户隔离记录。下单发送前先记录原 CLOID，之后保存下单回执及对账结果。服务启动、下单 WebSocket 重连或撤单后，通过 HTTP 按原 CLOID 跨市场对账未决委托并补查近期成交。查询到新状态时，服务输出 `order_recovered`。回执超时且暂时查不到时，保留未决记录以便继续查询，自动恢复始终使用原单号查单。手动查单时选回该订单所在市场。
 
 ## 构建与接线
 

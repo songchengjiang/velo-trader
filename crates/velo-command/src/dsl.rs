@@ -5,11 +5,17 @@ mod help;
 mod lex;
 mod parser;
 
-use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId};
+use nautilus_model::{
+    enums::{OrderSide, TimeInForce},
+    identifiers::ClientOrderId,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use help::{COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, help_for_expression};
+
+pub const MIN_NATIVE_TWAP_MINUTES: u32 = 5;
+pub const MAX_NATIVE_TWAP_MINUTES: u32 = 7 * 24 * 60;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledCommand {
@@ -32,6 +38,13 @@ pub enum RequiredCapability {
     Edge,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginMode {
+    Cross,
+    Isolated,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
@@ -39,28 +52,91 @@ pub enum Action {
         side: OrderSide,
         amount: Expr,
         price: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_in_force: Option<TimeInForce>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        post_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sl: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tp: Option<Expr>,
     },
     Cancel {
         order_id: ClientOrderId,
     },
+    CancelAll,
+    CancelTwap {
+        twap_id: u64,
+    },
+    Amend {
+        order_id: ClientOrderId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        amount: Option<Expr>,
+    },
+    Protect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        amount: Option<Expr>,
+        stop: Expr,
+        take: Expr,
+    },
     Close {
         amount: Option<Expr>,
+    },
+    Leverage {
+        leverage: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<MarginMode>,
+    },
+    Margin {
+        mode: MarginMode,
+    },
+    IsolatedMargin {
+        add: bool,
+        amount: Expr,
+    },
+    Use {
+        symbol: String,
     },
     Query {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        instrument: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         order_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
     },
     Market {
         side: OrderSide,
         amount: Expr,
         risk: bool,
         stop: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slippage_bps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sl: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tp: Option<Expr>,
     },
     Stop {
         side: OrderSide,
         amount: Option<Expr>,
         price: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_price: Option<Expr>,
+    },
+    Take {
+        side: OrderSide,
+        amount: Expr,
+        price: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_price: Option<Expr>,
     },
     Chase {
         side: OrderSide,
@@ -88,6 +164,20 @@ pub enum Action {
         amount: Expr,
         slices: Expr,
         duration: Option<Expr>,
+    },
+    NativeTwap {
+        side: OrderSide,
+        amount: Expr,
+        minutes: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        randomize: bool,
+    },
+    TrailingStop {
+        side: OrderSide,
+        amount: Expr,
+        retracement: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activation_price: Option<Expr>,
     },
     Strategy {
         command: StrategyCommand,
@@ -130,14 +220,21 @@ pub struct StrategyParameter {
 pub enum ActionKind {
     Limit,
     Cancel,
+    Amend,
+    Protect,
     Close,
+    Leverage,
+    Margin,
+    Use,
     Query,
     Market,
     Stop,
+    Take,
     Chase,
     Scale,
     Swarm,
     Twap,
+    Trailing,
     Strategy,
     Handover,
     Nuke,
@@ -147,18 +244,32 @@ impl Action {
     pub const fn kind(&self) -> ActionKind {
         match self {
             Self::Limit { .. } => ActionKind::Limit,
-            Self::Cancel { .. } => ActionKind::Cancel,
+            Self::Cancel { .. } | Self::CancelAll | Self::CancelTwap { .. } => ActionKind::Cancel,
+            Self::Amend { .. } => ActionKind::Amend,
+            Self::Protect { .. } => ActionKind::Protect,
             Self::Close { .. } => ActionKind::Close,
+            Self::Leverage { .. } => ActionKind::Leverage,
+            Self::Margin { .. } | Self::IsolatedMargin { .. } => ActionKind::Margin,
+            Self::Use { .. } => ActionKind::Use,
             Self::Query { .. } => ActionKind::Query,
             Self::Market { .. } => ActionKind::Market,
             Self::Stop { .. } => ActionKind::Stop,
+            Self::Take { .. } => ActionKind::Take,
             Self::Chase { .. } => ActionKind::Chase,
             Self::Scale { .. } => ActionKind::Scale,
             Self::Swarm { .. } => ActionKind::Swarm,
-            Self::Twap { .. } => ActionKind::Twap,
+            Self::Twap { .. } | Self::NativeTwap { .. } => ActionKind::Twap,
+            Self::TrailingStop { .. } => ActionKind::Trailing,
             Self::Strategy { .. } => ActionKind::Strategy,
             Self::Handover { .. } => ActionKind::Handover,
             Self::Nuke { .. } => ActionKind::Nuke,
+        }
+    }
+
+    fn required_capabilities(&self) -> &'static [RequiredCapability] {
+        match self {
+            Self::NativeTwap { .. } => &[RequiredCapability::Trade],
+            _ => self.kind().required_capabilities(),
         }
     }
 }
@@ -168,14 +279,21 @@ impl ActionKind {
         match self {
             Self::Limit => "limit",
             Self::Cancel => "cancel",
+            Self::Amend => "amend",
+            Self::Protect => "protect",
             Self::Close => "close",
+            Self::Leverage => "leverage",
+            Self::Margin => "margin",
+            Self::Use => "use",
             Self::Query => "query",
             Self::Market => "market",
             Self::Stop => "stop",
+            Self::Take => "take",
             Self::Chase => "chase",
             Self::Scale => "scale",
             Self::Swarm => "swarm",
             Self::Twap => "twap",
+            Self::Trailing => "trailing",
             Self::Strategy => "strat",
             Self::Handover => "handover",
             Self::Nuke => "nuke",
@@ -186,8 +304,18 @@ impl ActionKind {
         use RequiredCapability::{Algorithms, Emergency, Read, Strategy, Trade};
 
         match self {
-            Self::Query => &[Read],
-            Self::Limit | Self::Cancel | Self::Close | Self::Market | Self::Stop => &[Trade],
+            Self::Use | Self::Query => &[Read],
+            Self::Limit
+            | Self::Cancel
+            | Self::Amend
+            | Self::Protect
+            | Self::Close
+            | Self::Leverage
+            | Self::Margin
+            | Self::Market
+            | Self::Stop
+            | Self::Take
+            | Self::Trailing => &[Trade],
             Self::Chase | Self::Scale | Self::Swarm | Self::Twap => &[Trade, Algorithms],
             Self::Strategy | Self::Handover => &[Strategy],
             Self::Nuke => &[Trade, Emergency],
@@ -199,14 +327,21 @@ impl ActionKind {
 pub const BUILTIN_ACTIONS: &[ActionKind] = &[
     ActionKind::Limit,
     ActionKind::Cancel,
+    ActionKind::Amend,
+    ActionKind::Protect,
     ActionKind::Close,
+    ActionKind::Leverage,
+    ActionKind::Margin,
+    ActionKind::Use,
     ActionKind::Query,
     ActionKind::Market,
     ActionKind::Stop,
+    ActionKind::Take,
     ActionKind::Chase,
     ActionKind::Scale,
     ActionKind::Swarm,
     ActionKind::Twap,
+    ActionKind::Trailing,
     ActionKind::Strategy,
     ActionKind::Handover,
     ActionKind::Nuke,
