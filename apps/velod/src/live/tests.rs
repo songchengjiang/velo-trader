@@ -578,7 +578,7 @@ async fn fixture_process() {
             1.into(),
             1.into(),
         );
-        crate::market_data::fixture_quote(instrument.clone(), quote)
+        crate::market_data::fixture_quote(quote)
     });
     let journal = Journal::open(Path::new(&journal_file), execution.account_address()).unwrap();
     if env::var_os(RISK_ENV).is_some() {

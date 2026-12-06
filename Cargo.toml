@@ -3,6 +3,7 @@ members = [
     "apps/cli",
     "apps/velod",
     "crates/engine-dylib",
+    "crates/ts-strategy-host",
     "crates/velo-command",
 ]
 exclude = ["vendor/nautilus-hyperliquid"]

@@ -11,6 +11,7 @@ Velo 的首个交付目标是单交易所的本地命令行工具。`velod` 是�
 ```powershell
 cargo build --locked -p velo-cli
 cargo build --locked -p engine-dylib -p velod
+cargo build --locked -p ts-strategy-host
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo run --locked -p velo-cli -- --help
@@ -65,6 +66,41 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 两个入口默认选用离线的 `paper`。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
 多市场命令使用 IPC v4。升级后请同时停止旧的 CLI 和 `velod`，用同一构建版本重新启动两端。
+
+## 运行 TypeScript 策略
+
+在仓库根目录运行 `cargo build --locked --workspace`。示例 `observe_btc` 是只读策略，可以在 `paper`、`testnet` 和 `mainnet` 运行。`paper` 播放三条固定 BTC 报价。测试网和主网支持订阅所选 Hyperliquid 永续或现货品种的公开行情。
+
+如果此前只构建了 `velod`，在同一 Cargo 目标目录和构建配置下执行 `cargo build --locked -p ts-strategy-host` 即可补齐宿主。宿主就位后，已有的 `velod` 可以直接重试 `strat start`。
+
+在两个 PowerShell 窗口分别启动服务和 CLI。
+
+```powershell
+cargo run --locked -p velod -- --environment testnet
+cargo run --locked -p velo-cli -- --environment testnet
+```
+
+跑主网行情时，两个命令都改用 `--environment mainnet`。公开行情验收无需提供账户信息。启动后在 CLI 输入以下命令。
+
+```text
+strat start observe_btc for btc
+strat status
+strat pause observe_btc
+strat resume observe_btc
+strat stop observe_btc
+```
+
+按策略名启动时，若当前 CLI 已通过 `use <symbol>` 选中品种，可以直接运行 `strat start observe_btc`。同时指定 `for <symbol>` 时使用显式品种。两者都未指定时会提示选品，策略不会启动。后续的 `use` 只改变 CLI 会话选中的品种，已运行策略沿用启动时的品种。
+
+每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。在线实例共享同品种的公开行情连接，各自通过 NautilusTrader 的 `on_quote` 接收 `QuoteTick`。
+
+`strat status` 列出实例的 Run ID、绑定品种、状态和已处理报价数。用 `strat status <run-id>` 查看单个实例的最近日志。可以用 Run ID 精确执行 `strat pause`、`strat resume` 和 `strat stop`，用 `*` 批量操作符合条件的实例。按策略名控制时需要只有一个同名活跃实例。`velod` 按启动顺序在内存中保留最近 32 个已结束实例的状态和日志。
+
+用 `strat start <run-id>` 重新启动已停止或故障的实例。启动时读取当前的策略文件、沿用原品种，并分配新 Run ID。显式添加 `for <symbol>` 可更换本次运行的品种。Run ID 在保存它的 `velod` 进程内有效。
+
+在线行情按品种只保留最新报价。每个策略实例同时只执行一个 `on_quote`。回调执行期间，新报价覆盖旧报价，宿主空闲后接收最新可用报价，中间的报价可以跳过。从暂停恢复后，策略等待下一笔新报价。`paper` 模式继续按原顺序处理固定报价。
+
+CLI 退出后策略继续由 `velod` 管理。宿主回调的响应超时仍为 1 秒，超时后对应实例进入 `faulted`。默认从 `examples/strategies` 加载 `.ts` 文件，也可以在启动 `velod` 前用 `VELO_STRATEGY_DIR` 指定目录。[策略模块实施方案](doc/implementation/09-strategies-algos.md)
 
 ## Hyperliquid 测试网行情模拟
 

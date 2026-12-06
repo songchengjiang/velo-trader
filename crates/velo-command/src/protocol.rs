@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::dsl::{CompiledCommand, DslError, MarginMode};
+use crate::{
+    dsl::{CompiledCommand, DslError, MarginMode},
+    strategy::StrategyStatus,
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -109,6 +112,7 @@ pub enum ExchangeResult {
     RecoveryStatus(RecoveryStatus),
     RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
+    StrategyRuns(Vec<StrategyStatus>),
     Order(OrderStatusReport),
     Scale(ScaleResult),
     ProtectedEntry(ProtectedEntryResult),

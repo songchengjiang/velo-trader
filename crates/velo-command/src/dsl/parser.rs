@@ -62,11 +62,15 @@ impl<'a> Parser<'a> {
         let mut reduce_only = false;
         let mut condition = None;
         let mut instrument = None;
+        let accepts_instrument = action.supports_explicit_trade_instrument()
+            || matches!(
+                action,
+                Action::Strategy {
+                    command: StrategyCommand::Start { .. }
+                }
+            );
         while let Some(token) = self.peek() {
-            if token.is("for")
-                && instrument.is_none()
-                && action.supports_explicit_trade_instrument()
-            {
+            if token.is("for") && instrument.is_none() && accepts_instrument {
                 self.advance();
                 instrument = Some(self.venue_symbol()?.to_owned());
             } else if matches!(action, Action::Close { .. } | Action::CloseAll) {
@@ -488,29 +492,44 @@ impl<'a> Parser<'a> {
     }
 
     fn strategy(&mut self) -> Result<StrategyCommand, DslError> {
-        let operation = self.next("a strategy operation (start, pause, status, or set)")?;
+        let operation =
+            self.next("a strategy operation (start, pause, resume, stop, status, or set)")?;
         if operation.is("status") {
             let target = if self
                 .peek()
                 .is_some_and(|token| !token.is("if") && token.kind != Kind::Flag)
             {
-                Some(self.identifier("a strategy")?.to_owned())
+                Some(
+                    self.identifier("a strategy name, run ID, or '*'")?
+                        .to_owned(),
+                )
             } else {
                 None
             };
             return Ok(StrategyCommand::Status { target });
         }
-        if !matches!(operation.text, "start" | "pause" | "set") || operation.kind != Kind::Word {
+        if !matches!(
+            operation.text,
+            "start" | "pause" | "resume" | "stop" | "set"
+        ) || operation.kind != Kind::Word
+        {
             return Err(DslError::new(
                 "invalid_argument",
                 operation.start,
                 "Unknown strategy operation",
             ));
         }
-        let target = self.identifier("a strategy")?.to_owned();
+        let expected = match operation.text {
+            "start" => "a strategy name or run ID",
+            "set" => "a strategy name",
+            _ => "a strategy name, run ID, or '*'",
+        };
+        let target = self.identifier(expected)?.to_owned();
         Ok(match operation.text {
             "start" => StrategyCommand::Start { target },
             "pause" => StrategyCommand::Pause { target },
+            "resume" => StrategyCommand::Resume { target },
+            "stop" => StrategyCommand::Stop { target },
             _ => StrategyCommand::Set {
                 target,
                 parameters: self.strategy_parameters()?,

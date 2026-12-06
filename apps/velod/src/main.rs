@@ -7,6 +7,7 @@ mod local;
 mod market_data;
 mod reporting;
 mod risk;
+mod strategy;
 
 use std::{io, path::Path, process::ExitCode, sync::Arc};
 
@@ -16,7 +17,7 @@ use nautilus_model::instruments::InstrumentAny;
 use rust_decimal::Decimal;
 use thiserror::Error;
 use tokio::runtime::Builder;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use velo_command::ipc::{Endpoint, LocalListener};
 use velod::{Environment, Service, ServiceError};
 
@@ -212,10 +213,10 @@ fn run(args: Args) -> Result<(), RunError> {
                 markets
                     .as_ref()
                     .and_then(|catalog| match catalog.resolve("BTC").ok()? {
-                        InstrumentAny::CryptoPerpetual(perp) => Some(perp.clone()),
+                        instrument @ InstrumentAny::CryptoPerpetual(_) => Some(Arc::new(instrument.clone())),
                         _ => None,
                     });
-            let (quotes, market_data) = watch::channel(None);
+            let (quotes, market_data) = market_data::channel();
             let (stop_feed, feed_shutdown) = oneshot::channel();
             let market_reports = reports.clone();
             let commands = async {
@@ -234,7 +235,7 @@ fn run(args: Args) -> Result<(), RunError> {
             };
             let (result, ()) = tokio::join!(
                 commands,
-                market_data::run_for(network, quotes, feed_shutdown, market_reports, instrument)
+                market_data::run_for(network, quotes, feed_shutdown, Some(market_reports), instrument)
             );
             result.map_err(RunError::Ipc)
         } else {

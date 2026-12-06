@@ -1428,6 +1428,144 @@ fn rejects_incomplete_or_incompatible_expressions_with_offsets() {
 }
 
 #[test]
+fn parses_strategy_lifecycle_commands() {
+    let target = "observe_btc".to_owned();
+    for (input, command) in [
+        (
+            "strat start observe_btc",
+            StrategyCommand::Start {
+                target: target.clone(),
+            },
+        ),
+        (
+            "strat pause *",
+            StrategyCommand::Pause { target: "*".into() },
+        ),
+        (
+            "strat resume observe_btc",
+            StrategyCommand::Resume {
+                target: target.clone(),
+            },
+        ),
+        (
+            "strat stop observe_btc",
+            StrategyCommand::Stop {
+                target: target.clone(),
+            },
+        ),
+        (
+            "strat status observe_btc",
+            StrategyCommand::Status {
+                target: Some(target),
+            },
+        ),
+        ("strat status", StrategyCommand::Status { target: None }),
+    ] {
+        assert_eq!(compile(input).unwrap().action, Action::Strategy { command });
+    }
+    for input in ["strat resume", "strat stop"] {
+        assert_eq!(compile(input).unwrap_err().code, "incomplete_input");
+        assert_eq!(help_for_expression(input).unwrap().name, "strat");
+    }
+}
+
+#[test]
+fn strategy_lifecycle_accepts_run_ids_and_wildcards() {
+    for target in ["14380-1796555430999770200", "*"] {
+        for (verb, command) in [
+            (
+                "pause",
+                StrategyCommand::Pause {
+                    target: target.into(),
+                },
+            ),
+            (
+                "resume",
+                StrategyCommand::Resume {
+                    target: target.into(),
+                },
+            ),
+            (
+                "stop",
+                StrategyCommand::Stop {
+                    target: target.into(),
+                },
+            ),
+            (
+                "status",
+                StrategyCommand::Status {
+                    target: Some(target.into()),
+                },
+            ),
+        ] {
+            let input = format!("strat {verb} {target}");
+            assert_eq!(
+                compile(&input).unwrap().action,
+                Action::Strategy { command },
+                "{input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strategy_start_accepts_a_run_id_with_optional_instrument_override() {
+    let run_id = "396-1796557780201546400";
+    let plain = compile(&format!("strat start {run_id}")).unwrap();
+    assert_eq!(
+        plain.action,
+        Action::Strategy {
+            command: StrategyCommand::Start {
+                target: run_id.into(),
+            },
+        }
+    );
+    assert_eq!(plain.instrument, None);
+
+    let scoped = compile(&format!("strat start {run_id} for btc")).unwrap();
+    assert_eq!(scoped.action, plain.action);
+    assert_eq!(scoped.instrument.as_deref(), Some("btc"));
+}
+
+#[test]
+fn strategy_start_can_select_an_instrument() {
+    let default = compile("strat start observe_btc").unwrap();
+    assert_eq!(default.instrument, None);
+    assert!(
+        serde_json::to_value(&default)
+            .unwrap()
+            .get("instrument")
+            .is_none()
+    );
+
+    for symbol in ["btc", "eTh", "HYPE/USDC", "ETH-USD-PERP.HYPERLIQUID"] {
+        let scoped = compile(&format!("strat start observe_btc for {symbol}")).unwrap();
+        assert_eq!(scoped.action, default.action);
+        assert_eq!(scoped.instrument.as_deref(), Some(symbol));
+    }
+
+    let incomplete = "strat start observe_btc for";
+    assert_eq!(compile(incomplete).unwrap_err().code, "incomplete_input");
+    assert!(
+        help_for_expression(incomplete)
+            .unwrap()
+            .syntax
+            .contains("for <symbol>")
+    );
+    for input in [
+        "strat start observe_btc for BTC for ETH",
+        "strat stop observe_btc for BTC",
+        "strat status observe_btc for BTC",
+    ] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "invalid_syntax",
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn parses_strategy_parameters_and_reduction_flags() {
     let swarm = compile("swarm sell 100% into 40 irregular reduce").unwrap();
     assert_eq!(swarm.action.kind(), ActionKind::Swarm);

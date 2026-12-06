@@ -13,6 +13,7 @@ use velo_command::{
         ProtectedEntryResult, ProtectionKind, RecoveryState, ScaleOrderOutcome, ScaleResult,
         TwapHistoryRow,
     },
+    strategy::StrategyStatus,
 };
 
 pub fn write_result(output: &mut impl Write, result: &CommandResult) -> io::Result<()> {
@@ -163,6 +164,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             }
             Ok(())
         }
+        ExchangeResult::StrategyRuns(runs) => write_strategy_runs(output, runs),
         ExchangeResult::Order(report) => write_order(output, report),
         ExchangeResult::Scale(result) => write_scale(output, result),
         ExchangeResult::ProtectedEntry(result) => write_protected_entry(output, result),
@@ -428,6 +430,62 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::OrderStatus(Some(status)) => write_order_status(output, status),
         ExchangeResult::OrderStatus(None) => writeln!(output, "  Order Status\n  Order not found"),
     }
+}
+
+fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::Result<()> {
+    table(
+        output,
+        "Strategy Runs",
+        [
+            "Strategy",
+            "Instrument",
+            "Run ID",
+            "Version",
+            "State",
+            "Quotes",
+        ],
+        runs.iter().map(|run| {
+            [
+                run.name.clone(),
+                optional(run.instrument_id),
+                run.run_id.clone(),
+                run.version.clone(),
+                run.state.as_str().into(),
+                run.quotes_processed.to_string(),
+            ]
+        }),
+        "No strategy runs",
+    )?;
+
+    let mut messages = Vec::new();
+    for run in runs {
+        if let Some(error) = &run.last_error {
+            messages.push([
+                run.name.clone(),
+                run.run_id.clone(),
+                "Last Error".into(),
+                error.clone(),
+            ]);
+        }
+        messages.extend(run.recent_logs.iter().map(|log| {
+            [
+                run.name.clone(),
+                run.run_id.clone(),
+                "Log".into(),
+                log.clone(),
+            ]
+        }));
+    }
+    if !messages.is_empty() {
+        table(
+            output,
+            "Strategy Messages",
+            ["Strategy", "Run ID", "Type", "Message"],
+            messages,
+            "",
+        )?;
+    }
+    Ok(())
 }
 
 fn write_instruments(
@@ -963,6 +1021,46 @@ mod tests {
         RecoveryStatus, RiskStatus, ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult,
         TwapPlacedResult,
     };
+    use velo_command::strategy::StrategyState;
+
+    #[test]
+    fn shows_strategy_status_and_sanitizes_worker_messages() {
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::StrategyRuns(vec![StrategyStatus {
+                instrument_id: Some(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")),
+                name: "observe_btc".into(),
+                run_id: "run-1".into(),
+                version: "v1".into(),
+                state: StrategyState::Faulted,
+                quotes_processed: 3,
+                recent_logs: vec!["received\nquote".into()],
+                last_error: Some("on_quote failed".into()),
+            }]),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "observe_btc",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "run-1",
+                "v1",
+                "faulted",
+                "3",
+            ],
+        ));
+        assert!(has_row(
+            &rendered,
+            &["observe_btc", "run-1", "Last Error", "on_quote failed"],
+        ));
+        assert!(has_row(
+            &rendered,
+            &["observe_btc", "run-1", "Log", "received quote"],
+        ));
+    }
 
     #[test]
     fn shows_trading_pause_and_configured_risk_limits() {

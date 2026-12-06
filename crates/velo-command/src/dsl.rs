@@ -205,6 +205,12 @@ pub enum StrategyCommand {
     Pause {
         target: String,
     },
+    Resume {
+        target: String,
+    },
+    Stop {
+        target: String,
+    },
     Status {
         target: Option<String>,
     },

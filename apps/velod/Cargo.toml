@@ -13,13 +13,14 @@ rusqlite = { version = "=0.32.1", features = ["bundled"] }
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time", "process"] }
 velo-command.workspace = true
 
 [dev-dependencies]
 engine-dylib = { workspace = true, features = ["recovery-fixture"] }
 futures-util = { version = "0.3", features = ["sink"] }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process"] }
 tokio-tungstenite = "0.30"

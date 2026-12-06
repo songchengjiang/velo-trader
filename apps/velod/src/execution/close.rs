@@ -122,13 +122,7 @@ async fn close_one(
     let prepared = timeout_at(deadline, async {
         let (side, quantity) = current_position(execution).await?;
         let cached = market_data
-            .and_then(|market_data| {
-                market_data
-                    .borrow()
-                    .as_ref()
-                    .and_then(Snapshot::fresh)
-                    .map(|(_, quote)| quote)
-            })
+            .and_then(|market_data| market_data.borrow().as_ref().and_then(Snapshot::fresh))
             .filter(|quote| quote.instrument_id == execution.instrument().id());
         let quote = match cached {
             Some(quote) => quote,

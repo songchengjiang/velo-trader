@@ -1,0 +1,6 @@
+{
+  "name": "@velo/strategy-sdk",
+  "private": true,
+  "type": "module",
+  "exports": "./index.ts"
+}

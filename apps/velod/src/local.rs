@@ -18,8 +18,9 @@ use velo_command::{
 use crate::{
     execution::{AccountQuery, close},
     live::LiveExecution,
-    market_data::{MarketData, Snapshot},
+    market_data::{MarketData, MarketFeed, Snapshot},
     reporting::{Report, Reports},
+    strategy::StrategyManager,
 };
 
 const MAX_CONNECTIONS: usize = 32;
@@ -30,7 +31,7 @@ pub async fn run(
     mut listener: LocalListener,
     environment: Environment,
     shutdown: impl Future<Output = io::Result<()>>,
-    market_data: Option<MarketData>,
+    market_data: Option<MarketFeed>,
     execution: Option<Arc<LiveExecution>>,
     markets: Option<Arc<TestnetMarketCatalog>>,
     reports: Reports,
@@ -49,25 +50,40 @@ pub async fn run(
         ));
     }
     let available = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let (market_data, strategy_events) = match market_data {
+        Some(feed) => (Some(feed.latest), Some(feed.strategy_events)),
+        None => (None, None),
+    };
+    let strategies = Arc::new(StrategyManager::new(
+        environment,
+        strategy_events,
+        markets.clone(),
+    ));
     tokio::pin!(shutdown);
-    loop {
+    let result = loop {
         tokio::select! {
-            result = &mut shutdown => return result,
+            result = &mut shutdown => break result,
             connection = listener.accept() => {
-                let stream = connection?;
+                let stream = match connection {
+                    Ok(stream) => stream,
+                    Err(error) => break Err(error),
+                };
                 if let Ok(permit) = available.clone().try_acquire_owned() {
                     let market_data = market_data.clone();
                     let execution = execution.clone();
                     let markets = markets.clone();
                     let reports = reports.clone();
+                    let strategies = strategies.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve(stream, environment, market_data.as_ref(), execution.as_deref(), markets.as_deref(), &reports).await;
+                        serve(stream, environment, market_data.as_ref(), execution.as_deref(), markets.as_deref(), &reports, &strategies).await;
                     });
                 }
             }
         }
-    }
+    };
+    strategies.shutdown().await;
+    result
 }
 
 async fn serve(
@@ -77,15 +93,30 @@ async fn serve(
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
     reports: &Reports,
+    strategies: &StrategyManager,
 ) {
     let reply = match timeout(FRAME_TIMEOUT, read_frame(&mut stream)).await {
         Ok(Ok(Some(request))) => {
-            match dispatch(request, environment, market_data, execution, markets).await {
-                Ok(result) => Reply::CommandResult {
-                    simulated: execution.is_none()
-                        && (environment != Environment::Mainnet || markets.is_none()),
-                    result,
-                },
+            match dispatch_request(
+                request,
+                environment,
+                market_data,
+                execution,
+                markets,
+                Some(strategies),
+            )
+            .await
+            {
+                Ok(result) => {
+                    let simulated = match &result.exchange {
+                        Some(ExchangeResult::StrategyRuns(_)) => environment == Environment::Paper,
+                        _ => {
+                            execution.is_none()
+                                && (environment != Environment::Mainnet || markets.is_none())
+                        }
+                    };
+                    Reply::CommandResult { simulated, result }
+                }
                 Err(error) => Reply::CommandError { error },
             }
         }
@@ -107,6 +138,7 @@ async fn serve(
     }
 }
 
+#[cfg(test)]
 async fn dispatch(
     request: Request,
     environment: Environment,
@@ -114,7 +146,38 @@ async fn dispatch(
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
 ) -> Result<CommandResult, CommandError> {
+    dispatch_request(request, environment, market_data, execution, markets, None).await
+}
+
+async fn dispatch_request(
+    request: Request,
+    environment: Environment,
+    market_data: Option<&MarketData>,
+    execution: Option<&LiveExecution>,
+    markets: Option<&TestnetMarketCatalog>,
+    strategies: Option<&StrategyManager>,
+) -> Result<CommandResult, CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
+    if let Action::Strategy { command } = &result.command.action
+        && let Some(strategies) = strategies
+    {
+        if result.command.edge || result.command.condition.is_some() {
+            return Err(CommandError::new(
+                "unsupported_strategy_control",
+                "Strategy controls require a local command without conditions",
+            ));
+        }
+        result.exchange = Some(ExchangeResult::StrategyRuns(
+            strategies
+                .handle(
+                    command,
+                    result.command.instrument.as_deref(),
+                    request.instrument.as_deref(),
+                )
+                .await?,
+        ));
+        return Ok(result);
+    }
     if environment == Environment::Mainnet
         && execution.is_none()
         && !matches!(
@@ -288,7 +351,6 @@ async fn dispatch(
             .borrow()
             .as_ref()
             .and_then(Snapshot::fresh)
-            .map(|(_, quote)| quote)
             .filter(|quote| quote.instrument_id == instrument.id())
     });
     if quote_required

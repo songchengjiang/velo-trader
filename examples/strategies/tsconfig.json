@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "paths": {
+      "@velo/strategy-sdk": ["../../packages/strategy-sdk/index.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}

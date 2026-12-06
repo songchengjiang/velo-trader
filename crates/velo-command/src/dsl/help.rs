@@ -251,13 +251,15 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Strategy.as_str(),
-        syntax: "strat start <strategy> | strat pause <strategy|*> | strat status [<strategy>] | strat set <strategy> <@name=value>...",
-        description: "Start, pause, inspect, or update a strategy.",
+        syntax: "strat start <strategy|run-id> [for <symbol>] | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] | strat set <strategy> <@name=value>...",
+        description: "Start a strategy by name with 'for <symbol>' or a session instrument selected with 'use <symbol>'. A stopped or faulted run ID starts a new instance with its original instrument. Use 'for <symbol>' to override the instrument. Status lists runs and can filter by strategy name or run ID. For pause, resume, and stop, use a run ID, a strategy name that matches one active run, or '*' for all eligible runs. The parameter update syntax is reserved.",
         examples: &[
-            "strat start hl_grid",
+            "strat start observe_btc for btc",
+            "strat start 14380-1796555430999770200",
             "strat pause *",
             "strat status",
-            "strat set hl_grid @skew=0.35 @max_inv=20000$",
+            "strat resume 14380-1796555430999770200",
+            "strat stop 14380-1796555430999770200",
         ],
     },
     CommandHelp {

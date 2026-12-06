@@ -87,6 +87,7 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
         ("query", "query"),
         ("query order", "query"),
         ("buy(0.01", "buy"),
+        ("strat start observe_btc for", "strat"),
     ] {
         let output = cli_command(&namespace).arg(expression).output().unwrap();
         assert_incomplete_help(&output, topic);
@@ -429,6 +430,13 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
     let mut second = start();
     let steps: &[(bool, &[&str], Option<&str>, Option<&str>)] = &[
         (true, &["use eth"], None, Some("ETH")),
+        (true, &["strat start observe_btc"], Some("ETH"), Some("ETH")),
+        (
+            true,
+            &["strat start observe_btc for btc"],
+            Some("ETH"),
+            Some("ETH"),
+        ),
         (true, &["use missing"], Some("ETH"), None),
         (false, &["use BTC"], None, Some("BTC")),
         (false, &["query instrument"], Some("BTC"), Some("BTC")),
@@ -463,15 +471,19 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
                         limit: None,
                         quote: None,
                         market_estimate: None,
-                        exchange: Some(ExchangeResult::Instrument(InstrumentInfo {
-                            symbol: symbol.into(),
-                            instrument: InstrumentId::from(
-                                format!("{symbol}-USD-PERP.HYPERLIQUID").as_str(),
-                            ),
-                            product: MarketProduct::Perpetual,
-                            price_increment: Price::from("0.1"),
-                            size_increment: Quantity::from("0.001"),
-                        })),
+                        exchange: if command.starts_with("strat ") {
+                            Some(ExchangeResult::StrategyRuns(Vec::new()))
+                        } else {
+                            Some(ExchangeResult::Instrument(InstrumentInfo {
+                                symbol: symbol.into(),
+                                instrument: InstrumentId::from(
+                                    format!("{symbol}-USD-PERP.HYPERLIQUID").as_str(),
+                                ),
+                                product: MarketProduct::Perpetual,
+                                price_increment: Price::from("0.1"),
+                                size_increment: Quantity::from("0.001"),
+                            }))
+                        },
                     },
                 },
                 None => Reply::CommandError {
@@ -812,12 +824,6 @@ fn cli_simulates_every_dsl_action() {
             json!("1.5"),
         ),
         (
-            "strat set hl_grid @skew=0.35 @max_inv=20000$",
-            "strategy",
-            "/action/command/operation",
-            json!("set"),
-        ),
-        (
             "handover BTC-USDC to trailing_atr_exit",
             "handover",
             "/action/strategy",
@@ -837,6 +843,388 @@ fn cli_simulates_every_dsl_action() {
         assert_eq!(command["action"]["kind"], kind, "{expression}: {reply}");
         assert_eq!(command.pointer(property), Some(&expected), "{expression}");
     }
+    service.stop();
+}
+
+#[test]
+fn cli_runs_a_repeatable_native_quote_trace_in_a_typescript_strategy() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
+    let service = RunningService::spawn_offline(lines, Some(&path), Environment::Paper);
+    let start = service.strategy("strat start observe_btc for btc");
+    assert_eq!(start["state"], "starting");
+    assert_eq!(start["instrument_id"], "BTC-USD-PERP.HYPERLIQUID");
+    assert_eq!(start["version"].as_str().unwrap().len(), 64);
+    let run_id = start["run_id"].as_str().unwrap();
+    service.strategy_until(run_id, |run| run["state"] == "running");
+
+    let paused = service.strategy("strat pause observe_btc");
+    assert_eq!(paused["state"], "paused");
+    assert!(paused["quotes_processed"].as_u64().unwrap() < 3);
+    std::thread::sleep(Duration::from_millis(1100));
+    let status = service.strategy("strat status");
+    assert_eq!(status["quotes_processed"], paused["quotes_processed"]);
+    assert_eq!(status["recent_logs"], paused["recent_logs"]);
+
+    assert_eq!(
+        service.strategy("strat resume observe_btc")["state"],
+        "running"
+    );
+    let trace = service.strategy_until(run_id, |run| run["quotes_processed"] == 3);
+    assert_eq!(trace["state"], "running");
+    assert_eq!(trace["last_error"], Value::Null);
+    assert_eq!(
+        trace["recent_logs"],
+        json!([
+            "observe_btc started",
+            "BTC-USD-PERP.HYPERLIQUID bid=50000.0 ask=50000.1 ts=1700000000000000000",
+            "BTC-USD-PERP.HYPERLIQUID bid=50001.0 ask=50001.1 ts=1700000001000000000",
+            "BTC-USD-PERP.HYPERLIQUID bid=50002.0 ask=50002.1 ts=1700000002000000000",
+        ])
+    );
+    let stopped = service.strategy("strat stop observe_btc");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["recent_logs"][4], "observe_btc stopped");
+
+    let output = service.cli(&["--instrument", "BTC", "strat start observe_btc.ts"]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let repeat = service.event("command_result");
+    let repeated = &repeat["result"]["exchange"]["data"][0];
+    assert_ne!(start["run_id"], repeated["run_id"]);
+    assert_eq!(start["version"], repeated["version"]);
+    assert_eq!(start["instrument_id"], repeated["instrument_id"]);
+    let repeat_id = repeated["run_id"].as_str().unwrap();
+    assert_eq!(
+        service.strategy_until(repeat_id, |run| run["quotes_processed"] == 3)["recent_logs"],
+        trace["recent_logs"]
+    );
+    service.stop();
+}
+
+#[test]
+fn cli_restarts_a_stopped_strategy_by_run_id_with_its_saved_instrument() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
+    let service = RunningService::spawn_offline(lines, Some(&path), Environment::Paper);
+    let missing = service.cli(&["strat start 4294967295-1796557780201546400"]);
+    assert!(!missing.status.success());
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "strategy_not_found"
+    );
+    let original = service.strategy("strat start observe_btc for btc");
+    let original_id = original["run_id"].as_str().unwrap();
+    let restart = format!("strat start {original_id}");
+    let trace = service.strategy_until(original_id, |run| run["quotes_processed"] == 3);
+
+    let output = service.cli(&[&restart]);
+    assert!(!output.status.success(), "{restart}");
+    let error = service.event("command_error");
+    assert_eq!(error["error"]["code"], "invalid_strategy_state", "{error}");
+
+    let stopped = service.strategy(&format!("strat stop {original_id}"));
+    assert_eq!(stopped["state"], "stopped");
+
+    let override_start = format!("{restart} for eth");
+    let output = service.cli(&[&override_start]);
+    assert!(!output.status.success(), "{override_start}");
+    let error = service.event("command_error");
+    assert_eq!(error["error"]["code"], "unknown_instrument", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("eth"),
+        "{error}"
+    );
+    assert_strategy_states(
+        &service.strategy_runs("strat status"),
+        &[(original_id, "stopped")],
+    );
+
+    let restarted = service.strategy(&restart);
+    let restarted_id = restarted["run_id"].as_str().unwrap();
+    assert_ne!(original_id, restarted_id);
+    assert_eq!(restarted["state"], "starting");
+    assert_eq!(restarted["name"], "observe_btc");
+    assert_eq!(restarted["instrument_id"], "BTC-USD-PERP.HYPERLIQUID");
+    assert_eq!(restarted["version"], original["version"]);
+    let restarted_trace = service.strategy_until(restarted_id, |run| run["quotes_processed"] == 3);
+    assert_eq!(restarted_trace["recent_logs"], trace["recent_logs"]);
+    assert_eq!(
+        service.strategy(&format!("strat status {original_id}")),
+        stopped
+    );
+
+    let output = service.cli(&["--instrument", "ETH", &restart]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = service.event("command_result");
+    let session_restart = &result["result"]["exchange"]["data"][0];
+    let session_restart_id = session_restart["run_id"].as_str().unwrap();
+    assert_ne!(session_restart_id, original_id);
+    assert_ne!(session_restart_id, restarted_id);
+    assert_eq!(session_restart["instrument_id"], original["instrument_id"]);
+    assert_eq!(
+        service.strategy_until(session_restart_id, |run| run["quotes_processed"] == 3)["recent_logs"],
+        trace["recent_logs"]
+    );
+    service.stop();
+}
+
+#[test]
+fn cli_runs_same_named_strategies_concurrently_and_controls_them_by_id() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("counter.ts"),
+        r#"
+let quotes = 0;
+export default {
+  on_start(ctx) { ctx.log("started"); },
+  on_quote(ctx) { ctx.log(String(++quotes)); },
+};
+"#,
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let first = service.strategy("strat start counter for btc");
+    assert_eq!(first["state"], "starting");
+    let first_id = first["run_id"].as_str().unwrap();
+    service.strategy_until(first_id, |run| run["state"] == "running");
+    let paused = service.strategy(&format!("strat pause {first_id}"));
+    assert_eq!(paused["state"], "paused");
+
+    let second = service.strategy("strat start counter for btc");
+    assert_eq!(second["state"], "starting");
+    assert_eq!(first["instrument_id"], second["instrument_id"]);
+    assert_eq!(first["version"], second["version"]);
+    let second_id = second["run_id"].as_str().unwrap();
+    assert_ne!(first_id, second_id);
+    service.strategy_until(second_id, |run| run["state"] == "running");
+    let summary = service.strategy_runs("strat status");
+    assert_strategy_states(&summary, &[(first_id, "paused"), (second_id, "running")]);
+    assert!(summary.iter().all(|run| run["recent_logs"] == json!([])));
+    assert_strategy_states(
+        &service.strategy_runs("strat status counter"),
+        &[(first_id, "paused"), (second_id, "running")],
+    );
+
+    let output = service.cli(&["strat stop counter"]);
+    assert!(!output.status.success());
+    let failure = service.event("command_error");
+    assert_eq!(
+        failure["error"]["code"], "strategy_target_ambiguous",
+        "{failure}"
+    );
+    let second_trace = service.strategy_until(second_id, |run| run["quotes_processed"] == 3);
+    assert_eq!(
+        second_trace["recent_logs"],
+        json!(["started", "1", "2", "3"])
+    );
+    let first_status = service.strategy(&format!("strat status {first_id}"));
+    assert_eq!(first_status["state"], "paused");
+    assert_eq!(first_status["quotes_processed"], paused["quotes_processed"]);
+    assert_eq!(first_status["recent_logs"], paused["recent_logs"]);
+
+    assert_eq!(
+        service.strategy(&format!("strat resume {first_id}"))["state"],
+        "running"
+    );
+    assert_strategy_states(
+        &service.strategy_runs("strat pause *"),
+        &[(first_id, "paused"), (second_id, "paused")],
+    );
+    assert_strategy_states(
+        &service.strategy_runs("strat resume *"),
+        &[(first_id, "running"), (second_id, "running")],
+    );
+    let first_trace = service.strategy_until(first_id, |run| run["quotes_processed"] == 3);
+    assert_eq!(first_trace["recent_logs"], second_trace["recent_logs"]);
+
+    let stopped = service.strategy(&format!("strat stop {first_id}"));
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(
+        service.strategy(&format!("strat status {second_id}"))["state"],
+        "running"
+    );
+    let remaining = service.strategy("strat stop *");
+    assert_eq!(remaining["run_id"], second_id);
+    assert_eq!(remaining["state"], "stopped");
+    assert!(service.strategy_runs("strat stop *").is_empty());
+    service.stop();
+}
+
+fn assert_strategy_states(runs: &[Value], expected: &[(&str, &str)]) {
+    assert_eq!(runs.len(), expected.len(), "{runs:?}");
+    for &(run_id, state) in expected {
+        assert!(
+            runs.iter()
+                .any(|run| run["run_id"] == run_id && run["state"] == state),
+            "expected {run_id} to be {state}: {runs:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_bulk_stop_reports_a_failure_without_leaving_other_strategies_running() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("broken_stop.ts"),
+        r#"export default { on_stop() { throw new Error("stop callback failed"); } };"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path.path().join("healthy.ts"),
+        r#"export default { on_stop(ctx) { ctx.log("graceful stop"); } };"#,
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let broken = service.strategy("strat start broken_stop for btc");
+    let healthy = service.strategy("strat start healthy for btc");
+    let broken_id = broken["run_id"].as_str().unwrap();
+    let healthy_id = healthy["run_id"].as_str().unwrap();
+    service.strategy_until(broken_id, |run| run["state"] == "running");
+    service.strategy_until(healthy_id, |run| run["state"] == "running");
+
+    let output = service.cli(&["strat stop *"]);
+    assert!(!output.status.success());
+    let error = service.event("command_error");
+    assert_eq!(error["error"]["code"], "strategy_control_incomplete");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Confirmed 1 of 2") && message.contains(broken_id),
+        "{error}"
+    );
+
+    let faulted = service.strategy_until(broken_id, |run| run["state"] == "faulted");
+    assert!(
+        faulted["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("stop callback failed")
+    );
+    let stopped = service.strategy_until(healthy_id, |run| run["state"] == "stopped");
+    assert_eq!(stopped["recent_logs"], json!(["graceful stop"]));
+    service.stop();
+}
+
+#[test]
+fn strategy_start_prioritizes_its_explicit_market_over_the_session_market() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
+    let service = RunningService::spawn_offline(lines, Some(&path), Environment::Paper);
+
+    let output = service.cli(&["strat start observe_btc"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "instrument_required"
+    );
+
+    for (expression, symbol) in [
+        ("strat start observe_btc for unknownmarket", "unknownmarket"),
+        ("strat start observe_btc", "ETH"),
+    ] {
+        let output = service.cli(&["--instrument", "ETH", expression]);
+        assert!(!output.status.success(), "{expression}");
+        let error = service.event("command_error");
+        assert_eq!(error["error"]["code"], "unknown_instrument", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains(&symbol.to_ascii_lowercase()),
+            "{error}"
+        );
+    }
+    let output = service.cli(&["strat status"]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let status = service.event("command_result");
+    assert_eq!(status["result"]["exchange"]["data"], json!([]));
+
+    let output = service.cli(&["--instrument", "ETH", "strat start observe_btc for btc"]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let start = service.event("command_result");
+    assert_eq!(
+        start["result"]["exchange"]["data"][0]["instrument_id"],
+        "BTC-USD-PERP.HYPERLIQUID"
+    );
+    service.stop();
+}
+
+#[test]
+fn offline_hyperliquid_strategy_cannot_start_with_paper_quotes() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
+    for environment in [Environment::Testnet, Environment::Mainnet] {
+        let service = RunningService::spawn_offline(lines, Some(&path), environment);
+        let output = service.cli(&["strat start observe_btc for btc"]);
+        assert!(!output.status.success(), "{environment}");
+        let error = service.event("command_error");
+        assert_eq!(
+            error["error"]["code"], "strategy_market_data_unavailable",
+            "{environment}: {error}"
+        );
+
+        let output = service.cli(&["strat status"]);
+        assert!(
+            output.status.success(),
+            "{environment}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = service.event("command_result");
+        assert_eq!(status["result"]["exchange"]["kind"], "strategy_runs");
+        assert_eq!(status["result"]["exchange"]["data"], json!([]));
+        service.stop();
+    }
+}
+
+#[test]
+fn cli_can_query_velod_after_a_strategy_callback_times_out() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("stuck.ts"),
+        "export default { on_quote() { for (;;) {} } };",
+    )
+    .unwrap();
+    std::fs::write(
+        path.path().join("healthy.ts"),
+        "export default { on_quote(ctx) { ctx.log('healthy quote'); } };",
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let output = service.cli(&["strat set stuck @value=3"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "strategy_parameters_unavailable"
+    );
+    let stuck = service.strategy("strat start stuck for btc");
+    assert_eq!(stuck["state"], "starting");
+    let healthy = service.strategy("strat start healthy for btc");
+    assert_eq!(healthy["state"], "starting");
+    let faulted = service.strategy_until(stuck["run_id"].as_str().unwrap(), |run| {
+        run["state"] == "faulted"
+    });
+    assert_eq!(faulted["quotes_processed"], 0);
+    assert_eq!(faulted["last_error"], "Strategy callback timed out");
+    let running = service.strategy_until(healthy["run_id"].as_str().unwrap(), |run| {
+        run["quotes_processed"] == 3
+    });
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["recent_logs"], json!(vec!["healthy quote"; 3]));
+
+    let output = service.cli(&["query instruments"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        service.event("command_result")["result"]["exchange"]["kind"],
+        "instruments"
+    );
     service.stop();
 }
 
@@ -1134,6 +1522,7 @@ fn cli_success_log(expression: &str) -> String {
 struct RunningService {
     child: Child,
     namespace: String,
+    environment: Environment,
     stdout: Receiver<String>,
     stderr: Receiver<String>,
 }
@@ -1144,13 +1533,26 @@ impl RunningService {
     }
 
     fn start_with_stdout(read_stdout: impl FnOnce(ChildStdout) -> Receiver<String>) -> Self {
+        Self::spawn_offline(read_stdout, None, Environment::Paper)
+    }
+
+    fn spawn_offline(
+        read_stdout: impl FnOnce(ChildStdout) -> Receiver<String>,
+        strategy_dir: Option<&Path>,
+        environment: Environment,
+    ) -> Self {
         let namespace = format!(
             "step02-{}-{}",
             std::process::id(),
             NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed)
         );
-        let mut child = Command::new(env!("CARGO_BIN_EXE_velod"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_velod"));
+        if let Some(path) = strategy_dir {
+            command.env("VELO_STRATEGY_DIR", path);
+        }
+        let mut child = command
             .env("VELO_IPC_NAMESPACE", &namespace)
+            .args(["--offline", "--environment", environment.as_str()])
             .arg("--shutdown-on-stdin-eof")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1162,10 +1564,13 @@ impl RunningService {
         let service = Self {
             child,
             namespace,
+            environment,
             stdout,
             stderr,
         };
-        assert_eq!(service.event("process_ready")["kernel_initialized"], true);
+        let ready = service.event("process_ready");
+        assert_eq!(ready["kernel_initialized"], true);
+        assert_eq!(ready["environment"], environment.as_str());
         service
     }
 
@@ -1174,7 +1579,44 @@ impl RunningService {
     }
 
     fn cli_command(&self) -> Command {
-        cli_command(&self.namespace)
+        let mut command = cli_command(&self.namespace);
+        command.args(["--environment", self.environment.as_str()]);
+        command
+    }
+
+    fn strategy_runs(&self, expression: &str) -> Vec<Value> {
+        let output = self.cli(&[expression]);
+        assert!(
+            output.status.success(),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let event = self.event("command_result");
+        let result = &event["result"]["exchange"];
+        assert_eq!(result["kind"], "strategy_runs", "{event}");
+        result["data"].as_array().unwrap().clone()
+    }
+
+    fn strategy(&self, expression: &str) -> Value {
+        let mut runs = self.strategy_runs(expression);
+        assert_eq!(runs.len(), 1, "{expression}: {runs:?}");
+        runs.pop().unwrap()
+    }
+
+    fn strategy_until(&self, target: &str, condition: impl Fn(&Value) -> bool) -> Value {
+        let expression = format!("strat status {target}");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let run = self.strategy(&expression);
+            if condition(&run) {
+                return run;
+            }
+            assert!(
+                run["state"] != "faulted" && Instant::now() < deadline,
+                "{run}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn event(&self, expected: &str) -> Value {

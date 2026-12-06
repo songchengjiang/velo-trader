@@ -226,7 +226,8 @@ impl TestnetQuotes {
         Self::connect_instrument(HyperliquidEnvironment::Testnet, instrument).await
     }
 
-    async fn connect_instrument(
+    /// Subscribes on the selected network using an already-discovered instrument.
+    pub async fn connect_instrument(
         network: HyperliquidEnvironment,
         instrument: &InstrumentAny,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
