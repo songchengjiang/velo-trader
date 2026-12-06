@@ -4,11 +4,11 @@ use engine_dylib::hyperliquid::{
 };
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, PositionSide, TimeInForce},
+    enums::{OrderSide, PriceType, TimeInForce},
+    orders::OrderCore,
     reports::OrderStatusReport,
     types::{Price, Quantity},
 };
-use rust_decimal::Decimal;
 use tokio::time::timeout;
 use velo_command::{
     dsl::{Action, CompiledCommand, Expr, Unit},
@@ -101,10 +101,7 @@ pub(super) async fn submit(
             ));
         }
     };
-    let exit_side = match side {
-        OrderSide::Buy => OrderSide::Sell,
-        OrderSide::Sell => OrderSide::Buy,
-    };
+    let exit_side = side.opposite();
     let needs_leverage = [prices.sl, prices.tp]
         .into_iter()
         .flatten()
@@ -126,15 +123,18 @@ pub(super) async fn submit(
             .price
             .ok_or_else(|| invalid("Opening limit price is missing"))?,
     };
-    let basis = leverage.map(|leverage| gain_loss::Basis {
-        price: match market_quote {
-            Some(quote) => {
-                (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::from(2)
-            }
-            None => reference.as_decimal(),
-        },
-        leverage,
-    });
+    let basis = if let Some(leverage) = leverage {
+        let price = match market_quote {
+            Some(quote) => quote.extract_price(PriceType::Mid).map_err(invalid)?,
+            None => reference,
+        };
+        Some(gain_loss::Basis {
+            price: price.as_decimal(),
+            leverage,
+        })
+    } else {
+        None
+    };
     let legs = [
         (ProtectionKind::StopLoss, prices.sl),
         (ProtectionKind::TakeProfit, prices.tp),
@@ -185,18 +185,14 @@ async fn require_opening_side(
     execution: &TestnetExecution,
     side: OrderSide,
 ) -> Result<(), CommandError> {
-    let opposite = match side {
-        OrderSide::Buy => PositionSide::Short,
-        OrderSide::Sell => PositionSide::Long,
-    };
     let positions = timeout(CLOSE_POSITION_TIMEOUT, execution.positions())
         .await
         .map_err(|_| position_unavailable("the request timed out"))?
         .map_err(position_unavailable)?;
-    if positions
-        .iter()
-        .any(|position| position.position_side == opposite && !position.quantity.is_zero())
-    {
+    if positions.iter().any(|position| {
+        OrderCore::closing_side(position.position_side) == Some(side)
+            && !position.quantity.is_zero()
+    }) {
         return Err(CommandError::new(
             "opposite_position",
             "Attached SL/TP requires a flat position or an entry in the current position's direction",

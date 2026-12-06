@@ -18,6 +18,7 @@ use velo_command::{
         AttachedProtectionState, CommandError, Environment, ExchangeResult, Reply, Request,
         ScaleOrderOutcome,
     },
+    strategy::STRATEGY_STOP_TIMEOUT,
 };
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -277,6 +278,16 @@ fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
 }
 
 fn command_timeout(environment: Environment, expression: &str) -> Duration {
+    let mut command = expression.split_whitespace();
+    if command
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("strat"))
+        && command
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("stop"))
+    {
+        return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
+    }
     if environment == Environment::Paper {
         return PAPER_COMMAND_TIMEOUT;
     }
@@ -571,6 +582,19 @@ mod tests {
                     EXCHANGE_CLOSE_ALL_TIMEOUT,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn strategy_stop_waits_for_daemon_cleanup_in_all_environments() {
+        for environment in [
+            Environment::Paper,
+            Environment::Testnet,
+            Environment::Mainnet,
+        ] {
+            assert!(
+                command_timeout(environment, "strat stop order_preview") > STRATEGY_STOP_TIMEOUT
+            );
         }
     }
 

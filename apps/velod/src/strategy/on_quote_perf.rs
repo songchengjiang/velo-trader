@@ -1,5 +1,9 @@
-use nautilus_model::types::{Price, Quantity};
+use nautilus_model::{
+    data::QuoteTick,
+    types::{Price, Quantity},
+};
 use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     journal::Journal,
@@ -53,7 +57,10 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
         markets.clone(),
     );
     let (publisher, market) = market_data::channel();
-    let quote_source = QuoteSource::Live(market.strategy_events);
+    let market_source = MarketSource::Live {
+        events: market.strategy_events,
+        instrument: Arc::clone(&instrument),
+    };
     let queries = StrategyQueries::new(
         Environment::Testnet,
         Some(market.latest),
@@ -77,18 +84,21 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
         version: "fixture".into(),
         state: StrategyState::Starting,
         quotes_processed: 0,
+        trades_processed: 0,
         recent_logs: Vec::new(),
         last_error: None,
     });
     let (_commands, receiver) = mpsc::channel(1);
     let (shutdown, stopping) = oneshot::channel();
     let host = host.to_path_buf();
+    let market =
+        MarketTransport::create(instrument_id, market_source, &mut HashMap::new()).unwrap();
     let mut supervisor = tokio::spawn(async move {
         supervise(
             host,
             source,
             instrument_id,
-            quote_source,
+            market,
             queries,
             &status,
             receiver,

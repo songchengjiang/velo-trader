@@ -912,6 +912,8 @@ pub enum HyperliquidInfoRequestType {
     FundingHistory,
     /// Get user funding.
     UserFunding,
+    /// Get a user's leverage and trading limits for a perpetual.
+    ActiveAssetData,
     /// Get non-user funding updates.
     NonUserFundingUpdates,
     /// Get TWAP history.
@@ -964,6 +966,7 @@ impl HyperliquidInfoRequestType {
             Self::HistoricalOrders => "historicalOrders",
             Self::FundingHistory => "fundingHistory",
             Self::UserFunding => "userFunding",
+            Self::ActiveAssetData => "activeAssetData",
             Self::NonUserFundingUpdates => "nonUserFundingUpdates",
             Self::TwapHistory => "twapHistory",
             Self::UserTwapSliceFills => "userTwapSliceFills",

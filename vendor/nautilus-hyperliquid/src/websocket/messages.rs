@@ -471,6 +471,8 @@ struct WsCompactBookMessage {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsClearinghouseState {
+    pub user: Option<String>,
+    pub dex: Option<String>,
     #[serde(deserialize_with = "deserialize_clearinghouse_state")]
     pub clearinghouse_state: ClearinghouseState,
 }
@@ -478,7 +480,11 @@ pub struct WsClearinghouseState {
 fn deserialize_clearinghouse_state<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ClearinghouseState, D::Error> {
-    let state = ClearinghouseState::deserialize(deserializer)?;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.get("assetPositions").is_none() {
+        return Err(D::Error::missing_field("assetPositions"));
+    }
+    let state: ClearinghouseState = serde_json::from_value(value).map_err(D::Error::custom)?;
     if state.cross_margin_summary.is_none() {
         return Err(D::Error::missing_field("crossMarginSummary"));
     }
@@ -1829,7 +1835,7 @@ pub enum NautilusWsMessage {
     /// WebSocket reconnected.
     Reconnected,
     /// Default perp dex account state.
-    ClearinghouseState(ClearinghouseState),
+    ClearinghouseState(WsClearinghouseState),
     /// Spot balances and holds.
     SpotState(SpotClearinghouseState),
 }

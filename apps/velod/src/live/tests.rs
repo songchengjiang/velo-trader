@@ -1,5 +1,5 @@
 use std::{
-    env,
+    env, fs,
     net::SocketAddr,
     path::Path,
     process::Stdio,
@@ -26,6 +26,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, TcpStream},
     process::{Child, ChildStdout, Command},
+    sync::Notify,
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -58,10 +59,122 @@ const REDUCE_ORDER_ID: u64 = 61;
 const ETH_OPEN_ORDER_ID: u64 = 62;
 const BTC_HISTORY_ORDER_ID: u64 = 63;
 const ETH_HISTORY_ORDER_ID: u64 = 64;
+const PREVIEW_ORDER_ID: u64 = 9_007_199_254_740_993;
 const TRADE_ID: u64 = 91;
 const BTC_INSTRUMENT: &str = "BTC-USD-PERP.HYPERLIQUID";
 const ETH_INSTRUMENT: &str = "ETH-USD-PERP.HYPERLIQUID";
 const ORDER: &str = "limit buy 0.004 at 45000";
+
+#[tokio::test]
+#[ignore = "loopback strategy test; build the standalone TS host first"]
+async fn order_preview_cancels_its_exact_order_before_stop_completes() {
+    for stop_while_placing in [false, true] {
+        let preview = StrategyPreviewVenueState::default();
+        let placement = Arc::clone(&preview.placement);
+        let cancellation = Arc::clone(&preview.cancellation);
+        let venue = MockVenue::with_state(VenueState {
+            strategy_preview: Some(preview),
+            ..VenueState::default()
+        })
+        .await;
+        let directory = TempDir::new().unwrap();
+        let namespace = format!("order-preview-{}-{stop_while_placing}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
+        let mut service = FixtureService::start(
+            Environment::Testnet,
+            &directory.path().join("orders.sqlite3"),
+            &namespace,
+            &venue,
+        );
+        service.event("fixture_ready").await;
+        let started = query(
+            &endpoint,
+            "strat start order_preview for btc",
+            "strategy_runs",
+        )
+        .await;
+        assert_eq!(started[0]["instrument_id"], BTC_INSTRUMENT);
+        let run_id = started[0]["run_id"].as_str().unwrap();
+        timeout(WAIT, placement.sent.notified())
+            .await
+            .expect("order_preview never submitted its stop-limit order");
+
+        if !stop_while_placing {
+            placement.acknowledge.notify_one();
+            timeout(WAIT, async {
+                let status_command = format!("strat status {run_id}");
+                let confirmed_order = format!("order_id={PREVIEW_ORDER_ID}");
+                loop {
+                    let status = query(&endpoint, &status_command, "strategy_runs").await;
+                    assert_ne!(status[0]["state"], "faulted", "{status}");
+                    let logs = status[0]["recent_logs"].as_array().unwrap();
+                    if logs
+                        .iter()
+                        .any(|line| line.as_str().unwrap().ends_with(&confirmed_order))
+                    {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("order_preview never received its confirmed order ID");
+        }
+
+        let stop_command = format!("strat stop {run_id}");
+        let stop = query(&endpoint, &stop_command, "strategy_runs");
+        tokio::pin!(stop);
+        if stop_while_placing {
+            tokio::select! {
+                result = &mut stop => panic!("stop completed before placement acknowledgment: {result}"),
+                _ = sleep(POLL) => {}
+            }
+            placement.acknowledge.notify_one();
+        }
+
+        timeout(WAIT, async {
+            tokio::select! {
+                result = &mut stop => panic!("stop completed before requesting cancellation: {result}"),
+                _ = cancellation.sent.notified() => {}
+            }
+        })
+        .await
+        .expect("order_preview did not cancel its order");
+        tokio::select! {
+            result = &mut stop => panic!("stop completed without the cancellation acknowledgment: {result}"),
+            _ = sleep(POLL) => {}
+        }
+        cancellation.acknowledge.notify_one();
+
+        let stopped = stop.await;
+        assert_eq!(stopped[0]["run_id"], run_id);
+        assert_eq!(stopped[0]["state"], "stopped");
+        let logs = stopped[0]["recent_logs"].as_array().unwrap();
+        assert!(
+            logs.contains(&json!(format!(
+                "Exchange canceled stop-limit order: order_id={PREVIEW_ORDER_ID}"
+            ))),
+            "{stopped}"
+        );
+        assert_eq!(
+            query(&endpoint, "strat status", "strategy_runs").await,
+            json!([])
+        );
+
+        drop(service.child.stdin.take());
+        assert!(
+            timeout(WAIT, service.child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        venue.wait_disconnected().await;
+        let state = venue.state.lock().unwrap();
+        let preview = state.strategy_preview.as_ref().unwrap();
+        assert_eq!(preview.cancellations, [PREVIEW_ORDER_ID]);
+    }
+}
 
 #[tokio::test]
 async fn strategy_trades_share_risk_limits_and_order_journal() {
@@ -771,19 +884,63 @@ struct FixtureService {
 
 impl FixtureService {
     fn start(environment: Environment, journal: &Path, namespace: &str, venue: &MockVenue) -> Self {
-        let mut process = Command::new(env::current_exe().unwrap());
-        let state = venue.state.lock().unwrap();
-        if state.risk.is_some() {
+        let (risk, needs_quote, strategy_preview) = {
+            let state = venue.state.lock().unwrap();
+            (
+                state.risk.is_some(),
+                state.percentage_orders.is_some() || state.strategy_preview.is_some(),
+                state.strategy_preview.is_some(),
+            )
+        };
+        let test_executable = env::current_exe().unwrap();
+        let mut process = if strategy_preview {
+            let host_name = format!("ts-strategy-host{}", env::consts::EXE_SUFFIX);
+            let host = env::var_os("CARGO_TARGET_DIR")
+                .and_then(|target| {
+                    test_executable
+                        .ancestors()
+                        .skip(1)
+                        .filter_map(Path::file_name)
+                        .map(|profile| Path::new(&target).join(profile).join(&host_name))
+                        .find(|path| path.is_file())
+                })
+                .or_else(|| {
+                    test_executable
+                        .ancestors()
+                        .skip(1)
+                        .map(|directory| directory.join(&host_name))
+                        .find(|path| path.is_file())
+                })
+                .expect("build ts-strategy-host in the test's Cargo target directory and profile");
+            // The daemon resolves the host beside its own binary. The unit-test
+            // executable normally lives in deps/, where the standalone host is absent.
+            let directory = journal.parent().unwrap();
+            let daemon = directory.join(test_executable.file_name().unwrap());
+            let staged_host = directory.join(host_name);
+            for (source, destination) in [(&test_executable, &daemon), (&host, &staged_host)] {
+                if fs::hard_link(source, destination).is_err() {
+                    fs::copy(source, destination).unwrap();
+                }
+            }
+            let mut process = Command::new(daemon);
+            process.env(
+                "VELO_STRATEGY_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies"),
+            );
+            process
+        } else {
+            Command::new(test_executable)
+        };
+        if risk {
             process.env(RISK_ENV, "1");
         } else {
             process.env_remove(RISK_ENV);
         }
-        if state.percentage_orders.is_some() {
+        if needs_quote {
             process.env(QUOTE_ENV, "1");
         } else {
             process.env_remove(QUOTE_ENV);
         }
-        drop(state);
         let mut child = process
             .args([
                 "--exact",
@@ -836,6 +993,77 @@ struct VenueState {
     percentage_orders: Option<Vec<(bool, String)>>,
     close_batch: Option<CloseBatchVenueState>,
     strategy_perf: Option<StrategyPerfState>,
+    strategy_preview: Option<StrategyPreviewVenueState>,
+}
+
+#[derive(Default)]
+struct PreviewPost {
+    sent: Notify,
+    acknowledge: Notify,
+}
+
+#[derive(Default)]
+struct StrategyPreviewVenueState {
+    placement: Arc<PreviewPost>,
+    cancellation: Arc<PreviewPost>,
+    cloid: Option<String>,
+    cancellations: Vec<u64>,
+}
+
+impl StrategyPreviewVenueState {
+    fn reply(&mut self, action: &Value) -> (Value, Arc<PreviewPost>) {
+        match action["type"].as_str() {
+            Some("order") => {
+                let mut orders = action["orders"].as_array().unwrap().clone();
+                assert_eq!(orders.len(), 1);
+                let order = orders[0].as_object_mut().unwrap();
+                let cloid = order.remove("c").unwrap();
+                assert!(self.cloid.replace(cloid.as_str().unwrap().into()).is_none());
+                assert_eq!(
+                    orders[0],
+                    json!({
+                        "a": 0, "b": true, "p": "51100", "s": "0.001", "r": false,
+                        "t": {"trigger": {"isMarket": false, "triggerPx": "51000", "tpsl": "sl"}}
+                    })
+                );
+                (
+                    json!({"type": "order", "data": {"statuses": [{"resting": {"oid": PREVIEW_ORDER_ID}}]}}),
+                    Arc::clone(&self.placement),
+                )
+            }
+            Some("cancel") => {
+                assert!(self.cloid.is_some());
+                assert!(self.cancellations.is_empty(), "duplicate preview cancel");
+                assert_eq!(action["cancels"], json!([{"a": 0, "o": PREVIEW_ORDER_ID}]));
+                self.cancellations.push(PREVIEW_ORDER_ID);
+                (
+                    json!({"type": "cancel", "data": {"statuses": ["success"]}}),
+                    Arc::clone(&self.cancellation),
+                )
+            }
+            _ => panic!("unexpected order_preview action: {action}"),
+        }
+    }
+
+    fn order_status(&self, order_id: &Value) -> Value {
+        if self.cloid.as_deref().is_some_and(|cloid| {
+            order_id.as_u64() == Some(PREVIEW_ORDER_ID) || order_id.as_str() == Some(cloid)
+        }) {
+            let mut order = fixture_order("BTC", PREVIEW_ORDER_ID, "51100", "0.001");
+            order["cloid"] = json!(self.cloid);
+            order["orderType"] = json!("Stop Limit");
+            order["triggerPx"] = json!("51000");
+            order["isTrigger"] = json!(true);
+            let status = if self.cancellations.is_empty() {
+                "open"
+            } else {
+                "canceled"
+            };
+            json!({"status": "order", "order": fixture_order_status(order, status)})
+        } else {
+            json!({"status": "unknownOid"})
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1055,15 +1283,25 @@ async fn serve_websocket(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
             }
             assert!(matches!(signature["v"].as_u64(), Some(27 | 28)));
             assert!(payload["nonce"].as_u64().is_some_and(|nonce| nonce > 0));
-            let (response, delay) = {
+            let action = &payload["action"];
+            let (response, delay, preview_post) = {
                 let mut state = state.lock().unwrap();
-                let delay = state
-                    .strategy_perf
-                    .as_ref()
-                    .map_or(Duration::ZERO, |perf| perf.delay);
-                (handle_action(&mut state, &payload["action"]), delay)
+                if let Some(preview) = &mut state.strategy_preview {
+                    let (response, acknowledgment) = preview.reply(action);
+                    (Some(response), Duration::ZERO, Some(acknowledgment))
+                } else {
+                    let delay = state
+                        .strategy_perf
+                        .as_ref()
+                        .map_or(Duration::ZERO, |perf| perf.delay);
+                    (handle_action(&mut state, action), delay, None)
+                }
             };
             if let Some(response) = response {
+                if let Some(preview_post) = preview_post {
+                    preview_post.sent.notify_one();
+                    preview_post.acknowledge.notified().await;
+                }
                 if !delay.is_zero() {
                     let started = Instant::now();
                     sleep(delay).await;
@@ -1247,6 +1485,11 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                         "maxTradeSzs": ["0.02", "0.03"], "availableToTrade": ["300", "450"],
                         "markPx": "45000"})
                 }
+                Some("orderStatus") if state.strategy_preview.is_some() => state
+                    .strategy_preview
+                    .as_ref()
+                    .unwrap()
+                    .order_status(&request["oid"]),
                 Some("orderStatus") if request["oid"].is_u64() => {
                     let order = state.risk.as_ref().and_then(|risk| {
                         risk_open_orders(risk)

@@ -6,8 +6,9 @@ use nautilus_common::{
 };
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_model::{
-    data::{Data, QuoteTick},
-    identifiers::{ClientId, InstrumentId, Symbol},
+    data::{Data, QuoteTick, TradeTick},
+    enums::AggressorSide,
+    identifiers::{ClientId, InstrumentId, Symbol, TradeId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
@@ -28,21 +29,22 @@ const QUOTE_PRICES: [(&str, &str); 3] = [
 
 /// Runs a native Nautilus strategy against a read-only stream from an external data client.
 /// Create and use the bridge on a thread without another active Nautilus kernel.
-pub struct StrategyQuoteBridge {
+pub struct StrategyMarketBridge {
     kernel: OfflineKernel,
-    latest: Rc<Cell<Option<QuoteTick>>>,
+    quote: Rc<Cell<Option<QuoteTick>>>,
+    trade: Rc<Cell<Option<TradeTick>>>,
 }
 
-impl StrategyQuoteBridge {
+impl StrategyMarketBridge {
     pub fn new(instrument: InstrumentAny) -> anyhow::Result<Self> {
         let instrument_id = instrument.id();
-        let client_id = ClientId::from("VELO-STRATEGY-QUOTES");
+        let client_id = ClientId::from("VELO-STRATEGY-MARKET");
         let mut kernel = OfflineKernel::with_data_config(Some(
             DataEngineConfig::builder()
                 .external_clients(vec![client_id])
                 .build(),
         ))
-        .map_err(|error| anyhow::anyhow!("Could not initialize strategy quote bridge: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("Could not initialize strategy market bridge: {error}"))?;
 
         let engine = Rc::downgrade(&kernel.0.data_engine);
         msgbus::register_data_command_endpoint(
@@ -55,16 +57,22 @@ impl StrategyQuoteBridge {
         );
         kernel.0.cache.borrow_mut().add_instrument(instrument)?;
 
-        let latest = Rc::new(Cell::new(None));
-        kernel.0.trader.borrow_mut().add_strategy(QuoteCollector {
+        let quote = Rc::new(Cell::new(None));
+        let trade = Rc::new(Cell::new(None));
+        kernel.0.trader.borrow_mut().add_strategy(MarketCollector {
             core: StrategyCore::new(StrategyConfig::default()),
             instrument_id,
             client_id,
-            latest: Rc::clone(&latest),
+            quote: Rc::clone(&quote),
+            trade: Rc::clone(&trade),
         })?;
         kernel.0.start();
         kernel.0.start_trader()?;
-        Ok(Self { kernel, latest })
+        Ok(Self {
+            kernel,
+            quote,
+            trade,
+        })
     }
 
     /// Submits a quote to Nautilus and returns the value delivered to `on_quote`.
@@ -74,23 +82,34 @@ impl StrategyQuoteBridge {
             .data_engine
             .borrow_mut()
             .process_data(Data::Quote(quote));
-        self.latest.take()
+        self.quote.take()
+    }
+
+    /// Submits a trade to Nautilus and returns the value delivered to `on_trade`.
+    pub fn process_trade(&mut self, trade: TradeTick) -> Option<TradeTick> {
+        self.kernel
+            .0
+            .data_engine
+            .borrow_mut()
+            .process_data(Data::Trade(trade));
+        self.trade.take()
     }
 }
 
-impl Drop for StrategyQuoteBridge {
+impl Drop for StrategyMarketBridge {
     fn drop(&mut self) {
         self.kernel.0.stop_trader();
     }
 }
 
-/// Sends three BTC quotes through a registered Nautilus strategy and returns the
-/// ticks captured by its `on_quote` callback. Call on a thread without an active kernel.
-pub fn strategy_fixture_quotes() -> Result<Vec<QuoteTick>, Box<dyn Error + Send + Sync>> {
-    collect_quotes().map_err(Into::into)
+/// Sends three BTC quote/trade pairs through a registered Nautilus strategy.
+/// Call on a thread without an active kernel.
+pub fn strategy_fixture_ticks() -> Result<Vec<(QuoteTick, TradeTick)>, Box<dyn Error + Send + Sync>>
+{
+    collect_ticks().map_err(Into::into)
 }
 
-fn collect_quotes() -> anyhow::Result<Vec<QuoteTick>> {
+fn collect_ticks() -> anyhow::Result<Vec<(QuoteTick, TradeTick)>> {
     let instrument_id = InstrumentId::from(INSTRUMENT);
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -106,7 +125,7 @@ fn collect_quotes() -> anyhow::Result<Vec<QuoteTick>> {
         .ts_event(0.into())
         .ts_init(0.into())
         .build()?;
-    let mut bridge = StrategyQuoteBridge::new(InstrumentAny::CryptoPerpetual(instrument))?;
+    let mut bridge = StrategyMarketBridge::new(InstrumentAny::CryptoPerpetual(instrument))?;
     let mut trace = Vec::with_capacity(QUOTE_PRICES.len());
     for (index, (bid, ask)) in QUOTE_PRICES.into_iter().enumerate() {
         let ts_event = FIRST_EVENT_NS + index as u64 * 1_000_000_000;
@@ -119,38 +138,58 @@ fn collect_quotes() -> anyhow::Result<Vec<QuoteTick>> {
             ts_event.into(),
             (ts_event + 1_000).into(),
         );
-        trace.push(
+        let trade = TradeTick::new(
+            instrument_id,
+            quote.ask_price,
+            quote.ask_size,
+            AggressorSide::Buy,
+            TradeId::from(format!("paper-{}", index + 1).as_str()),
+            (ts_event + 1).into(),
+            (ts_event + 1_001).into(),
+        );
+        trace.push((
             bridge
                 .process_quote(quote)
                 .ok_or_else(|| anyhow::anyhow!("Nautilus strategy fixture missed quote {index}"))?,
-        );
+            bridge
+                .process_trade(trade)
+                .ok_or_else(|| anyhow::anyhow!("Nautilus strategy fixture missed trade {index}"))?,
+        ));
     }
     Ok(trace)
 }
 
 #[derive(Debug)]
-struct QuoteCollector {
+struct MarketCollector {
     core: StrategyCore,
     instrument_id: InstrumentId,
     client_id: ClientId,
-    latest: Rc<Cell<Option<QuoteTick>>>,
+    quote: Rc<Cell<Option<QuoteTick>>>,
+    trade: Rc<Cell<Option<TradeTick>>>,
 }
 
-nautilus_strategy!(QuoteCollector);
+nautilus_strategy!(MarketCollector);
 
-impl DataActor for QuoteCollector {
+impl DataActor for MarketCollector {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_quotes(self.instrument_id, Some(self.client_id), None);
+        self.subscribe_trades(self.instrument_id, Some(self.client_id), None);
         Ok(())
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.latest.set(Some(*quote));
+        self.quote.set(Some(*quote));
+        Ok(())
+    }
+
+    fn on_trade(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
+        self.trade.set(Some(*trade));
         Ok(())
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
         self.unsubscribe_quotes(self.instrument_id, Some(self.client_id), None);
+        self.unsubscribe_trades(self.instrument_id, Some(self.client_id), None);
         Ok(())
     }
 }
@@ -161,11 +200,11 @@ mod tests {
 
     #[test]
     fn native_callback_trace_is_repeatable() {
-        let first = strategy_fixture_quotes().unwrap();
-        let second = strategy_fixture_quotes().unwrap();
+        let first = strategy_fixture_ticks().unwrap();
+        let second = strategy_fixture_ticks().unwrap();
         assert_eq!(first, second);
         assert_eq!(first.len(), 3);
-        for (index, quote) in first.iter().enumerate() {
+        for (index, (quote, trade)) in first.iter().enumerate() {
             assert_eq!(quote.instrument_id, InstrumentId::from(INSTRUMENT));
             assert_eq!(quote.bid_price.to_string(), QUOTE_PRICES[index].0);
             assert_eq!(quote.ask_price.to_string(), QUOTE_PRICES[index].1);
@@ -174,6 +213,13 @@ mod tests {
             let ts_event = FIRST_EVENT_NS + index as u64 * 1_000_000_000;
             assert_eq!(quote.ts_event.as_u64(), ts_event);
             assert_eq!(quote.ts_init.as_u64(), ts_event + 1_000);
+            assert_eq!(trade.instrument_id, quote.instrument_id);
+            assert_eq!(trade.price, quote.ask_price);
+            assert_eq!(trade.size, quote.ask_size);
+            assert_eq!(trade.aggressor_side, AggressorSide::Buy);
+            assert_eq!(trade.trade_id.to_string(), format!("paper-{}", index + 1));
+            assert_eq!(trade.ts_event.as_u64(), ts_event + 1);
+            assert_eq!(trade.ts_init.as_u64(), ts_event + 1_001);
         }
     }
 }

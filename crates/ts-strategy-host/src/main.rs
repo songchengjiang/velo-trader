@@ -13,7 +13,7 @@ use std::{
 use velo_command::strategy::{StrategyHostReply, StrategyHostRequest};
 
 use connection::{Connection, connect};
-use runtime::StrategyRuntime;
+use runtime::{MarketEvent, StrategyRuntime};
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 2048;
@@ -41,23 +41,39 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     connection.borrow_mut().send(&StrategyHostReply::Ready)?;
 
-    let mut started = false;
+    let mut bound_instrument = None;
+    let mut stopping = false;
     loop {
         let request = connection.borrow_mut().receive()?;
         let Some(request) = request else { break };
-        let stopping = matches!(request, StrategyHostRequest::Stop);
+        let finished = matches!(request, StrategyHostRequest::FinishStop);
         let result = match request {
-            StrategyHostRequest::Start if !started => {
-                started = true;
-                runtime.invoke("on_start", None).await
-            }
-            StrategyHostRequest::Quote { quote } if started => {
-                runtime.invoke("on_quote", Some(&quote)).await
-            }
-            StrategyHostRequest::TradeResult { id, result } if started => {
+            StrategyHostRequest::TradeResult { id, result } if bound_instrument.is_some() => {
                 runtime.complete_trade(id, &result).await
             }
-            StrategyHostRequest::Stop if started => runtime.invoke("on_stop", None).await,
+            StrategyHostRequest::FinishStop if stopping => Ok(Vec::new()),
+            _ if stopping => Err("Unexpected request while the strategy is stopping".to_owned()),
+            StrategyHostRequest::Start { instrument_id } if bound_instrument.is_none() => {
+                bound_instrument = Some(instrument_id);
+                runtime.invoke("on_start", None).await
+            }
+            StrategyHostRequest::Quote { quote }
+                if bound_instrument == Some(quote.instrument_id) =>
+            {
+                runtime.invoke_market(MarketEvent::Quote(&quote)).await
+            }
+            StrategyHostRequest::TradeTick { trade }
+                if bound_instrument == Some(trade.instrument_id) =>
+            {
+                runtime.invoke_market(MarketEvent::Trade(&trade)).await
+            }
+            StrategyHostRequest::Quote { .. } | StrategyHostRequest::TradeTick { .. } => {
+                Err("Market tick does not match the strategy's instrument".to_owned())
+            }
+            StrategyHostRequest::Stop if bound_instrument.is_some() => {
+                stopping = true;
+                runtime.invoke("on_stop", None).await
+            }
             _ => Err("Unexpected strategy lifecycle request".to_owned()),
         };
         let reply = match result {
@@ -65,7 +81,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             Err(message) => failure(message),
         };
         connection.borrow_mut().send(&reply)?;
-        if stopping || matches!(reply, StrategyHostReply::Failed { .. }) {
+        if finished || matches!(reply, StrategyHostReply::Failed { .. }) {
             break;
         }
     }

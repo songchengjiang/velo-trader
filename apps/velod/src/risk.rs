@@ -42,22 +42,20 @@ impl LiveExecution {
     ) -> Result<(), CommandError> {
         let instrument = self.execution.instrument().id().to_string();
         let snapshot = if intents.iter().any(|intent| !intent.reduce_only) {
-            let status = self.risk_status().await?;
-            if status.paused {
+            let (paused, limits) = self
+                .journal
+                .risk_settings()
+                .await
+                .map_err(|error| self.risk_error(error))?;
+            if paused {
                 return Err(self.admission_error(RiskAdmissionError::Paused));
             }
-            if let Some(limit) = status.max_order_notional {
+            if limits.max_market_exposure.is_some() {
                 for intent in intents.iter().filter(|intent| !intent.reduce_only) {
-                    let Some(notional) = intent.notional else {
-                        return Err(unbounded());
-                    };
-                    if notional > limit {
-                        return Err(self
-                            .admission_error(RiskAdmissionError::OrderLimit { notional, limit }));
-                    }
+                    limits
+                        .check_order_notional(intent.notional)
+                        .map_err(|error| self.admission_error(error))?;
                 }
-            }
-            if status.max_market_exposure.is_some() {
                 Some(self.exposure_snapshot(&instrument).await?)
             } else {
                 None

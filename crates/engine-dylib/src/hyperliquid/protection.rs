@@ -2,10 +2,7 @@ use std::time::Duration;
 
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
-    common::{
-        enums::HyperliquidOrderStatus,
-        parse::{clamp_price_to_precision, derive_limit_from_trigger, round_to_sig_figs},
-    },
+    common::{enums::HyperliquidOrderStatus, parse::derive_market_order_limit_price},
     http::{
         error::Error as ExchangeError,
         models::{
@@ -431,13 +428,14 @@ impl TestnetExecution {
     }
 
     fn check_protection_trigger(&self, leg: &ProtectionSpec<'_>) -> Result<(), SubmitError> {
-        let trigger = self.exact_price(leg.trigger).map_err(|error| {
-            SubmitError::new(
-                error.code,
-                format!("{} trigger: {}", leg.label(), error.message),
-            )
-        })?;
-        check_significant_figures(trigger, leg.label())
+        self.exact_venue_price(leg.trigger, leg.label())
+            .map(|_| ())
+            .map_err(|error| {
+                SubmitError::new(
+                    error.code,
+                    format!("{} trigger: {}", leg.label(), error.message),
+                )
+            })
     }
 
     async fn post_linked_orders(
@@ -527,14 +525,12 @@ impl TestnetExecution {
     ) -> HyperliquidExchangePlaceOrderRequest {
         let trigger = leg.trigger.as_decimal().normalize();
         let is_buy = side == OrderSide::Buy;
-        let cap =
-            derive_limit_from_trigger(trigger, is_buy, self.signer.market_order_slippage_bps());
-        let price = clamp_price_to_precision(
-            round_to_sig_figs(cap, 5),
-            self.instrument().price_precision(),
+        let price = derive_market_order_limit_price(
+            trigger,
             is_buy,
-        )
-        .normalize();
+            self.instrument().price_precision(),
+            self.signer.market_order_slippage_bps(),
+        );
         HyperliquidExchangePlaceOrderRequest {
             asset,
             is_buy,
@@ -645,17 +641,6 @@ impl TestnetExecution {
                 .with_post_only(order.post_only),
         )
     }
-}
-
-fn check_significant_figures(price: Price, label: &str) -> Result<(), SubmitError> {
-    let price = price.as_decimal().normalize();
-    if !price.fract().is_zero() && round_to_sig_figs(price, 5) != price {
-        return Err(SubmitError::new(
-            "invalid_order",
-            format!("{label} must follow Hyperliquid's five-significant-digit price rule"),
-        ));
-    }
-    Ok(())
 }
 
 fn checked_cloid(identity: &OrderIdentity) -> Result<Cloid, SubmitError> {

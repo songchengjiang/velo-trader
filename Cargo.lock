@@ -2299,7 +2299,6 @@ dependencies = [
  "nautilus-data",
  "nautilus-hyperliquid",
  "nautilus-model",
- "nautilus-network",
  "nautilus-system",
  "nautilus-trading",
  "rmp-serde",

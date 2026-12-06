@@ -132,6 +132,25 @@ impl Serialize for UserFillsParams {
     }
 }
 
+/// Parameters for user activity requests bounded by a time range.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserTimeRangeParams {
+    pub user: String,
+    pub start_time: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregate_by_time: Option<bool>,
+}
+
+/// Parameters for a user's active perpetual asset data request.
+#[derive(Clone, Debug, Serialize)]
+pub struct ActiveAssetDataParams {
+    pub user: String,
+    pub coin: String,
+}
+
 /// Parameters for order status request.
 #[derive(Clone, Debug, Serialize)]
 pub struct OrderStatusParams {
@@ -204,6 +223,8 @@ pub enum InfoRequestParams {
     L2Book(L2BookParams),
     RecentTrades(RecentTradesParams),
     UserFills(UserFillsParams),
+    UserTimeRange(UserTimeRangeParams),
+    ActiveAssetData(ActiveAssetDataParams),
     OrderStatus(OrderStatusParams),
     OrderStatusByCloid(OrderStatusByCloidParams),
     OpenOrders(OpenOrdersParams),
@@ -306,6 +327,43 @@ impl InfoRequest {
             request_type: HyperliquidInfoRequestType::UserFills,
             params: InfoRequestParams::UserFills(UserFillsParams {
                 user: user.to_string(),
+            }),
+        }
+    }
+
+    /// Creates a request for individual user fills in the specified time range.
+    pub fn user_fills_by_time(user: &str, start_time: u64, end_time: Option<u64>) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::UserFillsByTime,
+            params: InfoRequestParams::UserTimeRange(UserTimeRangeParams {
+                user: user.to_string(),
+                start_time,
+                end_time,
+                aggregate_by_time: Some(false),
+            }),
+        }
+    }
+
+    /// Creates a request for user funding payments in the specified time range.
+    pub fn user_funding(user: &str, start_time: u64, end_time: Option<u64>) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::UserFunding,
+            params: InfoRequestParams::UserTimeRange(UserTimeRangeParams {
+                user: user.to_string(),
+                start_time,
+                end_time,
+                aggregate_by_time: None,
+            }),
+        }
+    }
+
+    /// Creates a request for leverage and trading limits for a user's perpetual.
+    pub fn active_asset_data(user: &str, coin: &str) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::ActiveAssetData,
+            params: InfoRequestParams::ActiveAssetData(ActiveAssetDataParams {
+                user: user.to_string(),
+                coin: coin.to_string(),
             }),
         }
     }

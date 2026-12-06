@@ -4,18 +4,14 @@ use engine_dylib::hyperliquid::{TestnetExecution, TestnetOrder};
 use futures_util::{StreamExt, stream};
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, OrderType, PositionSide, TimeInForce},
+    enums::{OrderSide, OrderType, TimeInForce},
     instruments::{Instrument, InstrumentAny},
     types::Quantity,
 };
 use tokio::time::{Instant, timeout, timeout_at};
 use velo_command::protocol::{CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandError};
 
-use crate::{
-    command::invalid,
-    live::LiveExecution,
-    market_data::{MarketData, Snapshot},
-};
+use crate::{command::invalid, live::LiveExecution, market_data::MarketQuotes};
 
 use super::{ACCOUNT_QUERY_TIMEOUT, current_position, position_unavailable, submit_order};
 
@@ -47,7 +43,7 @@ pub(crate) async fn all(
     live: &LiveExecution,
     expression: &str,
     selected: Option<&InstrumentAny>,
-    market_data: Option<&MarketData>,
+    quotes: &MarketQuotes,
 ) -> Result<CloseBatchResult, CommandError> {
     let deadline = Instant::now() + BATCH_TIMEOUT;
     let (mut markets, mut items) = (Vec::new(), Vec::new());
@@ -63,9 +59,7 @@ pub(crate) async fn all(
         .map_err(position_unavailable)?;
         let identifiers: BTreeSet<_> = positions
             .into_iter()
-            .filter(|position| {
-                !position.quantity.is_zero() && position.position_side != PositionSide::Flat
-            })
+            .filter(|position| !position.quantity.is_zero() && !position.is_flat())
             .map(|position| position.instrument_id)
             .collect();
         for id in identifiers {
@@ -90,15 +84,13 @@ pub(crate) async fn all(
         .map(|instrument| live.for_instrument(instrument))
         .collect::<Vec<_>>();
     let expression = expression.to_owned();
-    let market_data = market_data.cloned();
     let completed = stream::iter(markets)
         .map(move |scoped| {
             let expression = expression.clone();
-            let market_data = market_data.clone();
             async move {
                 CloseBatchItem {
                     instrument: scoped.execution.instrument().id(),
-                    outcome: close_one(&scoped, &expression, market_data.as_ref(), deadline).await,
+                    outcome: close_one(&scoped, &expression, quotes, deadline).await,
                 }
             }
         })
@@ -115,21 +107,23 @@ pub(crate) async fn all(
 async fn close_one(
     live: &LiveExecution,
     expression: &str,
-    market_data: Option<&MarketData>,
+    quotes: &MarketQuotes,
     deadline: Instant,
 ) -> CloseBatchOutcome {
     let execution = &live.execution;
     let prepared = timeout_at(deadline, async {
         let (side, quantity) = current_position(execution).await?;
-        let cached = market_data
-            .and_then(|market_data| market_data.borrow().as_ref().and_then(Snapshot::fresh))
-            .filter(|quote| quote.instrument_id == execution.instrument().id());
-        let quote = match cached {
+        let network = execution.network();
+        let quote = match quotes.fresh(network, execution.instrument().id()) {
             Some(quote) => quote,
-            None => timeout(QUOTE_TIMEOUT, execution.request_close_quote())
-                .await
-                .map_err(|_| quote_unavailable("quote request timed out"))?
-                .map_err(quote_unavailable)?,
+            None => {
+                let quote = timeout(QUOTE_TIMEOUT, execution.request_close_quote())
+                    .await
+                    .map_err(|_| quote_unavailable("quote request timed out"))?
+                    .map_err(quote_unavailable)?;
+                quotes.remember_rest(network, quote);
+                quote
+            }
         };
         order(execution, side, quantity, quote)
     })

@@ -1,4 +1,10 @@
-use nautilus_model::{data::QuoteTick, enums::OrderSide, identifiers::InstrumentId};
+use std::time::Duration;
+
+use nautilus_model::{
+    data::{QuoteTick, TradeTick},
+    enums::OrderSide,
+    identifiers::InstrumentId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::CommandError;
@@ -6,11 +12,17 @@ use crate::protocol::CommandError;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StrategyHostRequest {
-    Start,
+    Start {
+        instrument_id: InstrumentId,
+    },
     Quote {
         quote: QuoteTick,
     },
+    TradeTick {
+        trade: TradeTick,
+    },
     Stop,
+    FinishStop,
     QueryResult {
         id: u32,
         result: StrategyQueryResult,
@@ -32,6 +44,7 @@ pub enum StrategyHostReply {
 }
 
 pub const MAX_STRATEGY_TRADES: usize = 8;
+pub const STRATEGY_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The daemon binds every operation to the run's account and instrument.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,16 +247,14 @@ pub struct StrategyStatus {
     pub version: String,
     pub state: StrategyState,
     pub quotes_processed: u64,
+    #[serde(default)]
+    pub trades_processed: u64,
     pub recent_logs: Vec<String>,
     pub last_error: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{
-        identifiers::InstrumentId,
-        types::{Price, Quantity},
-    };
     use serde_json::json;
 
     use super::*;
@@ -274,34 +285,42 @@ mod tests {
     }
 
     #[test]
-    fn quote_wire_format_preserves_decimal_and_timestamp_precision() {
-        let tick = QuoteTick::new(
+    fn strategy_start_binds_the_instrument() {
+        let start = StrategyHostRequest::Start {
+            instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        };
+        let wire = serde_json::to_value(&start).unwrap();
+        assert_eq!(
+            wire,
+            json!({ "event": "start", "instrument_id": "BTC-USD-PERP.HYPERLIQUID" })
+        );
+        assert_eq!(
+            serde_json::from_value::<StrategyHostRequest>(wire).unwrap(),
+            start
+        );
+    }
+
+    #[test]
+    fn native_trade_tick_is_distinct_from_a_trade_request_and_receipt() {
+        use nautilus_model::{
+            enums::AggressorSide,
+            identifiers::TradeId,
+            types::{Price, Quantity},
+        };
+        let trade = TradeTick::new(
             InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            Price::from("44000.10"),
             Price::from("44000.20"),
-            Quantity::from("0.00300"),
             Quantity::from("0.00400"),
+            AggressorSide::Sell,
+            TradeId::new("9007199254740993"),
             1_765_000_000_000_000_001u64.into(),
             1_765_000_000_000_000_002u64.into(),
         );
-        let request = StrategyHostRequest::Quote { quote: tick };
+        let request = StrategyHostRequest::TradeTick { trade };
         let wire = serde_json::to_value(&request).unwrap();
-        assert_eq!(
-            wire,
-            json!({
-                "event": "quote",
-                "quote": {
-                    "type": "QuoteTick",
-                    "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
-                    "bid_price": "44000.10",
-                    "ask_price": "44000.20",
-                    "bid_size": "0.00300",
-                    "ask_size": "0.00400",
-                    "ts_event": 1_765_000_000_000_000_001u64,
-                    "ts_init": 1_765_000_000_000_000_002u64
-                }
-            })
-        );
+        assert_eq!(wire["event"], "trade_tick");
+        assert_eq!(wire["trade"]["type"], "TradeTick");
+        assert_eq!(wire["trade"]["trade_id"], "9007199254740993");
         assert_eq!(
             serde_json::from_value::<StrategyHostRequest>(wire).unwrap(),
             request

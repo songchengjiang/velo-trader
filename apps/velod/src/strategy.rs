@@ -1,8 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env,
     fs::File,
-    future::pending,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
@@ -10,13 +9,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use engine_dylib::{
-    StrategyQuoteBridge,
-    hyperliquid::{HyperliquidEnvironment, TestnetMarketCatalog},
-};
+use engine_dylib::hyperliquid::{HyperliquidEnvironment, TestnetMarketCatalog};
 use futures_util::future::join_all;
 use nautilus_model::{
-    data::QuoteTick,
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -26,29 +21,33 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 use velo_command::{
     dsl::StrategyCommand,
     ipc::{FrameError, read_frame, write_frame},
     protocol::{CommandError, Environment},
     strategy::{
-        MAX_STRATEGY_TRADES, StrategyHostReply, StrategyHostRequest, StrategyQueryResult,
-        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        MAX_STRATEGY_TRADES, STRATEGY_STOP_TIMEOUT, StrategyHostReply, StrategyHostRequest,
+        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
     },
 };
 
 use crate::{
     local::StrategyQueries,
-    market_data::{SharedStrategyFeed, StrategyFeeds, StrategyMarketEvent},
+    market_data::{StrategyFeeds, StrategyMarketEvent, StrategyMarketSource},
 };
+
+mod market_transport;
+use market_transport::{ActiveMarket, LiveMarketRelay, MarketTransport};
 
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
-// A stop can wait for an in-flight callback, its own callback and child exit.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+// Leave time in the control deadline for the callback already in progress.
+const STOP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(23);
 const FIXTURE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_LOGS: usize = 16;
 const MAX_MESSAGE_CHARS: usize = 256;
@@ -65,6 +64,7 @@ struct RunRegistry {
     entries: VecDeque<ManagedRun>,
     stopped: VecDeque<StoppedRun>,
     finished: VecDeque<u128>,
+    market_relays: HashMap<InstrumentId, Weak<LiveMarketRelay>>,
     last_started: u128,
     closing: bool,
 }
@@ -105,15 +105,18 @@ struct StoppedRun {
 enum StrategyMarkets {
     Paper,
     Live {
-        btc_events: watch::Sender<Option<StrategyMarketEvent>>,
+        btc_events: Arc<StrategyMarketSource>,
         catalog: Arc<TestnetMarketCatalog>,
         feeds: Arc<StrategyFeeds>,
     },
 }
 
-enum QuoteSource {
+enum MarketSource {
     Fixture,
-    Live(watch::Sender<Option<StrategyMarketEvent>>),
+    Live {
+        events: Arc<StrategyMarketSource>,
+        instrument: Arc<InstrumentAny>,
+    },
     Selected {
         network: HyperliquidEnvironment,
         instrument: Arc<InstrumentAny>,
@@ -156,7 +159,7 @@ impl ControlAction {
 impl StrategyManager {
     pub(crate) fn new(
         environment: Environment,
-        strategy_events: Option<watch::Sender<Option<StrategyMarketEvent>>>,
+        strategy_events: Option<Arc<StrategyMarketSource>>,
         catalog: Option<Arc<TestnetMarketCatalog>>,
         queries: StrategyQueries,
     ) -> Self {
@@ -168,7 +171,7 @@ impl StrategyManager {
                         StrategyMarkets::Live {
                             btc_events,
                             catalog,
-                            feeds: Arc::new(StrategyFeeds::default()),
+                            feeds: queries.market_feeds(),
                         }
                     })
                 }
@@ -192,7 +195,7 @@ impl StrategyManager {
             })
             .collect::<Vec<_>>();
         if timeout(
-            CONTROL_TIMEOUT + CALLBACK_TIMEOUT,
+            STRATEGY_STOP_TIMEOUT + CALLBACK_TIMEOUT,
             join_all(supervisors.iter_mut()),
         )
         .await
@@ -312,7 +315,7 @@ impl StrategyManager {
         self.start(target, instrument).await
     }
 
-    fn quote_source(&self, selector: &str) -> Result<(InstrumentId, QuoteSource), CommandError> {
+    fn market_source(&self, selector: &str) -> Result<(InstrumentId, MarketSource), CommandError> {
         match &self.markets {
             None => Err(error(
                 "strategy_market_data_unavailable",
@@ -324,7 +327,7 @@ impl StrategyManager {
                     || market.symbol().as_str().eq_ignore_ascii_case(selector)
                     || market.id().to_string().eq_ignore_ascii_case(selector)
                 {
-                    Ok((market.id(), QuoteSource::Fixture))
+                    Ok((market.id(), MarketSource::Fixture))
                 } else {
                     Err(error(
                         "unknown_instrument",
@@ -353,9 +356,12 @@ impl StrategyManager {
                 }
                 let id = market.id();
                 let source = if id == InstrumentId::from("BTC-USD-PERP.HYPERLIQUID") {
-                    QuoteSource::Live(btc_events.clone())
+                    MarketSource::Live {
+                        events: Arc::clone(btc_events),
+                        instrument: Arc::new(market.clone()),
+                    }
                 } else {
-                    QuoteSource::Selected {
+                    MarketSource::Selected {
                         network: catalog.network(),
                         instrument: Arc::new(market.clone()),
                         feeds: Arc::clone(feeds),
@@ -367,7 +373,7 @@ impl StrategyManager {
     }
 
     async fn start(&self, target: &str, selector: &str) -> Result<StrategyStatus, CommandError> {
-        let (instrument_id, quote_source) = self.quote_source(selector)?;
+        let (instrument_id, market_source) = self.market_source(selector)?;
         let name = target.strip_suffix(".ts").unwrap_or(target);
         if name.is_empty()
             || !name
@@ -413,9 +419,12 @@ impl StrategyManager {
             version: hash,
             state: StrategyState::Starting,
             quotes_processed: 0,
+            trades_processed: 0,
             recent_logs: Vec::new(),
             last_error: None,
         };
+        let market = MarketTransport::create(instrument_id, market_source, &mut runs.market_relays)
+            .map_err(|failure| error("strategy_market_transport_failed", failure.to_string()))?;
         let (status, observed) = watch::channel(initial.clone());
         let (commands, receiver) = mpsc::channel(8);
         let (shutdown, stopping) = oneshot::channel();
@@ -426,7 +435,7 @@ impl StrategyManager {
                 host,
                 source,
                 instrument_id,
-                quote_source,
+                market,
                 queries,
                 &status,
                 receiver,
@@ -589,7 +598,11 @@ async fn send_control(
             "The strategy is stopped or processing too many controls. Run 'strat status'.",
         )
     })?;
-    timeout(CONTROL_TIMEOUT, completion)
+    let wait = match action {
+        ControlAction::Stop => STRATEGY_STOP_TIMEOUT,
+        _ => CONTROL_TIMEOUT,
+    };
+    timeout(wait, completion)
         .await
         .map_err(|_| {
             error(
@@ -701,133 +714,7 @@ struct QueuedTrade {
     trade: Result<StrategyTrade, CommandError>,
 }
 
-enum QuoteFeed {
-    Fixture {
-        quotes: std::vec::IntoIter<QuoteTick>,
-        clock: Interval,
-    },
-    Live {
-        events: watch::Receiver<Option<StrategyMarketEvent>>,
-        _lease: Option<Arc<SharedStrategyFeed>>,
-    },
-}
-
-enum StrategyQuoteEvent {
-    Fixture(QuoteTick),
-    Market(StrategyMarketEvent),
-}
-
-impl QuoteFeed {
-    async fn start(source: QuoteSource) -> io::Result<Self> {
-        match source {
-            QuoteSource::Fixture => {
-                let quotes = tokio::task::spawn_blocking(engine_dylib::strategy_fixture_quotes)
-                    .await
-                    .map_err(io::Error::other)?
-                    .map_err(io::Error::other)?;
-                let mut clock = interval_at(Instant::now() + FIXTURE_INTERVAL, FIXTURE_INTERVAL);
-                clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                Ok(Self::Fixture {
-                    quotes: quotes.into_iter(),
-                    clock,
-                })
-            }
-            QuoteSource::Live(events) => Ok(Self::Live {
-                events: events.subscribe(),
-                _lease: None,
-            }),
-            QuoteSource::Selected {
-                network,
-                instrument,
-                feeds,
-            } => {
-                let (events, lease) = feeds.subscribe(network, instrument);
-                Ok(Self::Live {
-                    events,
-                    _lease: Some(lease),
-                })
-            }
-        }
-    }
-
-    fn resume(&mut self) {
-        if let Self::Live { events, .. } = self {
-            // A paused strategy only receives fresh market events after resuming.
-            events.mark_unchanged();
-        }
-    }
-
-    fn has_newer_event(&self) -> io::Result<bool> {
-        match self {
-            Self::Fixture { .. } => Ok(false),
-            Self::Live { events, .. } => events.has_changed().map_err(|_| market_data_closed()),
-        }
-    }
-
-    async fn next(&mut self) -> io::Result<StrategyQuoteEvent> {
-        match self {
-            Self::Fixture { quotes, clock } => {
-                let Some(&quote) = quotes.as_slice().first() else {
-                    return pending().await;
-                };
-                clock.tick().await;
-                let _ = quotes.next();
-                Ok(StrategyQuoteEvent::Fixture(quote))
-            }
-            Self::Live { events, .. } => loop {
-                events.changed().await.map_err(|_| market_data_closed())?;
-                // Sample the current value and its version together, even if more
-                // quotes arrived between the wakeup and this read.
-                if let Some(event) = events.borrow_and_update().clone() {
-                    return Ok(StrategyQuoteEvent::Market(event));
-                }
-            },
-        }
-    }
-}
-
-fn market_data_closed() -> io::Error {
-    io::Error::other("Strategy market data closed")
-}
-
-type NativeQuoteJob = (QuoteTick, oneshot::Sender<io::Result<Option<QuoteTick>>>);
-
-struct NativeQuoteWorker(mpsc::Sender<NativeQuoteJob>);
-
-impl NativeQuoteWorker {
-    fn start(instrument: InstrumentAny) -> io::Result<Self> {
-        let (send, mut jobs) = mpsc::channel::<NativeQuoteJob>(1);
-        // Native kernels are thread-local. A dedicated thread leaves Tokio's blocking pool
-        // available for short-lived work such as loading strategy source files.
-        std::thread::Builder::new()
-            .name("velo-strategy-quotes".into())
-            .spawn(move || {
-                let mut bridge =
-                    StrategyQuoteBridge::new(instrument).map_err(|error| error.to_string());
-                while let Some((quote, reply)) = jobs.blocking_recv() {
-                    let result = match &mut bridge {
-                        Ok(bridge) => Ok(bridge.process_quote(quote)),
-                        Err(reason) => Err(io::Error::other(reason.clone())),
-                    };
-                    let _ = reply.send(result);
-                }
-            })?;
-        Ok(Self(send))
-    }
-
-    async fn dispatch(&self, quote: QuoteTick) -> io::Result<Option<QuoteTick>> {
-        timeout(CALLBACK_TIMEOUT, async {
-            let (reply, result) = oneshot::channel();
-            self.0
-                .send((quote, reply))
-                .await
-                .map_err(|_| io::Error::other("Nautilus quote bridge stopped"))?;
-            result.await.map_err(io::Error::other)?
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Nautilus quote bridge timed out"))?
-    }
-}
+type TradeTask = JoinHandle<(u32, StrategyTradeResult)>;
 
 impl Host {
     fn start(
@@ -900,8 +787,11 @@ impl Host {
     async fn callback(&mut self, request: StrategyHostRequest) -> io::Result<Vec<String>> {
         let accepts_trade = matches!(
             request,
-            StrategyHostRequest::Start | StrategyHostRequest::Quote { .. }
+            StrategyHostRequest::Start { .. }
+                | StrategyHostRequest::Quote { .. }
+                | StrategyHostRequest::TradeTick { .. }
         );
+        let accepts_cancel = matches!(request, StrategyHostRequest::Stop);
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
         let mut query_budget = QUERY_BUDGET;
         timeout_at(deadline, self.send_callback(request))
@@ -915,7 +805,8 @@ impl Host {
                 StrategyHostReply::Completed { logs } => return Ok(logs),
                 StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
                 StrategyHostReply::Trade { id, trade } => {
-                    if !accepts_trade
+                    if !(accepts_trade
+                        || accepts_cancel && matches!(&trade, StrategyTrade::Cancel { .. }))
                         || id <= self.last_trade_id
                         || self.pending_trades.len() >= MAX_STRATEGY_TRADES
                     {
@@ -999,12 +890,27 @@ impl Host {
         }
     }
 
-    async fn stop(&mut self) -> io::Result<Vec<String>> {
-        let result = self.graceful_stop().await;
+    async fn stop(
+        &mut self,
+        run_id: &str,
+        in_flight: Option<TradeTask>,
+    ) -> (Vec<String>, io::Result<()>) {
+        let mut logs = Vec::new();
+        let result = timeout(
+            STOP_CLEANUP_TIMEOUT,
+            self.graceful_stop(run_id, in_flight, &mut logs),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Strategy stop timed out waiting for trade or cancellation confirmation",
+            ))
+        });
         if result.is_err() {
-            self.terminate().await?;
+            let _ = self.terminate().await;
         }
-        result
+        (logs, result)
     }
 
     async fn terminate(&mut self) -> io::Result<()> {
@@ -1021,8 +927,44 @@ impl Host {
             })?
     }
 
-    async fn graceful_stop(&mut self) -> io::Result<Vec<String>> {
-        let logs = self.callback(StrategyHostRequest::Stop).await?;
+    async fn graceful_stop(
+        &mut self,
+        run_id: &str,
+        in_flight: Option<TradeTask>,
+        logs: &mut Vec<String>,
+    ) -> io::Result<()> {
+        if let Some(task) = in_flight {
+            let (id, result) = task.await.map_err(io::Error::other)?;
+            logs.extend(
+                self.callback(StrategyHostRequest::TradeResult { id, result })
+                    .await?,
+            );
+        }
+        while let Some(QueuedTrade { id, .. }) = self.pending_trades.pop_front() {
+            let result = StrategyTradeResult::Error {
+                error: error(
+                    "strategy_stopping",
+                    "Strategy stopped before trade dispatch",
+                ),
+            };
+            logs.extend(
+                self.callback(StrategyHostRequest::TradeResult { id, result })
+                    .await?,
+            );
+        }
+        logs.extend(self.callback(StrategyHostRequest::Stop).await?);
+        let mut failed_cancel = None;
+        while let Some(QueuedTrade { id, trade }) = self.pending_trades.pop_front() {
+            let result = dispatch_trade(&self.queries, self.instrument_id, run_id, trade).await;
+            if let StrategyTradeResult::Error { error } = &result {
+                failed_cancel.get_or_insert_with(|| error.message.clone());
+            }
+            logs.extend(
+                self.callback(StrategyHostRequest::TradeResult { id, result })
+                    .await?,
+            );
+        }
+        logs.extend(self.callback(StrategyHostRequest::FinishStop).await?);
         let exit = timeout(CALLBACK_TIMEOUT, self.child.wait())
             .await
             .map_err(|_| {
@@ -1036,7 +978,28 @@ impl Host {
                 "Strategy host exited unexpectedly ({exit})"
             )));
         }
-        Ok(logs)
+        if let Some(message) = failed_cancel {
+            return Err(io::Error::other(format!(
+                "Strategy stop cancellation failed: {message}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+async fn dispatch_trade(
+    queries: &StrategyQueries,
+    instrument_id: InstrumentId,
+    run_id: &str,
+    trade: Result<StrategyTrade, CommandError>,
+) -> StrategyTradeResult {
+    let result = match trade {
+        Ok(trade) => queries.trade(instrument_id, run_id, trade).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(data) => StrategyTradeResult::Ok { data },
+        Err(error) => StrategyTradeResult::Error { error },
     }
 }
 
@@ -1054,7 +1017,7 @@ fn query_timed_out() -> StrategyQueryResult {
 }
 
 enum Startup {
-    Ready(QuoteFeed, Vec<String>),
+    Ready(ActiveMarket, Vec<String>),
     Stop(Option<ControlReply>),
 }
 
@@ -1062,7 +1025,7 @@ async fn supervise(
     executable: PathBuf,
     source: NamedTempFile,
     instrument_id: InstrumentId,
-    quote_source: QuoteSource,
+    market: MarketTransport,
     queries: StrategyQueries,
     status: &watch::Sender<StrategyStatus>,
     mut commands: mpsc::Receiver<Control>,
@@ -1078,9 +1041,10 @@ async fn supervise(
     let startup = {
         let start = async {
             host.ready().await?;
-            let startup = host.callback(StrategyHostRequest::Start).await?;
-            let quotes = QuoteFeed::start(quote_source).await?;
-            Ok::<_, io::Error>(Startup::Ready(quotes, startup))
+            let startup = host
+                .callback(StrategyHostRequest::Start { instrument_id })
+                .await?;
+            Ok::<_, io::Error>(Startup::Ready(market.activate().await?, startup))
         };
         tokio::pin!(start);
         loop {
@@ -1099,8 +1063,8 @@ async fn supervise(
             }
         }
     };
-    let (mut quotes, startup) = match startup {
-        Startup::Ready(quotes, logs) => (quotes, logs),
+    let (mut market, startup) = match startup {
+        Startup::Ready(market, logs) => (market, logs),
         Startup::Stop(reply) => return stop_outcome(reply, host.terminate().await),
     };
     let mut logs = VecDeque::new();
@@ -1108,8 +1072,7 @@ async fn supervise(
         current.state = StrategyState::Running
     });
 
-    let mut native_quotes = None;
-    let mut trade_task: Option<JoinHandle<(u32, StrategyTradeResult)>> = None;
+    let mut trade_task: Option<TradeTask> = None;
     let run_id = status.borrow().run_id.clone();
     let reply = loop {
         let running = status.borrow().state == StrategyState::Running;
@@ -1130,7 +1093,7 @@ async fn supervise(
                         StrategyState::Paused
                     }
                     ControlAction::Resume if state == StrategyState::Paused => {
-                        quotes.resume();
+                        market.resume();
                         StrategyState::Running
                     }
                     ControlAction::Stop => break Some(reply),
@@ -1155,58 +1118,38 @@ async fn supervise(
                 let QueuedTrade { id, trade } = host.pending_trades.pop_front().unwrap();
                 let queries = host.queries.clone();
                 let run_id = run_id.clone();
-                // Dropping the handle on stop leaves an already-dispatched trade with
-                // the existing execution and recovery path to finish tracking it.
                 trade_task = Some(tokio::spawn(async move {
-                    let result = match trade {
-                        Ok(trade) if running => queries.trade(instrument_id, &run_id, trade).await,
+                    let trade = match trade {
+                        Ok(trade) if running => Ok(trade),
                         Ok(_) => Err(error("strategy_paused", "Strategy paused before trade dispatch")),
                         Err(error) => Err(error),
                     };
-                    let result = match result {
-                        Ok(data) => StrategyTradeResult::Ok { data },
-                        Err(error) => StrategyTradeResult::Error { error },
-                    };
-                    (id, result)
+                    (id, dispatch_trade(&queries, instrument_id, &run_id, trade).await)
                 }));
             }
-            event = quotes.next(), if running => {
-                let quote = match event? {
-                    StrategyQuoteEvent::Fixture(quote) => Some(quote),
-                    StrategyQuoteEvent::Market(StrategyMarketEvent::Quote { instrument, quote, expires_at }) => {
-                        if quote.instrument_id != instrument_id || Instant::now() >= expires_at {
-                            continue;
-                        }
-                        let worker = match &mut native_quotes {
-                            Some(worker) => worker,
-                            None => native_quotes.insert(NativeQuoteWorker::start(instrument.as_ref().clone())?),
-                        };
-                        let quote = worker.dispatch(quote).await?;
-                        // The native bridge can yield. Discard any superseded snapshot before IPC.
-                        if quotes.has_newer_event()? || Instant::now() >= expires_at {
-                            continue;
-                        }
-                        quote
-                    }
-                    StrategyQuoteEvent::Market(StrategyMarketEvent::Unavailable(reason)) => {
+            update = market.next(), if running => {
+                let (request, is_quote) = match update? {
+                    StrategyMarketEvent::Quote(quote) => (StrategyHostRequest::Quote { quote }, true),
+                    StrategyMarketEvent::Trade(trade) => (StrategyHostRequest::TradeTick { trade }, false),
+                    StrategyMarketEvent::Unavailable(reason) => {
                         status.send_modify(|current| current.last_error = Some(bounded(&reason)));
-                        None
+                        continue;
                     }
                 };
-                if let Some(quote) = quote {
-                    let logs_from_quote = host.callback(StrategyHostRequest::Quote { quote }).await?;
-                    publish(status, &mut logs, logs_from_quote, |current| {
+                let output = host.callback(request).await?;
+                publish(status, &mut logs, output, |current| {
+                    if is_quote {
                         current.quotes_processed += 1;
                         current.last_error = None;
-                    });
-                }
+                    } else {
+                        current.trades_processed += 1;
+                    }
+                });
             }
         }
     };
-    let stopped = host
-        .stop()
-        .await
-        .map(|output| publish(status, &mut logs, output, |_| {}));
+    let (output, stopped) = host.stop(&run_id, trade_task).await;
+    publish(status, &mut logs, output, |_| {});
     stop_outcome(reply, stopped)
 }
 
@@ -1262,9 +1205,6 @@ mod on_quote_perf;
 
 #[cfg(test)]
 mod tests {
-    use futures_util::FutureExt;
-    use nautilus_model::types::{Price, Quantity};
-
     use super::*;
 
     #[test]
@@ -1306,94 +1246,5 @@ mod tests {
 
         File::create(&host).unwrap();
         assert_eq!(strategy_host_executable(&daemon).unwrap(), host);
-    }
-
-    #[tokio::test]
-    async fn slow_live_consumer_reads_only_the_latest_quote() {
-        let (send, _) = watch::channel(None);
-        let mut fast = QuoteFeed::start(QuoteSource::Live(send.clone()))
-            .await
-            .unwrap();
-        let mut slow = QuoteFeed::start(QuoteSource::Live(send.clone()))
-            .await
-            .unwrap();
-
-        send.send_replace(Some(quote(1)));
-        assert_eq!(next_timestamp(&mut slow).await, 1);
-        assert_eq!(next_timestamp(&mut fast).await, 1);
-        // Fast keeps consuming while slow is busy handling the first quote.
-        for timestamp in 2..=5 {
-            send.send_replace(Some(quote(timestamp)));
-            assert_eq!(next_timestamp(&mut fast).await, timestamp);
-        }
-        assert_eq!(next_timestamp(&mut slow).await, 5);
-        assert!(slow.next().now_or_never().is_none());
-    }
-
-    #[tokio::test]
-    async fn live_feed_waits_for_a_new_quote_after_resume() {
-        let (send, _) = watch::channel(None);
-        let mut feed = QuoteFeed::start(QuoteSource::Live(send.clone()))
-            .await
-            .unwrap();
-        send.send_replace(Some(quote(10)));
-        feed.resume();
-
-        assert!(feed.next().now_or_never().is_none());
-        send.send_replace(Some(quote(11)));
-        assert_eq!(next_timestamp(&mut feed).await, 11);
-    }
-
-    #[tokio::test]
-    async fn newer_quote_or_invalidation_supersedes_a_selected_quote() {
-        let (send, _) = watch::channel(None);
-        let mut feed = QuoteFeed::start(QuoteSource::Live(send.clone()))
-            .await
-            .unwrap();
-
-        send.send_replace(Some(quote(20)));
-        assert_eq!(next_timestamp(&mut feed).await, 20);
-        assert!(!feed.has_newer_event().unwrap());
-        send.send_replace(Some(quote(21)));
-        assert!(feed.has_newer_event().unwrap());
-        assert_eq!(next_timestamp(&mut feed).await, 21);
-
-        send.send_replace(Some(StrategyMarketEvent::Unavailable(
-            "disconnected".into(),
-        )));
-        assert!(feed.has_newer_event().unwrap());
-        assert!(matches!(
-            feed.next().await.unwrap(),
-            StrategyQuoteEvent::Market(StrategyMarketEvent::Unavailable(reason)) if reason == "disconnected"
-        ));
-    }
-
-    fn quote(timestamp: u64) -> StrategyMarketEvent {
-        let instrument = crate::command::instrument().unwrap();
-        let quote = QuoteTick::new(
-            instrument.id(),
-            Price::from("50000"),
-            Price::from("50001"),
-            Quantity::from("0.001"),
-            Quantity::from("0.001"),
-            timestamp.into(),
-            timestamp.into(),
-        );
-        StrategyMarketEvent::Quote {
-            instrument: Arc::new(InstrumentAny::CryptoPerpetual(instrument)),
-            quote,
-            expires_at: Instant::now() + Duration::from_secs(30),
-        }
-    }
-
-    async fn next_timestamp(feed: &mut QuoteFeed) -> u64 {
-        let event = timeout(CALLBACK_TIMEOUT, feed.next())
-            .await
-            .unwrap()
-            .unwrap();
-        let StrategyQuoteEvent::Market(StrategyMarketEvent::Quote { quote, .. }) = event else {
-            panic!("expected a live quote");
-        };
-        quote.ts_event.as_u64()
     }
 }

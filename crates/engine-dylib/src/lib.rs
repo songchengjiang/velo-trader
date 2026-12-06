@@ -14,7 +14,7 @@ use nautilus_model::{
 };
 use nautilus_system::kernel::NautilusKernel;
 
-pub use strategy_bridge::{StrategyQuoteBridge, strategy_fixture_quotes};
+pub use strategy_bridge::{StrategyMarketBridge, strategy_fixture_ticks};
 
 const HIGH_PRECISION: bool = FIXED_PRECISION > FIXED_PRECISION_STANDARD;
 const _: () = assert!(HIGH_PRECISION);

@@ -75,6 +75,19 @@ export interface QuoteTick {
   readonly ts_init: UnixNanos;
 }
 
+export type AggressorSide = "NO_AGGRESSOR" | "BUY" | "SELL";
+
+export interface TradeTick {
+  readonly type?: "TradeTick";
+  readonly instrument_id: string;
+  readonly price: DecimalString;
+  readonly size: DecimalString;
+  readonly aggressor_side: AggressorSide;
+  readonly trade_id: string;
+  readonly ts_event: UnixNanos;
+  readonly ts_init: UnixNanos;
+}
+
 export interface InstrumentInfo {
   readonly symbol: string;
   readonly instrument: string;
@@ -552,7 +565,7 @@ export interface TradeCloseOptions {
 export interface TradeProtectOptions
   extends TradeCloseOptions, Required<TradeProtectionOptions> {}
 
-/** Submit trades for the bound instrument during `on_start` or `on_quote`. Handle results with `then` or `catch`. */
+/** Submit trades for the bound instrument during `on_start`, `on_quote` or `on_trade`. Handle results with `then` or `catch`. */
 export interface StrategyTrading {
   market(options: TradeMarketOptions): Promise<TradeResult>;
   limit(options: TradeLimitOptions): Promise<TradeResult>;
@@ -561,6 +574,7 @@ export interface StrategyTrading {
   scale(options: TradeScaleOptions): Promise<TradeResult>;
   twap(options: TradeTwapOptions): Promise<TradeResult>;
   trailing(options: TradeTrailingOptions): Promise<TradeResult>;
+  /** Cancel a specific order, including from `on_stop`. */
   cancel(options: TradeCancelOptions): Promise<TradeResult>;
   amend(options: TradeAmendOptions): Promise<TradeResult>;
   cancelAll(): Promise<TradeResult>;
@@ -576,11 +590,17 @@ export interface StrategyContext {
   log(message: string): void;
 }
 
+export interface StrategyStopContext extends Omit<StrategyContext, "trade"> {
+  /** Submit a cancellation before the strategy host exits. */
+  readonly trade: Pick<StrategyTrading, "cancel">;
+}
+
 /** Strategy hooks finish synchronously without a return value. */
 export interface Strategy {
   on_start?(ctx: StrategyContext): void | undefined;
   on_quote?(ctx: StrategyContext, quote: QuoteTick): void | undefined;
-  on_stop?(ctx: StrategyContext): void | undefined;
+  on_trade?(ctx: StrategyContext, trade: TradeTick): void | undefined;
+  on_stop?(ctx: StrategyStopContext): void | undefined;
 }
 
 export function defineStrategy(strategy: Strategy): Strategy {

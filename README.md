@@ -69,7 +69,7 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 
 ## 运行 TypeScript 策略
 
-在仓库根目录运行 `cargo build --locked --workspace`。示例 `observe_btc` 是只读策略，可以在 `paper`、`testnet` 和 `mainnet` 运行。`paper` 播放三条固定 BTC 报价。测试网和主网支持订阅所选 Hyperliquid 永续或现货品种的公开行情。
+在仓库根目录运行 `cargo build --locked --workspace`。示例 `observe_btc` 是只读策略，可以在 `paper`、`testnet` 和 `mainnet` 运行。`paper` 按顺序回放三组固定的 BTC 报价和公开成交。测试网和主网支持订阅所选 Hyperliquid 永续或现货品种的公开行情。
 
 如果此前用同一版本的代码只构建了 `velod`，在同一 Cargo 目标目录和构建配置下执行 `cargo build --locked -p ts-strategy-host` 即可补齐宿主。升级代码后，用同一次构建生成的 `velod` 和宿主启动策略。
 
@@ -92,21 +92,21 @@ strat stop observe_btc
 
 按策略名启动时，若当前 CLI 已通过 `use <symbol>` 选中品种，可以直接运行 `strat start observe_btc`。同时指定 `for <symbol>` 时使用显式品种。两者都未指定时会提示选品，策略不会启动。后续的 `use` 只改变 CLI 会话选中的品种，已运行策略沿用启动时的品种。
 
-每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。在线实例共享同品种的公开行情连接，各自通过 NautilusTrader 的 `on_quote` 接收 `QuoteTick`。
+每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，公开报价和逐笔成交经 NautilusTrader 的 `on_quote` 和 `on_trade` 分发。
 
-`strat status` 列出活跃实例和留存的故障实例，显示 Run ID、绑定品种、状态和已处理报价数。用 `strat status <run-id>` 查看单个实例的最近日志。可以用 Run ID 精确执行 `strat pause`、`strat resume` 和 `strat stop`，用 `*` 批量操作符合条件的实例。按策略名控制时需要只有一个同名活跃实例。
+`strat status` 列出活跃实例和留存的故障实例，显示 Run ID、绑定品种、状态和宿主已处理的行情条数。`Quotes` 统计报价，`Trades` 统计市场公开成交。用 `strat status <run-id>` 查看单个实例的最近日志。可以用 Run ID 精确执行 `strat pause`、`strat resume` 和 `strat stop`，用 `*` 批量操作符合条件的实例。按策略名控制时需要只有一个同名活跃实例。
 
 `strat stop` 成功时会等到宿主退出，再将该实例从状态列表和按名称或 Run ID 的查询结果中移除。停止命令的回执会显示最终的 `stopped` 状态和日志。`velod` 在内存中合计保留最近 32 个已结束实例的记录。已停止实例只保留策略名、品种和原 Run ID 供重启，故障实例保留状态和诊断日志。
 
 用 `strat start <run-id>` 重新启动仍有记录的已停止或故障实例。启动时读取当前的策略文件、沿用原品种，并分配新 Run ID。显式添加 `for <symbol>` 可更换本次运行的品种。Run ID 在保存它的 `velod` 进程内有效。
 
-在线行情按品种只保留最新报价。每个策略实例同时只执行一个 `on_quote`。回调执行期间，新报价覆盖旧报价，宿主空闲后接收最新可用报价，中间的报价可以跳过。从暂停恢复后，策略等待下一笔新报价。`paper` 模式继续按原顺序处理固定报价。
+`velod` 将适配器收到的 `QuoteTick` 和 `TradeTick` 依次交给 NautilusTrader `DataEngine`，再通过子进程管道按回调顺序转发给每个宿主。每个实例独立消费，同品种的分发队列最多保留 4096 条事件。某个实例落后超过队列容量时会进入 `faulted`，其他实例继续运行。行情断开时可查看状态提示，从暂停恢复后从下一条新事件开始接收。CLI 报价查询和下单换算使用带时效校验的报价缓存。
 
 CLI 退出后策略继续由 `velod` 管理。默认从 `examples/strategies` 加载 `.ts` 文件，也可以在启动 `velod` 前用 `VELO_STRATEGY_DIR` 指定目录。[策略模块实施方案](doc/implementation/09-strategies-algos.md)
 
 ### 策略查询
 
-`on_start`、`on_quote` 和 `on_stop` 都是同步回调。`ctx.query` 的方法直接返回查询结果。用 `strat start inspect_market for btc` 运行查询示例。
+`on_start`、`on_quote`、`on_trade` 和 `on_stop` 都是同步回调。`on_quote` 接收买一卖一的 `QuoteTick`，`on_trade` 接收公开成交的 `TradeTick`，其中包含成交价、数量、主动方和成交 ID。`ctx.query` 的方法直接返回查询结果。用 `strat start inspect_market for btc` 运行查询示例。
 
 ```typescript
 import { defineStrategy } from "@velo/strategy-sdk";
@@ -125,13 +125,13 @@ export default defineStrategy({
 | 余额、仓位、挂单、单笔委托、历史委托和成交 | `balance`、`positions`、`orders`、`order`、`history`、`fills` | 服务配置的整个账户 |
 | 品种列表、服务状态、未决操作和风控状态 | `instruments`、`status`、`pending`、`risk` | 分页品种列表或服务状态 |
 
-账户查询使用 `velod` 当前环境的账户。价格、数量、纳秒时间戳和大型数字 ID 以字符串传递。查询失败时抛出异常，服务错误带有 `code`。同一回调的查询等待总预算为 5 秒，耗尽后抛出 `strategy_query_timeout`。策略代码和 IPC 响应另有 1 秒预算，超时后实例进入 `faulted`。等待查询期间，其他策略可以继续运行，当前实例仍只接收最新可用的在线报价。[SDK 类型定义](packages/strategy-sdk/index.ts)
+账户查询使用 `velod` 当前环境的账户。价格、数量、纳秒时间戳和大型数字 ID 以字符串传递。查询失败时抛出异常，服务错误带有 `code`。同一回调的查询等待总预算为 5 秒，耗尽后抛出 `strategy_query_timeout`。策略代码和 IPC 响应另有 1 秒预算，超时后实例进入 `faulted`。等待查询期间，其他策略可以继续运行，当前实例随后按顺序处理等待交付的行情。[SDK 类型定义](packages/strategy-sdk/index.ts)
 
 ### 策略交易
 
 策略交易使用实例绑定的品种和 `velod` 当前账户。测试网和主网以 `--execute` 启动服务后可提交交易。以公开行情模式启动时，策略仍可运行、接收行情并查询当前环境可用的数据。Paper 的交易请求始终走模拟执行路径，回执中的 `simulated` 为 `true`。
 
-`ctx.trade` 的方法全部返回 `Promise`。同步的 `on_start` 或 `on_quote` 可以发出请求，并用 `.then()` 和 `.catch()` 处理回执。
+`ctx.trade` 的方法全部返回 `Promise`。在同步的 `on_start`、`on_quote` 或 `on_trade` 中可以发出交易请求，并用 `.then()` 和 `.catch()` 处理回执。停止时先处理该实例已发送请求的回执，再调用同步的 `on_stop`。`on_stop` 支持用 `ctx.trade.cancel({ order_id })` 撤销实例绑定品种的一笔指定委托，停止流程会等待撤单结果。
 
 `order_preview` 在 `on_start` 中提交一次 Stop Limit 买单。示例数量为 `0.001`，触发价为 `51000`，触发后的买入限价为 `51100`，三个参数均可在源码中修改。Paper 记录模拟委托回执。测试网和主网以 `--execute` 启动时，由交易所等待触发并处理限价单，策略日志记录提交回执中的状态和订单 ID。[示例源码](examples/strategies/order_preview.ts)
 
@@ -141,11 +141,11 @@ strat status <run-id>
 strat stop <run-id>
 ```
 
-策略停止后，已挂出的订单可用 `cancel <order-id> for btc` 撤销。
+`strat stop` 会让 `order_preview` 按提交回执中的交易所订单 ID 检查并尝试撤销本次运行的挂单。已结束的委托记录交易所状态。Paper 只记录模拟提交。若提交结果未知且缺少已确认的交易所订单 ID，或交易所未确认撤单，宿主仍会退出，`strat stop` 返回 `strategy_stop_failed`。用 `query order <order-id> for btc` 核对已知委托的交易所状态，仍在挂单时可用 `cancel <order-id> for btc` 撤销。
 
 下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`twap` 和 `trailing`。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
 
-一次回调正常结束后，服务按提交顺序派发该实例的交易，最多保留 8 笔待回执请求。等待交易所回执期间，策略可继续接收报价。Promise 完成时可更新策略状态或写日志，下一笔交易在后续生命周期回调里提交。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
+一次回调正常结束后，服务按提交顺序派发该实例的交易，最多保留 8 笔待回执请求。等待交易所回执期间，策略可继续接收行情。Promise 完成时可更新策略状态或写日志，下一笔交易在后续生命周期回调里提交。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
 
 ## Hyperliquid 测试网行情模拟
 

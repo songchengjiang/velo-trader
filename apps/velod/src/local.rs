@@ -22,7 +22,7 @@ use velo_command::{
 use crate::{
     execution::{AccountQuery, close},
     live::LiveExecution,
-    market_data::{MarketData, MarketFeed, Snapshot},
+    market_data::{MarketData, MarketFeed, MarketQuotes, StrategyFeeds},
     reporting::{Report, Reports},
     strategy::StrategyManager,
 };
@@ -34,7 +34,7 @@ const INSTRUMENTS_PER_PAGE: u32 = 50;
 #[derive(Clone)]
 pub(crate) struct StrategyQueries {
     environment: Environment,
-    market_data: Option<MarketData>,
+    quotes: MarketQuotes,
     execution: Option<Arc<LiveExecution>>,
     markets: Option<Arc<TestnetMarketCatalog>>,
 }
@@ -48,10 +48,14 @@ impl StrategyQueries {
     ) -> Self {
         Self {
             environment,
-            market_data,
+            quotes: MarketQuotes::new(market_data),
             execution,
             markets,
         }
+    }
+
+    pub(crate) fn market_feeds(&self) -> Arc<StrategyFeeds> {
+        self.quotes.feeds()
     }
 
     pub(crate) async fn trade(
@@ -89,7 +93,7 @@ impl StrategyQueries {
             request,
             result,
             self.environment,
-            self.market_data.as_ref(),
+            &self.quotes,
             self.execution.as_deref().filter(|_| !simulated),
             self.markets.as_deref(),
         )
@@ -195,7 +199,7 @@ impl StrategyQueries {
             request,
             result,
             self.environment,
-            self.market_data.as_ref(),
+            &self.quotes,
             self.execution.as_deref(),
             self.markets.as_deref(),
         )
@@ -552,16 +556,12 @@ pub async fn run(
         Some(feed) => (Some(feed.latest), Some(feed.strategy_events)),
         None => (None, None),
     };
+    let commands = StrategyQueries::new(environment, market_data, execution, markets.clone());
     let strategies = Arc::new(StrategyManager::new(
         environment,
         strategy_events,
-        markets.clone(),
-        StrategyQueries::new(
-            environment,
-            market_data.clone(),
-            execution.clone(),
-            markets.clone(),
-        ),
+        markets,
+        commands.clone(),
     ));
     tokio::pin!(shutdown);
     let result = loop {
@@ -573,14 +573,12 @@ pub async fn run(
                     Err(error) => break Err(error),
                 };
                 if let Ok(permit) = available.clone().try_acquire_owned() {
-                    let market_data = market_data.clone();
-                    let execution = execution.clone();
-                    let markets = markets.clone();
+                    let commands = commands.clone();
                     let reports = reports.clone();
                     let strategies = strategies.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve(stream, environment, market_data.as_ref(), execution.as_deref(), markets.as_deref(), &reports, &strategies).await;
+                        serve(stream, &commands, &reports, &strategies).await;
                     });
                 }
             }
@@ -592,19 +590,19 @@ pub async fn run(
 
 async fn serve(
     mut stream: LocalConnection,
-    environment: Environment,
-    market_data: Option<&MarketData>,
-    execution: Option<&LiveExecution>,
-    markets: Option<&TestnetMarketCatalog>,
+    commands: &StrategyQueries,
     reports: &Reports,
     strategies: &StrategyManager,
 ) {
+    let environment = commands.environment;
+    let execution = commands.execution.as_deref();
+    let markets = commands.markets.as_deref();
     let reply = match timeout(FRAME_TIMEOUT, read_frame(&mut stream)).await {
         Ok(Ok(Some(request))) => {
             match dispatch_request(
                 request,
                 environment,
-                market_data,
+                &commands.quotes,
                 execution,
                 markets,
                 Some(strategies),
@@ -650,13 +648,14 @@ async fn dispatch(
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
 ) -> Result<CommandResult, CommandError> {
-    dispatch_request(request, environment, market_data, execution, markets, None).await
+    let quotes = MarketQuotes::new(market_data.cloned());
+    dispatch_request(request, environment, &quotes, execution, markets, None).await
 }
 
 async fn dispatch_request(
     request: Request,
     environment: Environment,
-    market_data: Option<&MarketData>,
+    quotes: &MarketQuotes,
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
     strategies: Option<&StrategyManager>,
@@ -682,22 +681,14 @@ async fn dispatch_request(
         ));
         return Ok(result);
     }
-    dispatch_compiled(
-        request,
-        result,
-        environment,
-        market_data,
-        execution,
-        markets,
-    )
-    .await
+    dispatch_compiled(request, result, environment, quotes, execution, markets).await
 }
 
 async fn dispatch_compiled(
     request: Request,
     mut result: CommandResult,
     environment: Environment,
-    market_data: Option<&MarketData>,
+    quotes: &MarketQuotes,
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
 ) -> Result<CommandResult, CommandError> {
@@ -763,7 +754,7 @@ async fn dispatch_compiled(
         && result.command.instrument.is_none()
         && request.instrument.is_none()
     {
-        return close_all(result, execution, &request.expression, None, market_data).await;
+        return close_all(result, execution, &request.expression, None, quotes).await;
     }
     let offline;
     let catalog = match markets {
@@ -835,7 +826,7 @@ async fn dispatch_compiled(
             execution,
             &request.expression,
             Some(instrument),
-            market_data,
+            quotes,
         )
         .await;
     }
@@ -869,27 +860,22 @@ async fn dispatch_compiled(
                 ..
             } | Action::Close { .. }
         );
-    let mut quote = market_data.and_then(|quotes| {
-        quotes
-            .borrow()
-            .as_ref()
-            .and_then(Snapshot::fresh)
-            .filter(|quote| quote.instrument_id == instrument.id())
-    });
+    let mut quote = crate::hyperliquid_network(environment)
+        .and_then(|network| quotes.fresh(network, instrument.id()));
     if quote_required
         && quote.is_none()
         && let Some(markets) = markets
         && (perpetual || !matches!(result.command.action, Action::Close { .. }))
     {
-        quote = Some(
-            timeout(
-                FRAME_TIMEOUT,
-                request_quote_for(markets.network(), instrument),
-            )
-            .await
-            .map_err(|_| CommandError::new("market_data_unavailable", "Quote request timed out"))?
-            .map_err(|error| CommandError::new("market_data_unavailable", error.to_string()))?,
-        );
+        let current = timeout(
+            FRAME_TIMEOUT,
+            request_quote_for(markets.network(), instrument),
+        )
+        .await
+        .map_err(|_| CommandError::new("market_data_unavailable", "Quote request timed out"))?
+        .map_err(|error| CommandError::new("market_data_unavailable", error.to_string()))?;
+        quotes.remember_rest(markets.network(), current);
+        quote = Some(current);
     }
     if let Some(live) = execution {
         let scoped = live.for_instrument(instrument);
@@ -911,11 +897,11 @@ async fn close_all(
     execution: Option<&LiveExecution>,
     expression: &str,
     instrument: Option<&InstrumentAny>,
-    market_data: Option<&MarketData>,
+    quotes: &MarketQuotes,
 ) -> Result<CommandResult, CommandError> {
     if let Some(live) = execution {
         result.exchange = Some(ExchangeResult::CloseBatch(
-            close::all(live, expression, instrument, market_data).await?,
+            close::all(live, expression, instrument, quotes).await?,
         ));
     }
     Ok(result)
@@ -1029,12 +1015,7 @@ mod tests {
 
     #[tokio::test]
     async fn paper_strategy_trades_use_the_bound_market_and_return_simulations() {
-        let queries = StrategyQueries {
-            environment: Environment::Paper,
-            market_data: None,
-            execution: None,
-            markets: None,
-        };
+        let queries = StrategyQueries::new(Environment::Paper, None, None, None);
         let bound = crate::command::instrument().unwrap().id();
         let order = StrategyTrade::Limit {
             side: OrderSide::Buy,
@@ -1088,12 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn strategy_queries_share_catalog_and_account_dispatch() {
-        let queries = StrategyQueries {
-            environment: Environment::Paper,
-            market_data: None,
-            execution: None,
-            markets: None,
-        };
+        let queries = StrategyQueries::new(Environment::Paper, None, None, None);
         let bound = crate::command::instrument().unwrap().id();
         let instrument = queries
             .execute(bound, StrategyQuery::Instrument { instrument: None })

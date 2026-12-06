@@ -23,7 +23,7 @@
   const ErrorType = TypeError;
   const StrategyError = Error;
   const ignore = () => {};
-  const names = ["on_start", "on_quote", "on_stop"];
+  const names = ["on_start", "on_quote", "on_trade", "on_stop"];
   const maxLogLines = 16;
   const maxLogLength = 512;
 
@@ -115,8 +115,8 @@
       }
     }
 
-    return function invoke(name, quote, tradeResult) {
-      if (name === undefined) return completeTrade(quote, tradeResult);
+    return function invoke(name, event, tradeResult) {
+      if (name === undefined) return completeTrade(event, tradeResult);
       logs = setPrototypeOf([], null);
       let active = true;
       function request(query, options) {
@@ -140,8 +140,11 @@
       }
       function submitTrade(kind, fields, options) {
         const promise = new PromiseType((resolve, reject) => {
-          if (!active || name === "on_stop") {
-            throw new StrategyError("Strategy trades require the current on_start or on_quote callback");
+          if (!active) {
+            throw new StrategyError("Strategy trades require the current callback context");
+          }
+          if (name === "on_stop" && kind !== "cancel") {
+            throw new StrategyError("Strategy on_stop may only cancel a specific order");
           }
           const trade = stringify(tradePayload(kind, fields, options));
           if (pendingTradeCount >= maxPendingTrades) {
@@ -194,13 +197,13 @@
         const hook = hooks[name];
         if (hook === undefined) return logs;
 
-        if (quote !== undefined) {
+        if (event !== undefined) {
           // serde_v8 uses a BigInt when a nanosecond timestamp exceeds Number's safe range.
-          quote.ts_event = timestampString(quote.ts_event);
-          quote.ts_init = timestampString(quote.ts_init);
-          freeze(quote);
+          event.ts_event = timestampString(event.ts_event);
+          event.ts_init = timestampString(event.ts_init);
+          freeze(event);
         }
-        const result = apply(hook, strategy, quote === undefined ? [ctx] : [ctx, quote]);
+        const result = apply(hook, strategy, event === undefined ? [ctx] : [ctx, event]);
         active = false;
         if (result !== undefined && result !== null && typeof result.then === "function") {
           throw new ErrorType(`Strategy ${name} must complete synchronously`);

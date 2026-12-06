@@ -41,11 +41,10 @@ impl Sizing {
                     return Ok(quantity);
                 }
                 // The decimal quotient can round up at an exact lot boundary.
-                let smaller = quantity.raw() - instrument.size_increment().raw();
-                on_size_grid(
-                    instrument,
-                    Quantity::from_raw(smaller, instrument.size_precision()).as_decimal(),
-                )
+                quantity
+                    .checked_sub(instrument.size_increment())
+                    .filter(Quantity::is_positive)
+                    .ok_or_else(percentage_too_small)
             }
         }
     }
@@ -172,17 +171,17 @@ pub(super) fn floor_units(units: u128, percent: Decimal) -> u128 {
 }
 
 fn on_size_grid(instrument: &dyn Instrument, amount: Decimal) -> Result<Quantity, CommandError> {
-    let quantity = instrument
+    instrument
         .try_make_qty_from_decimal(amount, Some(true))
-        .map_err(invalid)?;
-    let step = instrument.size_increment().raw();
-    let quantity = Quantity::from_raw(quantity.raw() / step * step, instrument.size_precision());
-    if !quantity.is_positive() {
-        return Err(invalid(
-            "The order percentage is too small for one instrument size increment",
-        ));
-    }
-    Ok(quantity)
+        .map_err(invalid)?
+        .checked_floor_to_increment(instrument.size_increment())
+        .and_then(|quantity| quantity.checked_rescale(instrument.size_precision()))
+        .filter(Quantity::is_positive)
+        .ok_or_else(percentage_too_small)
+}
+
+fn percentage_too_small() -> CommandError {
+    invalid("The order percentage is too small for one instrument size increment")
 }
 
 fn capacity_unavailable(error: impl std::fmt::Display) -> CommandError {
@@ -221,6 +220,34 @@ mod tests {
         assert_eq!(
             portion(Decimal::ZERO, decimal("100")).unwrap_err().code,
             "no_available_order_capacity"
+        );
+    }
+
+    #[test]
+    fn percentage_sizing_obeys_instrument_lots_and_strict_quote_budgets() {
+        let mut instrument = crate::command::instrument().unwrap();
+        let decimal = |value| Decimal::from_str_exact(value).unwrap();
+        instrument.size_increment = Quantity::from("0.005");
+        assert_eq!(
+            on_size_grid(&instrument, decimal("0.009"))
+                .unwrap()
+                .to_string(),
+            "0.005"
+        );
+        assert!(on_size_grid(&instrument, decimal("0.004")).is_err());
+        let budget = decimal("499.99999999999999999999999999");
+        let price = decimal("50000");
+        assert_eq!(budget.checked_div(price), Some(decimal("0.010")));
+        assert_eq!(
+            Sizing::Quote(budget).at_price(&instrument, price).unwrap(),
+            Quantity::from("0.005")
+        );
+        instrument.size_increment = Quantity::from("0.05");
+        assert_eq!(
+            on_size_grid(&instrument, decimal("0.099"))
+                .unwrap()
+                .to_string(),
+            "0.050"
         );
     }
 }

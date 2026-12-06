@@ -74,12 +74,12 @@ use crate::{
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
         },
         parse::{
-            bar_type_to_interval, cache_alias_for_symbol, clamp_price_to_precision,
-            derive_limit_from_trigger, determine_order_list_grouping, extract_inner_error,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            bar_type_to_interval, cache_alias_for_symbol, derive_market_order_limit_price,
+            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
-            round_to_sig_figs, time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -2050,6 +2050,20 @@ impl HyperliquidHttpClient {
         self.inner.info_order_status(user, oid).await
     }
 
+    /// Get order status for a user by their venue CLOID.
+    pub async fn info_order_status_by_cloid(
+        &self,
+        user: &str,
+        cloid: Cloid,
+    ) -> Result<HyperliquidOrderStatus> {
+        self.inner.info_order_status_by_cloid(user, cloid).await
+    }
+
+    /// Send a typed request for an info endpoint without a complete response model.
+    pub async fn send_info_request_raw(&self, request: &InfoRequest) -> Result<Value> {
+        self.inner.send_info_request_raw(request).await
+    }
+
     /// Get all open orders for a user.
     pub async fn info_open_orders(&self, user: &str) -> Result<Value> {
         self.inner.info_open_orders(user).await
@@ -2060,7 +2074,8 @@ impl HyperliquidHttpClient {
         self.inner.info_frontend_open_orders(user).await
     }
 
-    async fn info_frontend_open_orders_for_dex(
+    /// Get frontend open orders for the given perpetual DEX or the default market.
+    pub async fn info_frontend_open_orders_for_dex(
         &self,
         user: &str,
         dex: Option<&str>,
@@ -2083,7 +2098,8 @@ impl HyperliquidHttpClient {
         self.inner.info_clearinghouse_state(user).await
     }
 
-    async fn info_clearinghouse_state_for_dex(
+    /// Get clearinghouse state for the given perpetual DEX or the default market.
+    pub async fn info_clearinghouse_state_for_dex(
         &self,
         user: &str,
         dex: Option<&str>,
@@ -3844,16 +3860,12 @@ impl HyperliquidHttpClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            self.market_order_slippage_bps,
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_market_order_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        self.market_order_slippage_bps,
+                    ),
                     None => Decimal::ZERO,
                 }
             }

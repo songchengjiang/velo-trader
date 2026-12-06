@@ -37,7 +37,7 @@ impl TestnetExecution {
         let mut raw = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
         let url = format!("http://{http}/info");
         signer.set_base_info_url(url.clone());
-        raw.set_base_info_url(url.clone());
+        raw.set_base_info_url(url);
         let account_id = AccountId::new_checked("HYPERLIQUID-001")?;
         let account_address = signer.get_account_address()?;
         let instrument = fixture_perpetual(Currency::BTC(), 0)?;
@@ -64,7 +64,6 @@ impl TestnetExecution {
                 instrument,
                 socket: socket.clone(),
                 recovery_fixture_info: Some(raw),
-                active_asset_info_url_override: Some(url),
             },
             TestnetExecutionEvents { socket },
             markets,

@@ -17,7 +17,6 @@ nautilus-core.workspace = true
 nautilus-data = { version = "=0.69.0", default-features = false }
 nautilus-hyperliquid = { version = "=0.69.0", default-features = false, features = ["high-precision"] }
 nautilus-model.workspace = true
-nautilus-network = { version = "=0.69.0", default-features = false }
 nautilus-system = { version = "=0.69.0", default-features = false }
 nautilus-trading = { version = "=0.69.0", default-features = false }
 rust_decimal.workspace = true

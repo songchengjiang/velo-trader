@@ -1014,9 +1014,7 @@ impl FeedHandler {
 
         match msg {
             HyperliquidWsMessage::ClearinghouseState { data } => {
-                result.push(NautilusWsMessage::ClearinghouseState(
-                    data.clearinghouse_state,
-                ));
+                result.push(NautilusWsMessage::ClearinghouseState(data));
             }
             HyperliquidWsMessage::SpotState { data } => {
                 result.push(NautilusWsMessage::SpotState(data.spot_state));

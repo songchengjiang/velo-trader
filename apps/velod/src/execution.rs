@@ -14,8 +14,9 @@ use engine_dylib::hyperliquid::{
 };
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, OrderType, PositionSide, TimeInForce},
+    enums::{OrderSide, OrderType, TimeInForce},
     instruments::Instrument,
+    orders::OrderCore,
     reports::{OrderStatusReport, PositionStatusReport},
     types::{Price, Quantity},
 };
@@ -469,11 +470,7 @@ fn closing_quantity(
         if position.quantity.is_zero() {
             return None;
         }
-        match position.position_side {
-            PositionSide::Long => Some((OrderSide::Sell, position.quantity)),
-            PositionSide::Short => Some((OrderSide::Buy, position.quantity)),
-            PositionSide::Flat => None,
-        }
+        OrderCore::closing_side(position.position_side).map(|side| (side, position.quantity))
     });
     let position = positions.next().ok_or_else(|| {
         CommandError::new(
@@ -796,7 +793,10 @@ fn unsupported(message: &'static str) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nautilus_model::identifiers::{AccountId, InstrumentId};
+    use nautilus_model::{
+        enums::PositionSide,
+        identifiers::{AccountId, InstrumentId},
+    };
     use velo_command::dsl::compile;
 
     fn prepare_order(

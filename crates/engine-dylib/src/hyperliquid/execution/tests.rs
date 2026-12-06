@@ -144,8 +144,6 @@ async fn signed_testnet_orders_use_the_websocket_and_report_venue_outcomes() {
     let (execution, _events) = mock_execution(url).await;
     let off_grid = execution.submit(limit_sell("44000.15")).await.unwrap_err();
     assert_eq!(off_grid.code, "invalid_order");
-    let excess_significance = execution.submit(limit_sell("44000.1")).await.unwrap_err();
-    assert_eq!(excess_significance.code, "invalid_order");
     let quote = QuoteTick::new(
         execution.instrument.id(),
         Price::from("43998.0"),
@@ -173,8 +171,10 @@ async fn signed_testnet_orders_use_the_websocket_and_report_venue_outcomes() {
     assert_eq!(market.venue_order_id.as_str(), "11");
 
     let limit_identity = execution.new_order_identity().unwrap();
+    let limit_order = limit_sell("44000.1");
+    let limit_wire_price = execution.order_wire_price(&limit_order).unwrap();
     let limit = execution
-        .submit_with_identity(limit_sell("44001"), &limit_identity)
+        .submit_with_identity(limit_order, &limit_identity)
         .await
         .unwrap();
     assert_eq!(limit.order_status, OrderStatus::Accepted);
@@ -214,7 +214,8 @@ async fn signed_testnet_orders_use_the_websocket_and_report_venue_outcomes() {
     assert_eq!(orders[1]["b"], false);
     assert_eq!(orders[1]["r"], true);
     assert_eq!(orders[1]["t"]["limit"]["tif"], "Gtc");
-    assert_eq!(orders[1]["p"], "44001");
+    assert_eq!(orders[1]["p"], "44000.1");
+    assert_eq!(orders[1]["p"], limit_wire_price.to_string());
     assert_eq!(orders[1]["c"], limit_identity.cloid);
     assert_eq!(orders[2]["t"]["trigger"]["triggerPx"], "43000");
     assert_eq!(orders[2]["t"]["trigger"]["isMarket"], true);
@@ -529,7 +530,6 @@ async fn mock_execution_for(
             socket: socket.clone(),
             #[cfg(feature = "recovery-fixture")]
             recovery_fixture_info: None,
-            active_asset_info_url_override: None,
         },
         TestnetExecutionEvents { socket },
     )

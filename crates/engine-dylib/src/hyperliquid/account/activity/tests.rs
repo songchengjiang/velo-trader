@@ -1,5 +1,5 @@
 use nautilus_model::identifiers::{InstrumentId, Symbol};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use super::*;
@@ -73,11 +73,11 @@ async fn recent_and_time_filtered_fills_sort_across_markets_and_filter_by_time()
         )
         .await;
     });
-    let (execution, _socket) = mock_account_execution(url.clone()).await;
+    let (execution, _socket) = mock_account_execution(url).await;
     let markets = market_pair(&execution);
     let recent = execution.account_fills(&markets, None, None).await.unwrap();
     let ranged = execution
-        .account_fills_at(&markets, Some(10), Some(90), &url)
+        .account_fills(&markets, Some(10), Some(90))
         .await
         .unwrap();
     for (fills, [newer, older]) in [(recent, ["52", "51"]), (ranged, ["90", "10"])] {
@@ -95,12 +95,7 @@ async fn recent_and_time_filtered_fills_sort_across_markets_and_filter_by_time()
             .is_empty()
     );
     for (from, to) in [(None, Some(90)), (Some(90), Some(10))] {
-        assert!(
-            execution
-                .account_fills_at(&markets, from, to, &url)
-                .await
-                .is_err()
-        );
+        assert!(execution.account_fills(&markets, from, to).await.is_err());
     }
     server.await.unwrap();
 }

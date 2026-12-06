@@ -6,8 +6,8 @@ use nautilus_hyperliquid::{
         credential::Secrets,
         enums::{HyperliquidEnvironment, HyperliquidInfoRequestType},
         parse::{
-            clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price,
-            round_to_sig_figs,
+            clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_limit_price,
+            derive_market_order_price, normalize_or_validate_wire_price,
         },
     },
     http::{
@@ -109,8 +109,6 @@ pub struct TestnetExecution {
     pub(super) socket: HyperliquidWebSocketClient,
     #[cfg(feature = "recovery-fixture")]
     pub(super) recovery_fixture_info: Option<HyperliquidRawHttpClient>,
-    #[cfg(any(test, feature = "recovery-fixture"))]
-    pub(super) active_asset_info_url_override: Option<String>,
 }
 
 impl TestnetExecution {
@@ -156,10 +154,28 @@ impl TestnetExecution {
             );
         }
 
-        let mut socket =
-            HyperliquidWebSocketClient::new(None, network, None, Default::default(), None);
+        let mut socket = HyperliquidWebSocketClient::new(
+            None,
+            network,
+            Some(account_id),
+            Default::default(),
+            None,
+        );
+        socket.cache_instruments(markets.instruments().to_vec());
         socket.set_post_timeout(POST_TIMEOUT);
         connect_execution_socket(&mut socket, network).await?;
+        let subscriptions = socket.clone();
+        let subscription_address = account_address.clone();
+        tokio::spawn(async move {
+            if let Err(error) = subscriptions
+                .subscribe_all_user_channels(&subscription_address)
+                .await
+            {
+                eprintln!(
+                    "Hyperliquid {network} account update subscriptions unavailable: {error}"
+                );
+            }
+        });
         Ok((
             Self {
                 network,
@@ -170,8 +186,6 @@ impl TestnetExecution {
                 socket: socket.clone(),
                 #[cfg(feature = "recovery-fixture")]
                 recovery_fixture_info: None,
-                #[cfg(any(test, feature = "recovery-fixture"))]
-                active_asset_info_url_override: None,
             },
             TestnetExecutionEvents { socket },
             markets,
@@ -245,17 +259,16 @@ impl TestnetExecution {
             .trigger_price
             .ok_or_else(|| SubmitError::invalid("Order price is missing"))?;
         let trigger = self.exact_venue_price(trigger, "Trigger price")?;
-        let is_buy = order.side == OrderSide::Buy;
-        let cap = derive_limit_from_trigger(
-            trigger.as_decimal().normalize(),
-            is_buy,
-            self.signer.market_order_slippage_bps(),
-        );
         let precision = self
             .signer
             .get_price_precision(self.instrument.id().symbol.as_str())
             .unwrap_or(2);
-        Ok(clamp_price_to_precision(round_to_sig_figs(cap, 5), precision, is_buy).normalize())
+        Ok(derive_market_order_limit_price(
+            trigger.as_decimal(),
+            order.side == OrderSide::Buy,
+            precision,
+            self.signer.market_order_slippage_bps(),
+        ))
     }
 
     /// Computes the price bound for an IOC market order at the given best quote.
@@ -452,7 +465,11 @@ impl TestnetExecution {
         }
     }
 
-    pub(super) fn exact_price(&self, price: Price) -> Result<Price, SubmitError> {
+    pub(super) fn exact_venue_price(
+        &self,
+        price: Price,
+        label: &str,
+    ) -> Result<Price, SubmitError> {
         let price = self
             .instrument
             .try_normalize_price(price)
@@ -460,21 +477,14 @@ impl TestnetExecution {
         if !price.is_positive() {
             return Err(SubmitError::invalid("Price must be positive"));
         }
-        Ok(price)
-    }
-
-    pub(super) fn exact_venue_price(
-        &self,
-        price: Price,
-        label: &str,
-    ) -> Result<Price, SubmitError> {
-        let price = self.exact_price(price)?;
-        let decimal = price.as_decimal().normalize();
-        if !decimal.fract().is_zero() && decimal.mantissa().unsigned_abs().ilog10() >= 5 {
-            return Err(SubmitError::invalid(format!(
-                "{label} must follow Hyperliquid's five-significant-digit price rule"
-            )));
-        }
+        normalize_or_validate_wire_price(
+            price.as_decimal(),
+            label,
+            self.signer
+                .get_price_precision(self.instrument.id().symbol.as_str()),
+            false,
+        )
+        .map_err(|error| SubmitError::invalid(error.to_string()))?;
         Ok(price)
     }
 }

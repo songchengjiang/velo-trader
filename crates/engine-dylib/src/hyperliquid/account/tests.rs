@@ -16,23 +16,6 @@ use crate::hyperliquid::execution::tests::mock_execution;
 pub(super) const USER: &str = "0x0000000000000000000000000000000000abcdef";
 
 #[tokio::test]
-async fn raw_account_clients_are_cached_separately_by_network() {
-    let mainnet = account_info_client(HyperliquidEnvironment::Mainnet).unwrap();
-    let testnet = account_info_client(HyperliquidEnvironment::Testnet).unwrap();
-    assert_eq!(mainnet.environment(), HyperliquidEnvironment::Mainnet);
-    assert_eq!(testnet.environment(), HyperliquidEnvironment::Testnet);
-    assert!(!std::ptr::eq(mainnet, testnet));
-    assert!(std::ptr::eq(
-        mainnet,
-        account_info_client(HyperliquidEnvironment::Mainnet).unwrap(),
-    ));
-    assert!(std::ptr::eq(
-        testnet,
-        account_info_client(HyperliquidEnvironment::Testnet).unwrap(),
-    ));
-}
-
-#[tokio::test]
 async fn account_overview_reads_wallet_balances_and_respects_account_mode() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_url = format!("http://{}/info", listener.local_addr().unwrap());
@@ -267,13 +250,14 @@ async fn open_reports_and_history_preserve_trailing_stop_market_type() {
 
 #[tokio::test]
 async fn selected_lookup_and_account_recovery_use_different_market_scopes() {
+    const CLOID: &str = "0x0000000000000000000000000000002a";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_url = format!("http://{}/info", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
+        for order_id in [json!(42), json!(CLOID)] {
             serve_info(
                 &listener,
-                json!({"type": "orderStatus", "user": USER, "oid": 42}),
+                json!({"type": "orderStatus", "user": USER, "oid": order_id}),
                 json!({"status": "order", "order": history_row("test:XYZ", 42, 700, "filled")}),
             )
             .await;
@@ -293,7 +277,7 @@ async fn selected_lookup_and_account_recovery_use_different_market_scopes() {
             .contains("outside the selected instrument")
     );
     let status = execution
-        .order_status_for_recovery("42")
+        .order_status_for_recovery(CLOID)
         .await
         .unwrap()
         .unwrap();
@@ -353,7 +337,6 @@ pub(super) async fn mock_account_execution(
     let (mut execution, _events) = mock_execution(ws_url).await;
     let socket = socket.await.unwrap();
     execution.account_address = USER.to_string();
-    execution.active_asset_info_url_override = Some(http_url.clone());
     execution.signer.set_base_info_url(http_url);
     (execution, socket)
 }

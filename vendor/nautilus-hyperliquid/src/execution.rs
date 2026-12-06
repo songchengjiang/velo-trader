@@ -3110,7 +3110,8 @@ impl HyperliquidExecutionClient {
                                 }
                             }
                         }
-                        NautilusWsMessage::ClearinghouseState(state) => {
+                        NautilusWsMessage::ClearinghouseState(data) => {
+                            let state = data.clearinghouse_state;
                             emit_account_state(
                                 &emitter,
                                 &state,

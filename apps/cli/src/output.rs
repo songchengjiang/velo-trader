@@ -443,6 +443,7 @@ fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::
             "Version",
             "State",
             "Quotes",
+            "Trades",
         ],
         runs.iter().map(|run| {
             [
@@ -452,6 +453,7 @@ fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::
                 run.version.clone(),
                 run.state.as_str().into(),
                 run.quotes_processed.to_string(),
+                run.trades_processed.to_string(),
             ]
         }),
         "No strategy runs",
@@ -1035,6 +1037,7 @@ mod tests {
                 version: "v1".into(),
                 state: StrategyState::Faulted,
                 quotes_processed: 3,
+                trades_processed: 2,
                 recent_logs: vec!["received\nquote".into()],
                 last_error: Some("on_quote failed".into()),
             }]),
@@ -1050,6 +1053,7 @@ mod tests {
                 "v1",
                 "faulted",
                 "3",
+                "2",
             ],
         ));
         assert!(has_row(

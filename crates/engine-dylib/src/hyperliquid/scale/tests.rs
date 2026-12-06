@@ -78,11 +78,14 @@ async fn scale_posts_one_signed_batch_and_keeps_child_receipts_correlated() {
     );
     assert_eq!(
         execution
-            .validate_scale(&[level("44000"), level("44100.1")])
+            .validate_scale(&[level("44000"), level("44100.15")])
             .unwrap_err()
             .code,
         "invalid_order"
     );
+    execution
+        .validate_scale(&[level("44000"), level("44100.1")])
+        .unwrap();
 
     assert_eq!(
         scale_limit_price(

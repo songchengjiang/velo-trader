@@ -6,7 +6,7 @@ use deno_core::{
     ResolutionKind, RuntimeOptions, op2, serde_v8, v8,
 };
 use deno_error::JsErrorBox;
-use nautilus_model::data::QuoteTick;
+use nautilus_model::data::{QuoteTick, TradeTick};
 use oxc::{
     allocator::Allocator,
     codegen::Codegen,
@@ -67,6 +67,11 @@ pub struct StrategyRuntime {
     runtime: JsRuntime,
 }
 
+pub enum MarketEvent<'a> {
+    Quote(&'a QuoteTick),
+    Trade(&'a TradeTick),
+}
+
 impl StrategyRuntime {
     pub async fn new(
         path: &Path,
@@ -124,21 +129,31 @@ impl StrategyRuntime {
     pub async fn invoke(
         &mut self,
         hook: &str,
-        quote: Option<&QuoteTick>,
+        event: Option<MarketEvent<'_>>,
     ) -> Result<Vec<String>, String> {
         let args = {
             deno_core::scope!(scope, &mut self.runtime);
             let hook = v8::String::new(scope, hook).ok_or("Could not allocate hook name")?;
-            let quote = match quote {
-                Some(quote) => serde_v8::to_v8(scope, quote).map_err(|error| error.to_string())?,
-                None => v8::undefined(scope).into(),
-            };
+            let argument = match event {
+                Some(MarketEvent::Quote(tick)) => serde_v8::to_v8(scope, tick),
+                Some(MarketEvent::Trade(tick)) => serde_v8::to_v8(scope, tick),
+                None => Ok(v8::undefined(scope).into()),
+            }
+            .map_err(|error| error.to_string())?;
             [
                 v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                v8::Global::new(scope, quote),
+                v8::Global::new(scope, argument),
             ]
         };
         self.call_logs(&args).await
+    }
+
+    pub async fn invoke_market(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
+        let hook = match event {
+            MarketEvent::Quote(_) => "on_quote",
+            MarketEvent::Trade(_) => "on_trade",
+        };
+        self.invoke(hook, Some(event)).await
     }
 
     pub async fn complete_trade(
@@ -250,7 +265,8 @@ impl ModuleLoader for StrategyLoader {
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        identifiers::InstrumentId,
+        enums::AggressorSide,
+        identifiers::{InstrumentId, TradeId},
         types::{Price, Quantity},
     };
     use velo_command::protocol::CommandError;
@@ -278,10 +294,56 @@ mod tests {
         let mut runtime = StrategyRuntime::new(Path::new("quote.ts"), source, None)
             .await
             .unwrap();
-        let logs = runtime.invoke("on_quote", Some(&tick)).await.unwrap();
+        let logs = runtime
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .unwrap();
         assert_eq!(
             logs,
             [r#"["QuoteTick","1765000000000000001","1765000000000000002"]"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn trade_callback_preserves_the_native_tick() {
+        let source = r#"
+            export default {
+                on_quote() { throw new Error("Expected trade callback"); },
+                on_trade(ctx, tick) {
+                    ctx.log(JSON.stringify([
+                        tick.type, tick.instrument_id, tick.price, tick.size,
+                        tick.aggressor_side, tick.trade_id, tick.ts_event, tick.ts_init,
+                    ]));
+                    ctx.trade.market({ side: "BUY", amount: "0.01" })
+                        .catch((error) => ctx.log(error.message));
+                },
+            };
+        "#;
+        let tick = TradeTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("44000.20"),
+            Quantity::from("0.00400"),
+            AggressorSide::Sell,
+            TradeId::new("9007199254740993"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let mut runtime = StrategyRuntime::new(Path::new("trade.ts"), source, None)
+            .await
+            .unwrap();
+        let logs = runtime
+            .invoke_market(MarketEvent::Trade(&tick))
+            .await
+            .unwrap();
+        assert_eq!(
+            logs,
+            [
+                concat!(
+                    r#"["TradeTick","BTC-USD-PERP.HYPERLIQUID","44000.20","0.00400","SELL","#,
+                    r#""9007199254740993","1765000000000000001","1765000000000000002"]"#,
+                ),
+                "Strategy trade connection is unavailable",
+            ]
         );
     }
 
@@ -358,11 +420,10 @@ mod tests {
         let mock = r#"
             let submitted = 0;
             Deno.core.ops.op_strategy_trade = (encoded) => {
-                const { kind, side, amount } = JSON.parse(encoded);
-                if (kind !== "market" || side !== "BUY" || amount !== "0.01") {
-                    throw new Error("Unexpected trade payload");
-                }
-                return ++submitted;
+                const { kind, side, amount, order_id } = JSON.parse(encoded);
+                if (kind === "market" && side === "BUY" && amount === "0.01") return ++submitted;
+                if (kind === "cancel" && order_id === "9007199254740993") return ++submitted;
+                throw new Error("Unexpected trade payload");
             };
             const prepare =
         "#;
@@ -381,7 +442,14 @@ mod tests {
                     ctx.log(`submitted ${submitted}`);
                 },
                 on_stop(ctx) {
+                    ctx.trade.cancel({ order_id: "9007199254740993" }).then((result) => {
+                        ctx.log(`cancel ${result.status}`);
+                        return ctx.trade.cancel({ order_id: "unexpected" })
+                              .catch((error) => ctx.log(error.message));
+                    });
+                    ctx.trade.cancelAll().catch((error) => ctx.log(error.message));
                     ctx.trade.close().catch((error) => ctx.log(error.message));
+                    ctx.log(`submitted ${submitted}`);
                 },
             }}, 8);
         "#;
@@ -406,7 +474,7 @@ mod tests {
         let rejected = StrategyTradeResult::Error {
             error: CommandError::new("test_trade_rejected", "Test rejection"),
         };
-        let inactive = "Strategy trades require the current on_start or on_quote callback";
+        let inactive = "Strategy trades require the current callback context";
         assert_eq!(
             runtime.complete_trade(1, &accepted).await.unwrap(),
             ["received accepted", inactive, "receipt chain done"]
@@ -422,6 +490,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(runtime.invoke("on_stop", None).await.unwrap(), [inactive]);
+        let stop_restricted = "Strategy on_stop may only cancel a specific order";
+        assert_eq!(
+            runtime.invoke("on_stop", None).await.unwrap(),
+            ["submitted 9", stop_restricted, stop_restricted]
+        );
+        let canceled = StrategyTradeResult::Ok {
+            data: serde_json::json!({ "status": "canceled" }),
+        };
+        assert_eq!(
+            runtime.complete_trade(9, &canceled).await.unwrap(),
+            ["cancel canceled", inactive]
+        );
     }
 }

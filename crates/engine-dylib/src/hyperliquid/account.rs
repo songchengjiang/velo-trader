@@ -3,31 +3,20 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     io,
-    sync::OnceLock,
 };
 
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime, uuid::UUID4};
 use nautilus_hyperliquid::{
-    common::{
-        enums::{HyperliquidEnvironment, HyperliquidInfoRequestType},
-        parse::{
-            parse_account_balances_and_margins, parse_trigger_order_type,
-            parse_trigger_order_type_label,
-        },
+    common::parse::{
+        parse_account_balances_and_margins, parse_trigger_order_type,
+        parse_trigger_order_type_label,
     },
     http::{
-        client::HyperliquidRawHttpClient,
-        models::{
-            ClearinghouseState, Cloid, HyperliquidFill, HyperliquidOrderStatus,
-            HyperliquidOrderStatusEntry,
-        },
+        models::{ClearinghouseState, Cloid, HyperliquidFill, HyperliquidOrderStatusEntry},
         parse::{
             parse_fill_report, parse_order_status_report_from_basic, parse_position_status_report,
         },
-        query::{
-            ClearinghouseStateParams, InfoRequest, InfoRequestParams, OpenOrdersParams,
-            OrderStatusByCloidParams,
-        },
+        query::InfoRequest,
     },
     websocket::messages::WsBasicOrderData,
 };
@@ -42,9 +31,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::{
-    HTTP_TIMEOUT_SECS, HyperliquidOrderStatus as VenueOrderStatus, execution::TestnetExecution,
-};
+use super::{HyperliquidOrderStatus as VenueOrderStatus, execution::TestnetExecution};
 
 type QueryError = Box<dyn Error + Send + Sync>;
 
@@ -74,20 +61,9 @@ impl TestnetExecution {
     }
 
     pub(super) async fn frontend_open_orders(&self) -> Result<Value, QueryError> {
-        if let Some(dex) = self.dex() {
-            return self
-                .account_info(&InfoRequest {
-                    request_type: HyperliquidInfoRequestType::FrontendOpenOrders,
-                    params: InfoRequestParams::OpenOrders(OpenOrdersParams {
-                        user: self.account_address.clone(),
-                        dex: Some(dex.to_owned()),
-                    }),
-                })
-                .await;
-        }
         Ok(self
             .signer
-            .info_frontend_open_orders(self.account_address())
+            .info_frontend_open_orders_for_dex(self.account_address(), self.dex())
             .await?)
     }
 
@@ -265,20 +241,9 @@ impl TestnetExecution {
     }
 
     async fn perp_clearinghouse_state(&self) -> Result<Value, QueryError> {
-        if let Some(dex) = self.dex() {
-            return self
-                .account_info(&InfoRequest {
-                    request_type: HyperliquidInfoRequestType::ClearinghouseState,
-                    params: InfoRequestParams::ClearinghouseState(ClearinghouseStateParams {
-                        user: self.account_address.clone(),
-                        dex: Some(dex.to_owned()),
-                    }),
-                })
-                .await;
-        }
         Ok(self
             .signer
-            .info_clearinghouse_state(self.account_address())
+            .info_clearinghouse_state_for_dex(self.account_address(), self.dex())
             .await?)
     }
 
@@ -407,44 +372,16 @@ impl TestnetExecution {
                     "Expected a numeric Hyperliquid order ID or a 0x-prefixed 32-character CLOID",
                 )
             })?;
-            let request = InfoRequest {
-                request_type: HyperliquidInfoRequestType::OrderStatus,
-                params: InfoRequestParams::OrderStatusByCloid(OrderStatusByCloidParams {
-                    user: self.account_address.clone(),
-                    cloid,
-                }),
-            };
-            // The adapter's high-level CLOID lookup only covers open orders.
-            serde_json::from_value::<HyperliquidOrderStatus>(self.account_info(&request).await?)?
+            self.signer
+                .info_order_status_by_cloid(self.account_address(), cloid)
+                .await?
         };
         Ok(status.into_order())
     }
 
     pub(super) async fn account_info(&self, request: &InfoRequest) -> Result<Value, QueryError> {
-        #[cfg(feature = "recovery-fixture")]
-        if let Some(client) = &self.recovery_fixture_info {
-            return Ok(client.send_info_request_raw(request).await?);
-        }
-        Ok(account_info_client(self.network())?
-            .send_info_request_raw(request)
-            .await?)
+        Ok(self.signer.send_info_request_raw(request).await?)
     }
-}
-
-fn account_info_client(
-    network: HyperliquidEnvironment,
-) -> Result<&'static HyperliquidRawHttpClient, QueryError> {
-    static MAINNET: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
-    static TESTNET: OnceLock<HyperliquidRawHttpClient> = OnceLock::new();
-    let cache = match network {
-        HyperliquidEnvironment::Mainnet => &MAINNET,
-        HyperliquidEnvironment::Testnet => &TESTNET,
-    };
-    if let Some(client) = cache.get() {
-        return Ok(client);
-    }
-    let client = HyperliquidRawHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
-    Ok(cache.get_or_init(|| client))
 }
 
 fn parse_checked_fill(

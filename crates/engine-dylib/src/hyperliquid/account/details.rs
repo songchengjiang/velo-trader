@@ -1,12 +1,12 @@
-use std::{cmp::Reverse, io, num::NonZeroU32};
+use std::{cmp::Reverse, io, num::NonZeroU32, time::Duration};
 
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::{
-    common::{
-        consts::info_url,
-        enums::{HyperliquidInfoRequestType, HyperliquidLeverageType},
+    common::enums::HyperliquidLeverageType,
+    http::{
+        models::{AssetPosition, HyperliquidFills},
+        query::InfoRequest,
     },
-    http::models::{AssetPosition, HyperliquidFills},
     websocket::messages::WsActiveAssetData,
 };
 use nautilus_model::{
@@ -15,13 +15,12 @@ use nautilus_model::{
     reports::{FillReport, PositionStatusReport},
     types::{Money, Price},
 };
-use nautilus_network::http::{HttpClient, HttpRedirectPolicy};
 use rust_decimal::Decimal;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{HTTP_TIMEOUT_SECS, QueryError, RECENT_FILL_LIMIT, TestnetExecution};
+use super::{QueryError, RECENT_FILL_LIMIT, TestnetExecution};
 
-const ACTIVE_ASSET_TIMEOUT_SECS: u64 = 4;
+const ACTIVE_ASSET_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_FUNDING_LOOKBACK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const RECENT_FUNDING_LIMIT: usize = 50;
 
@@ -58,12 +57,21 @@ impl TestnetExecution {
             )
             .into());
         }
-        btc_margin_settings_at(
-            self.active_asset_info_url(),
-            self.account_address(),
-            self.instrument().raw_symbol().as_str(),
-        )
-        .await
+        let (_, data) = self.active_asset_data().await?;
+        let leverage = data.leverage;
+        let is_cross = is_cross(leverage.leverage_type).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hyperliquid reported an unknown leverage mode",
+            )
+        })?;
+        let leverage = NonZeroU32::new(leverage.value).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hyperliquid reported zero leverage",
+            )
+        })?;
+        Ok((leverage, is_cross))
     }
 
     /// Returns the venue's maximum order size in base units for the selected perpetual and side.
@@ -75,12 +83,7 @@ impl TestnetExecution {
             )
             .into());
         }
-        let (_, data) = active_asset_data_at(
-            self.active_asset_info_url(),
-            self.account_address(),
-            self.instrument().raw_symbol().as_str(),
-        )
-        .await?;
+        let (_, data) = self.active_asset_data().await?;
         let [buy, sell] = data.max_trade_szs;
         if buy < Decimal::ZERO || sell < Decimal::ZERO {
             return Err(io::Error::new(
@@ -95,14 +98,6 @@ impl TestnetExecution {
         })
     }
 
-    fn active_asset_info_url(&self) -> &str {
-        #[cfg(any(test, feature = "recovery-fixture"))]
-        if let Some(url) = &self.active_asset_info_url_override {
-            return url;
-        }
-        info_url(self.network())
-    }
-
     pub(in crate::hyperliquid) async fn mark_price(&self) -> Result<Option<Price>, QueryError> {
         if !self.is_perpetual() {
             return Err(io::Error::new(
@@ -111,13 +106,39 @@ impl TestnetExecution {
             )
             .into());
         }
-        let (mark, _) = active_asset_data_at(
-            self.active_asset_info_url(),
-            self.account_address(),
-            self.instrument().raw_symbol().as_str(),
-        )
-        .await?;
+        let (mark, _) = self.active_asset_data().await?;
         Ok(mark)
+    }
+
+    async fn active_asset_data(&self) -> Result<(Option<Price>, WsActiveAssetData), QueryError> {
+        let user = self.account_address();
+        let coin = self.instrument().raw_symbol();
+        let request = InfoRequest::active_asset_data(user, coin.as_str());
+        let response = tokio::time::timeout(ACTIVE_ASSET_TIMEOUT, self.account_info(&request))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Hyperliquid active asset data request timed out",
+                )
+            })??;
+        // The adapter's WS response model has no optional HTTP mark field.
+        let mark = required_decimal(&response["markPx"], "mark price")
+            .ok()
+            .and_then(|raw| {
+                Price::from_decimal(raw)
+                    .ok()
+                    .filter(|price| price.is_positive() && price.as_decimal() == raw)
+            });
+        let active_asset: WsActiveAssetData = serde_json::from_value(response)?;
+        if !active_asset.user.eq_ignore_ascii_case(user) || active_asset.coin != coin.inner() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hyperliquid active asset data did not match the configured account and instrument",
+            )
+            .into());
+        }
+        Ok((mark, active_asset))
     }
 
     /// Returns up to 50 selected-market fills from the response window, newest first.
@@ -126,25 +147,9 @@ impl TestnetExecution {
         start_ms: u64,
         end_ms: Option<u64>,
     ) -> Result<Vec<FillReport>, QueryError> {
-        self.fills_by_time_at(info_url(self.network()), start_ms, end_ms)
-            .await
-    }
-
-    async fn fills_by_time_at(
-        &self,
-        url: &str,
-        start_ms: u64,
-        end_ms: Option<u64>,
-    ) -> Result<Vec<FillReport>, QueryError> {
-        let mut body = time_range_request(
-            HyperliquidInfoRequestType::UserFillsByTime,
-            self.account_address(),
-            start_ms,
-            end_ms,
-        )?;
-        body["aggregateByTime"] = json!(false);
+        let request = self.user_fills_time_range(start_ms, end_ms)?;
         let mut fills: HyperliquidFills =
-            serde_json::from_value(post_info_at(url, body, HTTP_TIMEOUT_SECS).await?)?;
+            serde_json::from_value(self.account_info(&request).await?)?;
         fills.retain(|fill| {
             fill.coin.as_str() == self.instrument().raw_symbol().as_str()
                 && in_time_range(fill.time, start_ms, end_ms)
@@ -167,29 +172,14 @@ impl TestnetExecution {
             )
             .into());
         }
-        self.funding_history_at(info_url(self.network()), start_ms, end_ms)
-            .await
-    }
-
-    async fn funding_history_at(
-        &self,
-        url: &str,
-        start_ms: Option<u64>,
-        end_ms: Option<u64>,
-    ) -> Result<Vec<FundingPayment>, QueryError> {
         let start_ms = start_ms.unwrap_or_else(|| {
             end_ms
                 .unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000)
                 .saturating_sub(DEFAULT_FUNDING_LOOKBACK_MS)
         });
-        let body = time_range_request(
-            HyperliquidInfoRequestType::UserFunding,
-            self.account_address(),
-            start_ms,
-            end_ms,
-        )?;
-        let rows: Vec<Value> =
-            serde_json::from_value(post_info_at(url, body, HTTP_TIMEOUT_SECS).await?)?;
+        validate_time_range(start_ms, end_ms)?;
+        let request = InfoRequest::user_funding(self.account_address(), start_ms, end_ms);
+        let rows: Vec<Value> = serde_json::from_value(self.account_info(&request).await?)?;
         let mut payments = Vec::new();
         for row in rows {
             let delta = &row["delta"];
@@ -228,13 +218,6 @@ impl TestnetExecution {
     /// Adds margin and unrealized P&L from the same clearinghouse snapshot.
     /// A separate active asset query provides the current mark when available.
     pub async fn position_details(&self) -> Result<Vec<PositionDetails>, QueryError> {
-        self.position_details_at(self.active_asset_info_url()).await
-    }
-
-    async fn position_details_at(
-        &self,
-        active_asset_url: &str,
-    ) -> Result<Vec<PositionDetails>, QueryError> {
         let rows = self.selected_position_rows().await?;
         let ts_init = get_atomic_clock_realtime().get_time_ns();
         let mut details = Vec::with_capacity(rows.len());
@@ -261,72 +244,30 @@ impl TestnetExecution {
             .iter()
             .any(|detail| !detail.position.quantity.is_zero())
         {
-            let mark = active_asset_data_at(
-                active_asset_url,
-                self.account_address(),
-                self.instrument().raw_symbol().as_str(),
-            )
-            .await
-            .ok()
-            .and_then(|(mark, _)| mark);
+            let mark = self
+                .active_asset_data()
+                .await
+                .ok()
+                .and_then(|(mark, _)| mark);
             for detail in &mut details {
                 detail.mark_price = mark;
             }
         }
         Ok(details)
     }
-}
 
-async fn btc_margin_settings_at(
-    url: &str,
-    user: &str,
-    coin: &str,
-) -> Result<(NonZeroU32, bool), QueryError> {
-    let (_, data) = active_asset_data_at(url, user, coin).await?;
-    let leverage = data.leverage;
-    let is_cross = is_cross(leverage.leverage_type).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Hyperliquid reported an unknown leverage mode",
-        )
-    })?;
-    let leverage = NonZeroU32::new(leverage.value).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Hyperliquid reported zero leverage",
-        )
-    })?;
-    Ok((leverage, is_cross))
-}
-
-async fn active_asset_data_at(
-    url: &str,
-    user: &str,
-    coin: &str,
-) -> Result<(Option<Price>, WsActiveAssetData), QueryError> {
-    // NautilusTrader 0.69 provides the active asset model but omits the HTTP mark field.
-    let response = post_info_at(
-        url,
-        json!({"type": "activeAssetData", "user": user, "coin": coin}),
-        ACTIVE_ASSET_TIMEOUT_SECS,
-    )
-    .await?;
-    let mark = required_decimal(&response["markPx"], "mark price")
-        .ok()
-        .and_then(|raw| {
-            Price::from_decimal(raw)
-                .ok()
-                .filter(|price| price.is_positive() && price.as_decimal() == raw)
-        });
-    let active_asset: WsActiveAssetData = serde_json::from_value(response)?;
-    if !active_asset.user.eq_ignore_ascii_case(user) || active_asset.coin.as_str() != coin {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Hyperliquid active asset data did not match the configured account and instrument",
-        )
-        .into());
+    pub(super) fn user_fills_time_range(
+        &self,
+        start_ms: u64,
+        end_ms: Option<u64>,
+    ) -> io::Result<InfoRequest> {
+        validate_time_range(start_ms, end_ms)?;
+        Ok(InfoRequest::user_fills_by_time(
+            self.account_address(),
+            start_ms,
+            end_ms,
+        ))
     }
-    Ok((mark, active_asset))
 }
 
 fn is_cross(mode: HyperliquidLeverageType) -> Option<bool> {
@@ -350,57 +291,18 @@ fn required_decimal(value: &Value, field: &str) -> Result<Decimal, QueryError> {
         })
 }
 
-pub(super) fn time_range_request(
-    kind: HyperliquidInfoRequestType,
-    user: &str,
-    start_ms: u64,
-    end_ms: Option<u64>,
-) -> Result<Value, QueryError> {
-    let mut body = json!({"type": kind.as_str(), "user": user, "startTime": start_ms});
-    if let Some(end_ms) = end_ms {
-        if start_ms > end_ms {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Start time must not be later than end time",
-            )
-            .into());
-        }
-        body["endTime"] = json!(end_ms);
+fn validate_time_range(start_ms: u64, end_ms: Option<u64>) -> io::Result<()> {
+    if end_ms.is_some_and(|end_ms| start_ms > end_ms) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Start time must not be later than end time",
+        ));
     }
-    Ok(body)
+    Ok(())
 }
 
 pub(super) fn in_time_range(time: u64, start_ms: u64, end_ms: Option<u64>) -> bool {
     time >= start_ms && end_ms.is_none_or(|end_ms| time <= end_ms)
-}
-
-pub(super) async fn post_info_at(
-    url: &str,
-    body: Value,
-    timeout_secs: u64,
-) -> Result<Value, QueryError> {
-    let http = HttpClient::builder()
-        .redirect_policy(HttpRedirectPolicy::Reject)
-        .timeout_secs(timeout_secs)
-        .build()?;
-    let response = http
-        .post(
-            url.to_owned(),
-            None,
-            Some([("Content-Type".into(), "application/json".into())].into()),
-            Some(serde_json::to_vec(&body)?),
-            None,
-            None,
-        )
-        .await?;
-    if !response.status.is_success() {
-        return Err(io::Error::other(format!(
-            "Hyperliquid info request returned HTTP {}",
-            response.status.as_u16()
-        ))
-        .into());
-    }
-    Ok(serde_json::from_slice(&response.body)?)
 }
 
 #[cfg(test)]

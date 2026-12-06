@@ -14,6 +14,8 @@ cargo test --locked -p velod --bin velod venue_accepts_then_lost_ack_is_reconcil
 
 ## 测试网风控切片
 
+账户查询、委托与价格校验优先使用 NautilusTrader 的 Hyperliquid 适配器和原生模型。止损市价单的敞口使用与适配器签名时相同的委托限价。Velo 的 SQLite 风控记录负责账户暂停、品种总敞口与跨重启的未确认委托预留。原生 `RiskEngine` 的余额、保证金与限速检查依赖实时同步的 NautilusTrader 账户、仓位和订单缓存。接入该引擎时，CLI 和 TS 委托需要共用同一个状态源，并通过下文的回执丢失与重启测试。
+
 - 在 `velod --environment testnet --execute` 启动参数中设置 `--max-order-notional <amount>` 和 `--max-market-exposure <amount>`。两个限额都按所选品种的报价币种计算。限额按账户保存，可在后续启动时独立更新。`--clear-risk-limits` 清除保存的限额，暂停状态由 `resume` 恢复。
 - 品种敞口合计现有永续仓位的名义价值或按场所盘口估值的现货余额、场所剩余开仓挂单、尚未被场所快照覆盖的本地开仓委托和本次委托。委托按签名载荷的价格乘数量，买卖方向按绝对金额累加。阶梯单逐腿检查单笔限额，再合计检查品种限额。开仓改单保守计入原单和新单。场所快照不可用时，启用了品种限额的市场暂停接受新开仓。启用任一限额时，原生 TWAP 和追踪止损只接受 `reduce` 委托。
 - `halt` 将账户的开仓暂停状态写入 SQLite，之后的 Velo 开仓请求会被拒绝。已提交委托继续由交易所执行。暂停期间仍可查询、撤单和平仓或提交 `reduce` 委托。用 `resume` 恢复开仓许可，未确认委托继续占用原有额度。用 `query risk` 查看暂停状态和限额，三个命令均可在未选品种时使用。

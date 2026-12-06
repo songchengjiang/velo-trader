@@ -4,22 +4,16 @@ use std::{
     io,
 };
 
-use nautilus_core::time::get_atomic_clock_realtime;
-use nautilus_hyperliquid::{
-    common::{consts::info_url, enums::HyperliquidInfoRequestType},
-    http::models::HyperliquidFills,
+use super::{
+    QueryError, RECENT_FILL_LIMIT, RECENT_ORDER_LIMIT, TestnetExecution, details::in_time_range,
+    historical_report, parse_checked_fill,
 };
+use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_hyperliquid::http::models::HyperliquidFills;
 use nautilus_model::{
     enums::OrderStatus,
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
-};
-use serde_json::json;
-
-use super::{
-    HTTP_TIMEOUT_SECS, QueryError, RECENT_FILL_LIMIT, RECENT_ORDER_LIMIT, TestnetExecution,
-    details::{in_time_range, post_info_at, time_range_request},
-    historical_report, parse_checked_fill,
 };
 
 impl TestnetExecution {
@@ -65,17 +59,6 @@ impl TestnetExecution {
         start_ms: Option<u64>,
         end_ms: Option<u64>,
     ) -> Result<Vec<FillReport>, QueryError> {
-        self.account_fills_at(catalog, start_ms, end_ms, info_url(self.network()))
-            .await
-    }
-
-    async fn account_fills_at(
-        &self,
-        catalog: &[InstrumentAny],
-        start_ms: Option<u64>,
-        end_ms: Option<u64>,
-        url: &str,
-    ) -> Result<Vec<FillReport>, QueryError> {
         if start_ms.is_none() && end_ms.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -84,25 +67,14 @@ impl TestnetExecution {
             .into());
         }
         let request = start_ms
-            .map(|start_ms| {
-                let mut request = time_range_request(
-                    HyperliquidInfoRequestType::UserFillsByTime,
-                    self.account_address(),
-                    start_ms,
-                    end_ms,
-                )?;
-                request["aggregateByTime"] = json!(false);
-                Ok::<_, QueryError>(request)
-            })
+            .map(|start_ms| self.user_fills_time_range(start_ms, end_ms))
             .transpose()?;
         let markets = instruments_by_coin(catalog)?;
         if markets.is_empty() {
             return Ok(Vec::new());
         }
         let mut fills: HyperliquidFills = match request {
-            Some(request) => {
-                serde_json::from_value(post_info_at(url, request, HTTP_TIMEOUT_SECS).await?)?
-            }
+            Some(request) => serde_json::from_value(self.account_info(&request).await?)?,
             None => self.signer.info_user_fills(self.account_address()).await?,
         };
         if let Some(start_ms) = start_ms {

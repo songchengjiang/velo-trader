@@ -15,6 +15,21 @@ pub(crate) struct RiskLimits {
     pub(crate) max_market_exposure: Option<Decimal>,
 }
 
+impl RiskLimits {
+    pub(crate) fn check_order_notional(
+        self,
+        notional: Option<Decimal>,
+    ) -> Result<(), RiskAdmissionError> {
+        if let Some(limit) = self.max_order_notional {
+            let notional = notional.ok_or(RiskAdmissionError::PriceUnbounded)?;
+            if notional > limit {
+                return Err(RiskAdmissionError::OrderLimit { notional, limit });
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct RiskOrderIntent {
     pub(crate) cloid: String,
     pub(crate) client_order_id: String,
@@ -213,11 +228,8 @@ impl Journal {
             }
             for intent in openings() {
                 validate_amount(intent.notional)?;
-                if let Some(limit) = limits.max_order_notional {
-                    let notional = known_notional(intent.notional)?;
-                    if notional > limit {
-                        return Ok(Err(RiskAdmissionError::OrderLimit { notional, limit }));
-                    }
+                if let Err(error) = limits.check_order_notional(intent.notional) {
+                    return Ok(Err(error));
                 }
             }
             if let Some(limit) = limits.max_market_exposure.filter(|_| increases_exposure) {

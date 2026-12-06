@@ -36,7 +36,7 @@ use nautilus_hyperliquid::{
     websocket::{HyperliquidWebSocketClient, NautilusWsMessage},
 };
 use nautilus_model::{
-    data::QuoteTick,
+    data::{QuoteTick, TradeTick},
     identifiers::InstrumentId,
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
 };
@@ -170,11 +170,12 @@ fn set_perp_max_leverage(instrument: &mut CryptoPerpetual, max_leverage: Option<
 
 pub enum QuoteEvent {
     Quote(QuoteTick),
+    Trades(Vec<TradeTick>),
     Reconnected,
     Error(String),
 }
 
-/// Public best bid and offer for a Hyperliquid market.
+/// Public best bid and offer and optional trades for a Hyperliquid market.
 pub struct TestnetQuotes {
     client: HyperliquidWebSocketClient,
 }
@@ -191,6 +192,20 @@ impl TestnetQuotes {
     ) -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
         let http = HyperliquidHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
         Self::connect_with_instrument_for(network, load_btc_perpetual(network, &http).await?).await
+    }
+
+    /// Fetches BTC precision and subscribes to both quotes and trades on one connection.
+    pub async fn connect_market_for(
+        network: HyperliquidEnvironment,
+    ) -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
+        let http = HyperliquidHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+        let instrument = load_btc_perpetual(network, &http).await?;
+        let feed = Self::connect_market_instrument(
+            network,
+            &InstrumentAny::CryptoPerpetual(instrument.clone()),
+        )
+        .await?;
+        Ok((feed, instrument))
     }
 
     /// Subscribes using the BTC perpetual metadata already loaded during execution startup.
@@ -231,26 +246,48 @@ impl TestnetQuotes {
         network: HyperliquidEnvironment,
         instrument: &InstrumentAny,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::connect_instrument_feeds(network, instrument, false).await
+    }
+
+    /// Subscribes to quotes and trades for an existing instrument on one connection.
+    pub async fn connect_market_instrument(
+        network: HyperliquidEnvironment,
+        instrument: &InstrumentAny,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::connect_instrument_feeds(network, instrument, true).await
+    }
+
+    async fn connect_instrument_feeds(
+        network: HyperliquidEnvironment,
+        instrument: &InstrumentAny,
+        include_trades: bool,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         markets::ensure_hyperliquid_instrument(instrument)?;
         let instrument_id = instrument.id();
         let mut client =
             HyperliquidWebSocketClient::new(None, network, None, Default::default(), None);
         client.cache_instrument(instrument.clone());
         init_step(
-            &format!("Hyperliquid {network} quote WebSocket handshake"),
+            &format!("Hyperliquid {network} market WebSocket handshake"),
             WS_INIT_TIMEOUT,
             client.connect(),
         )
         .await?;
         init_step(
-            &format!("Hyperliquid {network} quote subscription"),
+            &format!("Hyperliquid {network} market subscription"),
             SUBSCRIPTION_TIMEOUT,
             async {
                 client
                     .subscribe_quotes(instrument_id)
                     .await
                     .map_err(io::Error::other)?;
-                wait_for_subscriptions(&client, 1).await
+                if include_trades {
+                    client
+                        .subscribe_trades(instrument_id)
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                wait_for_subscriptions(&client, 1 + usize::from(include_trades)).await
             },
         )
         .await?;
@@ -262,6 +299,7 @@ impl TestnetQuotes {
         while let Some(message) = self.client.next_event().await {
             match message {
                 NautilusWsMessage::Quote(quote) => return Some(QuoteEvent::Quote(quote)),
+                NautilusWsMessage::Trades(trades) => return Some(QuoteEvent::Trades(trades)),
                 NautilusWsMessage::Reconnected => return Some(QuoteEvent::Reconnected),
                 NautilusWsMessage::Error(error) => return Some(QuoteEvent::Error(error)),
                 _ => {}

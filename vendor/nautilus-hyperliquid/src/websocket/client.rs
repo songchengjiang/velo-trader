@@ -70,10 +70,9 @@ use crate::{
         consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, ws_url},
         enums::{HyperliquidBarInterval, HyperliquidEnvironment},
         parse::{
-            bar_type_to_interval, clamp_price_to_precision, derive_limit_from_trigger,
-            determine_order_list_grouping, extract_error_message, extract_inner_error,
-            extract_inner_errors, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals, round_to_sig_figs,
+            bar_type_to_interval, derive_market_order_limit_price, determine_order_list_grouping,
+            extract_error_message, extract_inner_error, extract_inner_errors,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             time_in_force_to_hyperliquid_tif,
         },
     },
@@ -813,16 +812,12 @@ impl HyperliquidWebSocketClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            signer.market_order_slippage_bps(),
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_market_order_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        signer.market_order_slippage_bps(),
+                    ),
                     None => Decimal::ZERO,
                 }
             }
@@ -2029,22 +2024,26 @@ impl HyperliquidWebSocketClient {
         Ok(())
     }
 
+    /// Subscribes to position and margin snapshots for the default perpetual DEX.
+    pub async fn subscribe_default_perp_state(&self, user: &str) -> anyhow::Result<()> {
+        self.send_subscription(
+            &*self.cmd_tx.read().await,
+            SubscriptionRequest::ClearinghouseState {
+                user: user.to_string(),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Subscribes to perp account state and spot balances for a user address.
     pub(crate) async fn subscribe_account_state(
         &self,
         user: &str,
         is_portfolio_margin: bool,
     ) -> anyhow::Result<()> {
-        let cmd_tx = self.cmd_tx.read().await;
+        self.subscribe_default_perp_state(user).await?;
         self.send_subscription(
-            &cmd_tx,
-            SubscriptionRequest::ClearinghouseState {
-                user: user.to_string(),
-            },
-        )?;
-
-        self.send_subscription(
-            &cmd_tx,
+            &*self.cmd_tx.read().await,
             SubscriptionRequest::SpotState {
                 user: user.to_string(),
                 is_portfolio_margin,

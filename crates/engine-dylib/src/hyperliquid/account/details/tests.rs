@@ -2,6 +2,7 @@ use nautilus_model::{
     enums::PositionSide,
     types::{Currency, Quantity},
 };
+use serde_json::json;
 use tokio::net::TcpListener;
 
 use super::*;
@@ -29,8 +30,9 @@ async fn margin_settings_validate_account_leverage_and_cross_or_isolated_mode() 
             serve_info(&listener, active_asset_request(), response).await;
         }
     });
+    let (execution, _socket) = mock_account_execution(url).await;
     for (expected_leverage, expected_cross) in [(7, true), (15, false)] {
-        let (leverage, cross) = btc_margin_settings_at(&url, USER, "BTC").await.unwrap();
+        let (leverage, cross) = execution.btc_margin_settings().await.unwrap();
         assert_eq!(leverage.get(), expected_leverage);
         assert_eq!(cross, expected_cross);
     }
@@ -40,7 +42,7 @@ async fn margin_settings_validate_account_leverage_and_cross_or_isolated_mode() 
         "zero leverage",
         "unknown leverage mode",
     ] {
-        let error = btc_margin_settings_at(&url, USER, "BTC").await.unwrap_err();
+        let error = execution.btc_margin_settings().await.unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
     server.await.unwrap();
@@ -115,22 +117,14 @@ async fn time_filtered_fills_use_the_venue_range_without_aggregating_and_keep_la
             json!([fill("BTC", 98)]),
         ).await;
     });
-    let (execution, _socket) = mock_account_execution(url.clone()).await;
-    assert!(
-        execution
-            .fills_by_time_at(&url, 101, Some(100))
-            .await
-            .is_err()
-    );
-    let rows = execution
-        .fills_by_time_at(&url, 7, Some(100))
-        .await
-        .unwrap();
+    let (execution, _socket) = mock_account_execution(url).await;
+    assert!(execution.fills_by_time(101, Some(100)).await.is_err());
+    let rows = execution.fills_by_time(7, Some(100)).await.unwrap();
     assert_eq!(rows.len(), RECENT_FILL_LIMIT);
     assert_eq!(rows[0].venue_order_id.as_str(), "98");
     assert_eq!(rows[0].ts_event.as_u64(), 98_000_000);
     assert_eq!(rows.last().unwrap().venue_order_id.as_str(), "49");
-    let rows = execution.fills_by_time_at(&url, 98, None).await.unwrap();
+    let rows = execution.fills_by_time(98, None).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].venue_order_id.as_str(), "98");
     server.await.unwrap();
@@ -155,12 +149,9 @@ async fn funding_history_keeps_signed_btc_payments_and_defaults_to_seven_days() 
         )
         .await;
     });
-    let (execution, _socket) = mock_account_execution(url.clone()).await;
+    let (execution, _socket) = mock_account_execution(url).await;
     let end = DEFAULT_FUNDING_LOOKBACK_MS + 100;
-    let payments = execution
-        .funding_history_at(&url, None, Some(end))
-        .await
-        .unwrap();
+    let payments = execution.funding_history(None, Some(end)).await.unwrap();
     assert_eq!(payments.len(), RECENT_FUNDING_LIMIT);
     assert_eq!(payments[0].ts_ms, end);
     assert_eq!(payments[0].amount.currency, Currency::USDC());
@@ -204,9 +195,9 @@ async fn position_details_use_the_venue_mark_and_preserve_the_snapshot_when_it_i
         )
         .await;
     });
-    let (execution, _socket) = mock_account_execution(url.clone()).await;
+    let (execution, _socket) = mock_account_execution(url).await;
     for expected_mark in [Some(Price::from("93416.2")), None] {
-        let details = execution.position_details_at(&url).await.unwrap();
+        let details = execution.position_details().await.unwrap();
         let [detail] = details.as_slice() else {
             panic!("expected one BTC position");
         };
@@ -228,13 +219,7 @@ async fn position_details_use_the_venue_mark_and_preserve_the_snapshot_when_it_i
             Decimal::new(-2514, 4)
         );
     }
-    assert!(
-        execution
-            .position_details_at("invalid mark endpoint")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(execution.position_details().await.unwrap().is_empty());
     server.await.unwrap();
 }
 

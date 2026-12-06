@@ -1322,7 +1322,21 @@ pub fn parse_position_status_report(
     // Deserialize the position data
     let asset_position: AssetPosition = serde_json::from_value(position_data.clone())
         .context("failed to deserialize AssetPosition")?;
+    parse_asset_position_status_report(&asset_position, instrument, account_id, ts_init, ts_init)
+}
 
+/// Converts an already decoded venue position without passing it through JSON again.
+///
+/// # Errors
+///
+/// Returns an error if the position size cannot be represented at the instrument's precision.
+pub fn parse_asset_position_status_report(
+    asset_position: &AssetPosition,
+    instrument: &dyn Instrument,
+    account_id: AccountId,
+    ts_last: UnixNanos,
+    ts_init: UnixNanos,
+) -> anyhow::Result<PositionStatusReport> {
     let position = &asset_position.position;
     let instrument_id = instrument.id();
 
@@ -1338,7 +1352,6 @@ pub fn parse_position_status_report(
     let quantity = Quantity::from_decimal_dp(quantity_value, instrument.size_precision())
         .context("failed to create quantity from decimal")?;
     let report_id = UUID4::new();
-    let ts_last = ts_init;
     let avg_px_open = position.entry_px;
 
     // Hyperliquid uses netting (one position per instrument), not hedging

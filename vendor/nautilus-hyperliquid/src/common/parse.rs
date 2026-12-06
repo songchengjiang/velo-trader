@@ -241,7 +241,7 @@ fn ensure_canonical_wire_price(
 /// instrument decimal cap is unknown (`None`): the prior raw passthrough is
 /// preserved rather than validating against a placeholder. See
 /// [`ensure_canonical_wire_price`].
-pub(crate) fn normalize_or_validate_wire_price(
+pub fn normalize_or_validate_wire_price(
     raw: Decimal,
     label: &str,
     price_decimals: Option<u8>,
@@ -589,13 +589,12 @@ pub(crate) fn order_to_hyperliquid_request_with_optional_decimals(
         OrderType::StopMarket | OrderType::MarketIfTouched
     ) {
         match order.trigger_price() {
-            Some(tp) => {
-                let base = tp.as_decimal().normalize();
-                let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
-                let sig_rounded = round_to_sig_figs(derived, 5);
-                clamp_price_to_precision(sig_rounded, price_decimals.unwrap_or(2), is_buy)
-                    .normalize()
-            }
+            Some(tp) => derive_market_order_limit_price(
+                tp.as_decimal(),
+                is_buy,
+                price_decimals.unwrap_or(2),
+                slippage_bps,
+            ),
             None => Decimal::ZERO,
         }
     } else {
@@ -711,7 +710,17 @@ pub fn derive_market_order_price(
     } else {
         quote.bid_price.as_decimal()
     };
-    let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
+    derive_market_order_limit_price(base, is_buy, price_decimals, slippage_bps)
+}
+
+/// Derives the wire limit used to execute a market order from a quote or trigger price.
+pub fn derive_market_order_limit_price(
+    reference: Decimal,
+    is_buy: bool,
+    price_decimals: u8,
+    slippage_bps: u32,
+) -> Decimal {
+    let derived = derive_limit_from_trigger(reference, is_buy, slippage_bps);
     let sig_rounded = round_to_sig_figs(derived, 5);
     clamp_price_to_precision(sig_rounded, price_decimals, is_buy).normalize()
 }
