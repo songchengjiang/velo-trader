@@ -388,7 +388,7 @@ fn require_valued_history(
             command.reduce_only
                 || matches!(
                     command.action,
-                    Action::Close { .. } | Action::Protect { .. }
+                    Action::Close { .. } | Action::CloseAll | Action::Protect { .. }
                 )
         }) {
             return Err(JournalError::Invalid(

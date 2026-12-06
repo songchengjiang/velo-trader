@@ -22,6 +22,7 @@ use velo_command::{
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
+const EXCHANGE_CLOSE_ALL_TIMEOUT: Duration = Duration::from_secs(40);
 const INCOMPLETE_INPUT: &str = "incomplete_input";
 const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
 
@@ -269,6 +270,7 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut words = expression.split_whitespace();
     match words.next() {
         Some("protect") => EXCHANGE_PROTECTION_TIMEOUT,
+        Some("close") if words.next() == Some("all") => EXCHANGE_CLOSE_ALL_TIMEOUT,
         Some("buy" | "sell" | "market" | "limit")
             if words.any(|word| {
                 matches!(word, "sl" | "tp") || word.starts_with("sl(") || word.starts_with("tp(")
@@ -304,6 +306,13 @@ fn incomplete_exchange(exchange: Option<&ExchangeResult>) -> Option<&'static str
             if batch.rejected > 0 || batch.unknown > 0 || batch.not_sent > 0 =>
         {
             Some("Some cancellations did not complete")
+        }
+        Some(ExchangeResult::CloseBatch(batch))
+            if batch.items.iter().any(|item| item.outcome.is_incomplete()) =>
+        {
+            Some(
+                "Some close orders are incomplete. Run 'query positions for <symbol>' and verify any unknown order before retrying.",
+            )
         }
         Some(ExchangeResult::Protection(legs))
             if legs.len() != 2
@@ -522,6 +531,22 @@ mod tests {
                 command_timeout(environment, "sell 0.010"),
                 EXCHANGE_COMMAND_TIMEOUT
             );
+        }
+    }
+
+    #[test]
+    fn exchange_close_all_has_time_to_process_multiple_markets() {
+        for expression in ["close all", "close all for BTC"] {
+            assert_eq!(
+                command_timeout(Environment::Paper, expression),
+                PAPER_COMMAND_TIMEOUT,
+            );
+            for environment in [Environment::Testnet, Environment::Mainnet] {
+                assert_eq!(
+                    command_timeout(environment, expression),
+                    EXCHANGE_CLOSE_ALL_TIMEOUT,
+                );
+            }
         }
     }
 

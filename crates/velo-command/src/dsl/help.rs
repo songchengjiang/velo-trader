@@ -17,10 +17,11 @@ pub fn help_for_expression(input: &str) -> Option<&'static CommandHelp> {
 pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: "buy",
-        syntax: "buy <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] | buy <amount> stop <price> | buy risk <budget> stop <price>",
+        syntax: "buy <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] [for <symbol>] | buy <amount> stop <price> | buy risk <budget> stop <price>",
         description: "Market buy shorthand. Use a percentage to size the order from available buying capacity. Slippage can be set as a percentage or as whole basis points. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "buy 500$",
+            "buy 100$ for BTC",
             "buy 25%",
             "buy 500$ slippage 0.5%",
             "buy 500$ sl 49000 tp 53000",
@@ -31,11 +32,12 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "sell",
-        syntax: "sell <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] | sell <amount> stop <price> | sell risk <budget> stop <price>",
+        syntax: "sell <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] [for <symbol>] | sell <amount> stop <price> | sell risk <budget> stop <price>",
         description: "Market sell shorthand. Use a percentage for the available sell size, or add reduce to use a percentage of the open position. Slippage can be set as a percentage or as whole basis points. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "sell 0.010",
             "sell 50% reduce",
+            "sell 50% reduce for ETH",
             "sell 0.010 slippage 50bps",
             "sell 0.010 tp 49000 sl 53000",
             "sell risk 500$ stop 52000",
@@ -43,7 +45,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Market.as_str(),
-        syntax: "market <buy|sell> <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] | market <buy|sell> [risk] <amount> stop <price>",
+        syntax: "market <buy|sell> <amount> [slippage <percent|bps>] [sl <price|percent>] [tp <price|percent>] [for <symbol>] | market <buy|sell> [risk] <amount> stop <price>",
         description: "Market entry with optional stop-loss and take-profit. Slippage accepts 0 through 10000 whole basis points, for example 0.5% or 50bps. SL and TP percentages use the leveraged return from the entry price. Legacy risk sizing uses a quote budget and a stop in simulation.",
         examples: &[
             "market buy 500$ sl 49000",
@@ -53,9 +55,15 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Close.as_str(),
-        syntax: "close [<quantity|position-percent>]",
-        description: "Close all or part of the selected perpetual position with a reduce-only market order. Enter a base-asset quantity or a positive percentage up to 100% of the current position.",
-        examples: &["close", "close 0.01", "close 25%"],
+        syntax: "close [<quantity|position-percent>|all] [for <symbol>]",
+        description: "Close all or part of a perpetual position with a reduce-only market order. 'close all' closes all perpetual positions when no instrument is selected. Use 'for <symbol>' to close a specific perpetual position.",
+        examples: &[
+            "close",
+            "close 0.01",
+            "close 25%",
+            "close all",
+            "close all for ETH",
+        ],
     },
     CommandHelp {
         name: ActionKind::Leverage.as_str(),
@@ -76,12 +84,13 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Limit.as_str(),
-        syntax: "limit <buy|sell> <amount> at <price> [tif gtc|ioc|alo] [sl <price|percent>] [tp <price|percent>]",
+        syntax: "limit <buy|sell> <amount> at <price> [tif gtc|ioc|alo] [sl <price|percent>] [tp <price|percent>] [for <symbol>]",
         description: "Limit entry with optional stop-loss and take-profit. GTC is the default time in force. Use ioc for immediate-or-cancel or alo for post-only. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "limit buy 500$ at 50000",
             "limit buy 25% at 50000",
             "limit buy 500$ at 50000 tif alo",
+            "limit buy 100$ at 50000 tif alo for BTC",
             "limit buy 500$ at 50000 sl 49000 tp 53000",
             "limit sell 0.010 at 50000 tp 4% sl 53000",
             "limit sell 0.010 at 51000",
@@ -90,7 +99,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Stop.as_str(),
-        syntax: "stop <buy|sell> [<amount>] at <trigger> [limit <price>]",
+        syntax: "stop <buy|sell> [<amount>] at <trigger> [limit <price>] [for <symbol>]",
         description: "Stop-market order with an optional execution limit price for stop-limit. Hyperliquid execution uses a base-asset quantity or a percentage with numeric prices. Omitting the amount selects the reducible position size in simulation.",
         examples: &[
             "stop sell at $entry - 1.5 * $atr(14)",
@@ -101,7 +110,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Take.as_str(),
-        syntax: "take <buy|sell> <quantity|percent> at <trigger> [limit <price>]",
+        syntax: "take <buy|sell> <quantity|percent> at <trigger> [limit <price>] [for <symbol>]",
         description: "Place a take-profit market or limit trigger with a base-asset quantity or a percentage. Use reduce to only reduce an open position.",
         examples: &[
             "take sell 0.010 at 53000 reduce",
@@ -111,7 +120,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Scale.as_str(),
-        syntax: "scale <buy|sell> <amount> into <slices> from <price> to <price> [cubic <weight>] [reduce]",
+        syntax: "scale <buy|sell> <amount> into <slices> from <price> to <price> [cubic <weight>] [reduce] [for <symbol>]",
         description: "Submit 2 to 20 GTC limit orders as one Hyperliquid batch. Specify base size, quote notional, or a percentage for the entire batch, with absolute prices. Cubic weighting and price expressions are available in simulation.",
         examples: &[
             "scale buy 0.02 into 4 from 40000 to 43000",
@@ -121,7 +130,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Chase.as_str(),
-        syntax: "chase <buy|sell> <amount> [stop <price>] to <target> | chase <buy|sell> risk <budget> stop <price> to <target>",
+        syntax: "chase <buy|sell> <amount> [stop <price>] to <target> [for <symbol>] | chase <buy|sell> risk <budget> stop <price> to <target>",
         description: "Chase a price within a bound with optional stop-based sizing.",
         examples: &[
             "chase buy 50000$ to 0.12% --edge",
@@ -130,13 +139,13 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Swarm.as_str(),
-        syntax: "swarm <buy|sell> <amount> into <slices> [irregular]",
+        syntax: "swarm <buy|sell> <amount> into <slices> [irregular] [for <symbol>]",
         description: "Split an order into slices with optional irregular spacing.",
         examples: &["swarm sell 100% into 40 irregular reduce"],
     },
     CommandHelp {
         name: ActionKind::Twap.as_str(),
-        syntax: "twap <buy|sell> <amount> over <minutes> [randomize] [reduce] | twap <buy|sell> <amount> into <slices> [over <duration>]",
+        syntax: "twap <buy|sell> <amount> over <minutes> [randomize] [reduce] [for <symbol>] | twap <buy|sell> <amount> into <slices> [over <duration>] [for <symbol>]",
         description: "Submit a native TWAP for 5 to 10080 minutes. Amount is a base-asset quantity, quote notional, or a percentage. The venue minimum is 100 USD of total notional. The into form models explicit slices in simulation.",
         examples: &[
             "twap buy 150$ over 15",
@@ -147,7 +156,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Trailing.as_str(),
-        syntax: "trailing <buy|sell> <amount> by <percent|price-distance> [activate <price>] [reduce]",
+        syntax: "trailing <buy|sell> <amount> by <percent|price-distance> [activate <price>] [reduce] [for <symbol>]",
         description: "Place a native trailing stop on a perpetual. Amount is a base-asset quantity, quote notional, or a percentage. The retracement percentage measures a move in mark price. An absolute retracement is a distance in the quote currency.",
         examples: &[
             "trailing sell 0.010 by 2% reduce",
@@ -157,12 +166,13 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Cancel.as_str(),
-        syntax: "cancel <venue-order-id|0x-cloid> | cancel all | cancel twap <twap-id>",
-        description: "Cancel one order by ID, cancel open order-book orders in the selected market, or cancel an exchange TWAP by its separate TWAP ID.",
+        syntax: "cancel <venue-order-id|0x-cloid> [for <symbol>] | cancel all [for <symbol>] | cancel twap <twap-id> [for <symbol>]",
+        description: "Cancel one order by ID, cancel open order-book orders in one market, or cancel an exchange TWAP by its separate TWAP ID.",
         examples: &[
             "cancel 123456",
             "cancel 0x00112233445566778899aabbccddeeff",
             "cancel all",
+            "cancel all for ETH",
             "cancel twap 123456",
         ],
     },
@@ -180,7 +190,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Amend.as_str(),
-        syntax: "amend <venue-order-id|0x-cloid> [at <price>] [size <quantity>]",
+        syntax: "amend <venue-order-id|0x-cloid> [at <price>] [size <quantity>] [for <symbol>]",
         description: "Change the price, remaining base-asset quantity, or both for an open Hyperliquid limit order.",
         examples: &[
             "amend 123456 at 50000",
@@ -191,7 +201,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Protect.as_str(),
-        syntax: "protect [<quantity|position-percent>] sl <price|percent> tp <price|percent> | protect stop <price> take <price>",
+        syntax: "protect [<quantity|position-percent>] sl <price|percent> tp <price|percent> [for <symbol>] | protect stop <price> take <price>",
         description: "Omit the size to create or update dynamic full-position protection for the selected perpetual. Full-position updates select only full-position orders. A base-asset quantity or a positive percentage up to 100% of the current position adds a new fixed-size reduce-only pair each time. Enter the legs in either order. SL and TP percentages use the leveraged return from the entry price.",
         examples: &[
             "protect sl 49000 tp 53000",
@@ -267,7 +277,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
 pub const COMMAND_HELP_NOTES: &[&str] = &[
     "Use velod --environment testnet or --environment mainnet. Add --execute and configure the matching Hyperliquid account for trading and account queries.",
     "Quote queries use public Hyperliquid data in the selected network. Sliced orders and advanced expressions are available in simulation.",
-    "Select a market with use <symbol> or pass --instrument <symbol> before placing orders or querying a selected market.",
+    "Add for <symbol> to place or manage an order in a market without changing the session selection. Use use <symbol> or --instrument <symbol> to set the session market.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",
     "Percentage order amounts must be above 0% and at most 100%. Opening perpetual orders use the available size on that side at current leverage. Spot buys use the free quote balance and spot sells use the free base balance. With reduce, the percentage uses the current position.",
     "Use absolute prices or positive leverage-adjusted percentages for sl and tp, such as sl 5% tp 10%. Percentages use the entry price. Either order is accepted. The protect command requires both legs.",

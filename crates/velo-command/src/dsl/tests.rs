@@ -953,6 +953,91 @@ fn leverage_and_margin_settings_have_trade_capability() {
 }
 
 #[test]
+fn order_scopes_preserve_trade_parameters_and_wire_compatibility() {
+    for (order, symbol) in [
+        ("buy 100$", "bTc"),
+        ("sell 25% reduce", "ETH"),
+        ("market buy 10%", "HYPE/USDC"),
+        (
+            "limit buy 100$ at 50000 tif alo sl 49000 tp 53000",
+            "BTC-USD-PERP.HYPERLIQUID",
+        ),
+        ("stop sell 0.01 at 49000 limit 48900 reduce", "BTC"),
+        ("take sell 50% at 53000 reduce", "BTC"),
+        ("scale buy 0.02 into 4 from 40000 to 43000", "xyz:XYZ100"),
+        ("twap buy 150$ over 15", "@107"),
+        ("trailing sell 50% by 2% reduce", "BTC"),
+        ("close", "ETH"),
+        ("close all", "ETH"),
+        ("close 25%", "ETH"),
+        ("protect sl 2% tp 4%", "ETH"),
+        ("amend 123456 at 50000", "BTC"),
+        ("cancel 123456", "ETH"),
+        ("cancel all", "BTC"),
+        ("cancel twap 123456", "BTC"),
+    ] {
+        let scoped = compile(&format!("{order} for {symbol}")).unwrap();
+        assert_eq!(scoped.instrument.as_deref(), Some(symbol), "{order}");
+        assert!(scoped.action.supports_explicit_trade_instrument());
+        assert_eq!(
+            serde_json::from_value::<CompiledCommand>(serde_json::to_value(&scoped).unwrap())
+                .unwrap(),
+            scoped,
+        );
+        let unscoped = compile(order).unwrap();
+        assert_eq!(
+            CompiledCommand {
+                instrument: None,
+                ..scoped
+            },
+            unscoped
+        );
+        assert!(
+            serde_json::to_value(unscoped)
+                .unwrap()
+                .get("instrument")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn order_scope_requires_one_symbol_and_leaves_query_scope_unchanged() {
+    assert_eq!(
+        compile("sell 25% for ETH reduce if $mid > 2000").unwrap(),
+        compile("sell 25% reduce if $mid > 2000 for ETH").unwrap(),
+    );
+    for expression in ["buy 100$ for", "close for", "cancel all for"] {
+        assert_eq!(compile(expression).unwrap_err().code, "incomplete_input");
+        assert!(
+            help_for_expression(expression)
+                .unwrap()
+                .syntax
+                .contains("for <symbol>")
+        );
+    }
+    for expression in [
+        "buy 100$ for ETH for BTC",
+        "close for ETH for BTC",
+        "close for ETH if $mid > 2000",
+        "halt for BTC",
+        "use ETH for BTC",
+        "query risk for BTC",
+    ] {
+        assert_eq!(
+            compile(expression).unwrap_err().code,
+            "invalid_syntax",
+            "{expression}"
+        );
+    }
+    let query = compile("query orders for ETH").unwrap();
+    assert!(query.instrument.is_none());
+    assert!(
+        matches!(query.action, Action::Query { instrument: Some(symbol), .. } if symbol == "ETH")
+    );
+}
+
+#[test]
 fn close_accepts_full_btc_size_or_a_position_percentage() {
     let full = compile("close").unwrap();
     assert_eq!(full.action, Action::Close { amount: None });
@@ -994,6 +1079,29 @@ fn close_accepts_full_btc_size_or_a_position_percentage() {
         "close 0.01 if $mid > 50000",
     ] {
         assert!(compile(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn close_all_is_reduce_only_and_accepts_one_optional_instrument() {
+    for (expression, instrument) in [("close all", None), ("close all for eTh", Some("eTh"))] {
+        let command = compile(expression).unwrap();
+        assert_eq!(command.action, Action::CloseAll);
+        assert_eq!(command.action.kind(), ActionKind::Close);
+        assert_eq!(command.required_capabilities, [RequiredCapability::Trade]);
+        assert_eq!(command.instrument.as_deref(), instrument);
+        assert!(command.reduce_only);
+    }
+    assert_eq!(
+        compile("close all for").unwrap_err().code,
+        "incomplete_input"
+    );
+    for expression in ["close all 25%", "close 25% all", "close all --edge"] {
+        assert_eq!(
+            compile(expression).unwrap_err().code,
+            "invalid_syntax",
+            "{expression}"
+        );
     }
 }
 

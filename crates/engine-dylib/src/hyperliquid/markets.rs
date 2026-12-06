@@ -256,6 +256,17 @@ pub async fn request_quote_for(
     request_quote(quote_client(network)?, instrument).await
 }
 
+impl super::TestnetExecution {
+    /// Fetches a two-sided quote for the selected instrument before reducing its position.
+    pub async fn request_close_quote(&self) -> Result<QuoteTick, MarketError> {
+        #[cfg(feature = "recovery-fixture")]
+        if let Some(http) = &self.recovery_fixture_info {
+            return request_quote(http, self.instrument()).await;
+        }
+        request_quote_for(self.network(), self.instrument()).await
+    }
+}
+
 fn quote_client(
     network: HyperliquidEnvironment,
 ) -> Result<&'static HyperliquidRawHttpClient, MarketError> {

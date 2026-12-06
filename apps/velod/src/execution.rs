@@ -1,5 +1,6 @@
 mod account_operations;
 mod attached;
+pub(crate) mod close;
 mod gain_loss;
 mod native;
 mod percentage;
@@ -302,26 +303,8 @@ pub async fn execute(
             let (side, position_quantity) = current_position(execution).await?;
             let quantity =
                 close_quantity(execution.instrument(), amount.as_ref(), position_quantity)?;
-            let price = execution
-                .market_price(&require_quote(quote())?, side)
-                .map_err(invalid)?;
-            result.exchange = Some(
-                submit(
-                    live,
-                    expression,
-                    TestnetOrder {
-                        side,
-                        order_type: OrderType::Market,
-                        time_in_force: TimeInForce::Ioc,
-                        post_only: false,
-                        quantity,
-                        price: Some(price),
-                        trigger_price: None,
-                        reduce_only: true,
-                    },
-                )
-                .await?,
-            );
+            let order = close::order(execution, side, quantity, require_quote(quote())?)?;
+            result.exchange = Some(submit(live, expression, order).await?);
         }
         Action::Scale { .. } => {
             result.exchange = Some(ExchangeResult::Scale(
@@ -406,13 +389,23 @@ async fn submit(
     expression: &str,
     order: TestnetOrder,
 ) -> Result<ExchangeResult, CommandError> {
+    submit_order(live, expression, order)
+        .await
+        .map(ExchangeResult::Order)
+}
+
+async fn submit_order(
+    live: &LiveExecution,
+    expression: &str,
+    order: TestnetOrder,
+) -> Result<OrderStatusReport, CommandError> {
     let identity = live.execution.new_order_identity().map_err(command_error)?;
     live.admit_orders(vec![live.risk_intent(expression, &identity, &order)?])
         .await?;
     match live.execution.submit_with_identity(order, &identity).await {
         Ok(report) => {
             record_ack(live, &report).await;
-            Ok(ExchangeResult::Order(report))
+            Ok(report)
         }
         Err(error) => {
             record_failure(live, &identity, &error).await;

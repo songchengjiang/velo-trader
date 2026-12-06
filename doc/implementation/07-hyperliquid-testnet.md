@@ -14,7 +14,7 @@
 
 CLI 默认以未选品种的状态启动。这时可以运行 `query instruments [页码]`，也可以用 `query instrument bTc` 按名称查询 BTC 永续及价格、数量最小步长。品种名称忽略大小写。用 `use <symbol>` 选中品种后，再运行下单命令及针对当前品种的查询，包括省略品种的 `query instrument`。未选品种时，这些命令会提示先选择品种。交互启动或运行单次命令时，可以在命令前传入 `--instrument <symbol>` 指定品种。`paper` 和 `velod --environment testnet --offline` 只提供 BTC 永续。多市场接入使用本地 IPC v4，升级时从同一构建版本重新启动 CLI 和 `velod`。
 
-买卖、撤单、改单、资金费及杠杆查询使用所选品种。`query balance`、`query positions`、`query orders`、`query history`、`query fills` 和 `query order <ID>` 在未选品种时按账户查询，选中后按所选品种查询。加 `for <symbol>` 可为本次查询指定品种。按品种查单时，OID 或 CLOID 必须属于该品种。`cancel all` 的范围是所选市场的挂单。下单金额的 `$` 表示品种报价币种的名义金额，永续的保证金和结算币种由交易所规格决定。BTC 永续的 `500$` 表示 500 USDC 的名义金额。
+买卖、平仓、保护、撤单和改单可用 `for <symbol>` 为本条命令指定品种，例如 `buy 100$ for BTC` 或 `cancel all for ETH`。显式品种优先于会话默认品种，执行后会话仍沿用默认品种。资金费及杠杆查询使用所选品种。`query balance`、`query positions`、`query orders`、`query history`、`query fills` 和 `query order <ID>` 在未选品种时按账户查询，选中后按所选品种查询。加 `for <symbol>` 可为本次查询指定品种。按品种查单时，OID 或 CLOID 必须属于该品种。`cancel all` 的范围是命令指定或会话默认市场的挂单。下单金额的 `$` 表示品种报价币种的名义金额，永续的保证金和结算币种由交易所规格决定。BTC 永续的 `500$` 表示 500 USDC 的名义金额。
 
 未选品种时，`query balance` 返回账户余额概览。选中品种或用 `for <symbol>` 指定品种时，现货和结果市场显示钱包币种余额，永续市场显示相应的保证金或抵押品余额。HIP-3 的余额来源也取决于账户的抵押模式。现货和结果资产的持有量通过买卖调整。`close`、`protect`、`reduce`、随单保护、杠杆、保证金操作及资金费查询适用于永续市场。
 
@@ -65,6 +65,8 @@ CLI 默认以未选品种的状态启动。这时可以运行 `query instruments
 ### 平仓
 
 `close` 先查询所选永续仓位，再使用有效报价提交只减仓 IOC 市价单。省略数量时按当前仓位数量提交。指定合约数量时须符合最小数量步长，且至多等于当前仓位。`close 25%` 按当前仓位的 25% 换算并向下取整到合约数量步长。百分比大于 0% 且不超过 100%，取整为零时提示修改参数。通过回执和 `query positions` 核对实际成交以及剩余仓位。
+
+`close all` 使用显式品种、会话默认品种或账户范围，依次按这些范围选择。账户范围只读取永续仓位，逐品种提交只减仓 IOC 并汇报回执。若部分成交或结果未知，使用 `query positions` 及 `query pending` 核对。
 
 ### 仓位和账户操作
 

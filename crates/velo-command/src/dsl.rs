@@ -20,6 +20,8 @@ pub const MAX_NATIVE_TWAP_MINUTES: u32 = 7 * 24 * 60;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledCommand {
     pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<String>,
     pub condition: Option<Expr>,
     pub dependencies: Vec<String>,
     pub required_capabilities: Vec<RequiredCapability>,
@@ -86,6 +88,7 @@ pub enum Action {
     Close {
         amount: Option<Expr>,
     },
+    CloseAll,
     Leverage {
         leverage: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +248,30 @@ pub enum ActionKind {
 }
 
 impl Action {
+    /// Whether this action can specify its own market with `for <symbol>`.
+    pub fn supports_explicit_trade_instrument(&self) -> bool {
+        matches!(
+            self,
+            Self::Market { .. }
+                | Self::Limit { .. }
+                | Self::Stop { .. }
+                | Self::Take { .. }
+                | Self::Chase { .. }
+                | Self::Scale { .. }
+                | Self::Swarm { .. }
+                | Self::Twap { .. }
+                | Self::NativeTwap { .. }
+                | Self::TrailingStop { .. }
+                | Self::Close { .. }
+                | Self::CloseAll
+                | Self::Protect { .. }
+                | Self::Amend { .. }
+                | Self::Cancel { .. }
+                | Self::CancelAll
+                | Self::CancelTwap { .. }
+        )
+    }
+
     pub const fn kind(&self) -> ActionKind {
         match self {
             Self::Limit { .. } => ActionKind::Limit,
@@ -253,7 +280,7 @@ impl Action {
             Self::Resume => ActionKind::Resume,
             Self::Amend { .. } => ActionKind::Amend,
             Self::Protect { .. } => ActionKind::Protect,
-            Self::Close { .. } => ActionKind::Close,
+            Self::Close { .. } | Self::CloseAll => ActionKind::Close,
             Self::Leverage { .. } => ActionKind::Leverage,
             Self::Margin { .. } | Self::IsolatedMargin { .. } => ActionKind::Margin,
             Self::Use { .. } => ActionKind::Use,

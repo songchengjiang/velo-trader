@@ -558,6 +558,61 @@ fn cli_requires_an_explicit_instrument_for_orders_and_market_queries() {
 }
 
 #[test]
+fn cli_routes_explicit_orders_without_changing_the_session_instrument() {
+    let service = RunningService::start();
+    let explicit_limit = "limit buy 500$ at 50000 for bTc";
+    let output = service.cli(&["--instrument", "ETH", explicit_limit]);
+    assert_limit_table(&mut cli_success_lines(&output, explicit_limit));
+    assert_limit(&service.event("command_result"), "BUY");
+
+    let output = service.cli(&["buy 100$ for"]);
+    assert_incomplete_help(&output, "buy");
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "incomplete_input"
+    );
+
+    let mut cli = RunningCli(
+        service
+            .cli_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    cli.send("buy 100$ for bTc");
+    let result = service.event("command_result");
+    assert_eq!(result["simulated"], true);
+    assert_eq!(result["result"]["command"]["instrument"], "bTc");
+    assert_eq!(result["result"]["command"]["action"]["kind"], "market");
+
+    cli.send(LIMIT);
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "instrument_required"
+    );
+
+    cli.send("use BTC");
+    assert_eq!(
+        service.event("command_result")["result"]["exchange"]["data"]["symbol"],
+        "BTC"
+    );
+    cli.send(explicit_limit);
+    assert_limit(&service.event("command_result"), "BUY");
+    cli.send("limit buy 500$ at 50000 for ETH");
+    let error = service.event("command_error");
+    assert_eq!(error["error"]["code"], "unknown_instrument");
+    assert!(error["error"]["message"].as_str().unwrap().contains("ETH"));
+    cli.send(LIMIT);
+    assert_limit(&service.event("command_result"), "BUY");
+
+    cli.send("exit");
+    assert_eq!(wait_for_exit(&mut cli.0, "velo").code(), Some(1));
+    service.stop();
+}
+
+#[test]
 fn cli_sends_commands_and_velod_prints_results_and_errors() {
     let service = RunningService::start();
 

@@ -2,7 +2,7 @@ use std::{fmt, str::FromStr};
 
 use nautilus_model::{
     data::QuoteTick,
-    enums::OrderSide,
+    enums::{OrderSide, OrderStatus},
     events::AccountState,
     identifiers::InstrumentId,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -115,6 +115,7 @@ pub enum ExchangeResult {
     Amend(AmendResult),
     Cancel(CancelResult),
     CancelBatch(CancelBatchResult),
+    CloseBatch(CloseBatchResult),
     TwapPlaced(TwapPlacedResult),
     TwapHistory(Vec<TwapHistoryRow>),
     TwapCancel(TwapCancelResult),
@@ -349,6 +350,40 @@ pub enum CancelBatchStatus {
     Rejected,
     Unknown,
     NotSent,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CloseBatchResult {
+    pub items: Vec<CloseBatchItem>,
+    #[serde(default)]
+    pub omitted: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CloseBatchItem {
+    pub instrument: InstrumentId,
+    pub outcome: CloseBatchOutcome,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum CloseBatchOutcome {
+    Flat,
+    Submitted(OrderStatusReport),
+    Failed(CommandError),
+    Unknown(CommandError),
+}
+
+impl CloseBatchOutcome {
+    pub fn is_incomplete(&self) -> bool {
+        match self {
+            Self::Flat => false,
+            Self::Submitted(order) => {
+                order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
+            }
+            Self::Failed(_) | Self::Unknown(_) => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

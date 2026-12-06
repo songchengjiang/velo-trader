@@ -16,7 +16,7 @@ use velo_command::{
 };
 
 use crate::{
-    execution::AccountQuery,
+    execution::{AccountQuery, close},
     live::LiveExecution,
     market_data::{MarketData, Snapshot},
     reporting::{Report, Reports},
@@ -173,6 +173,12 @@ async fn dispatch(
         result.exchange = Some(exchange);
         return Ok(result);
     }
+    if matches!(result.command.action, Action::CloseAll)
+        && result.command.instrument.is_none()
+        && request.instrument.is_none()
+    {
+        return close_all(result, execution, &request.expression, None, market_data).await;
+    }
     let offline;
     let catalog = match markets {
         Some(markets) => markets.instruments(),
@@ -196,12 +202,22 @@ async fn dispatch(
             instrument: Some(instrument),
             ..
         } => instrument.as_str(),
-        _ => request.instrument.as_deref().ok_or_else(|| {
-            CommandError::new(
-                "instrument_required",
-                "Select an instrument with 'use <symbol>' or '--instrument <symbol>'. Run 'query instruments' to list symbols.",
-            )
-        })?,
+        action => result
+            .command
+            .instrument
+            .as_deref()
+            .or(request.instrument.as_deref())
+            .ok_or_else(|| {
+                let hint = if action.supports_explicit_trade_instrument() {
+                    "Add 'for <symbol>' to this command, or select an instrument with 'use <symbol>' or '--instrument <symbol>'."
+                } else {
+                    "Select an instrument with 'use <symbol>' or '--instrument <symbol>'."
+                };
+                CommandError::new(
+                    "instrument_required",
+                    format!("{hint} Run 'query instruments' to list symbols."),
+                )
+            })?,
     };
     let instrument = match markets {
         Some(markets) => markets
@@ -221,6 +237,22 @@ async fn dispatch(
                 )
             })?,
     };
+    if matches!(result.command.action, Action::CloseAll) {
+        if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
+            return Err(CommandError::new(
+                "unsupported_market_command",
+                "Close all requires a perpetual market",
+            ));
+        }
+        return close_all(
+            result,
+            execution,
+            &request.expression,
+            Some(instrument),
+            market_data,
+        )
+        .await;
+    }
     if matches!(&result.command.action, Action::Use { .. })
         || matches!(&result.command.action, Action::Query { target, .. } if target == "instrument")
     {
@@ -287,6 +319,21 @@ async fn dispatch(
         };
         crate::command::evaluate_compiled(result, environment, instrument, quote)
     }
+}
+
+async fn close_all(
+    mut result: CommandResult,
+    execution: Option<&LiveExecution>,
+    expression: &str,
+    instrument: Option<&InstrumentAny>,
+    market_data: Option<&MarketData>,
+) -> Result<CommandResult, CommandError> {
+    if let Some(live) = execution {
+        result.exchange = Some(ExchangeResult::CloseBatch(
+            close::all(live, expression, instrument, market_data).await?,
+        ));
+    }
+    Ok(result)
 }
 
 fn execution_error(environment: Environment, mut error: CommandError) -> CommandError {

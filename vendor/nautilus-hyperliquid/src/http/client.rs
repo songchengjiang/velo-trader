@@ -3203,6 +3203,19 @@ impl HyperliquidHttpClient {
         Ok(sweep.reports)
     }
 
+    /// Fetches the complete position snapshot for perpetuals across the known DEXes.
+    pub async fn request_perpetual_position_status_reports(
+        &self,
+        user: &str,
+    ) -> Result<Vec<PositionStatusReport>> {
+        if !self.allows_product(HyperliquidProductType::Perp) {
+            return Ok(Vec::new());
+        }
+        let mut perpetuals = self.clone();
+        perpetuals.product_type_mask = Self::product_type_flag(HyperliquidProductType::Perp);
+        perpetuals.request_position_status_reports(user, None).await
+    }
+
     pub(crate) async fn request_position_status_reports_for_dexes(
         &self,
         user: &str,

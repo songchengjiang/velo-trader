@@ -201,6 +201,16 @@ impl TestnetExecution {
             .await?)
     }
 
+    /// Lists only the account's positions in standard and builder-deployed perpetuals.
+    pub async fn account_perpetual_positions(
+        &self,
+    ) -> Result<Vec<PositionStatusReport>, QueryError> {
+        Ok(self
+            .signer
+            .request_perpetual_position_status_reports(self.account_address())
+            .await?)
+    }
+
     /// Lists the configured account's positions in the selected perpetual instrument.
     pub async fn positions(&self) -> Result<Vec<PositionStatusReport>, QueryError> {
         let rows = self.selected_position_rows().await?;

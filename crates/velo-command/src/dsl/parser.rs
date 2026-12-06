@@ -61,8 +61,17 @@ impl<'a> Parser<'a> {
         let mut edge = false;
         let mut reduce_only = false;
         let mut condition = None;
+        let mut instrument = None;
         while let Some(token) = self.peek() {
-            if token.is("--edge") && !edge {
+            if token.is("for")
+                && instrument.is_none()
+                && action.supports_explicit_trade_instrument()
+            {
+                self.advance();
+                instrument = Some(self.venue_symbol()?.to_owned());
+            } else if matches!(action, Action::Close { .. } | Action::CloseAll) {
+                return Err(unexpected(token));
+            } else if token.is("--edge") && !edge {
                 self.advance();
                 edge = true;
             } else if token.is("reduce") && !reduce_only && supports_reduce(&action) {
@@ -77,7 +86,10 @@ impl<'a> Parser<'a> {
         }
         reduce_only |= matches!(
             &action,
-            Action::Close { .. } | Action::Protect { .. } | Action::Stop { amount: None, .. }
+            Action::Close { .. }
+                | Action::CloseAll
+                | Action::Protect { .. }
+                | Action::Stop { amount: None, .. }
         );
         let mut required_capabilities = action.required_capabilities().to_vec();
         if edge {
@@ -86,6 +98,7 @@ impl<'a> Parser<'a> {
 
         Ok(CompiledCommand {
             action,
+            instrument,
             condition,
             dependencies: self.dependencies.into_iter().collect(),
             required_capabilities,
@@ -674,12 +687,14 @@ impl<'a> Parser<'a> {
     }
 
     fn close(&mut self) -> Result<Action, DslError> {
+        if self.accept("all") {
+            return Ok(Action::CloseAll);
+        }
         let amount = self
             .peek()
-            .is_some()
+            .is_some_and(|token| !token.is("for"))
             .then(|| self.position_size_literal())
             .transpose()?;
-        self.expect_end()?;
         Ok(Action::Close { amount })
     }
 

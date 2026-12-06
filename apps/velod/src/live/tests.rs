@@ -186,12 +186,19 @@ async fn market_order_percent_uses_side_capacity_and_existing_risk_limits() {
     );
 
     // Hyperliquid returns a different maximum size for each side; both quantities floor.
-    for (expression, quantity) in [("buy 7%", "0.001"), ("sell 7%", "0.002")] {
-        let reply = command(&endpoint, expression, Some("BTC")).await;
+    for (expression, selection, quantity) in [
+        ("buy 7% for bTc", None, "0.001"),
+        ("sell 7% for BTC", Some("ETH"), "0.002"),
+    ] {
+        let reply = command(&endpoint, expression, selection).await;
         assert_eq!(reply["event"], "command_result", "{expression}: {reply}");
         assert_eq!(reply["simulated"], false);
         let exchange = &reply["result"]["exchange"];
         assert_eq!(exchange["kind"], "order");
+        assert_eq!(
+            exchange["data"]["instrument_id"],
+            "BTC-USD-PERP.HYPERLIQUID"
+        );
         assert_eq!(exchange["data"]["quantity"], quantity);
     }
     {
@@ -210,6 +217,101 @@ async fn market_order_percent_uses_side_capacity_and_existing_risk_limits() {
             .success()
     );
     venue.wait_disconnected().await;
+}
+
+#[tokio::test]
+async fn close_all_reduces_only_perpetuals_in_the_requested_scope() {
+    let venue = MockVenue::with_state(VenueState {
+        close_batch: Some(CloseBatchVenueState {
+            open: [true, true],
+            writes: Vec::new(),
+            spot_requests: 0,
+        }),
+        ..VenueState::default()
+    })
+    .await;
+    let directory = TempDir::new().unwrap();
+    let journal = directory.path().join("orders.sqlite3");
+    let namespace = format!("stage06-close-all-{}", std::process::id());
+    let environment = Environment::Mainnet;
+    let endpoint = Endpoint::with_namespace(environment, &namespace).unwrap();
+    let mut service = FixtureService::start(environment, &journal, &namespace, &venue);
+    service.event("fixture_ready").await;
+    wait_for_state(&endpoint, "ready").await;
+
+    let btc = query_at(&endpoint, "close all for bTc", "close_batch", Some("ETH")).await;
+    assert_close_batch_instruments(&btc, &[BTC_INSTRUMENT]);
+    let eth = query_at(&endpoint, "close all", "close_batch", Some("ETH")).await;
+    assert_close_batch_instruments(&eth, &[ETH_INSTRUMENT]);
+
+    {
+        let mut state = venue.state.lock().unwrap();
+        let close = state.close_batch.as_mut().unwrap();
+        assert_eq!(close.writes, [0, 1]);
+        close.open = [true, true];
+    }
+    let both = query(&endpoint, "close all", "close_batch").await;
+    assert_close_batch_instruments(&both, &[BTC_INSTRUMENT, ETH_INSTRUMENT]);
+    let already_flat = query(&endpoint, "close all", "close_batch").await;
+    assert_close_batch_instruments(&already_flat, &[]);
+    assert_eq!(
+        venue
+            .state
+            .lock()
+            .unwrap()
+            .close_batch
+            .as_ref()
+            .unwrap()
+            .spot_requests,
+        0,
+        "perpetual closes must not depend on the spot wallet"
+    );
+
+    let positions = query(&endpoint, "query positions", "positions").await;
+    let positions = positions.as_array().unwrap();
+    assert_eq!(positions.len(), 1, "{positions:?}");
+    assert_eq!(
+        positions[0]["instrument_id"],
+        "vntls:fixture-USDC-SPOT.HYPERLIQUID"
+    );
+    let mut writes = venue
+        .state
+        .lock()
+        .unwrap()
+        .close_batch
+        .as_ref()
+        .unwrap()
+        .writes
+        .clone();
+    assert_eq!(writes.len(), 4);
+    writes[2..].sort_unstable();
+    assert_eq!(writes, [0, 1, 0, 1]);
+
+    drop(service.child.stdin.take());
+    assert!(
+        timeout(WAIT, service.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    venue.wait_disconnected().await;
+}
+
+fn assert_close_batch_instruments(batch: &Value, expected: &[&str]) {
+    let mut instruments = batch["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing close batch items: {batch}"))
+        .iter()
+        .map(|item| {
+            assert_eq!(item["outcome"]["status"], "submitted", "{item}");
+            assert_eq!(item["outcome"]["data"]["reduce_only"], true, "{item}");
+            assert_eq!(item["outcome"]["data"]["order_status"], "FILLED", "{item}");
+            item["instrument"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    instruments.sort_unstable();
+    assert_eq!(instruments, expected);
 }
 
 async fn exercise_risk_controls(environment: Environment, namespace: &str) {
@@ -631,6 +733,13 @@ struct VenueState {
     lookup_visible: bool,
     risk: Option<RiskVenueState>,
     percentage_orders: Option<Vec<(bool, String)>>,
+    close_batch: Option<CloseBatchVenueState>,
+}
+
+struct CloseBatchVenueState {
+    open: [bool; 2],
+    writes: Vec<usize>,
+    spot_requests: usize,
 }
 
 struct RiskVenueState {
@@ -790,6 +899,23 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
     let orders = action["orders"].as_array().unwrap();
     assert_eq!(orders.len(), 1);
     let order = &orders[0];
+    if let Some(close) = &mut state.close_batch {
+        let index = order["a"].as_u64().unwrap() as usize;
+        let (buy, size, price) = [(false, "0.001", "45000"), (true, "0.010", "3000")][index];
+        assert_eq!(order["b"], buy);
+        assert_eq!(order["r"], true);
+        assert_eq!(order["t"], json!({"limit":{"tif":"Ioc"}}));
+        assert_eq!(
+            order["s"].as_str().unwrap().parse::<Decimal>().unwrap(),
+            size.parse::<Decimal>().unwrap()
+        );
+        assert!(close.open[index], "repeat close request for asset {index}");
+        close.open[index] = false;
+        close.writes.push(index);
+        return Some(json!({"type": "order", "data": {"statuses": [{
+            "filled": {"totalSz": size, "avgPx": price, "oid": 1000 + close.writes.len()}
+        }]}}));
+    }
     assert_eq!(order["a"], 0);
     if let Some(orders) = &mut state.percentage_orders {
         assert_eq!(order["r"], false);
@@ -867,6 +993,34 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
         let reply = {
             let mut state = state.lock().unwrap();
             match request["type"].as_str() {
+                Some("l2Book") if state.close_batch.is_some() => {
+                    let coin = request["coin"].as_str().unwrap();
+                    let (bid, ask) = match coin {
+                        "BTC" => ("44999.9", "45000"),
+                        "ETH" => ("2999.9", "3000"),
+                        _ => panic!("unexpected quote market {coin}"),
+                    };
+                    json!({"coin": coin, "time": 1_700_000_000_000_u64, "levels": [
+                        [{"px": bid, "sz": "1", "n": 1}],
+                        [{"px": ask, "sz": "1", "n": 1}],
+                    ]})
+                }
+                Some("clearinghouseState") if state.close_batch.is_some() => {
+                    let close = state.close_batch.as_ref().unwrap();
+                    let mut positions = Vec::new();
+                    if close.open[0] {
+                        positions.push(fixture_position("BTC", "45000", "0.001", "45", "15"));
+                    }
+                    if close.open[1] {
+                        positions.push(fixture_position("ETH", "3000", "-0.010", "30", "10"));
+                    }
+                    json!({"assetPositions": positions})
+                }
+                Some("spotClearinghouseState") if state.close_batch.is_some() => {
+                    state.close_batch.as_mut().unwrap().spot_requests += 1;
+                    json!({"balances": [{"coin": "vntls:fixture", "token": 1,
+                        "total": "1", "hold": "0", "entryNtl": "1"}]})
+                }
                 Some("activeAssetData") if state.percentage_orders.is_some() => {
                     assert_eq!(request["coin"], "BTC");
                     let user = request["user"].as_str().unwrap();

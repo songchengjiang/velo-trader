@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 clap.workspace = true
 engine-dylib.workspace = true
+futures-util = "0.3"
 nautilus-model.workspace = true
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 rust_decimal.workspace = true

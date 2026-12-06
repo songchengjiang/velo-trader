@@ -31,7 +31,7 @@ cargo run --locked -p velod
 cargo run --locked -p velo-cli
 ```
 
-CLI 启动后在 `velo>` 提示符等待输入。用 `query instruments` 查看可用品种，用 `use <symbol>` 选中品种后再下单或查询当前品种。离线模拟可选择 `BTC` 永续。
+CLI 启动后在 `velo>` 提示符等待输入。用 `query instruments` 查看可用品种。下单时可用 `for <symbol>` 指定本次交易的品种。用 `use <symbol>` 可为会话设置默认品种。离线模拟可交易 `BTC` 永续。
 
 ```text
 velo> help
@@ -134,6 +134,10 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 带 `$` 的下单金额按所选品种的报价币种计算。例如 BTC 永续的 `500$` 表示 500 USDC 的名义金额。永续的保证金和结算币种以交易所规格为准。未选品种时，`query balance` 显示账户余额概览。选中品种或用 `for <symbol>` 指定后，永续使用对应的保证金或抵押品余额口径，现货和结果市场显示钱包币种余额与持有量。`close`、`protect`、只减仓、随单保护、杠杆和保证金操作适用于永续。现货和结果资产的持有量通过买卖调整。
 
+`buy 100$ for BTC` 直接买入 BTC 永续，`limit buy 100$ at 2500 for ETH` 直接提交 ETH 永续限价单，`close 25% for BTC` 按比例减 BTC 永续仓位。显式品种适用于本条命令，并优先于当前会话的默认品种。`cancel all for ETH` 只撤 ETH 永续挂单。
+
+`close all` 在未选品时平掉账户的永续仓位，选中品种时只平该品种。`close all for BTC` 明确只平 BTC 永续。服务提交只减仓市价单并逐品种报告成交；处理结果可通过 `query positions` 确认。撤销已有挂单或原生 TWAP 使用相应的 `cancel` 命令。
+
 可用 `buy 10%`、`limit buy 10% at 50000` 或 `sell 25% reduce` 指定下单比例。普通永续委托按 Hyperliquid 返回的买入或卖出可交易量计算。现货买入按可用报价币余额计算，卖出按可用持币量计算。永续带 `reduce` 时按当前仓位大小计算。下单比例须大于 0% 且不超过 100%，换算数量按品种步长向下取整，继续执行现有风控检查。
 
 以下委托价格和数量以选中 BTC 永续为例。
@@ -215,7 +219,7 @@ HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS=<主网交易账户地址>
 cargo run --locked -p velod -- --environment mainnet --execute
 ```
 
-启动时会在主网核对钱包授权。等 `velod` 输出 `mainnet_execution_ready` 后，CLI 可直接运行 `query balance`、`query positions`、`query orders` 等账户查询。用 `use <symbol>` 选择品种后可以提交委托。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态存入 `.velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
+启动时会在主网核对钱包授权。等 `velod` 输出 `mainnet_execution_ready` 后，CLI 可直接运行 `query balance`、`query positions`、`query orders` 等账户查询。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态存入 `.velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
 
 ## Windows 引擎替换验收
 

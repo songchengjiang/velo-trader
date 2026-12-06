@@ -8,9 +8,10 @@ use serde_json::Value;
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
-        AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CommandResult,
-        ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind,
-        RecoveryState, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
+        CloseBatchResult, CommandResult, ExchangeResult, InstrumentInfo, MarketProduct,
+        ProtectedEntryResult, ProtectionKind, RecoveryState, ScaleOrderOutcome, ScaleResult,
+        TwapHistoryRow,
     },
 };
 
@@ -190,6 +191,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             "",
         ),
         ExchangeResult::CancelBatch(batch) => write_cancel_batch(output, batch),
+        ExchangeResult::CloseBatch(batch) => write_close_batch(output, batch),
         ExchangeResult::TwapPlaced(receipt) => table(
             output,
             "TWAP Order Receipt",
@@ -586,6 +588,61 @@ fn write_cancel_batch(output: &mut impl Write, batch: &CancelBatchResult) -> io:
     )
 }
 
+fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::Result<()> {
+    table(
+        output,
+        "Close Results",
+        [
+            "Instrument",
+            "Outcome",
+            "Order ID",
+            "Order Status",
+            "Quantity",
+            "Filled",
+            "Message",
+        ],
+        batch.items.iter().map(|item| {
+            let (outcome, order, error) = match &item.outcome {
+                CloseBatchOutcome::Flat => ("FLAT", None, None),
+                CloseBatchOutcome::Submitted(order) if item.outcome.is_incomplete() => {
+                    ("INCOMPLETE", Some(order), None)
+                }
+                CloseBatchOutcome::Submitted(order) => ("SUBMITTED", Some(order), None),
+                CloseBatchOutcome::Failed(error) => ("FAILED", None, Some(error)),
+                CloseBatchOutcome::Unknown(error) => ("UNKNOWN", None, Some(error)),
+            };
+            [
+                item.instrument.to_string(),
+                outcome.into(),
+                optional(order.map(|report| report.venue_order_id)),
+                optional(order.map(|report| report.order_status)),
+                optional(order.map(|report| report.quantity)),
+                optional(order.map(|report| report.filled_qty)),
+                optional(error),
+            ]
+        }),
+        "No open perpetual positions",
+    )?;
+    if batch.omitted > 0 {
+        writeln!(
+            output,
+            "  {} additional results omitted. Run 'query positions' and 'query pending'.",
+            batch.omitted
+        )?;
+    }
+    if batch
+        .items
+        .iter()
+        .any(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
+    {
+        writeln!(
+            output,
+            "  Check remaining positions with 'query positions for <symbol>'."
+        )?;
+    }
+    Ok(())
+}
+
 fn write_orders(
     output: &mut impl Write,
     title: &str,
@@ -901,9 +958,10 @@ mod tests {
     };
     use serde_json::json;
     use velo_command::protocol::{
-        AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CommandError,
-        InstrumentPage, PendingOrder, PendingOrders, ProtectionLegResult, RecoveryStatus,
-        RiskStatus, ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult, TwapPlacedResult,
+        AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CloseBatchItem,
+        CommandError, InstrumentPage, PendingOrder, PendingOrders, ProtectionLegResult,
+        RecoveryStatus, RiskStatus, ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult,
+        TwapPlacedResult,
     };
 
     #[test]
@@ -1080,6 +1138,82 @@ mod tests {
         ));
         assert!(has_row(&rendered, &["987656", "NOT SENT", "-"]));
         assert!(crate::incomplete_exchange(Some(&result)).is_some());
+    }
+
+    #[test]
+    fn close_batch_displays_partial_fills_and_unknown_orders() {
+        let bitcoin = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let ether = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let report = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            bitcoin,
+            None,
+            VenueOrderId::new("123456"),
+            Some(OrderSide::Sell),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Canceled,
+            Quantity::from("0.010"),
+            Quantity::from("0.003"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let partial = ExchangeResult::CloseBatch(CloseBatchResult {
+            items: vec![CloseBatchItem {
+                instrument: bitcoin,
+                outcome: CloseBatchOutcome::Submitted(report.clone()),
+            }],
+            omitted: 0,
+        });
+        assert!(crate::incomplete_exchange(Some(&partial)).is_some());
+
+        let batch = ExchangeResult::CloseBatch(CloseBatchResult {
+            items: vec![
+                CloseBatchItem {
+                    instrument: bitcoin,
+                    outcome: CloseBatchOutcome::Submitted(report),
+                },
+                CloseBatchItem {
+                    instrument: ether,
+                    outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                        "order_outcome_unknown",
+                        "Look up the order by CLOID",
+                    )),
+                },
+            ],
+            omitted: 2,
+        });
+        let mut output = Vec::new();
+        write_exchange(&mut output, &batch).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "BTC-USD-PERP.HYPERLIQUID",
+                "INCOMPLETE",
+                "123456",
+                "CANCELED",
+                "0.010",
+                "0.003",
+                "-",
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "ETH-USD-PERP.HYPERLIQUID",
+                "UNKNOWN",
+                "-",
+                "-",
+                "-",
+                "-",
+                "order_outcome_unknown: Look up the order by CLOID",
+            ]
+        ));
+        assert!(rendered.contains("2 additional results omitted"));
+        assert!(crate::incomplete_exchange(Some(&batch)).is_some());
     }
 
     #[test]
