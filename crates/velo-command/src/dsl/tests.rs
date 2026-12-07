@@ -1435,6 +1435,7 @@ fn parses_strategy_lifecycle_commands() {
             "strat start observe_btc",
             StrategyCommand::Start {
                 target: target.clone(),
+                candle_interval: None,
             },
         ),
         (
@@ -1517,6 +1518,7 @@ fn strategy_start_accepts_a_run_id_with_optional_instrument_override() {
         Action::Strategy {
             command: StrategyCommand::Start {
                 target: run_id.into(),
+                candle_interval: None,
             },
         }
     );
@@ -1563,6 +1565,97 @@ fn strategy_start_can_select_an_instrument() {
             "{input}"
         );
     }
+}
+
+#[test]
+fn strategy_start_accepts_one_case_sensitive_candle_interval_with_an_instrument() {
+    for (input, period) in [
+        ("strat start observe_btc candle 1m for HYPE/USDC", "1m"),
+        ("strat start observe_btc for HYPE/USDC candle 1M", "1M"),
+    ] {
+        let compiled = compile(input).unwrap();
+        assert_eq!(
+            compiled.action,
+            Action::Strategy {
+                command: StrategyCommand::Start {
+                    target: "observe_btc".into(),
+                    candle_interval: Some(period.into()),
+                },
+            }
+        );
+        assert_eq!(compiled.instrument.as_deref(), Some("HYPE/USDC"));
+    }
+
+    let restart = compile("strat start 396-1796557780201546400 candle 2m").unwrap();
+    assert_eq!(restart.instrument, None);
+    assert_eq!(
+        restart.action,
+        Action::Strategy {
+            command: StrategyCommand::Start {
+                target: "396-1796557780201546400".into(),
+                candle_interval: Some("2m".into()),
+            },
+        }
+    );
+}
+
+#[test]
+fn strategy_start_candle_errors_preserve_contextual_help() {
+    for input in [
+        "strat start observe_btc candle",
+        "strat start observe_btc for BTC candle 1",
+    ] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "incomplete_input",
+            "{input}"
+        );
+        assert!(
+            help_for_expression(input)
+                .unwrap()
+                .syntax
+                .contains("[candle")
+        );
+    }
+    for input in [
+        "strat start observe_btc candle invalid",
+        "strat start observe_btc candle 0m",
+        "strat start observe_btc candle 1.5m",
+        "strat start observe_btc candle 1H",
+        "strat start observe_btc candle 1 m",
+        "strat start observe_btc candle 1m 5m",
+        "strat start observe_btc candle 1m,",
+        "strat start observe_btc candle 1m,5m for BTC",
+        "strat start observe_btc for BTC candle 1m, 5m",
+        "strat start observe_btc candle 1m candle 5m",
+    ] {
+        assert_eq!(
+            compile(input).unwrap_err().code,
+            "invalid_candle_interval",
+            "{input}"
+        );
+        assert_eq!(help_for_expression(input).unwrap().name, "strat");
+    }
+    assert_eq!(
+        compile("strat stop observe_btc candle 1m")
+            .unwrap_err()
+            .code,
+        "invalid_syntax"
+    );
+}
+
+#[test]
+fn strategy_start_without_candles_keeps_the_existing_wire_shape() {
+    let wire = serde_json::json!({"operation": "start", "target": "observe_btc"});
+    let command: StrategyCommand = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(
+        command,
+        StrategyCommand::Start {
+            target: "observe_btc".into(),
+            candle_interval: None,
+        }
+    );
+    assert_eq!(serde_json::to_value(command).unwrap(), wire);
 }
 
 #[test]

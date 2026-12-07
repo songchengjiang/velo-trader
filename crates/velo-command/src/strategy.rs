@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use nautilus_model::{
-    data::{QuoteTick, TradeTick},
+    data::{Bar, OrderBookDeltas, QuoteTick, TradeTick},
     enums::OrderSide,
     identifiers::InstrumentId,
 };
@@ -21,6 +21,12 @@ pub enum StrategyHostRequest {
     TradeTick {
         trade: TradeTick,
     },
+    BookDeltas {
+        deltas: Box<OrderBookDeltas>,
+    },
+    Bar {
+        bar: Bar,
+    },
     Stop,
     FinishStop,
     QueryResult {
@@ -36,11 +42,20 @@ pub enum StrategyHostRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StrategyHostReply {
-    Ready,
+    Ready { callbacks: StrategyMarketCallbacks },
     Completed { logs: Vec<String> },
     Failed { message: String },
     Query { id: u32, query: StrategyQuery },
     Trade { id: u32, trade: StrategyTrade },
+}
+
+/// Market callbacks registered by a strategy when its host loads the module.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct StrategyMarketCallbacks {
+    pub quote: bool,
+    pub trade: bool,
+    pub book_deltas: bool,
+    pub bar: bool,
 }
 
 pub const MAX_STRATEGY_TRADES: usize = 8;
@@ -249,6 +264,12 @@ pub struct StrategyStatus {
     pub quotes_processed: u64,
     #[serde(default)]
     pub trades_processed: u64,
+    #[serde(default)]
+    pub book_updates_processed: u64,
+    #[serde(default)]
+    pub bars_processed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candle_interval: Option<String>,
     pub recent_logs: Vec<String>,
     pub last_error: Option<String>,
 }

@@ -19,10 +19,12 @@ use velo_command::{
     strategy::{StrategyQuery, StrategyTrade},
 };
 
+#[cfg(test)]
+use crate::market_data::MarketData;
 use crate::{
     execution::{AccountQuery, close},
     live::LiveExecution,
-    market_data::{MarketData, MarketFeed, MarketQuotes, StrategyFeeds},
+    market_data::{MarketFeed, MarketQuotes, StrategyFeeds},
     reporting::{Report, Reports},
     strategy::StrategyManager,
 };
@@ -40,6 +42,7 @@ pub(crate) struct StrategyQueries {
 }
 
 impl StrategyQueries {
+    #[cfg(test)]
     pub(crate) fn new(
         environment: Environment,
         market_data: Option<MarketData>,
@@ -556,7 +559,12 @@ pub async fn run(
         Some(feed) => (Some(feed.latest), Some(feed.strategy_events)),
         None => (None, None),
     };
-    let commands = StrategyQueries::new(environment, market_data, execution, markets.clone());
+    let commands = StrategyQueries {
+        environment,
+        quotes: MarketQuotes::with_strategy_source(market_data, strategy_events.as_deref()),
+        execution,
+        markets: markets.clone(),
+    };
     let strategies = Arc::new(StrategyManager::new(
         environment,
         strategy_events,

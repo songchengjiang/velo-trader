@@ -6,7 +6,7 @@ use deno_core::{
     ResolutionKind, RuntimeOptions, op2, serde_v8, v8,
 };
 use deno_error::JsErrorBox;
-use nautilus_model::data::{QuoteTick, TradeTick};
+use nautilus_model::data::{Bar, OrderBookDeltas, QuoteTick, TradeTick};
 use oxc::{
     allocator::Allocator,
     codegen::Codegen,
@@ -16,7 +16,8 @@ use oxc::{
     transformer::{TransformOptions, Transformer},
 };
 use velo_command::strategy::{
-    MAX_STRATEGY_TRADES, StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+    MAX_STRATEGY_TRADES, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
+    StrategyTrade, StrategyTradeResult,
 };
 
 use crate::connection::Connection;
@@ -70,6 +71,8 @@ pub struct StrategyRuntime {
 pub enum MarketEvent<'a> {
     Quote(&'a QuoteTick),
     Trade(&'a TradeTick),
+    BookDeltas(&'a OrderBookDeltas),
+    Bar(&'a Bar),
 }
 
 impl StrategyRuntime {
@@ -77,7 +80,7 @@ impl StrategyRuntime {
         path: &Path,
         source: &str,
         connection: Option<Connection>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, StrategyMarketCallbacks), String> {
         let source = transpile(path, source)?;
         let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE)?;
         let mut runtime = JsRuntime::try_new(RuntimeOptions {
@@ -118,12 +121,28 @@ impl StrategyRuntime {
                 v8::Global::new(scope, v8::Local::<v8::Value>::from(trade_limit)),
             ]
         };
-        let invoke = runtime
+        let prepared = runtime
             .call_with_args(&bootstrap, &args)
             .await
             .map_err(|error| error.to_string())?;
-        let invoke = as_function(&mut runtime, invoke)?;
-        Ok(Self { invoke, runtime })
+        let (invoke, callbacks) = {
+            deno_core::scope!(scope, &mut runtime);
+            let prepared = v8::Local::new(scope, prepared);
+            let prepared =
+                v8::Local::<v8::Array>::try_from(prepared).map_err(|error| error.to_string())?;
+            let invoke = prepared
+                .get_index(scope, 0)
+                .ok_or("Missing strategy dispatcher")?;
+            let invoke =
+                v8::Local::<v8::Function>::try_from(invoke).map_err(|error| error.to_string())?;
+            let callbacks = prepared
+                .get_index(scope, 1)
+                .ok_or("Missing strategy market callbacks")?;
+            let callbacks =
+                serde_v8::from_v8(scope, callbacks).map_err(|error| error.to_string())?;
+            (v8::Global::new(scope, invoke), callbacks)
+        };
+        Ok((Self { invoke, runtime }, callbacks))
     }
 
     pub async fn invoke(
@@ -137,6 +156,8 @@ impl StrategyRuntime {
             let argument = match event {
                 Some(MarketEvent::Quote(tick)) => serde_v8::to_v8(scope, tick),
                 Some(MarketEvent::Trade(tick)) => serde_v8::to_v8(scope, tick),
+                Some(MarketEvent::BookDeltas(deltas)) => serde_v8::to_v8(scope, deltas),
+                Some(MarketEvent::Bar(bar)) => serde_v8::to_v8(scope, bar),
                 None => Ok(v8::undefined(scope).into()),
             }
             .map_err(|error| error.to_string())?;
@@ -152,6 +173,8 @@ impl StrategyRuntime {
         let hook = match event {
             MarketEvent::Quote(_) => "on_quote",
             MarketEvent::Trade(_) => "on_trade",
+            MarketEvent::BookDeltas(_) => "on_book_deltas",
+            MarketEvent::Bar(_) => "on_bar",
         };
         self.invoke(hook, Some(event)).await
     }
@@ -265,13 +288,51 @@ impl ModuleLoader for StrategyLoader {
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::AggressorSide,
+        data::{BookOrder, OrderBookDelta},
+        enums::{AggressorSide, BookAction, OrderSide, RecordFlag},
         identifiers::{InstrumentId, TradeId},
         types::{Price, Quantity},
     };
-    use velo_command::protocol::CommandError;
+    use serde_json::json;
+    use velo_command::{
+        ipc::{read_frame_sync, write_frame_sync},
+        protocol::CommandError,
+        strategy::StrategyHostRequest,
+    };
 
     use super::*;
+
+    #[tokio::test]
+    async fn advertises_only_registered_market_callbacks_from_the_validated_hooks() {
+        let source = r#"
+            let quoteReads = 0;
+            let tradeReads = 0;
+            export default {
+                get on_quote() {
+                    if (++quoteReads !== 1) throw new Error("Quote hook read twice");
+                    return () => {};
+                },
+                get on_trade() {
+                    if (++tradeReads !== 1) throw new Error("Trade hook read twice");
+                    return undefined;
+                },
+                on_bar() {},
+                on_start(ctx) { ctx.log(`${quoteReads}/${tradeReads}`); },
+            };
+        "#;
+        let (mut runtime, callbacks) = StrategyRuntime::new(Path::new("hooks.ts"), source, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            callbacks,
+            StrategyMarketCallbacks {
+                quote: true,
+                bar: true,
+                ..StrategyMarketCallbacks::default()
+            }
+        );
+        assert_eq!(runtime.invoke("on_start", None).await.unwrap(), ["1/1"]);
+    }
 
     #[tokio::test]
     async fn native_quote_keeps_exact_timestamps_in_typescript() {
@@ -291,7 +352,7 @@ mod tests {
             1_765_000_000_000_000_001u64.into(),
             1_765_000_000_000_000_002u64.into(),
         );
-        let mut runtime = StrategyRuntime::new(Path::new("quote.ts"), source, None)
+        let (mut runtime, _) = StrategyRuntime::new(Path::new("quote.ts"), source, None)
             .await
             .unwrap();
         let logs = runtime
@@ -328,7 +389,7 @@ mod tests {
             1_765_000_000_000_000_001u64.into(),
             1_765_000_000_000_000_002u64.into(),
         );
-        let mut runtime = StrategyRuntime::new(Path::new("trade.ts"), source, None)
+        let (mut runtime, _) = StrategyRuntime::new(Path::new("trade.ts"), source, None)
             .await
             .unwrap();
         let logs = runtime
@@ -343,6 +404,182 @@ mod tests {
                     r#""9007199254740993","1765000000000000001","1765000000000000002"]"#,
                 ),
                 "Strategy trade connection is unavailable",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn book_callback_preserves_native_fields_and_freezes_every_delta() {
+        let source = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                on_book_deltas(ctx, batch) {
+                    const [clear, add] = batch.deltas;
+                    ctx.log(JSON.stringify([
+                        batch.instrument_id, batch.flags, batch.sequence, batch.ts_event, batch.ts_init,
+                    ]));
+                    ctx.log(JSON.stringify([
+                        clear.type, clear.action, clear.order.side, clear.order.order_id, clear.flags,
+                        clear.sequence, clear.ts_event, clear.ts_init,
+                    ]));
+                    ctx.log(JSON.stringify([
+                        add.type, add.instrument_id, add.action, add.order.side, add.order.price,
+                        add.order.size, add.order.order_id, add.sequence, add.ts_event, add.ts_init,
+                    ]));
+                    ctx.log(String([
+                        batch, batch.deltas, clear, clear.order, add, add.order,
+                    ].every(Object.isFrozen)));
+                    try {
+                        ctx.query.status();
+                    } catch (error) {
+                        ctx.log(error.message);
+                    }
+                },
+            });
+        "#;
+        let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let deltas = OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(
+                    instrument_id,
+                    2,
+                    1_765_000_000_000_000_001_u64.into(),
+                    1_765_000_000_000_000_002_u64.into(),
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("44000.200000001"),
+                        Quantity::from("0.00400"),
+                        u64::MAX,
+                    ),
+                    RecordFlag::F_LAST as u8,
+                    9_007_199_254_740_993,
+                    1_765_000_000_000_000_003_u64.into(),
+                    1_765_000_000_000_000_004_u64.into(),
+                ),
+            ],
+        );
+        let request = StrategyHostRequest::BookDeltas {
+            deltas: Box::new(deltas),
+        };
+        let mut wire = Vec::new();
+        write_frame_sync(&mut wire, &request).unwrap();
+        let Some(StrategyHostRequest::BookDeltas { deltas }) =
+            read_frame_sync(&mut wire.as_slice()).unwrap()
+        else {
+            panic!("Expected native order book deltas");
+        };
+        let (mut runtime, callbacks) = StrategyRuntime::new(Path::new("book.ts"), source, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            callbacks,
+            StrategyMarketCallbacks {
+                book_deltas: true,
+                ..StrategyMarketCallbacks::default()
+            }
+        );
+        assert_eq!(
+            runtime
+                .invoke_market(MarketEvent::BookDeltas(&deltas))
+                .await
+                .unwrap(),
+            [
+                json!([
+                    "BTC-USD-PERP.HYPERLIQUID",
+                    128,
+                    "9007199254740993",
+                    "1765000000000000003",
+                    "1765000000000000004"
+                ])
+                .to_string(),
+                json!([
+                    "OrderBookDelta",
+                    "CLEAR",
+                    "NO_ORDER_SIDE",
+                    "0",
+                    32,
+                    "2",
+                    "1765000000000000001",
+                    "1765000000000000002"
+                ])
+                .to_string(),
+                json!([
+                    "OrderBookDelta",
+                    "BTC-USD-PERP.HYPERLIQUID",
+                    "ADD",
+                    "BUY",
+                    "44000.200000001",
+                    "0.00400",
+                    "18446744073709551615",
+                    "9007199254740993",
+                    "1765000000000000003",
+                    "1765000000000000004"
+                ])
+                .to_string(),
+                "true".into(),
+                "Strategy query connection is unavailable".into(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bar_callback_preserves_native_ohlcv_and_accepts_trade_requests() {
+        let source = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                on_bar(ctx, bar) {
+                    ctx.log(JSON.stringify([
+                        bar.type, bar.bar_type, bar.open, bar.high, bar.low, bar.close, bar.volume,
+                        bar.ts_event, bar.ts_init, Object.isFrozen(bar),
+                    ]));
+                    ctx.trade.market({ side: 'BUY', amount: '0.01' })
+                        .catch((error) => ctx.log(error.message));
+                },
+            });
+        "#;
+        let bar = Bar::new(
+            "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"
+                .parse()
+                .unwrap(),
+            Price::from("44000.100000001"),
+            Price::from("44001.200000002"),
+            Price::from("43999.000000003"),
+            Price::from("44000.900000004"),
+            Quantity::from("0.40400"),
+            1_765_000_000_000_000_001_u64.into(),
+            1_765_000_000_000_000_002_u64.into(),
+        );
+        let mut wire = Vec::new();
+        write_frame_sync(&mut wire, &StrategyHostRequest::Bar { bar }).unwrap();
+        let Some(StrategyHostRequest::Bar { bar }) = read_frame_sync(&mut wire.as_slice()).unwrap()
+        else {
+            panic!("Expected a native bar");
+        };
+        let (mut runtime, _) = StrategyRuntime::new(Path::new("bar.ts"), source, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.invoke_market(MarketEvent::Bar(&bar)).await.unwrap(),
+            [
+                json!([
+                    "Bar",
+                    "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL",
+                    "44000.100000001",
+                    "44001.200000002",
+                    "43999.000000003",
+                    "44000.900000004",
+                    "0.40400",
+                    "1765000000000000001",
+                    "1765000000000000002",
+                    true
+                ])
+                .to_string(),
+                "Strategy trade connection is unavailable".into(),
             ]
         );
     }
@@ -383,7 +620,7 @@ mod tests {
                 },
             };
         "#;
-        let mut runtime = StrategyRuntime::new(Path::new("query.ts"), source, None)
+        let (mut runtime, _) = StrategyRuntime::new(Path::new("query.ts"), source, None)
             .await
             .unwrap();
         assert_eq!(
@@ -405,7 +642,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_async_strategy_hooks() {
         let source = "export default { async on_start() {} };";
-        let mut runtime = StrategyRuntime::new(Path::new("async.ts"), source, None)
+        let (mut runtime, _) = StrategyRuntime::new(Path::new("async.ts"), source, None)
             .await
             .unwrap();
         let error = runtime.invoke("on_start", None).await.unwrap_err();
@@ -451,7 +688,7 @@ mod tests {
                     ctx.trade.close().catch((error) => ctx.log(error.message));
                     ctx.log(`submitted ${submitted}`);
                 },
-            }}, 8);
+            }}, 8)[0];
         "#;
         let mut runtime = JsRuntime::new(RuntimeOptions::default());
         let invoke = runtime

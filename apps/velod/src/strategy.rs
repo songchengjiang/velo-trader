@@ -9,7 +9,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use engine_dylib::hyperliquid::{HyperliquidEnvironment, TestnetMarketCatalog};
+use engine_dylib::hyperliquid::{
+    HyperliquidBarInterval, HyperliquidEnvironment, TestnetMarketCatalog, candle_bar_type,
+};
 use futures_util::future::join_all;
 use nautilus_model::{
     identifiers::InstrumentId,
@@ -29,7 +31,8 @@ use velo_command::{
     protocol::{CommandError, Environment},
     strategy::{
         MAX_STRATEGY_TRADES, STRATEGY_STOP_TIMEOUT, StrategyHostReply, StrategyHostRequest,
-        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade,
+        StrategyTradeResult,
     },
 };
 
@@ -74,12 +77,13 @@ impl RunRegistry {
         let Some(index) = self.entries.iter().position(|run| run.started == started) else {
             return;
         };
-        self.entries.remove(index);
+        let run = self.entries.remove(index).expect("Found the stopped run");
         self.stopped.push_back(StoppedRun {
             started,
             run_id: status.run_id.clone(),
             name: status.name.clone(),
             instrument_id: status.instrument_id,
+            candle_interval: run.candle_interval,
         });
         self.record_finish(started);
     }
@@ -100,6 +104,7 @@ struct StoppedRun {
     run_id: String,
     name: String,
     instrument_id: Option<InstrumentId>,
+    candle_interval: Option<HyperliquidBarInterval>,
 }
 
 enum StrategyMarkets {
@@ -126,6 +131,7 @@ enum MarketSource {
 
 struct ManagedRun {
     started: u128,
+    candle_interval: Option<HyperliquidBarInterval>,
     status: watch::Receiver<StrategyStatus>,
     commands: mpsc::Sender<Control>,
     shutdown: oneshot::Sender<()>,
@@ -237,8 +243,16 @@ impl StrategyManager {
                     .collect();
                 Ok(summarize_runs(statuses))
             }
-            StrategyCommand::Start { target } => self
-                .start_target(target, explicit_instrument, session_instrument)
+            StrategyCommand::Start {
+                target,
+                candle_interval,
+            } => self
+                .start_target(
+                    target,
+                    explicit_instrument,
+                    session_instrument,
+                    candle_interval.as_deref(),
+                )
                 .await
                 .map(|status| vec![status]),
             StrategyCommand::Pause { target } => self.control(target, ControlAction::Pause).await,
@@ -256,6 +270,7 @@ impl StrategyManager {
         target: &str,
         explicit_instrument: Option<&str>,
         session_instrument: Option<&str>,
+        candle_interval: Option<&str>,
     ) -> Result<StrategyStatus, CommandError> {
         let previous = {
             let runs = self.runs.lock().await;
@@ -263,18 +278,31 @@ impl StrategyManager {
                 .iter()
                 .find_map(|run| {
                     let status = run.status.borrow();
-                    (status.run_id == target)
-                        .then(|| (status.name.clone(), status.instrument_id, status.state))
+                    (status.run_id == target).then(|| {
+                        (
+                            status.name.clone(),
+                            status.instrument_id,
+                            status.state,
+                            run.candle_interval,
+                        )
+                    })
                 })
                 .or_else(|| {
                     runs.stopped
                         .iter()
                         .find(|run| run.run_id == target)
-                        .map(|run| (run.name.clone(), run.instrument_id, StrategyState::Stopped))
+                        .map(|run| {
+                            (
+                                run.name.clone(),
+                                run.instrument_id,
+                                StrategyState::Stopped,
+                                run.candle_interval,
+                            )
+                        })
                 })
         };
 
-        if let Some((name, instrument, state)) = previous {
+        if let Some((name, instrument, state, previous_interval)) = previous {
             if is_active(state) {
                 return Err(error(
                     "invalid_strategy_state",
@@ -295,7 +323,10 @@ impl StrategyManager {
                         ),
                     )
                 })?;
-            return self.start(&name, instrument).await;
+            let interval = candle_interval.or(previous_interval
+                .as_ref()
+                .map(HyperliquidBarInterval::as_str));
+            return self.start(&name, instrument, interval).await;
         }
 
         if looks_like_run_id(target) {
@@ -312,7 +343,7 @@ impl StrategyManager {
                 "Add 'for <symbol>' to 'strat start', or select an instrument with 'use <symbol>'.",
             )
         })?;
-        self.start(target, instrument).await
+        self.start(target, instrument, candle_interval).await
     }
 
     fn market_source(&self, selector: &str) -> Result<(InstrumentId, MarketSource), CommandError> {
@@ -372,8 +403,18 @@ impl StrategyManager {
         }
     }
 
-    async fn start(&self, target: &str, selector: &str) -> Result<StrategyStatus, CommandError> {
+    async fn start(
+        &self,
+        target: &str,
+        selector: &str,
+        candle_interval: Option<&str>,
+    ) -> Result<StrategyStatus, CommandError> {
         let (instrument_id, market_source) = self.market_source(selector)?;
+        let candle_interval = candle_interval
+            .map(str::parse::<HyperliquidBarInterval>)
+            .transpose()
+            .map_err(|failure| error("invalid_candle_interval", failure.to_string()))?;
+        let bar_type = candle_interval.map(|interval| candle_bar_type(instrument_id, interval));
         let name = target.strip_suffix(".ts").unwrap_or(target);
         if name.is_empty()
             || !name
@@ -420,11 +461,19 @@ impl StrategyManager {
             state: StrategyState::Starting,
             quotes_processed: 0,
             trades_processed: 0,
+            book_updates_processed: 0,
+            bars_processed: 0,
+            candle_interval: candle_interval.map(|interval| interval.as_str().into()),
             recent_logs: Vec::new(),
             last_error: None,
         };
-        let market = MarketTransport::create(instrument_id, market_source, &mut runs.market_relays)
-            .map_err(|failure| error("strategy_market_transport_failed", failure.to_string()))?;
+        let market = MarketTransport::create(
+            instrument_id,
+            market_source,
+            bar_type,
+            &mut runs.market_relays,
+        )
+        .map_err(|failure| error("strategy_market_transport_failed", failure.to_string()))?;
         let (status, observed) = watch::channel(initial.clone());
         let (commands, receiver) = mpsc::channel(8);
         let (shutdown, stopping) = oneshot::channel();
@@ -446,6 +495,7 @@ impl StrategyManager {
         });
         runs.entries.push_front(ManagedRun {
             started,
+            candle_interval,
             status: observed,
             commands,
             shutdown,
@@ -758,13 +808,13 @@ impl Host {
         })
     }
 
-    async fn ready(&mut self) -> io::Result<()> {
+    async fn ready(&mut self) -> io::Result<StrategyMarketCallbacks> {
         match timeout(HOST_START_TIMEOUT, self.read())
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "Strategy host startup timed out")
             })?? {
-            StrategyHostReply::Ready => Ok(()),
+            StrategyHostReply::Ready { callbacks } => Ok(callbacks),
             StrategyHostReply::Failed { message } => Err(io::Error::other(message)),
             _ => Err(io::Error::other("Host did not send its ready frame")),
         }
@@ -790,6 +840,8 @@ impl Host {
             StrategyHostRequest::Start { .. }
                 | StrategyHostRequest::Quote { .. }
                 | StrategyHostRequest::TradeTick { .. }
+                | StrategyHostRequest::BookDeltas { .. }
+                | StrategyHostRequest::Bar { .. }
         );
         let accepts_cancel = matches!(request, StrategyHostRequest::Stop);
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
@@ -846,7 +898,7 @@ impl Host {
                     .await
                     .map_err(callback_timed_out)??;
                 }
-                StrategyHostReply::Ready => {
+                StrategyHostReply::Ready { .. } => {
                     return Err(io::Error::other("Invalid strategy callback response"));
                 }
             }
@@ -1040,11 +1092,14 @@ async fn supervise(
         })?;
     let startup = {
         let start = async {
-            host.ready().await?;
+            let callbacks = host.ready().await?;
+            if !callbacks.bar {
+                status.send_modify(|current| current.candle_interval = None);
+            }
             let startup = host
                 .callback(StrategyHostRequest::Start { instrument_id })
                 .await?;
-            Ok::<_, io::Error>(Startup::Ready(market.activate().await?, startup))
+            Ok::<_, io::Error>(Startup::Ready(market.activate(callbacks).await?, startup))
         };
         tokio::pin!(start);
         loop {
@@ -1069,7 +1124,7 @@ async fn supervise(
     };
     let mut logs = VecDeque::new();
     publish(status, &mut logs, startup, |current| {
-        current.state = StrategyState::Running
+        current.state = StrategyState::Running;
     });
 
     let mut trade_task: Option<TradeTask> = None;
@@ -1128,21 +1183,26 @@ async fn supervise(
                 }));
             }
             update = market.next(), if running => {
-                let (request, is_quote) = match update? {
-                    StrategyMarketEvent::Quote(quote) => (StrategyHostRequest::Quote { quote }, true),
-                    StrategyMarketEvent::Trade(trade) => (StrategyHostRequest::TradeTick { trade }, false),
+                let event = update?;
+                let request = match &event {
+                    StrategyMarketEvent::Quote(quote) => StrategyHostRequest::Quote { quote: *quote },
+                    StrategyMarketEvent::Trade(trade) => StrategyHostRequest::TradeTick { trade: *trade },
+                    StrategyMarketEvent::BookDeltas(deltas) => StrategyHostRequest::BookDeltas { deltas: Box::new(deltas.as_ref().clone()) },
+                    StrategyMarketEvent::Bar(bar) => StrategyHostRequest::Bar { bar: *bar },
                     StrategyMarketEvent::Unavailable(reason) => {
-                        status.send_modify(|current| current.last_error = Some(bounded(&reason)));
+                        status.send_modify(|current| current.last_error = Some(bounded(reason)));
                         continue;
                     }
                 };
                 let output = host.callback(request).await?;
                 publish(status, &mut logs, output, |current| {
-                    if is_quote {
-                        current.quotes_processed += 1;
-                        current.last_error = None;
-                    } else {
-                        current.trades_processed += 1;
+                    current.last_error = None;
+                    match event {
+                        StrategyMarketEvent::Quote(_) => current.quotes_processed += 1,
+                        StrategyMarketEvent::Trade(_) => current.trades_processed += 1,
+                        StrategyMarketEvent::BookDeltas(_) => current.book_updates_processed += 1,
+                        StrategyMarketEvent::Bar(_) => current.bars_processed += 1,
+                        StrategyMarketEvent::Unavailable(_) => unreachable!("feed availability is handled before callbacks"),
                     }
                 });
             }
@@ -1217,6 +1277,7 @@ mod tests {
                 run_id: started.to_string(),
                 name: "observe_btc".into(),
                 instrument_id: None,
+                candle_interval: None,
             });
             registry.record_finish(started);
         }

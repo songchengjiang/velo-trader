@@ -846,10 +846,33 @@ fn cli_simulates_every_dsl_action() {
     service.stop();
 }
 
+fn write_quote_trace(path: &Path) {
+    std::fs::write(
+        path.join("observe_btc.ts"),
+        r#"
+import { VeloStrategy, type QuoteTick } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log("observe_btc started");
+  },
+  on_quote(ctx, quote: QuoteTick) {
+    ctx.log(`${quote.instrument_id} bid=${quote.bid_price} ask=${quote.ask_price} ts=${quote.ts_event}`);
+  },
+  on_stop(ctx) {
+    ctx.log("observe_btc stopped");
+  },
+});
+"#,
+    )
+    .unwrap();
+}
+
 #[test]
 fn cli_runs_a_repeatable_native_quote_trace_in_a_typescript_strategy() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
-    let service = RunningService::spawn_offline(lines, Some(&path), Environment::Paper);
+    let path = tempfile::tempdir().unwrap();
+    write_quote_trace(path.path());
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
     let start = service.strategy("strat start observe_btc for btc");
     assert_eq!(start["state"], "starting");
     assert_eq!(start["instrument_id"], "BTC-USD-PERP.HYPERLIQUID");
@@ -901,14 +924,169 @@ fn cli_runs_a_repeatable_native_quote_trace_in_a_typescript_strategy() {
 }
 
 #[test]
+fn paper_strategies_receive_ordered_native_book_and_bar_callbacks() {
+    let path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        path.path().join("market_trace.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx, quote) {
+    ctx.log(JSON.stringify(["quote", quote.bid_price, quote.ask_price, quote.ts_event]));
+  },
+  on_trade(ctx, trade) {
+    ctx.log(JSON.stringify(["trade", trade.trade_id, trade.price, trade.ts_event]));
+  },
+  on_book_deltas(ctx, book) {
+    if (book.instrument_id !== "BTC-USD-PERP.HYPERLIQUID") throw new Error("Wrong book instrument");
+    const orders = book.deltas.map(({ action, order, flags }) => [
+      action, order.side, order.price, order.size, order.order_id, flags,
+    ]);
+    ctx.log(JSON.stringify(["book", book.sequence, book.flags, book.ts_event, book.ts_init, orders]));
+  },
+  on_bar(ctx, bar) {
+    ctx.log(JSON.stringify([
+      bar.type, bar.bar_type, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.ts_event, bar.ts_init,
+    ]));
+  },
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path.path().join("no_candles.ts"),
+        r#"export default {
+  on_quote() {},
+  on_bar() { throw new Error("Unexpected candle subscription"); },
+};"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path.path().join("bars_only.ts"),
+        r#"export default { on_bar(ctx, bar) { ctx.log(bar.bar_type); } };"#,
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
+    let first = service.strategy("strat start market_trace for btc candle 1m");
+    let second = service.strategy("strat start market_trace for btc candle 5m");
+    let no_candles = service.strategy("strat start no_candles for btc");
+    let bars_only = service.strategy("strat start bars_only for btc candle 5m");
+    let first_id = first["run_id"].as_str().unwrap();
+    let second_id = second["run_id"].as_str().unwrap();
+    let no_candles_id = no_candles["run_id"].as_str().unwrap();
+    let bars_only_id = bars_only["run_id"].as_str().unwrap();
+    assert_ne!(first_id, second_id);
+    for (id, step, first_open) in [
+        (first_id, 1, 1_699_999_800_000_000_000_u64),
+        (second_id, 5, 1_699_998_900_000_000_000_u64),
+    ] {
+        let expected: Vec<Value> = (0_u64..3)
+            .flat_map(|index| {
+                let quote_time = 1_700_000_000_000_000_000 + index * 1_000_000_000;
+                let candle_time = first_open + step * index * 60_000_000_000;
+                let bid = format!("{}.0", 50000 + index);
+                let ask = format!("{}.1", 50000 + index);
+                [
+                    json!(["quote", bid, ask, quote_time.to_string()]),
+                    json!([
+                        "trade",
+                        format!("paper-{}", index + 1),
+                        ask,
+                        (quote_time + 1).to_string()
+                    ]),
+                    json!([
+                        "book",
+                        (9_007_199_254_740_993 + index).to_string(),
+                        160,
+                        (quote_time + 2).to_string(),
+                        (quote_time + 1002).to_string(),
+                        [
+                            ["CLEAR", "NO_ORDER_SIDE", "0", "0", "0", 32],
+                            ["ADD", "BUY", bid, "0.001", "9007199254741010", 32],
+                            ["ADD", "SELL", ask, "0.002", "9007199254741011", 160],
+                        ],
+                    ]),
+                    json!([
+                        "Bar",
+                        format!("BTC-USD-PERP.HYPERLIQUID-{step}-MINUTE-LAST-EXTERNAL"),
+                        bid,
+                        ask,
+                        bid,
+                        ask,
+                        "0.003",
+                        candle_time.to_string(),
+                        (quote_time + 1003).to_string(),
+                    ]),
+                ]
+            })
+            .collect();
+        let run = service.strategy_until(id, |run| {
+            run["recent_logs"].as_array().unwrap().len() >= expected.len()
+        });
+        let events: Vec<Value> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| serde_json::from_str(log.as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(run["state"], "running");
+        assert_eq!(run["last_error"], Value::Null);
+        assert_eq!(run["quotes_processed"], 3);
+        assert_eq!(run["trades_processed"], 3);
+        assert_eq!(run["book_updates_processed"], 3);
+        assert_eq!(run["bars_processed"], 3);
+        assert_eq!(run["candle_interval"], json!(format!("{step}m")));
+        assert_eq!(events, expected);
+    }
+    let unsubscribed = service.strategy_until(no_candles_id, |run| run["quotes_processed"] == 3);
+    assert_eq!(unsubscribed["trades_processed"], 0);
+    assert_eq!(unsubscribed["book_updates_processed"], 0);
+    assert_eq!(unsubscribed["bars_processed"], 0);
+    assert!(unsubscribed.get("candle_interval").is_none());
+    assert_eq!(unsubscribed["state"], "running");
+
+    let bars = service.strategy_until(bars_only_id, |run| run["bars_processed"] == 3);
+    assert_eq!(bars["quotes_processed"], 0);
+    assert_eq!(bars["trades_processed"], 0);
+    assert_eq!(bars["book_updates_processed"], 0);
+    assert_eq!(bars["candle_interval"], "5m");
+    assert_eq!(
+        bars["recent_logs"],
+        json!(vec!["BTC-USD-PERP.HYPERLIQUID-5-MINUTE-LAST-EXTERNAL"; 3])
+    );
+
+    let stopped = service.strategy(&format!("strat stop {first_id}"));
+    assert_eq!(stopped["state"], "stopped");
+    let restarted = service.strategy(&format!("strat start {first_id}"));
+    let restarted_id = restarted["run_id"].as_str().unwrap();
+    assert_ne!(first_id, restarted_id);
+    let inherited = service.strategy_until(restarted_id, |run| run["bars_processed"] == 3);
+    assert_eq!(inherited["candle_interval"], "1m");
+    assert_eq!(inherited["state"], "running");
+
+    let stopped = service.strategy_runs("strat stop *");
+    assert_strategy_states(
+        &stopped,
+        &[
+            (restarted_id, "stopped"),
+            (second_id, "stopped"),
+            (no_candles_id, "stopped"),
+            (bars_only_id, "stopped"),
+        ],
+    );
+    service.stop();
+}
+
+#[test]
 fn typescript_strategy_runs_synchronous_queries_in_each_callback() {
     let path = tempfile::tempdir().unwrap();
     std::fs::write(
         path.path().join("query_probe.ts"),
         r#"
-import { defineStrategy } from "@velo/strategy-sdk";
+import { VeloStrategy } from "@velo/strategy-sdk";
 
-export default defineStrategy({
+export default VeloStrategy({
   on_start(ctx) {
     const market = ctx.query.instrument();
     const page = ctx.query.instruments();
@@ -942,10 +1120,12 @@ export default defineStrategy({
     )
     .unwrap();
     let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
-    let started = service.strategy("strat start query_probe for btc");
+    let started = service.strategy("strat start query_probe for btc candle 1m");
     let run_id = started["run_id"].as_str().unwrap();
     let status = service.strategy_until(run_id, |run| run["quotes_processed"] == 3);
     assert_eq!(status["state"], "running");
+    assert!(status.get("candle_interval").is_none());
+    assert_eq!(status["bars_processed"], 0);
     assert_eq!(status["last_error"], Value::Null);
     let stopped = service.strategy(&format!("strat stop {run_id}"));
     assert_eq!(stopped["state"], "stopped");
@@ -972,9 +1152,9 @@ fn typescript_strategy_settles_trade_promises_outside_synchronous_callbacks() {
     std::fs::write(
         path.path().join("trade_probe.ts"),
         r#"
-import { defineStrategy } from "@velo/strategy-sdk";
+import { VeloStrategy } from "@velo/strategy-sdk";
 
-export default defineStrategy({
+export default VeloStrategy({
   on_start(ctx) {
     let callbackReturned = false;
     const trade = ctx.trade.limit({ side: "BUY", amount: "0.010", price: "45000" });
@@ -1014,8 +1194,9 @@ export default defineStrategy({
 
 #[test]
 fn cli_restarts_a_stopped_strategy_by_run_id_with_its_saved_instrument() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
-    let service = RunningService::spawn_offline(lines, Some(&path), Environment::Paper);
+    let path = tempfile::tempdir().unwrap();
+    write_quote_trace(path.path());
+    let service = RunningService::spawn_offline(lines, Some(path.path()), Environment::Paper);
     let missing = service.cli(&["strat start 4294967295-1796557780201546400"]);
     assert!(!missing.status.success());
     assert_eq!(

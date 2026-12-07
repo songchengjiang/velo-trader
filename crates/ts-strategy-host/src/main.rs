@@ -10,7 +10,7 @@ use std::{
     process::ExitCode,
 };
 
-use velo_command::strategy::{StrategyHostReply, StrategyHostRequest};
+use velo_command::strategy::{StrategyHostReply, StrategyHostRequest, StrategyMarketCallbacks};
 
 use connection::{Connection, connect};
 use runtime::{MarketEvent, StrategyRuntime};
@@ -32,14 +32,16 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), Box<dyn Error>> {
     let path = source_path(std::env::args_os().skip(1))?;
     let connection = connect();
-    let mut runtime = match initialize(&path, connection.clone()).await {
-        Ok(runtime) => runtime,
+    let (mut runtime, callbacks) = match initialize(&path, connection.clone()).await {
+        Ok(prepared) => prepared,
         Err(message) => {
             connection.borrow_mut().send(&failure(message))?;
             return Ok(());
         }
     };
-    connection.borrow_mut().send(&StrategyHostReply::Ready)?;
+    connection
+        .borrow_mut()
+        .send(&StrategyHostReply::Ready { callbacks })?;
 
     let mut bound_instrument = None;
     let mut stopping = false;
@@ -67,8 +69,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
             {
                 runtime.invoke_market(MarketEvent::Trade(&trade)).await
             }
-            StrategyHostRequest::Quote { .. } | StrategyHostRequest::TradeTick { .. } => {
-                Err("Market tick does not match the strategy's instrument".to_owned())
+            StrategyHostRequest::BookDeltas { deltas }
+                if bound_instrument == Some(deltas.instrument_id) =>
+            {
+                runtime
+                    .invoke_market(MarketEvent::BookDeltas(&deltas))
+                    .await
+            }
+            StrategyHostRequest::Bar { bar } if bound_instrument == Some(bar.instrument_id()) => {
+                runtime.invoke_market(MarketEvent::Bar(&bar)).await
+            }
+            StrategyHostRequest::Quote { .. }
+            | StrategyHostRequest::TradeTick { .. }
+            | StrategyHostRequest::BookDeltas { .. }
+            | StrategyHostRequest::Bar { .. } => {
+                Err("Market event does not match the strategy's instrument".to_owned())
             }
             StrategyHostRequest::Stop if bound_instrument.is_some() => {
                 stopping = true;
@@ -101,7 +116,10 @@ fn source_path(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, &'st
     }
 }
 
-async fn initialize(path: &Path, connection: Connection) -> Result<StrategyRuntime, String> {
+async fn initialize(
+    path: &Path,
+    connection: Connection,
+) -> Result<(StrategyRuntime, StrategyMarketCallbacks), String> {
     let file =
         File::open(path).map_err(|error| format!("Could not open strategy source: {error}"))?;
     let mut source = String::new();

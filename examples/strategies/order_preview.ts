@@ -1,4 +1,4 @@
-import { defineStrategy, type StrategyTradeError } from "@velo/strategy-sdk";
+import { VeloStrategy, type StrategyTradeError } from "@velo/strategy-sdk";
 
 const amount = "0.001";
 const trigger = "51000";
@@ -6,7 +6,7 @@ const limitPrice = "51100";
 
 let placement: "pending" | "unknown" | { orderId: string; instrument: string } | undefined;
 
-export default defineStrategy({
+export default VeloStrategy({
   on_start(ctx) {
     const instrument = ctx.query.instrument().instrument;
 

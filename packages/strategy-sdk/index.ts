@@ -88,6 +88,51 @@ export interface TradeTick {
   readonly ts_init: UnixNanos;
 }
 
+export type BookAction = "ADD" | "UPDATE" | "DELETE" | "CLEAR";
+
+export interface BookOrder {
+  readonly side: OrderSide | "NO_ORDER_SIDE";
+  readonly price: DecimalString;
+  readonly size: DecimalString;
+  /** Exact order identifier as a decimal string. */
+  readonly order_id: string;
+}
+
+export interface OrderBookDelta {
+  readonly type: "OrderBookDelta";
+  readonly instrument_id: string;
+  readonly action: BookAction;
+  readonly order: BookOrder;
+  readonly flags: number;
+  readonly sequence: string;
+  readonly ts_event: UnixNanos;
+  readonly ts_init: UnixNanos;
+}
+
+export interface OrderBookDeltas {
+  readonly instrument_id: string;
+  readonly deltas: readonly OrderBookDelta[];
+  readonly flags: number;
+  readonly sequence: string;
+  readonly ts_event: UnixNanos;
+  readonly ts_init: UnixNanos;
+}
+
+/** Native bar type including instrument, specification and source. */
+export type BarType = string;
+
+export interface Bar {
+  readonly type: "Bar";
+  readonly bar_type: BarType;
+  readonly open: DecimalString;
+  readonly high: DecimalString;
+  readonly low: DecimalString;
+  readonly close: DecimalString;
+  readonly volume: DecimalString;
+  readonly ts_event: UnixNanos;
+  readonly ts_init: UnixNanos;
+}
+
 export interface InstrumentInfo {
   readonly symbol: string;
   readonly instrument: string;
@@ -565,7 +610,7 @@ export interface TradeCloseOptions {
 export interface TradeProtectOptions
   extends TradeCloseOptions, Required<TradeProtectionOptions> {}
 
-/** Submit trades for the bound instrument during `on_start`, `on_quote` or `on_trade`. Handle results with `then` or `catch`. */
+/** Submit trades for the bound instrument during `on_start` and market callbacks. Handle results with `then` or `catch`. */
 export interface StrategyTrading {
   market(options: TradeMarketOptions): Promise<TradeResult>;
   limit(options: TradeLimitOptions): Promise<TradeResult>;
@@ -600,9 +645,11 @@ export interface Strategy {
   on_start?(ctx: StrategyContext): void | undefined;
   on_quote?(ctx: StrategyContext, quote: QuoteTick): void | undefined;
   on_trade?(ctx: StrategyContext, trade: TradeTick): void | undefined;
+  on_book_deltas?(ctx: StrategyContext, deltas: OrderBookDeltas): void | undefined;
+  on_bar?(ctx: StrategyContext, bar: Bar): void | undefined;
   on_stop?(ctx: StrategyStopContext): void | undefined;
 }
 
-export function defineStrategy(strategy: Strategy): Strategy {
+export function VeloStrategy(strategy: Strategy): Strategy {
   return strategy;
 }

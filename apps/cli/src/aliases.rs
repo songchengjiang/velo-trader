@@ -245,6 +245,9 @@ fn validate_command(command: &str) -> io::Result<()> {
             "An alias must contain one command on a single line",
         ));
     }
+    if crate::strategy_watch::command(command)?.is_some() {
+        return Ok(());
+    }
     compile(command)
         .map(|_| ())
         .map_err(|error| invalid(format!("Invalid alias command: {error}")))

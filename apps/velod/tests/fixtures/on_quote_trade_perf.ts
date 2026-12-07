@@ -1,4 +1,4 @@
-import { defineStrategy, type StrategyContext } from "@velo/strategy-sdk";
+import { VeloStrategy, type StrategyContext } from "@velo/strategy-sdk";
 
 const pendingLimit = Number("__PERF_PENDING_LIMIT__");
 const cycles = Number("__PERF_CYCLES__");
@@ -45,7 +45,7 @@ function complete(ctx: StrategyContext, receivedAt: number): void {
   ctx.log(`perf ${JSON.stringify(summary)}`);
 }
 
-export default defineStrategy({
+export default VeloStrategy({
   on_start(ctx) {
     if (
       !Number.isSafeInteger(pendingLimit) || pendingLimit < 1 ||

@@ -85,6 +85,9 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
         state: StrategyState::Starting,
         quotes_processed: 0,
         trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
     });
@@ -92,7 +95,7 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
     let (shutdown, stopping) = oneshot::channel();
     let host = host.to_path_buf();
     let market =
-        MarketTransport::create(instrument_id, market_source, &mut HashMap::new()).unwrap();
+        MarketTransport::create(instrument_id, market_source, None, &mut HashMap::new()).unwrap();
     let mut supervisor = tokio::spawn(async move {
         supervise(
             host,

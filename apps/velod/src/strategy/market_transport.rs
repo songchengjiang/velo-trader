@@ -2,63 +2,135 @@ use std::{
     collections::HashMap,
     future::pending,
     io,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
-use engine_dylib::StrategyMarketBridge;
+use engine_dylib::{
+    StrategyMarketBridge,
+    hyperliquid::{CANDLE_INTERVALS, candle_bar_type},
+};
 use nautilus_model::{
-    data::{QuoteTick, TradeTick},
+    data::{BarType, Data},
     identifiers::InstrumentId,
 };
 use tokio::{
     sync::{broadcast, mpsc, watch},
     time::{Instant, Interval, MissedTickBehavior, interval_at},
 };
+use velo_command::strategy::StrategyMarketCallbacks;
 
 use super::{FIXTURE_INTERVAL, MarketSource};
-use crate::market_data::{SharedStrategyFeed, StrategyMarketEvent};
+use crate::market_data::{
+    CandleSubscription, SharedStrategyFeed, StrategyMarketEvent, StrategyMarketSource,
+};
 
 const CALLBACK_QUEUE_CAPACITY: usize = 4096;
 
-pub(super) enum MarketTransport {
-    Fixture,
-    Live(Arc<LiveMarketRelay>),
+pub(super) struct MarketTransport {
+    relay: Option<Arc<LiveMarketRelay>>,
+    bar_type: Option<BarType>,
 }
 
 pub(super) enum ActiveMarket {
+    Idle {
+        _relay: Option<Arc<LiveMarketRelay>>,
+    },
     Fixture {
-        ticks: std::vec::IntoIter<(QuoteTick, TradeTick)>,
-        pending_trade: Option<TradeTick>,
+        ticks: std::vec::IntoIter<Data>,
         clock: Interval,
+        interests: CallbackInterests,
     },
     Live {
         events: broadcast::Receiver<StrategyMarketEvent>,
+        _candle_subscription: Option<CandleSubscription>,
         _relay: Arc<LiveMarketRelay>,
     },
 }
 
 pub(super) struct LiveMarketRelay {
-    events: broadcast::Receiver<StrategyMarketEvent>,
+    callbacks: Arc<CallbackQueues>,
     ready: watch::Receiver<Option<Result<(), Arc<str>>>>,
     input_lease: Arc<mpsc::UnboundedSender<StrategyMarketEvent>>,
+    source: Arc<StrategyMarketSource>,
     _feed: Option<Arc<SharedStrategyFeed>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct CallbackInterests {
+    callbacks: StrategyMarketCallbacks,
+    bar_type: Option<BarType>,
+}
+
+impl CallbackInterests {
+    fn accepts(self, event: &StrategyMarketEvent) -> bool {
+        match event {
+            StrategyMarketEvent::Quote(_) => self.callbacks.quote,
+            StrategyMarketEvent::Trade(_) => self.callbacks.trade,
+            StrategyMarketEvent::BookDeltas(_) => self.callbacks.book_deltas,
+            StrategyMarketEvent::Bar(bar) => self.bar_type == Some(bar.bar_type),
+            StrategyMarketEvent::Unavailable(_) => true,
+        }
+    }
+}
+
+type CallbackQueues =
+    Mutex<Option<HashMap<CallbackInterests, broadcast::Sender<StrategyMarketEvent>>>>;
+
+/// The native relay owns delivery and closes every receiver when its thread exits.
+struct CallbackPublisher(Arc<CallbackQueues>);
+
+impl CallbackPublisher {
+    fn publish(&self, event: StrategyMarketEvent) {
+        if let Some(queues) = self
+            .0
+            .lock()
+            .expect("market callback queues poisoned")
+            .as_mut()
+        {
+            queues.retain(|interests, queue| {
+                if queue.receiver_count() == 0 {
+                    return false;
+                }
+                if interests.accepts(&event) {
+                    let _ = queue.send(event.clone());
+                }
+                true
+            });
+        }
+    }
+}
+
+impl Drop for CallbackPublisher {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 impl MarketTransport {
     pub(super) fn create(
         instrument_id: InstrumentId,
         source: MarketSource,
+        bar_type: Option<BarType>,
         relays: &mut HashMap<InstrumentId, Weak<LiveMarketRelay>>,
     ) -> io::Result<Self> {
         if matches!(source, MarketSource::Fixture) {
-            return Ok(Self::Fixture);
+            return Ok(Self {
+                relay: None,
+                bar_type,
+            });
         }
 
         relays.retain(|_, relay| relay.strong_count() > 0);
         if let Some(relay) = relays.get(&instrument_id).and_then(Weak::upgrade)
             && !relay.input_lease.is_closed()
         {
-            return Ok(Self::Live(relay));
+            return Ok(Self {
+                relay: Some(relay),
+                bar_type,
+            });
         }
 
         let (source, instrument, feed) = match source {
@@ -73,65 +145,96 @@ impl MarketTransport {
                 (events, instrument, Some(feed))
             }
         };
+        // These are local DataEngine subscriptions. Only the run leases
+        // below affect the set subscribed on the exchange connection.
+        let bar_types = CANDLE_INTERVALS
+            .iter()
+            .map(|&interval| candle_bar_type(instrument_id, interval))
+            .collect();
         let (mut input, input_lease) = source.subscribe()?;
-        let (output, events) = broadcast::channel(CALLBACK_QUEUE_CAPACITY);
+        let callbacks = Arc::new(Mutex::new(Some(HashMap::new())));
+        let output = CallbackPublisher(Arc::clone(&callbacks));
         let (initialized, ready) = watch::channel(None);
         // The Nautilus kernel and its message bus are confined to this thread.
         // Every input reaches DataEngine before the callbacks are sent to TS.
         std::thread::Builder::new()
             .name(format!("velo-market-{instrument_id}"))
             .spawn(move || {
-                let mut bridge = match StrategyMarketBridge::new(instrument.as_ref().clone()) {
-                    Ok(bridge) => bridge,
-                    Err(error) => {
-                        initialized.send_replace(Some(Err(Arc::from(error.to_string()))));
-                        return;
-                    }
-                };
+                let mut bridge =
+                    match StrategyMarketBridge::new(instrument.as_ref().clone(), bar_types) {
+                        Ok(bridge) => bridge,
+                        Err(error) => {
+                            initialized.send_replace(Some(Err(Arc::from(error.to_string()))));
+                            return;
+                        }
+                    };
                 initialized.send_replace(Some(Ok(())));
                 drop(initialized);
                 while let Some(event) = input.blocking_recv() {
-                    let callback = match event {
-                        StrategyMarketEvent::Quote(quote) => {
-                            bridge.process_quote(quote).map(StrategyMarketEvent::Quote)
+                    let data = match event {
+                        StrategyMarketEvent::Quote(quote) => Data::Quote(quote),
+                        StrategyMarketEvent::Trade(trade) => Data::Trade(trade),
+                        StrategyMarketEvent::BookDeltas(deltas) => {
+                            Data::BookDeltas(Box::new(Arc::unwrap_or_clone(deltas)))
                         }
-                        StrategyMarketEvent::Trade(trade) => {
-                            bridge.process_trade(trade).map(StrategyMarketEvent::Trade)
+                        StrategyMarketEvent::Bar(bar) => Data::Bar(bar),
+                        unavailable @ StrategyMarketEvent::Unavailable(_) => {
+                            output.publish(unavailable);
+                            continue;
                         }
-                        unavailable @ StrategyMarketEvent::Unavailable(_) => Some(unavailable),
                     };
-                    if let Some(callback) = callback {
-                        let _ = output.send(callback);
+                    if let Some(callback) = bridge.process(data).and_then(market_event) {
+                        output.publish(callback);
                     }
                 }
             })?;
 
         let relay = Arc::new(LiveMarketRelay {
-            events,
+            callbacks,
             ready,
             input_lease,
+            source,
             _feed: feed,
         });
         relays.insert(instrument_id, Arc::downgrade(&relay));
-        Ok(Self::Live(relay))
+        Ok(Self {
+            relay: Some(relay),
+            bar_type,
+        })
     }
 
-    pub(super) async fn activate(self) -> io::Result<ActiveMarket> {
-        match self {
-            Self::Fixture => {
-                let ticks = tokio::task::spawn_blocking(engine_dylib::strategy_fixture_ticks)
-                    .await
-                    .map_err(io::Error::other)?
-                    .map_err(io::Error::other)?;
+    pub(super) async fn activate(
+        self,
+        mut callbacks: StrategyMarketCallbacks,
+    ) -> io::Result<ActiveMarket> {
+        let Self { relay, bar_type } = self;
+        let bar_type = bar_type.filter(|_| callbacks.bar);
+        callbacks.bar = bar_type.is_some();
+        if callbacks == StrategyMarketCallbacks::default() {
+            // Keep the shared feed available for queries and trading even without a callback queue.
+            return Ok(ActiveMarket::Idle { _relay: relay });
+        }
+        let interests = CallbackInterests {
+            callbacks,
+            bar_type,
+        };
+        match relay {
+            None => {
+                let ticks = tokio::task::spawn_blocking(move || {
+                    engine_dylib::strategy_fixture_ticks(bar_type)
+                })
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
                 let mut clock = interval_at(Instant::now() + FIXTURE_INTERVAL, FIXTURE_INTERVAL);
                 clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 Ok(ActiveMarket::Fixture {
                     ticks: ticks.into_iter(),
-                    pending_trade: None,
                     clock,
+                    interests,
                 })
             }
-            Self::Live(relay) => {
+            Some(relay) => {
                 let mut ready = relay.ready.clone();
                 let result = ready.wait_for(Option::is_some).await.map_err(|_| {
                     io::Error::other("Nautilus strategy market bridge stopped during startup")
@@ -139,8 +242,22 @@ impl MarketTransport {
                 if let Some(Err(error)) = result.as_ref() {
                     return Err(io::Error::other(error.to_string()));
                 }
+                let events = {
+                    let mut callbacks = relay
+                        .callbacks
+                        .lock()
+                        .expect("market callback queues poisoned");
+                    let queues = callbacks.as_mut().ok_or_else(market_bridge_closed)?;
+                    queues.retain(|_, queue| queue.receiver_count() > 0);
+                    queues
+                        .entry(interests)
+                        .or_insert_with(|| broadcast::channel(CALLBACK_QUEUE_CAPACITY).0)
+                        .subscribe()
+                };
+                let subscription = bar_type.map(|bar_type| relay.source.subscribe_bar(bar_type));
                 Ok(ActiveMarket::Live {
-                    events: relay.events.resubscribe(),
+                    events,
+                    _candle_subscription: subscription,
                     _relay: relay,
                 })
             }
@@ -157,38 +274,56 @@ impl ActiveMarket {
 
     pub(super) async fn next(&mut self) -> io::Result<StrategyMarketEvent> {
         match self {
+            Self::Idle { .. } => pending().await,
             Self::Fixture {
                 ticks,
-                pending_trade,
                 clock,
-            } => {
-                if let Some(trade) = pending_trade.take() {
-                    return Ok(StrategyMarketEvent::Trade(trade));
-                }
-                let Some(&(quote, trade)) = ticks.as_slice().first() else {
+                interests,
+            } => loop {
+                let Some(next) = ticks.as_slice().first() else {
                     return pending().await;
                 };
-                clock.tick().await;
-                ticks.next();
-                *pending_trade = Some(trade);
-                Ok(StrategyMarketEvent::Quote(quote))
-            }
+                if matches!(next, Data::Quote(_)) {
+                    clock.tick().await;
+                }
+                let event = ticks
+                    .next()
+                    .and_then(market_event)
+                    .ok_or_else(|| io::Error::other("Invalid paper market fixture"))?;
+                if interests.accepts(&event) {
+                    return Ok(event);
+                }
+            },
             Self::Live { events, .. } => match events.recv().await {
                 Ok(event) => Ok(event),
                 Err(broadcast::error::RecvError::Lagged(count)) => Err(io::Error::other(format!(
                     "Strategy host fell behind the Nautilus market callbacks by {count} events"
                 ))),
-                Err(broadcast::error::RecvError::Closed) => {
-                    Err(io::Error::other("Nautilus strategy market bridge closed"))
-                }
+                Err(broadcast::error::RecvError::Closed) => Err(market_bridge_closed()),
             },
         }
     }
 }
 
+fn market_bridge_closed() -> io::Error {
+    io::Error::other("Nautilus strategy market bridge closed")
+}
+
+fn market_event(data: Data) -> Option<StrategyMarketEvent> {
+    match data {
+        Data::Quote(quote) => Some(StrategyMarketEvent::Quote(quote)),
+        Data::Trade(trade) => Some(StrategyMarketEvent::Trade(trade)),
+        Data::BookDeltas(deltas) => Some(StrategyMarketEvent::BookDeltas(Arc::from(deltas))),
+        Data::Bar(bar) => Some(StrategyMarketEvent::Bar(bar)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use engine_dylib::hyperliquid::HyperliquidBarInterval;
     use nautilus_model::{
+        data::{Bar, QuoteTick, TradeTick},
         enums::AggressorSide,
         identifiers::TradeId,
         instruments::{Instrument, InstrumentAny},
@@ -207,19 +342,43 @@ mod tests {
         ));
         let id = instrument.id();
         let mut relays = HashMap::new();
-        let mut start = || {
+        let mut start = |bar_type| {
             MarketTransport::create(
                 id,
                 MarketSource::Live {
                     events: Arc::clone(&feed.strategy_events),
                     instrument: Arc::clone(&instrument),
                 },
+                bar_type,
                 &mut relays,
             )
             .unwrap()
         };
-        let mut fast = start().activate().await.unwrap();
-        let mut slow = start().activate().await.unwrap();
+        let fast_type = candle_bar_type(id, HyperliquidBarInterval::OneMinute);
+        let slow_type = candle_bar_type(id, HyperliquidBarInterval::FiveMinutes);
+        let callbacks = StrategyMarketCallbacks {
+            quote: true,
+            trade: true,
+            bar: true,
+            ..StrategyMarketCallbacks::default()
+        };
+        let mut fast = start(Some(fast_type)).activate(callbacks).await.unwrap();
+        let mut slow = start(Some(slow_type)).activate(callbacks).await.unwrap();
+        let mut without_bars = start(None).activate(callbacks).await.unwrap();
+        let mut quotes_only = start(Some(fast_type))
+            .activate(StrategyMarketCallbacks {
+                quote: true,
+                ..StrategyMarketCallbacks::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            start(Some(fast_type))
+                .activate(StrategyMarketCallbacks::default())
+                .await
+                .unwrap(),
+            ActiveMarket::Idle { _relay: Some(_) }
+        ));
         let quote = |timestamp: u64| {
             QuoteTick::new(
                 id,
@@ -240,17 +399,42 @@ mod tests {
             2.into(),
             2.into(),
         );
+        let bar = |bar_type| {
+            Bar::new(
+                bar_type,
+                Price::from("50000.0"),
+                Price::from("50000.2"),
+                Price::from("50000.0"),
+                Price::from("50000.1"),
+                Quantity::from("0.003"),
+                0.into(),
+                2.into(),
+            )
+        };
+        let fast_bar = bar(fast_type);
+        let slow_bar = bar(slow_type);
         market_data::publish_fixture(&publisher, &instrument, quote(1));
         market_data::publish_trade_fixture(&publisher, trade);
+        market_data::publish_bar_fixture(&publisher, fast_bar);
+        market_data::publish_bar_fixture(&publisher, slow_bar);
         market_data::publish_fixture(&publisher, &instrument, quote(3));
 
-        for strategy in [&mut fast, &mut slow] {
+        for (strategy, expected_bar) in [
+            (&mut fast, Some(fast_bar)),
+            (&mut slow, Some(slow_bar)),
+            (&mut without_bars, None),
+        ] {
             assert!(
                 matches!(next(strategy).await, StrategyMarketEvent::Quote(tick) if tick == quote(1))
             );
             assert!(
                 matches!(next(strategy).await, StrategyMarketEvent::Trade(tick) if tick == trade)
             );
+            if let Some(expected_bar) = expected_bar {
+                assert!(
+                    matches!(next(strategy).await, StrategyMarketEvent::Bar(bar) if bar == expected_bar)
+                );
+            }
             assert!(
                 matches!(next(strategy).await, StrategyMarketEvent::Quote(tick) if tick == quote(3))
             );
@@ -265,6 +449,22 @@ mod tests {
         assert!(
             matches!(next(&mut slow).await, StrategyMarketEvent::Quote(tick) if tick == quote(5))
         );
+
+        for _ in 0..=CALLBACK_QUEUE_CAPACITY {
+            market_data::publish_trade_fixture(&publisher, trade);
+        }
+        market_data::publish_fixture(&publisher, &instrument, quote(6));
+        for timestamp in [1, 3, 4, 5, 6] {
+            assert!(matches!(
+                next(&mut quotes_only).await,
+                StrategyMarketEvent::Quote(tick) if tick == quote(timestamp)
+            ));
+        }
+        let failure = timeout(CALLBACK_TIMEOUT, fast.next())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(failure.to_string().contains("fell behind"), "{failure}");
     }
 
     async fn next(strategy: &mut ActiveMarket) -> StrategyMarketEvent {

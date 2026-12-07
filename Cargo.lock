@@ -6684,11 +6684,14 @@ name = "velo-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "nautilus-model",
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-width",
  "velo-command",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

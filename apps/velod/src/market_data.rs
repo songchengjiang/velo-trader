@@ -1,13 +1,15 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
-use engine_dylib::hyperliquid::{HyperliquidEnvironment, QuoteEvent, TestnetQuotes};
+use engine_dylib::hyperliquid::{
+    HyperliquidBookFeed, HyperliquidEnvironment, QuoteEvent, TestnetQuotes,
+};
 use nautilus_model::{
-    data::{QuoteTick, TradeTick},
+    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -43,10 +45,21 @@ pub(crate) struct MarketQuotes {
 }
 
 impl MarketQuotes {
+    #[cfg(test)]
     pub(crate) fn new(default: Option<MarketData>) -> Self {
+        Self::with_strategy_source(default, None)
+    }
+
+    pub(crate) fn with_strategy_source(
+        default: Option<MarketData>,
+        source: Option<&StrategyMarketSource>,
+    ) -> Self {
         Self {
             default,
-            feeds: Arc::default(),
+            feeds: Arc::new(StrategyFeeds {
+                book_feed: source.map(|source| source.book_feed).unwrap_or_default(),
+                ..StrategyFeeds::default()
+            }),
         }
     }
 
@@ -103,6 +116,8 @@ impl MarketQuotes {
 pub enum StrategyMarketEvent {
     Quote(QuoteTick),
     Trade(TradeTick),
+    BookDeltas(Arc<OrderBookDeltas>),
+    Bar(Bar),
     Unavailable(String),
 }
 
@@ -111,10 +126,22 @@ type StrategyMarketSender = mpsc::UnboundedSender<StrategyMarketEvent>;
 
 #[derive(Default)]
 pub struct StrategyMarketSource {
+    book_feed: HyperliquidBookFeed,
     events: Mutex<Weak<StrategyMarketSender>>,
+    candles: watch::Sender<HashMap<BarType, usize>>,
 }
 
 impl StrategyMarketSource {
+    pub(crate) fn subscribe_bar(self: &Arc<Self>, bar_type: BarType) -> CandleSubscription {
+        self.candles.send_modify(|counts| {
+            *counts.entry(bar_type).or_default() += 1;
+        });
+        CandleSubscription {
+            source: Arc::clone(self),
+            bar_type,
+        }
+    }
+
     pub fn subscribe(&self) -> io::Result<(StrategyMarketReceiver, Arc<StrategyMarketSender>)> {
         let mut events = self.events.lock().expect("strategy market source poisoned");
         if events.upgrade().is_some_and(|sender| !sender.is_closed()) {
@@ -137,8 +164,29 @@ impl StrategyMarketSource {
     }
 }
 
+#[must_use = "The strategy must retain its candle subscription while it listens for bars"]
+pub(crate) struct CandleSubscription {
+    source: Arc<StrategyMarketSource>,
+    bar_type: BarType,
+}
+
+impl Drop for CandleSubscription {
+    fn drop(&mut self) {
+        self.source.candles.send_modify(|counts| {
+            let count = counts
+                .get_mut(&self.bar_type)
+                .expect("Candle subscription lease is tracked");
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.bar_type);
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StrategyFeeds {
+    book_feed: HyperliquidBookFeed,
     feeds: Mutex<HashMap<(HyperliquidEnvironment, InstrumentId), Weak<SharedStrategyFeed>>>,
     rest: Mutex<HashMap<(HyperliquidEnvironment, InstrumentId), Snapshot>>,
 }
@@ -205,7 +253,7 @@ impl StrategyFeeds {
                 latest,
                 strategy_events,
             },
-        ) = channel();
+        ) = configured_channel(self.book_feed);
         let (stop, shutdown) = oneshot::channel();
         let feed = Arc::new(SharedStrategyFeed {
             events: Arc::clone(&strategy_events),
@@ -219,9 +267,17 @@ impl StrategyFeeds {
     }
 }
 
+#[cfg(test)]
 pub fn channel() -> (MarketPublisher, MarketFeed) {
+    configured_channel(HyperliquidBookFeed::default())
+}
+
+pub fn configured_channel(book_feed: HyperliquidBookFeed) -> (MarketPublisher, MarketFeed) {
     let (send, latest) = watch::channel(None);
-    let strategy_events = Arc::new(StrategyMarketSource::default());
+    let strategy_events = Arc::new(StrategyMarketSource {
+        book_feed,
+        ..StrategyMarketSource::default()
+    });
     (
         MarketPublisher {
             latest: send,
@@ -268,6 +324,13 @@ pub(crate) fn publish_trade_fixture(publisher: &MarketPublisher, trade: TradeTic
         .publish(StrategyMarketEvent::Trade(trade));
 }
 
+#[cfg(test)]
+pub(crate) fn publish_bar_fixture(publisher: &MarketPublisher, bar: Bar) {
+    publisher
+        .strategy_events
+        .publish(StrategyMarketEvent::Bar(bar));
+}
+
 impl Snapshot {
     pub fn fresh(&self) -> Option<QuoteTick> {
         (self.received.elapsed() < MAX_QUOTE_AGE).then_some(self.quote)
@@ -281,19 +344,21 @@ pub async fn run_for(
     reports: Option<Reports>,
     instrument: Option<Arc<InstrumentAny>>,
 ) {
+    let mut candle_interests = quotes.strategy_events.candles.subscribe();
     loop {
         let connect = async {
+            let book_feed = quotes.strategy_events.book_feed;
             match &instrument {
-                Some(instrument) => TestnetQuotes::connect_market_instrument(network, instrument)
-                    .await
-                    .map(|feed| (feed, Arc::clone(instrument))),
-                None => {
-                    TestnetQuotes::connect_market_for(network)
+                Some(instrument) => {
+                    TestnetQuotes::connect_market_instrument(network, instrument, book_feed)
                         .await
-                        .map(|(feed, instrument)| {
-                            (feed, Arc::new(InstrumentAny::CryptoPerpetual(instrument)))
-                        })
+                        .map(|feed| (feed, Arc::clone(instrument)))
                 }
+                None => TestnetQuotes::connect_market_for(network, book_feed)
+                    .await
+                    .map(|(feed, instrument)| {
+                        (feed, Arc::new(InstrumentAny::CryptoPerpetual(instrument)))
+                    }),
             }
         };
         let connection = tokio::select! {
@@ -305,9 +370,32 @@ pub async fn run_for(
                 let instrument_id = instrument.id();
                 let mut health = interval(Duration::from_secs(1));
                 health.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut subscribed_bars = HashSet::new();
+                let mut candles_dirty = true;
+                let mut candle_retry_at = Instant::now();
                 let reason = loop {
+                    if candles_dirty && feed.is_active() && Instant::now() >= candle_retry_at {
+                        let desired = candle_interests
+                            .borrow_and_update()
+                            .keys()
+                            .copied()
+                            .collect();
+                        match reconcile_candles(&feed, &desired, &mut subscribed_bars).await {
+                            Ok(()) => candles_dirty = false,
+                            Err(error) => {
+                                eprintln!(
+                                    "Hyperliquid {network} {instrument_id} candle subscription update failed: {error}"
+                                );
+                                candle_retry_at = Instant::now() + RETRY_DELAY;
+                            }
+                        }
+                    }
                     tokio::select! {
                         _ = &mut shutdown => break None,
+                        _ = candle_interests.changed() => {
+                            candles_dirty = true;
+                            candle_retry_at = Instant::now();
+                        }
                         event = feed.next_event() => match event {
                             Some(QuoteEvent::Quote(quote)) => {
                                 quotes.strategy_events.publish(StrategyMarketEvent::Quote(quote));
@@ -322,7 +410,19 @@ pub async fn run_for(
                                     quotes.strategy_events.publish(StrategyMarketEvent::Trade(trade));
                                 }
                             }
+                            Some(QuoteEvent::BookDeltas(deltas)) => {
+                                quotes.strategy_events.publish(StrategyMarketEvent::BookDeltas(Arc::new(deltas)));
+                            }
+                            Some(QuoteEvent::Bar(bar)) => {
+                                if candle_interests.borrow().contains_key(&bar.bar_type) {
+                                    quotes.strategy_events.publish(StrategyMarketEvent::Bar(bar));
+                                }
+                            }
                             Some(QuoteEvent::Reconnected) => {
+                                // The adapter replays its registered subscriptions on reconnect.
+                                // Reconcile any interest changes from while it was disconnected.
+                                candles_dirty = true;
+                                candle_retry_at = Instant::now();
                                 quotes.latest.send_replace(None);
                                 unavailable(&quotes, format!("Awaiting a fresh {instrument_id} quote after reconnect"), reports.as_ref());
                             }
@@ -358,6 +458,25 @@ pub async fn run_for(
             _ = sleep(RETRY_DELAY) => {}
         }
     }
+}
+
+async fn reconcile_candles(
+    feed: &TestnetQuotes,
+    desired: &HashSet<BarType>,
+    subscribed: &mut HashSet<BarType>,
+) -> io::Result<()> {
+    let released: Vec<_> = subscribed.difference(desired).copied().collect();
+    for bar_type in released {
+        feed.unsubscribe_bars(bar_type).await?;
+        subscribed.remove(&bar_type);
+    }
+    for &bar_type in desired {
+        if !subscribed.contains(&bar_type) {
+            feed.subscribe_bars(bar_type).await?;
+            subscribed.insert(bar_type);
+        }
+    }
+    Ok(())
 }
 
 fn publish_quote_cache(
@@ -408,6 +527,7 @@ fn unavailable(quotes: &MarketPublisher, reason: String, reports: Option<&Report
 
 #[cfg(test)]
 mod tests {
+    use engine_dylib::hyperliquid::{HyperliquidBarInterval, candle_bar_type};
     use nautilus_model::{
         enums::AggressorSide,
         identifiers::TradeId,
@@ -415,6 +535,51 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn selected_strategy_sources_inherit_the_book_feed_and_start_without_candles() {
+        let (_, feed) = configured_channel(HyperliquidBookFeed::L2);
+        let quotes =
+            MarketQuotes::with_strategy_source(Some(feed.latest), Some(&feed.strategy_events));
+        let feeds = quotes.feeds();
+        let id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let (source, _lease) =
+            feeds.subscribe_with((HyperliquidEnvironment::Testnet, id), |_, _| {});
+        assert_eq!(source.book_feed, HyperliquidBookFeed::L2);
+        assert!(source.candles.borrow().is_empty());
+    }
+
+    #[test]
+    fn candle_interests_are_shared_until_the_last_strategy_releases_the_period() {
+        let (_, feed) = channel();
+        let id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let fast = candle_bar_type(id, HyperliquidBarInterval::OneMinute);
+        let slow = candle_bar_type(id, HyperliquidBarInterval::FiveMinutes);
+        let mut changes = feed.strategy_events.candles.subscribe();
+        assert!(changes.borrow().is_empty());
+
+        let first = feed.strategy_events.subscribe_bar(fast);
+        assert_eq!(*changes.borrow_and_update(), HashMap::from([(fast, 1)]));
+        let second = feed.strategy_events.subscribe_bar(fast);
+        let third = feed.strategy_events.subscribe_bar(slow);
+        assert_eq!(
+            *changes.borrow_and_update(),
+            HashMap::from([(fast, 2), (slow, 1)])
+        );
+
+        drop(first);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(
+            *changes.borrow_and_update(),
+            HashMap::from([(fast, 1), (slow, 1)])
+        );
+        drop(second);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), HashMap::from([(slow, 1)]));
+        drop(third);
+        assert!(changes.has_changed().unwrap());
+        assert!(changes.borrow_and_update().is_empty());
+    }
 
     #[test]
     fn strategies_share_a_feed_until_its_last_lease_is_dropped() {

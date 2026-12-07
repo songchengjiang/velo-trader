@@ -19,11 +19,11 @@
   const stringify = JSON.stringify;
   const isFiniteNumber = Number.isFinite;
   const isSafeInteger = Number.isSafeInteger;
-  const timestampString = String;
+  const integerString = String;
   const ErrorType = TypeError;
   const StrategyError = Error;
   const ignore = () => {};
-  const names = ["on_start", "on_quote", "on_trade", "on_stop"];
+  const names = ["on_start", "on_quote", "on_trade", "on_book_deltas", "on_bar", "on_stop"];
   const maxLogLines = 16;
   const maxLogLength = 512;
 
@@ -37,6 +37,25 @@
     const failure = new StrategyError(error.message);
     failure.code = error.code;
     return failure;
+  }
+
+  function freezeTimedEvent(event) {
+    // serde_v8 preserves large integers as BigInt. Use strings at the strategy boundary.
+    event.ts_event = integerString(event.ts_event);
+    event.ts_init = integerString(event.ts_init);
+    freeze(event);
+  }
+
+  function freezeBookDeltas(event) {
+    event.sequence = integerString(event.sequence);
+    for (let i = 0; i < event.deltas.length; i++) {
+      const delta = event.deltas[i];
+      delta.sequence = integerString(delta.sequence);
+      delta.order.order_id = integerString(delta.order.order_id);
+      freeze(delta.order);
+      freezeTimedEvent(delta);
+    }
+    freeze(event.deltas);
   }
 
   function tradePayload(kind, fields, options) {
@@ -115,7 +134,7 @@
       }
     }
 
-    return function invoke(name, event, tradeResult) {
+    function invoke(name, event, tradeResult) {
       if (name === undefined) return completeTrade(event, tradeResult);
       logs = setPrototypeOf([], null);
       let active = true;
@@ -198,10 +217,8 @@
         if (hook === undefined) return logs;
 
         if (event !== undefined) {
-          // serde_v8 uses a BigInt when a nanosecond timestamp exceeds Number's safe range.
-          event.ts_event = timestampString(event.ts_event);
-          event.ts_init = timestampString(event.ts_init);
-          freeze(event);
+          if (name === "on_book_deltas") freezeBookDeltas(event);
+          freezeTimedEvent(event);
         }
         const result = apply(hook, strategy, event === undefined ? [ctx] : [ctx, event]);
         active = false;
@@ -214,6 +231,13 @@
         active = false;
         logs = undefined;
       }
-    };
+    }
+
+    return [invoke, {
+      quote: hooks.on_quote !== undefined,
+      trade: hooks.on_trade !== undefined,
+      book_deltas: hooks.on_book_deltas !== undefined,
+      bar: hooks.on_bar !== undefined,
+    }];
   };
 })();

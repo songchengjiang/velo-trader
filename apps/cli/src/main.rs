@@ -1,16 +1,19 @@
 mod aliases;
 mod output;
+mod strategy_watch;
 
 use std::{
     error::Error,
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 
 use clap::Parser;
 use nautilus_model::enums::OrderStatus;
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 use velo_command::{
     dsl::{Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, compile, help_for_expression},
     ipc::{Endpoint, connect, read_frame, write_frame},
@@ -85,13 +88,69 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         }
         Ok(run_session(options.environment, instrument).await?)
     } else {
-        execute(
+        if let Some(expression) = execute(
             options.environment,
             &mut instrument,
             &options.command.join(" "),
         )
-        .await?;
+        .await?
+        {
+            let mut interrupt = strategy_watch::interrupt()?;
+            let mut input = io::stdin()
+                .is_terminal()
+                .then(SessionInput::new)
+                .transpose()?;
+            strategy_watch::run(
+                options.environment,
+                instrument.as_deref(),
+                &expression,
+                &mut interrupt,
+                input.as_mut(),
+            )
+            .await?;
+        }
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+type LineRead = oneshot::Sender<io::Result<String>>;
+
+struct SessionInput {
+    request: mpsc::Sender<LineRead>,
+    pending: Option<oneshot::Receiver<io::Result<String>>>,
+}
+
+impl SessionInput {
+    fn new() -> io::Result<Self> {
+        let (request, reads) = mpsc::channel::<LineRead>();
+        thread::Builder::new()
+            .name("velo-stdin".into())
+            .spawn(move || {
+                let mut input = io::stdin().lock();
+                for response in reads {
+                    let mut line = String::new();
+                    let result = input.read_line(&mut line).map(|_| line);
+                    if response.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            request,
+            pending: None,
+        })
+    }
+
+    async fn read_line(&mut self) -> io::Result<String> {
+        if self.pending.is_none() {
+            let (request, response) = oneshot::channel();
+            self.request.send(request).map_err(io::Error::other)?;
+            self.pending = Some(response);
+        }
+        // A signal can cancel watch while stdin is blocked. The next prompt reuses that read.
+        let result = self.pending.as_mut().expect("line read requested").await;
+        self.pending = None;
+        result.map_err(io::Error::other)?
     }
 }
 
@@ -99,11 +158,10 @@ async fn run_session(
     environment: Environment,
     mut instrument: Option<String>,
 ) -> io::Result<ExitCode> {
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
+    let interactive = io::stdin().is_terminal();
     let show_prompt = interactive && io::stdout().is_terminal();
-    let mut input = stdin.lock();
-    let mut line = String::new();
+    let mut interrupt = strategy_watch::interrupt()?;
+    let mut input = SessionInput::new()?;
     let mut failed = false;
     loop {
         if show_prompt {
@@ -115,15 +173,38 @@ async fn run_session(
             }
             stdout.flush()?;
         }
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
+        let line = tokio::select! {
+            biased;
+            _ = interrupt.recv() => break,
+            line = input.read_line() => line?,
+        };
+        if line.is_empty() {
             break;
         }
         match line.trim() {
             "" => continue,
             "exit" | "quit" => break,
             expression => {
-                if let Err(error) = execute(environment, &mut instrument, expression).await {
+                let command = tokio::select! {
+                    biased;
+                    _ = interrupt.recv() => break,
+                    command = execute(environment, &mut instrument, expression) => command,
+                };
+                let result = match command {
+                    Ok(Some(status)) => {
+                        strategy_watch::run(
+                            environment,
+                            instrument.as_deref(),
+                            &status,
+                            &mut interrupt,
+                            Some(&mut input),
+                        )
+                        .await
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
                     eprintln!("velo: {error}");
                     failed = true;
                 }
@@ -141,12 +222,12 @@ async fn execute(
     environment: Environment,
     instrument: &mut Option<String>,
     expression: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Option<String>, Box<dyn Error>> {
     {
         let mut stdout = io::stdout();
         if aliases::execute_local(expression, &mut stdout)? {
             stdout.flush()?;
-            return Ok(());
+            return Ok(None);
         }
     }
     let expanded = aliases::expand(expression)?;
@@ -160,7 +241,8 @@ async fn execute(
                 io::Error::new(io::ErrorKind::InvalidInput, "Usage: help [command]").into(),
             );
         }
-        return Ok(show_help(topic)?);
+        show_help(topic)?;
+        return Ok(None);
     }
     if verb.is_some_and(|verb| verb.eq_ignore_ascii_case("use")) && words.next() == Some("--clear")
     {
@@ -171,7 +253,10 @@ async fn execute(
         writeln!(stdout, "velo: ok | use --clear")?;
         stdout.flush()?;
         *instrument = None;
-        return Ok(());
+        return Ok(None);
+    }
+    if let Some(status) = strategy_watch::command(expression)? {
+        return Ok(Some(status));
     }
     let reply = match send_command(
         environment,
@@ -185,7 +270,7 @@ async fn execute(
         Err(transport_error) => {
             if help_for_expression(expression).is_some()
                 && let Err(error) = compile(expression)
-                && error.code == INCOMPLETE_INPUT
+                && (error.code == INCOMPLETE_INPUT || error.code == "invalid_candle_interval")
             {
                 Reply::CommandError {
                     error: error.into(),
@@ -198,7 +283,7 @@ async fn execute(
     let (simulated, result) = match reply {
         Reply::CommandResult { simulated, result } => (simulated, result),
         Reply::CommandError { error } => {
-            if error.code == INCOMPLETE_INPUT
+            if (error.code == INCOMPLETE_INPUT || error.code == "invalid_candle_interval")
                 && let Some(item) = help_for_expression(expression)
             {
                 let mut stdout = io::stdout().lock();
@@ -226,7 +311,7 @@ async fn execute(
     if let Some(symbol) = next_instrument {
         *instrument = Some(symbol.to_owned());
     }
-    Ok(())
+    Ok(None)
 }
 
 fn command_status(environment: Environment, simulated: bool, incomplete: bool) -> &'static str {

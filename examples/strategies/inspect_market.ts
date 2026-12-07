@@ -1,6 +1,6 @@
-import { defineStrategy } from "@velo/strategy-sdk";
+import { VeloStrategy } from "@velo/strategy-sdk";
 
-export default defineStrategy({
+export default VeloStrategy({
   on_start(ctx) {
     const instrument = ctx.query.instrument();
     ctx.log(

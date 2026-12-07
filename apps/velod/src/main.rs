@@ -12,7 +12,9 @@ mod strategy;
 use std::{io, path::Path, process::ExitCode, sync::Arc};
 
 use clap::Parser;
-use engine_dylib::hyperliquid::{HyperliquidEnvironment, TestnetExecution, TestnetMarketCatalog};
+use engine_dylib::hyperliquid::{
+    HyperliquidBookFeed, HyperliquidEnvironment, TestnetExecution, TestnetMarketCatalog,
+};
 use nautilus_model::instruments::InstrumentAny;
 use rust_decimal::Decimal;
 use thiserror::Error;
@@ -37,6 +39,10 @@ struct Args {
     /// Enable orders and private account queries on the selected Hyperliquid network.
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
+
+    /// Hyperliquid L2 feed (l2Book snapshots or compact l2).
+    #[arg(long, default_value = "l2Book")]
+    book_feed: HyperliquidBookFeed,
 
     /// Persist the largest opening order notional in the selected market's quote currency.
     #[arg(long, requires = "execute", value_parser = positive_decimal)]
@@ -216,7 +222,7 @@ fn run(args: Args) -> Result<(), RunError> {
                         instrument @ InstrumentAny::CryptoPerpetual(_) => Some(Arc::new(instrument.clone())),
                         _ => None,
                     });
-            let (quotes, market_data) = market_data::channel();
+            let (quotes, market_data) = market_data::configured_channel(args.book_feed);
             let (stop_feed, feed_shutdown) = oneshot::channel();
             let market_reports = reports.clone();
             let commands = async {

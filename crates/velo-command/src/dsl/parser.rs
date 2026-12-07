@@ -42,7 +42,7 @@ impl<'a> Parser<'a> {
                 "Expected a command before if",
             ));
         }
-        let action = if let Some(side) = order_side(token) {
+        let mut action = if let Some(side) = order_side(token) {
             self.market(side)?
         } else {
             let kind = BUILTIN_ACTIONS
@@ -73,6 +73,23 @@ impl<'a> Parser<'a> {
             if token.is("for") && instrument.is_none() && accepts_instrument {
                 self.advance();
                 instrument = Some(self.venue_symbol()?.to_owned());
+            } else if token.is("candle")
+                && let Action::Strategy {
+                    command:
+                        StrategyCommand::Start {
+                            candle_interval, ..
+                        },
+                } = &mut action
+            {
+                if candle_interval.is_some() {
+                    return Err(DslError::new(
+                        "invalid_candle_interval",
+                        token.start,
+                        "Specify one candle interval per strategy run",
+                    ));
+                }
+                self.advance();
+                *candle_interval = Some(self.strategy_candle_interval()?);
             } else if matches!(action, Action::Close { .. } | Action::CloseAll) {
                 return Err(unexpected(token));
             } else if token.is("--edge") && !edge {
@@ -526,7 +543,10 @@ impl<'a> Parser<'a> {
         };
         let target = self.identifier(expected)?.to_owned();
         Ok(match operation.text {
-            "start" => StrategyCommand::Start { target },
+            "start" => StrategyCommand::Start {
+                target,
+                candle_interval: None,
+            },
             "pause" => StrategyCommand::Pause { target },
             "resume" => StrategyCommand::Resume { target },
             "stop" => StrategyCommand::Stop { target },
@@ -535,6 +555,41 @@ impl<'a> Parser<'a> {
                 parameters: self.strategy_parameters()?,
             },
         })
+    }
+
+    fn strategy_candle_interval(&mut self) -> Result<String, DslError> {
+        let invalid_interval = |offset| {
+            DslError::new(
+                "invalid_candle_interval",
+                offset,
+                "Expected a positive whole candle interval such as 1m, 4h, or 1M",
+            )
+        };
+        let count = self.next("a candle interval such as 1m")?;
+        if count.kind != Kind::Number(Unit::Scalar)
+            || count.text.starts_with('0')
+            || !count.text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(invalid_interval(count.start));
+        }
+        let unit = self.next("a candle interval unit such as m")?;
+        if count.end != unit.start
+            || unit.kind != Kind::Word
+            || !matches!(unit.text, "m" | "h" | "d" | "w" | "M")
+        {
+            return Err(invalid_interval(count.start));
+        }
+        if let Some(token) = self
+            .peek()
+            .filter(|token| token.is(",") || matches!(token.kind, Kind::Number(_)))
+        {
+            return Err(DslError::new(
+                "invalid_candle_interval",
+                token.start,
+                "Specify one candle interval per strategy run",
+            ));
+        }
+        Ok(self.input[count.start..unit.end].to_owned())
     }
 
     fn strategy_parameters(&mut self) -> Result<Vec<StrategyParameter>, DslError> {

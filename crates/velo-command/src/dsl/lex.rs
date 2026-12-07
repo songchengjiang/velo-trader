@@ -88,7 +88,7 @@ impl<'a> Lexer<'a> {
                 self.consume(identifier_byte);
                 (Kind::Word, &self.input[start..self.offset])
             }
-            b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'(' | b')' => {
+            b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' => {
                 let paired = matches!(first, b'=' | b'<' | b'>' | b'!')
                     && suffix.as_bytes().get(1) == Some(&b'=');
                 self.offset += if paired { 2 } else { 1 };

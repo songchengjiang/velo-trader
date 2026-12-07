@@ -83,7 +83,7 @@ cargo run --locked -p velo-cli -- --environment testnet
 跑主网行情时，两个命令都改用 `--environment mainnet`。公开行情验收无需提供账户信息。启动后在 CLI 输入以下命令。
 
 ```text
-strat start observe_btc for btc
+strat start observe_btc for btc candle 1m
 strat status
 strat pause observe_btc
 strat resume observe_btc
@@ -92,26 +92,62 @@ strat stop observe_btc
 
 按策略名启动时，若当前 CLI 已通过 `use <symbol>` 选中品种，可以直接运行 `strat start observe_btc`。同时指定 `for <symbol>` 时使用显式品种。两者都未指定时会提示选品，策略不会启动。后续的 `use` 只改变 CLI 会话选中的品种，已运行策略沿用启动时的品种。
 
-每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，公开报价和逐笔成交经 NautilusTrader 的 `on_quote` 和 `on_trade` 分发。
+每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，各自只接收已定义回调对应的行情。
 
-`strat status` 列出活跃实例和留存的故障实例，显示 Run ID、绑定品种、状态和宿主已处理的行情条数。`Quotes` 统计报价，`Trades` 统计市场公开成交。用 `strat status <run-id>` 查看单个实例的最近日志。可以用 Run ID 精确执行 `strat pause`、`strat resume` 和 `strat stop`，用 `*` 批量操作符合条件的实例。按策略名控制时需要只有一个同名活跃实例。
+`strat status` 显示活跃实例和留存故障实例的状态快照，包括 Run ID、绑定品种和回调计数。`Quotes`、`Trades`、`Books` 和 `Bars` 分别统计实例成功处理的报价、公开成交、盘口更新和收盘 K 线。`Candle Interval` 显示实例订阅的周期。用 `strat status <run-id>` 查看单个实例的最近日志。
 
-`strat stop` 成功时会等到宿主退出，再将该实例从状态列表和按名称或 Run ID 的查询结果中移除。停止命令的回执会显示最终的 `stopped` 状态和日志。`velod` 在内存中合计保留最近 32 个已结束实例的记录。已停止实例只保留策略名、品种和原 Run ID 供重启，故障实例保留状态和诊断日志。
+`strat status --watch` 每秒刷新一次，可以按策略名或 Run ID 筛选，例如 `strat status <run-id> --watch`。全屏监看时按 `q` 立即退出。按 `:` 打开带闪烁光标的单行命令栏，按 `Esc` 返回监看，用 `:q` 加回车退出。行模式下，标准输入可用时，输入 `q` 并回车退出。`Ctrl+C` 也可停止监看。交互式 CLI 返回提示符，单次命令调用退出。
 
-用 `strat start <run-id>` 重新启动仍有记录的已停止或故障实例。启动时读取当前的策略文件、沿用原品种，并分配新 Run ID。显式添加 `for <symbol>` 可更换本次运行的品种。Run ID 在保存它的 `velod` 进程内有效。
+可以用 Run ID 精确执行 `strat pause`、`strat resume` 和 `strat stop`，用 `*` 批量操作符合条件的实例。按策略名控制时需要只有一个同名活跃实例。
 
-`velod` 将适配器收到的 `QuoteTick` 和 `TradeTick` 依次交给 NautilusTrader `DataEngine`，再通过子进程管道按回调顺序转发给每个宿主。每个实例独立消费，同品种的分发队列最多保留 4096 条事件。某个实例落后超过队列容量时会进入 `faulted`，其他实例继续运行。行情断开时可查看状态提示，从暂停恢复后从下一条新事件开始接收。CLI 报价查询和下单换算使用带时效校验的报价缓存。
+`strat stop` 成功时会等到宿主退出，再将该实例从状态列表和按名称或 Run ID 的查询结果中移除。停止命令的回执会显示最终的 `stopped` 状态和日志。`velod` 在内存中合计保留最近 32 个已结束实例的记录。已停止实例保留策略名、品种、周期和原 Run ID 供重启，故障实例保留状态和诊断日志。
+
+用 `strat start <run-id>` 重新启动仍有记录的已停止或故障实例。启动时读取当前的策略文件、沿用原品种和周期，并分配新 Run ID。添加 `for <symbol>` 或 `candle <interval>` 可更换本次运行的品种或周期。Run ID 在保存它的 `velod` 进程内有效。
+
+`velod` 将适配器产生的 `QuoteTick`、`TradeTick`、`OrderBookDeltas` 和 `Bar` 依次交给 NautilusTrader `DataEngine`。TS 宿主启动时报告已定义的行情回调，`velod` 在队列入口按订阅筛选，再通过子进程管道按回调顺序转发。每个实例独立消费，分发队列最多保留 4096 条匹配的事件。某个实例落后超过队列容量时会进入 `faulted`，其他实例继续运行。行情断开时可查看状态提示，从暂停恢复后从下一条新事件开始接收。CLI 报价查询和下单换算使用带时效校验的报价缓存。
 
 CLI 退出后策略继续由 `velod` 管理。默认从 `examples/strategies` 加载 `.ts` 文件，也可以在启动 `velod` 前用 `VELO_STRATEGY_DIR` 指定目录。[策略模块实施方案](doc/implementation/09-strategies-algos.md)
 
-### 策略查询
+### 策略行情
 
-`on_start`、`on_quote`、`on_trade` 和 `on_stop` 都是同步回调。`on_quote` 接收买一卖一的 `QuoteTick`，`on_trade` 接收公开成交的 `TradeTick`，其中包含成交价、数量、主动方和成交 ID。`ctx.query` 的方法直接返回查询结果。用 `strat start inspect_market for btc` 运行查询示例。
+四种行情回调都是同步的。`on_quote` 接收买一卖一，`on_trade` 接收公开成交，`on_book_deltas` 接收 NautilusTrader 的 L2 盘口事件，`on_bar` 接收已收盘的 K 线。开盘时刻保存在 `Bar.ts_event`，周期包含在 `Bar.bar_type` 中，例如 `BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL`。
+
+盘口默认使用 `l2Book`。可用 `--book-feed l2` 改用紧凑盘口。两种盘口都由适配器输出以 `CLEAR` 开始的完整价位快照。
+
+```powershell
+cargo run --locked -p velod -- --environment mainnet --book-feed l2
+```
+
+定义 `on_bar` 并在启动时传入 `candle <interval>`，即可为实例订阅一个 K 线周期。同品种同周期的多个实例共用一条交易所订阅，最后一个订阅实例停止后取消订阅。支持 `1m`、`3m`、`5m`、`15m`、`30m`、`1h`、`2h`、`4h`、`8h`、`12h`、`1d`、`3d`、`1w`、`1M`。
 
 ```typescript
-import { defineStrategy } from "@velo/strategy-sdk";
+import { VeloStrategy } from "@velo/strategy-sdk";
 
-export default defineStrategy({
+export default VeloStrategy({
+  on_book_deltas(ctx, book) {
+    ctx.log(`${book.instrument_id} book=${book.deltas.length}`);
+  },
+  on_bar(ctx, bar) {
+    ctx.log(`${bar.bar_type} close=${bar.close} volume=${bar.volume}`);
+  },
+});
+```
+
+把示例保存为 `observe_market.ts` 后，可以启动两个实例，分别接收 BTC 的 1 分钟和 5 分钟 K 线。
+
+```text
+strat start observe_market for btc candle 1m
+strat start observe_market for btc candle 5m
+```
+
+### 策略查询
+
+`ctx.query` 在同步回调内直接返回查询结果。用 `strat start inspect_market for btc` 运行查询示例。
+
+```typescript
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
   on_start(ctx) {
     const instrument = ctx.query.instrument();
     ctx.log(`${instrument.instrument} tick=${instrument.price_increment}`);
@@ -131,7 +167,7 @@ export default defineStrategy({
 
 策略交易使用实例绑定的品种和 `velod` 当前账户。测试网和主网以 `--execute` 启动服务后可提交交易。以公开行情模式启动时，策略仍可运行、接收行情并查询当前环境可用的数据。Paper 的交易请求始终走模拟执行路径，回执中的 `simulated` 为 `true`。
 
-`ctx.trade` 的方法全部返回 `Promise`。在同步的 `on_start`、`on_quote` 或 `on_trade` 中可以发出交易请求，并用 `.then()` 和 `.catch()` 处理回执。停止时先处理该实例已发送请求的回执，再调用同步的 `on_stop`。`on_stop` 支持用 `ctx.trade.cancel({ order_id })` 撤销实例绑定品种的一笔指定委托，停止流程会等待撤单结果。
+`ctx.trade` 的方法全部返回 `Promise`。在同步的 `on_start` 或行情回调中可以发出交易请求，并用 `.then()` 和 `.catch()` 处理回执。停止时先处理该实例已发送请求的回执，再调用同步的 `on_stop`。`on_stop` 支持用 `ctx.trade.cancel({ order_id })` 撤销实例绑定品种的一笔指定委托，停止流程会等待撤单结果。
 
 `order_preview` 在 `on_start` 中提交一次 Stop Limit 买单。示例数量为 `0.001`，触发价为 `51000`，触发后的买入限价为 `51100`，三个参数均可在源码中修改。Paper 记录模拟委托回执。测试网和主网以 `--execute` 启动时，由交易所等待触发并处理限价单，策略日志记录提交回执中的状态和订单 ID。[示例源码](examples/strategies/order_preview.ts)
 

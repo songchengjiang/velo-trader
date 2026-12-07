@@ -1,4 +1,4 @@
-use std::{cell::Cell, error::Error, rc::Rc};
+use std::{cell::RefCell, error::Error, rc::Rc};
 
 use nautilus_common::{
     actor::DataActor,
@@ -6,8 +6,11 @@ use nautilus_common::{
 };
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_model::{
-    data::{Data, QuoteTick, TradeTick},
-    enums::AggressorSide,
+    data::{
+        Bar, BarType, BookOrder, Data, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        bar::get_bar_interval_ns,
+    },
+    enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
     identifiers::{ClientId, InstrumentId, Symbol, TradeId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
@@ -31,12 +34,11 @@ const QUOTE_PRICES: [(&str, &str); 3] = [
 /// Create and use the bridge on a thread without another active Nautilus kernel.
 pub struct StrategyMarketBridge {
     kernel: OfflineKernel,
-    quote: Rc<Cell<Option<QuoteTick>>>,
-    trade: Rc<Cell<Option<TradeTick>>>,
+    callback: Rc<RefCell<Option<Data>>>,
 }
 
 impl StrategyMarketBridge {
-    pub fn new(instrument: InstrumentAny) -> anyhow::Result<Self> {
+    pub fn new(instrument: InstrumentAny, bar_types: Vec<BarType>) -> anyhow::Result<Self> {
         let instrument_id = instrument.id();
         let client_id = ClientId::from("VELO-STRATEGY-MARKET");
         let mut kernel = OfflineKernel::with_data_config(Some(
@@ -57,42 +59,23 @@ impl StrategyMarketBridge {
         );
         kernel.0.cache.borrow_mut().add_instrument(instrument)?;
 
-        let quote = Rc::new(Cell::new(None));
-        let trade = Rc::new(Cell::new(None));
+        let callback = Rc::new(RefCell::new(None));
         kernel.0.trader.borrow_mut().add_strategy(MarketCollector {
             core: StrategyCore::new(StrategyConfig::default()),
             instrument_id,
             client_id,
-            quote: Rc::clone(&quote),
-            trade: Rc::clone(&trade),
+            bar_types,
+            callback: Rc::clone(&callback),
         })?;
         kernel.0.start();
         kernel.0.start_trader()?;
-        Ok(Self {
-            kernel,
-            quote,
-            trade,
-        })
+        Ok(Self { kernel, callback })
     }
 
-    /// Submits a quote to Nautilus and returns the value delivered to `on_quote`.
-    pub fn process_quote(&mut self, quote: QuoteTick) -> Option<QuoteTick> {
-        self.kernel
-            .0
-            .data_engine
-            .borrow_mut()
-            .process_data(Data::Quote(quote));
-        self.quote.take()
-    }
-
-    /// Submits a trade to Nautilus and returns the value delivered to `on_trade`.
-    pub fn process_trade(&mut self, trade: TradeTick) -> Option<TradeTick> {
-        self.kernel
-            .0
-            .data_engine
-            .borrow_mut()
-            .process_data(Data::Trade(trade));
-        self.trade.take()
+    /// Feeds native market data into DataEngine and returns the emitted strategy event.
+    pub fn process(&mut self, data: Data) -> Option<Data> {
+        self.kernel.0.data_engine.borrow_mut().process_data(data);
+        self.callback.borrow_mut().take()
     }
 }
 
@@ -102,14 +85,15 @@ impl Drop for StrategyMarketBridge {
     }
 }
 
-/// Sends three BTC quote/trade pairs through a registered Nautilus strategy.
+/// Sends three BTC groups of quotes, trades, book snapshots, and optional bars through Nautilus.
 /// Call on a thread without an active kernel.
-pub fn strategy_fixture_ticks() -> Result<Vec<(QuoteTick, TradeTick)>, Box<dyn Error + Send + Sync>>
-{
-    collect_ticks().map_err(Into::into)
+pub fn strategy_fixture_ticks(
+    bar_type: Option<BarType>,
+) -> Result<Vec<Data>, Box<dyn Error + Send + Sync>> {
+    collect_ticks(bar_type).map_err(Into::into)
 }
 
-fn collect_ticks() -> anyhow::Result<Vec<(QuoteTick, TradeTick)>> {
+fn collect_ticks(bar_type: Option<BarType>) -> anyhow::Result<Vec<Data>> {
     let instrument_id = InstrumentId::from(INSTRUMENT);
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -125,8 +109,11 @@ fn collect_ticks() -> anyhow::Result<Vec<(QuoteTick, TradeTick)>> {
         .ts_event(0.into())
         .ts_init(0.into())
         .build()?;
-    let mut bridge = StrategyMarketBridge::new(InstrumentAny::CryptoPerpetual(instrument))?;
-    let mut trace = Vec::with_capacity(QUOTE_PRICES.len());
+    let mut bridge = StrategyMarketBridge::new(
+        InstrumentAny::CryptoPerpetual(instrument),
+        bar_type.into_iter().collect(),
+    )?;
+    let mut trace = Vec::with_capacity(QUOTE_PRICES.len() * (3 + usize::from(bar_type.is_some())));
     for (index, (bid, ask)) in QUOTE_PRICES.into_iter().enumerate() {
         let ts_event = FIRST_EVENT_NS + index as u64 * 1_000_000_000;
         let quote = QuoteTick::new(
@@ -147,16 +134,80 @@ fn collect_ticks() -> anyhow::Result<Vec<(QuoteTick, TradeTick)>> {
             (ts_event + 1).into(),
             (ts_event + 1_001).into(),
         );
-        trace.push((
-            bridge
-                .process_quote(quote)
-                .ok_or_else(|| anyhow::anyhow!("Nautilus strategy fixture missed quote {index}"))?,
-            bridge
-                .process_trade(trade)
-                .ok_or_else(|| anyhow::anyhow!("Nautilus strategy fixture missed trade {index}"))?,
-        ));
+        let book = fixture_book(quote, 9_007_199_254_740_993 + index as u64);
+        for data in [
+            Data::Quote(quote),
+            Data::Trade(trade),
+            Data::BookDeltas(Box::new(book)),
+        ]
+        .into_iter()
+        .chain(bar_type.map(|bar_type| Data::Bar(fixture_bar(bar_type, quote, index))))
+        {
+            trace.push(bridge.process(data).ok_or_else(|| {
+                anyhow::anyhow!("Nautilus strategy fixture missed event {}", trace.len())
+            })?);
+        }
     }
     Ok(trace)
+}
+
+fn fixture_bar(bar_type: BarType, quote: QuoteTick, index: usize) -> Bar {
+    let interval = get_bar_interval_ns(&bar_type).as_u64();
+    // Synthetic bars precede the first fixture quote for the requested interval.
+    let boundary = FIRST_EVENT_NS - FIRST_EVENT_NS % interval;
+    let open_time = boundary - (QUOTE_PRICES.len() - index) as u64 * interval;
+    Bar::new(
+        bar_type,
+        quote.bid_price,
+        quote.ask_price,
+        quote.bid_price,
+        quote.ask_price,
+        Quantity::from("0.003"),
+        open_time.into(),
+        (quote.ts_init.as_u64() + 3).into(),
+    )
+}
+
+fn fixture_book(quote: QuoteTick, sequence: u64) -> OrderBookDeltas {
+    let instrument_id = quote.instrument_id;
+    let ts_event = (quote.ts_event.as_u64() + 2).into();
+    let ts_init = (quote.ts_init.as_u64() + 2).into();
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let level = |order, flags| {
+        OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            order,
+            flags,
+            sequence,
+            ts_event,
+            ts_init,
+        )
+    };
+    OrderBookDeltas::new(
+        instrument_id,
+        vec![
+            OrderBookDelta::clear(instrument_id, sequence, ts_event, ts_init),
+            level(
+                BookOrder::new(
+                    OrderSide::Buy,
+                    quote.bid_price,
+                    quote.bid_size,
+                    9_007_199_254_741_010,
+                ),
+                snapshot,
+            ),
+            level(
+                BookOrder::new(
+                    OrderSide::Sell,
+                    quote.ask_price,
+                    quote.ask_size,
+                    9_007_199_254_741_011,
+                ),
+                snapshot | RecordFlag::F_LAST as u8,
+            ),
+        ],
+    )
 }
 
 #[derive(Debug)]
@@ -164,8 +215,8 @@ struct MarketCollector {
     core: StrategyCore,
     instrument_id: InstrumentId,
     client_id: ClientId,
-    quote: Rc<Cell<Option<QuoteTick>>>,
-    trade: Rc<Cell<Option<TradeTick>>>,
+    bar_types: Vec<BarType>,
+    callback: Rc<RefCell<Option<Data>>>,
 }
 
 nautilus_strategy!(MarketCollector);
@@ -174,22 +225,49 @@ impl DataActor for MarketCollector {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_quotes(self.instrument_id, Some(self.client_id), None);
         self.subscribe_trades(self.instrument_id, Some(self.client_id), None);
+        self.subscribe_book_deltas(
+            self.instrument_id,
+            BookType::L2_MBP,
+            None,
+            Some(self.client_id),
+            true,
+            None,
+        );
+        if !self.bar_types.is_empty() {
+            self.subscribe_bars(self.bar_types.clone(), Some(self.client_id), None);
+        }
         Ok(())
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.quote.set(Some(*quote));
+        self.callback.replace(Some(Data::Quote(*quote)));
         Ok(())
     }
 
     fn on_trade(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
-        self.trade.set(Some(*trade));
+        self.callback.replace(Some(Data::Trade(*trade)));
+        Ok(())
+    }
+
+    fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        self.callback
+            .replace(Some(Data::BookDeltas(Box::new(deltas.clone()))));
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        self.callback.replace(Some(Data::Bar(*bar)));
         Ok(())
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
         self.unsubscribe_quotes(self.instrument_id, Some(self.client_id), None);
         self.unsubscribe_trades(self.instrument_id, Some(self.client_id), None);
+        self.unsubscribe_book_deltas(self.instrument_id, Some(self.client_id), None);
+        if !self.bar_types.is_empty() {
+            let bar_types = std::mem::take(&mut self.bar_types);
+            self.unsubscribe_bars(bar_types, Some(self.client_id), None);
+        }
         Ok(())
     }
 }
@@ -200,11 +278,30 @@ mod tests {
 
     #[test]
     fn native_callback_trace_is_repeatable() {
-        let first = strategy_fixture_ticks().unwrap();
-        let second = strategy_fixture_ticks().unwrap();
+        let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let first = strategy_fixture_ticks(Some(bar_type)).unwrap();
+        let second = strategy_fixture_ticks(Some(bar_type)).unwrap();
+        let without_bars = strategy_fixture_ticks(None).unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.len(), 3);
-        for (index, (quote, trade)) in first.iter().enumerate() {
+        assert_eq!(first.len(), 12);
+        assert_eq!(
+            without_bars,
+            first
+                .iter()
+                .filter(|event| !matches!(event, Data::Bar(_)))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        for (index, group) in first.chunks_exact(4).enumerate() {
+            let [
+                Data::Quote(quote),
+                Data::Trade(trade),
+                Data::BookDeltas(book),
+                Data::Bar(bar),
+            ] = group
+            else {
+                panic!("Expected one event of each type");
+            };
             assert_eq!(quote.instrument_id, InstrumentId::from(INSTRUMENT));
             assert_eq!(quote.bid_price.to_string(), QUOTE_PRICES[index].0);
             assert_eq!(quote.ask_price.to_string(), QUOTE_PRICES[index].1);
@@ -220,6 +317,18 @@ mod tests {
             assert_eq!(trade.trade_id.to_string(), format!("paper-{}", index + 1));
             assert_eq!(trade.ts_event.as_u64(), ts_event + 1);
             assert_eq!(trade.ts_init.as_u64(), ts_event + 1_001);
+            assert_eq!(book.instrument_id, quote.instrument_id);
+            assert_eq!(book.deltas[0].action, BookAction::Clear);
+            assert_eq!(book.deltas[1].order.price, quote.bid_price);
+            assert_eq!(book.deltas[2].order.price, quote.ask_price);
+            assert_eq!(book.ts_event.as_u64(), ts_event + 2);
+            assert_eq!(bar.instrument_id(), quote.instrument_id);
+            assert_eq!(bar.open, quote.bid_price);
+            assert_eq!(bar.close, quote.ask_price);
+            assert_eq!(
+                bar.ts_event.as_u64(),
+                1_699_999_800_000_000_000 + index as u64 * 60_000_000_000
+            );
         }
     }
 }

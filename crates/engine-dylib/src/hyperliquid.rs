@@ -12,6 +12,10 @@ mod scale;
 mod trailing;
 mod twap;
 
+#[cfg(test)]
+#[path = "hyperliquid/market_stream_tests.rs"]
+mod market_stream_tests;
+
 pub use account::{FundingPayment, PositionDetails};
 pub use amend::PreparedAmend;
 pub use cancel::BatchCancelResult;
@@ -19,7 +23,10 @@ pub use execution::{
     OrderIdentity, SubmitError, TestnetExecution, TestnetExecutionEvents, TestnetOrder,
 };
 pub use markets::{TestnetMarketCatalog, request_quote_for, request_testnet_quote};
-pub use nautilus_hyperliquid::common::enums::{HyperliquidEnvironment, HyperliquidOrderStatus};
+pub use nautilus_hyperliquid::{
+    common::enums::{HyperliquidBarInterval, HyperliquidEnvironment, HyperliquidOrderStatus},
+    config::HyperliquidBookFeed,
+};
 pub use position_protection::PositionProtectionOrder;
 pub use protection::{BracketOutcome, ProtectionKind, ProtectionOutcome, ProtectionSpec};
 pub use scale::{MAX_SCALE_ORDERS, scale_limit_price};
@@ -36,7 +43,8 @@ use nautilus_hyperliquid::{
     websocket::{HyperliquidWebSocketClient, NautilusWsMessage},
 };
 use nautilus_model::{
-    data::{QuoteTick, TradeTick},
+    data::{Bar, BarSpecification, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{AggregationSource, BarAggregation, PriceType},
     identifiers::InstrumentId,
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
 };
@@ -168,16 +176,67 @@ fn set_perp_max_leverage(instrument: &mut CryptoPerpetual, max_leverage: Option<
     }
 }
 
+pub const CANDLE_INTERVALS: [HyperliquidBarInterval; 14] = {
+    use HyperliquidBarInterval::*;
+
+    [
+        OneMinute,
+        ThreeMinutes,
+        FiveMinutes,
+        FifteenMinutes,
+        ThirtyMinutes,
+        OneHour,
+        TwoHours,
+        FourHours,
+        EightHours,
+        TwelveHours,
+        OneDay,
+        ThreeDays,
+        OneWeek,
+        OneMonth,
+    ]
+};
+
+/// Maps a Hyperliquid interval to its external NautilusTrader bar type.
+pub fn candle_bar_type(instrument_id: InstrumentId, interval: HyperliquidBarInterval) -> BarType {
+    use HyperliquidBarInterval::*;
+
+    let (step, aggregation) = match interval {
+        OneMinute => (1, BarAggregation::Minute),
+        ThreeMinutes => (3, BarAggregation::Minute),
+        FiveMinutes => (5, BarAggregation::Minute),
+        FifteenMinutes => (15, BarAggregation::Minute),
+        ThirtyMinutes => (30, BarAggregation::Minute),
+        OneHour => (1, BarAggregation::Hour),
+        TwoHours => (2, BarAggregation::Hour),
+        FourHours => (4, BarAggregation::Hour),
+        EightHours => (8, BarAggregation::Hour),
+        TwelveHours => (12, BarAggregation::Hour),
+        OneDay => (1, BarAggregation::Day),
+        ThreeDays => (3, BarAggregation::Day),
+        OneWeek => (1, BarAggregation::Week),
+        OneMonth => (1, BarAggregation::Month),
+    };
+    BarType::new(
+        instrument_id,
+        BarSpecification::new(step, aggregation, PriceType::Last),
+        AggregationSource::External,
+    )
+}
+
 pub enum QuoteEvent {
     Quote(QuoteTick),
     Trades(Vec<TradeTick>),
+    BookDeltas(OrderBookDeltas),
+    Bar(Bar),
     Reconnected,
     Error(String),
 }
 
-/// Public best bid and offer and optional trades for a Hyperliquid market.
+/// Public Hyperliquid market data using one Nautilus WebSocket per instrument.
 pub struct TestnetQuotes {
     client: HyperliquidWebSocketClient,
+    awaiting_book_snapshot: bool,
 }
 
 impl TestnetQuotes {
@@ -194,15 +253,17 @@ impl TestnetQuotes {
         Self::connect_with_instrument_for(network, load_btc_perpetual(network, &http).await?).await
     }
 
-    /// Fetches BTC precision and subscribes to both quotes and trades on one connection.
+    /// Fetches BTC precision and subscribes to quotes, trades and L2 on one connection.
     pub async fn connect_market_for(
         network: HyperliquidEnvironment,
+        book_feed: HyperliquidBookFeed,
     ) -> Result<(Self, CryptoPerpetual), Box<dyn Error + Send + Sync>> {
         let http = HyperliquidHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
         let instrument = load_btc_perpetual(network, &http).await?;
         let feed = Self::connect_market_instrument(
             network,
             &InstrumentAny::CryptoPerpetual(instrument.clone()),
+            book_feed,
         )
         .await?;
         Ok((feed, instrument))
@@ -246,26 +307,34 @@ impl TestnetQuotes {
         network: HyperliquidEnvironment,
         instrument: &InstrumentAny,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Self::connect_instrument_feeds(network, instrument, false).await
+        Self::connect_instrument_feeds(network, instrument, None, None).await
     }
 
-    /// Subscribes to quotes and trades for an existing instrument on one connection.
+    /// Subscribes to quotes, trades and L2 for the selected instrument.
     pub async fn connect_market_instrument(
         network: HyperliquidEnvironment,
         instrument: &InstrumentAny,
+        book_feed: HyperliquidBookFeed,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Self::connect_instrument_feeds(network, instrument, true).await
+        Self::connect_instrument_feeds(network, instrument, Some(book_feed), None).await
     }
 
     async fn connect_instrument_feeds(
         network: HyperliquidEnvironment,
         instrument: &InstrumentAny,
-        include_trades: bool,
+        book_feed: Option<HyperliquidBookFeed>,
+        url: Option<String>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         markets::ensure_hyperliquid_instrument(instrument)?;
         let instrument_id = instrument.id();
-        let mut client =
-            HyperliquidWebSocketClient::new(None, network, None, Default::default(), None);
+        let mut client = HyperliquidWebSocketClient::new_with_book_feed(
+            url,
+            network,
+            None,
+            Default::default(),
+            None,
+            book_feed.unwrap_or_default(),
+        );
         client.cache_instrument(instrument.clone());
         init_step(
             &format!("Hyperliquid {network} market WebSocket handshake"),
@@ -281,18 +350,42 @@ impl TestnetQuotes {
                     .subscribe_quotes(instrument_id)
                     .await
                     .map_err(io::Error::other)?;
-                if include_trades {
+                if book_feed.is_some() {
                     client
                         .subscribe_trades(instrument_id)
                         .await
                         .map_err(io::Error::other)?;
                 }
-                wait_for_subscriptions(&client, 1 + usize::from(include_trades)).await
+                wait_for_subscriptions(&client, 1 + usize::from(book_feed.is_some())).await
             },
         )
         .await?;
 
-        Ok(Self { client })
+        if book_feed.is_some() {
+            // The quote/trade handshake is independent of the first book.
+            client.subscribe_book(instrument_id).await?;
+        }
+
+        Ok(Self {
+            client,
+            awaiting_book_snapshot: true,
+        })
+    }
+
+    /// Adds a native candle subscription to this market's existing socket.
+    pub async fn subscribe_bars(&self, bar_type: BarType) -> io::Result<()> {
+        self.client
+            .subscribe_bars(bar_type)
+            .await
+            .map_err(io::Error::other)
+    }
+
+    /// Removes a native candle subscription from this market's existing socket.
+    pub async fn unsubscribe_bars(&self, bar_type: BarType) -> io::Result<()> {
+        self.client
+            .unsubscribe_bars(bar_type)
+            .await
+            .map_err(io::Error::other)
     }
 
     pub async fn next_event(&mut self) -> Option<QuoteEvent> {
@@ -300,7 +393,44 @@ impl TestnetQuotes {
             match message {
                 NautilusWsMessage::Quote(quote) => return Some(QuoteEvent::Quote(quote)),
                 NautilusWsMessage::Trades(trades) => return Some(QuoteEvent::Trades(trades)),
-                NautilusWsMessage::Reconnected => return Some(QuoteEvent::Reconnected),
+                NautilusWsMessage::Deltas(deltas) => {
+                    // The native l2Book decoder emits a complete snapshot for every update.
+                    self.awaiting_book_snapshot = false;
+                    return Some(QuoteEvent::BookDeltas(deltas));
+                }
+                NautilusWsMessage::CompactBook {
+                    deltas,
+                    is_snapshot,
+                    output_gate,
+                    ..
+                } => {
+                    let output = output_gate.lock();
+                    if output.is_closed() || (self.awaiting_book_snapshot && !is_snapshot) {
+                        continue;
+                    }
+                    self.awaiting_book_snapshot = false;
+                    return Some(QuoteEvent::BookDeltas(deltas));
+                }
+                NautilusWsMessage::BookInvalid {
+                    instrument_id,
+                    output_gate,
+                } => {
+                    if output_gate.is_some_and(|gate| gate.lock().is_closed()) {
+                        continue;
+                    }
+                    self.awaiting_book_snapshot = true;
+                    if let Err(error) = self.client.resubscribe_book(instrument_id).await {
+                        return Some(QuoteEvent::Error(format!(
+                            "Could not resubscribe Hyperliquid L2 book for {instrument_id}: {error}"
+                        )));
+                    }
+                }
+                NautilusWsMessage::Candle(bar) => return Some(QuoteEvent::Bar(bar)),
+                NautilusWsMessage::Reconnected => {
+                    // Nautilus replays subscriptions and starts a new native compact book.
+                    self.awaiting_book_snapshot = true;
+                    return Some(QuoteEvent::Reconnected);
+                }
                 NautilusWsMessage::Error(error) => return Some(QuoteEvent::Error(error)),
                 _ => {}
             }

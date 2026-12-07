@@ -251,10 +251,11 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Strategy.as_str(),
-        syntax: "strat start <strategy|run-id> [for <symbol>] | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] | strat set <strategy> <@name=value>...",
-        description: "Start a strategy by name with 'for <symbol>' or a session instrument selected with 'use <symbol>'. A stopped or faulted run ID starts a new instance with its original instrument. Use 'for <symbol>' to override the instrument. Status lists runs and can filter by strategy name or run ID. For pause, resume, and stop, use a run ID, a strategy name that matches one active run, or '*' for all eligible runs. The parameter update syntax is reserved.",
+        syntax: "strat start <strategy|run-id> [candle <period>] [for <symbol>] | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] [--watch] | strat set <strategy> <@name=value>...",
+        description: "Start a strategy by name with 'for <symbol>' or a session instrument selected with 'use <symbol>'. Use 'candle' to select one period for this run. Omit 'candle' when starting by name to leave candles unsubscribed. The period '1m' is one minute and '1M' is one month. Restarting a stopped or faulted run ID inherits its original instrument and candle period. Add 'for <symbol>' or 'candle <period>' to override those settings. Status shows a snapshot and can filter by strategy name or run ID. Add '--watch' to refresh every second. In fullscreen watch, press 'q' to quit immediately or ':' to open a command prompt with a blinking cursor. Press Esc to return to watch, or type ':q' and press Enter to quit. In line mode, type 'q' and press Enter when stdin is available. Ctrl+C also quits watch. For pause, resume, and stop, use a run ID, a strategy name that matches one active run, or '*' for all eligible runs. The parameter update syntax is reserved.",
         examples: &[
             "strat start observe_btc for btc",
+            "strat start observe_btc candle 1m for btc",
             "strat start 14380-1796555430999770200",
             "strat pause *",
             "strat status",
