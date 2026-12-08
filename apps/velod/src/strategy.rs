@@ -1,7 +1,7 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
@@ -18,7 +18,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Mutex, mpsc, oneshot, watch},
@@ -27,12 +27,16 @@ use tokio::{
 };
 use velo_command::{
     dsl::StrategyCommand,
+    indicator_registry,
     ipc::{FrameError, read_frame, write_frame},
     protocol::{CommandError, Environment},
     strategy::{
         MAX_STRATEGY_TRADES, STRATEGY_STOP_TIMEOUT, StrategyHostReply, StrategyHostRequest,
-        StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade,
-        StrategyTradeResult,
+        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyQueryResult,
+        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+    },
+    strategy_workspace::{
+        default_strategy_directory, resolve_workdir, valid_strategy_name, workspace_subdirectory,
     },
 };
 
@@ -84,6 +88,7 @@ impl RunRegistry {
             name: status.name.clone(),
             instrument_id: status.instrument_id,
             candle_interval: run.candle_interval,
+            workdir: run.workdir,
         });
         self.record_finish(started);
     }
@@ -105,6 +110,7 @@ struct StoppedRun {
     name: String,
     instrument_id: Option<InstrumentId>,
     candle_interval: Option<HyperliquidBarInterval>,
+    workdir: Option<PathBuf>,
 }
 
 enum StrategyMarkets {
@@ -132,6 +138,7 @@ enum MarketSource {
 struct ManagedRun {
     started: u128,
     candle_interval: Option<HyperliquidBarInterval>,
+    workdir: Option<PathBuf>,
     status: watch::Receiver<StrategyStatus>,
     commands: mpsc::Sender<Control>,
     shutdown: oneshot::Sender<()>,
@@ -218,6 +225,7 @@ impl StrategyManager {
         command: &StrategyCommand,
         explicit_instrument: Option<&str>,
         session_instrument: Option<&str>,
+        workdir: Option<&Path>,
     ) -> Result<Vec<StrategyStatus>, CommandError> {
         match command {
             StrategyCommand::Status { target } => {
@@ -252,6 +260,7 @@ impl StrategyManager {
                     explicit_instrument,
                     session_instrument,
                     candle_interval.as_deref(),
+                    workdir,
                 )
                 .await
                 .map(|status| vec![status]),
@@ -271,6 +280,7 @@ impl StrategyManager {
         explicit_instrument: Option<&str>,
         session_instrument: Option<&str>,
         candle_interval: Option<&str>,
+        workdir: Option<&Path>,
     ) -> Result<StrategyStatus, CommandError> {
         let previous = {
             let runs = self.runs.lock().await;
@@ -284,6 +294,7 @@ impl StrategyManager {
                             status.instrument_id,
                             status.state,
                             run.candle_interval,
+                            run.workdir.clone(),
                         )
                     })
                 })
@@ -297,12 +308,13 @@ impl StrategyManager {
                                 run.instrument_id,
                                 StrategyState::Stopped,
                                 run.candle_interval,
+                                run.workdir.clone(),
                             )
                         })
                 })
         };
 
-        if let Some((name, instrument, state, previous_interval)) = previous {
+        if let Some((name, instrument, state, previous_interval, previous_workdir)) = previous {
             if is_active(state) {
                 return Err(error(
                     "invalid_strategy_state",
@@ -326,7 +338,9 @@ impl StrategyManager {
             let interval = candle_interval.or(previous_interval
                 .as_ref()
                 .map(HyperliquidBarInterval::as_str));
-            return self.start(&name, instrument, interval).await;
+            return self
+                .start(&name, instrument, interval, previous_workdir)
+                .await;
         }
 
         if looks_like_run_id(target) {
@@ -343,7 +357,13 @@ impl StrategyManager {
                 "Add 'for <symbol>' to 'strat start', or select an instrument with 'use <symbol>'.",
             )
         })?;
-        self.start(target, instrument, candle_interval).await
+        self.start(
+            target,
+            instrument,
+            candle_interval,
+            workdir.map(Path::to_path_buf),
+        )
+        .await
     }
 
     fn market_source(&self, selector: &str) -> Result<(InstrumentId, MarketSource), CommandError> {
@@ -408,6 +428,7 @@ impl StrategyManager {
         target: &str,
         selector: &str,
         candle_interval: Option<&str>,
+        workdir: Option<PathBuf>,
     ) -> Result<StrategyStatus, CommandError> {
         let (instrument_id, market_source) = self.market_source(selector)?;
         let candle_interval = candle_interval
@@ -416,26 +437,26 @@ impl StrategyManager {
             .map_err(|failure| error("invalid_candle_interval", failure.to_string()))?;
         let bar_type = candle_interval.map(|interval| candle_bar_type(instrument_id, interval));
         let name = target.strip_suffix(".ts").unwrap_or(target);
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        {
+        if !valid_strategy_name(name) {
             return Err(error(
                 "invalid_strategy_name",
                 "Enter a strategy name from the local strategy directory",
             ));
         }
         let strategy_name = name.to_owned();
-        let (source, hash) = tokio::task::spawn_blocking(move || stage_source(&strategy_name))
-            .await
-            .map_err(|failure| error("strategy_load_failed", failure.to_string()))?
-            .map_err(|failure| {
-                error(
-                    "strategy_load_failed",
-                    format!("Could not load {name}.ts: {failure}"),
-                )
-            })?;
+        let (source, hash, workdir) = tokio::task::spawn_blocking(move || {
+            let workdir = workdir.as_deref().map(resolve_start_workdir).transpose()?;
+            let (source, hash) =
+                stage_source(&strategy_name, workdir.as_deref()).map_err(|failure| {
+                    error(
+                        "strategy_load_failed",
+                        format!("Could not load {strategy_name}.ts: {failure}"),
+                    )
+                })?;
+            Ok::<_, CommandError>((source, hash, workdir))
+        })
+        .await
+        .map_err(|failure| error("strategy_load_failed", failure.to_string()))??;
         let mut runs = self.runs.lock().await;
         if runs.closing {
             return Err(error(
@@ -496,6 +517,7 @@ impl StrategyManager {
         runs.entries.push_front(ManagedRun {
             started,
             candle_interval,
+            workdir,
             status: observed,
             commands,
             shutdown,
@@ -718,11 +740,31 @@ fn strategy_host_executable(daemon: &Path) -> Result<PathBuf, CommandError> {
     ))
 }
 
-fn stage_source(name: &str) -> io::Result<(NamedTempFile, String)> {
-    let directory = env::var_os("VELO_STRATEGY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("examples").join("strategies"))
-        .canonicalize()?;
+struct StagedStrategy {
+    source: NamedTempFile,
+    indicators: Option<TempDir>,
+}
+
+fn resolve_start_workdir(workdir: &Path) -> Result<PathBuf, CommandError> {
+    if !workdir.is_absolute() {
+        return Err(error(
+            "invalid_workdir",
+            "Expected an absolute workspace path",
+        ));
+    }
+    resolve_workdir(workdir).map_err(|failure| {
+        error(
+            "invalid_workdir",
+            format!("Could not open workspace {}: {failure}", workdir.display()),
+        )
+    })
+}
+
+fn stage_source(name: &str, workdir: Option<&Path>) -> io::Result<(StagedStrategy, String)> {
+    let directory = match workdir {
+        Some(workdir) => workspace_subdirectory(workdir, "strategies")?,
+        None => default_strategy_directory().canonicalize()?,
+    };
     let path = directory.join(format!("{name}.ts")).canonicalize()?;
     if !path.starts_with(&directory) || !path.is_file() {
         return Err(io::Error::new(
@@ -746,7 +788,21 @@ fn stage_source(name: &str) -> io::Result<(NamedTempFile, String)> {
         .tempfile()?;
     source.write_all(&bytes)?;
     source.flush()?;
-    Ok((source, format!("{:x}", Sha256::digest(bytes))))
+    let modules = indicator_registry::available_modules(workdir)?;
+    let indicators = if modules.is_empty() {
+        None
+    } else {
+        let snapshot = tempfile::Builder::new()
+            .prefix("velo-indicators-")
+            .tempdir()?;
+        for (name, path) in modules {
+            let module = indicator_registry::read_module(&path)?;
+            fs::write(snapshot.path().join(format!("{name}.ts")), module)?;
+        }
+        Some(snapshot)
+    };
+    let staged = StagedStrategy { source, indicators };
+    Ok((staged, format!("{:x}", Sha256::digest(bytes))))
 }
 
 struct Host {
@@ -769,19 +825,22 @@ type TradeTask = JoinHandle<(u32, StrategyTradeResult)>;
 impl Host {
     fn start(
         executable: &Path,
-        source: &Path,
+        source: &StagedStrategy,
         instrument_id: InstrumentId,
         queries: StrategyQueries,
     ) -> io::Result<Self> {
         let mut command = Command::new(executable);
         command
             .arg("--source")
-            .arg(source)
+            .arg(source.source.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear()
             .kill_on_drop(true);
+        if let Some(indicators) = &source.indicators {
+            command.arg("--indicators").arg(indicators.path());
+        }
         // Keep the platform's DLL lookup available without inheriting wallet variables.
         for name in [
             "PATH",
@@ -808,13 +867,18 @@ impl Host {
         })
     }
 
-    async fn ready(&mut self) -> io::Result<StrategyMarketCallbacks> {
+    async fn ready(
+        &mut self,
+    ) -> io::Result<(StrategyMarketCallbacks, StrategyIndicatorSubscriptions)> {
         match timeout(HOST_START_TIMEOUT, self.read())
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "Strategy host startup timed out")
             })?? {
-            StrategyHostReply::Ready { callbacks } => Ok(callbacks),
+            StrategyHostReply::Ready {
+                callbacks,
+                indicators,
+            } => Ok((callbacks, indicators)),
             StrategyHostReply::Failed { message } => Err(io::Error::other(message)),
             _ => Err(io::Error::other("Host did not send its ready frame")),
         }
@@ -1075,7 +1139,7 @@ enum Startup {
 
 async fn supervise(
     executable: PathBuf,
-    source: NamedTempFile,
+    source: StagedStrategy,
     instrument_id: InstrumentId,
     market: MarketTransport,
     queries: StrategyQueries,
@@ -1084,7 +1148,7 @@ async fn supervise(
     mut stopping: oneshot::Receiver<()>,
 ) -> io::Result<Option<ControlReply>> {
     let mut host =
-        Host::start(&executable, source.path(), instrument_id, queries).map_err(|failure| {
+        Host::start(&executable, &source, instrument_id, queries).map_err(|failure| {
             io::Error::new(
                 failure.kind(),
                 format!("Could not start ts-strategy-host: {failure}"),
@@ -1092,14 +1156,47 @@ async fn supervise(
         })?;
     let startup = {
         let start = async {
-            let callbacks = host.ready().await?;
-            if !callbacks.bar {
+            let (callbacks, indicators) = host.ready().await?;
+            let bar_type = market.bar_type();
+            if indicators.inputs.bar && bar_type.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "A bar indicator has no timeframe. Set its timeframe or start the strategy with 'candle <interval>'.",
+                ));
+            }
+            let mut indicator_bars = BTreeMap::new();
+            for timeframe in indicators.timeframes {
+                let interval = timeframe
+                    .parse::<HyperliquidBarInterval>()
+                    .map_err(|failure| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Invalid indicator timeframe: {failure}"),
+                        )
+                    })?;
+                indicator_bars.insert(timeframe, candle_bar_type(instrument_id, interval));
+            }
+            let subscribed = StrategyMarketCallbacks {
+                quote: callbacks.quote || indicators.inputs.quote,
+                trade: callbacks.trade || indicators.inputs.trade,
+                book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
+                bar: callbacks.bar || indicators.inputs.bar,
+            };
+            if !subscribed.bar {
                 status.send_modify(|current| current.candle_interval = None);
             }
+            let extra_bars = indicator_bars.values().copied().collect();
             let startup = host
-                .callback(StrategyHostRequest::Start { instrument_id })
+                .callback(StrategyHostRequest::Start {
+                    instrument_id,
+                    bar_type,
+                    indicator_bars,
+                })
                 .await?;
-            Ok::<_, io::Error>(Startup::Ready(market.activate(callbacks).await?, startup))
+            Ok::<_, io::Error>(Startup::Ready(
+                market.activate(subscribed, extra_bars).await?,
+                startup,
+            ))
         };
         tokio::pin!(start);
         loop {
@@ -1278,6 +1375,7 @@ mod tests {
                 name: "observe_btc".into(),
                 instrument_id: None,
                 candle_interval: None,
+                workdir: None,
             });
             registry.record_finish(started);
         }

@@ -88,12 +88,12 @@ impl Drop for StrategyMarketBridge {
 /// Sends three BTC groups of quotes, trades, book snapshots, and optional bars through Nautilus.
 /// Call on a thread without an active kernel.
 pub fn strategy_fixture_ticks(
-    bar_type: Option<BarType>,
+    bar_types: Vec<BarType>,
 ) -> Result<Vec<Data>, Box<dyn Error + Send + Sync>> {
-    collect_ticks(bar_type).map_err(Into::into)
+    collect_ticks(bar_types).map_err(Into::into)
 }
 
-fn collect_ticks(bar_type: Option<BarType>) -> anyhow::Result<Vec<Data>> {
+fn collect_ticks(bar_types: Vec<BarType>) -> anyhow::Result<Vec<Data>> {
     let instrument_id = InstrumentId::from(INSTRUMENT);
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -111,9 +111,9 @@ fn collect_ticks(bar_type: Option<BarType>) -> anyhow::Result<Vec<Data>> {
         .build()?;
     let mut bridge = StrategyMarketBridge::new(
         InstrumentAny::CryptoPerpetual(instrument),
-        bar_type.into_iter().collect(),
+        bar_types.clone(),
     )?;
-    let mut trace = Vec::with_capacity(QUOTE_PRICES.len() * (3 + usize::from(bar_type.is_some())));
+    let mut trace = Vec::with_capacity(QUOTE_PRICES.len() * (3 + bar_types.len()));
     for (index, (bid, ask)) in QUOTE_PRICES.into_iter().enumerate() {
         let ts_event = FIRST_EVENT_NS + index as u64 * 1_000_000_000;
         let quote = QuoteTick::new(
@@ -141,8 +141,11 @@ fn collect_ticks(bar_type: Option<BarType>) -> anyhow::Result<Vec<Data>> {
             Data::BookDeltas(Box::new(book)),
         ]
         .into_iter()
-        .chain(bar_type.map(|bar_type| Data::Bar(fixture_bar(bar_type, quote, index))))
-        {
+        .chain(
+            bar_types
+                .iter()
+                .map(|&bar_type| Data::Bar(fixture_bar(bar_type, quote, index))),
+        ) {
             trace.push(bridge.process(data).ok_or_else(|| {
                 anyhow::anyhow!("Nautilus strategy fixture missed event {}", trace.len())
             })?);
@@ -279,9 +282,9 @@ mod tests {
     #[test]
     fn native_callback_trace_is_repeatable() {
         let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
-        let first = strategy_fixture_ticks(Some(bar_type)).unwrap();
-        let second = strategy_fixture_ticks(Some(bar_type)).unwrap();
-        let without_bars = strategy_fixture_ticks(None).unwrap();
+        let first = strategy_fixture_ticks(vec![bar_type]).unwrap();
+        let second = strategy_fixture_ticks(vec![bar_type]).unwrap();
+        let without_bars = strategy_fixture_ticks(Vec::new()).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.len(), 12);
         assert_eq!(

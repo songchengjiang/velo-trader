@@ -1,4 +1,5 @@
 /target/
+/.velo/indicators/
 /.env
 /.env.mainnet
 /.velo-testnet.sqlite3

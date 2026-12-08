@@ -219,9 +219,17 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn reserved_name(name: &str) -> bool {
-    ["alias", "unalias", "help", "exit", "quit", "list"]
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    [
+        "alias",
+        "unalias",
+        "help",
+        "exit",
+        "quit",
+        "list",
+        "indicator",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
         || COMMAND_HELP
             .iter()
             .any(|command| name.eq_ignore_ascii_case(command.name))

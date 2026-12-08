@@ -628,28 +628,464 @@ export interface StrategyTrading {
   protect(options: TradeProtectOptions): Promise<TradeResult>;
 }
 
-export interface StrategyContext {
+/** Hyperliquid candle periods. `1m` is one minute and `1M` is one month. */
+export type CandleTimeframe =
+  | "1m" | "3m" | "5m" | "15m" | "30m"
+  | "1h" | "2h" | "4h" | "8h" | "12h"
+  | "1d" | "3d" | "1w" | "1M";
+
+/** Native market data accepted by an indicator. */
+export interface IndicatorInputData {
+  readonly bar: Bar;
+  readonly quote: QuoteTick;
+  readonly trade: TradeTick;
+  readonly book_deltas: OrderBookDeltas;
+}
+
+export type IndicatorInput = keyof IndicatorInputData;
+
+export type MovingAverageType =
+  | "SIMPLE" | "EXPONENTIAL" | "DOUBLE_EXPONENTIAL" | "WILDER" | "HULL";
+export type IndicatorPriceType = "BID" | "ASK" | "MID" | "LAST" | "MARK";
+export type RateOfChangeMode = "PERCENTAGE" | "FRACTION" | "RATIO" | "RATIO_PERCENT" | "LOG";
+export type StochasticsDMethod = "RATIO" | "MOVING_AVERAGE";
+
+type Period = { readonly period: number };
+type MovingAverage = { readonly maType?: MovingAverageType };
+type PriceSelection = { readonly priceType?: IndicatorPriceType };
+type PriceWindow = Period & PriceSelection;
+type SmoothedWindow = Period & MovingAverage;
+type TwoPeriods = { readonly fastPeriod: number; readonly slowPeriod: number };
+type AtrOptions = { readonly usePrevious?: boolean; readonly atrFloor?: number };
+type KeltnerOptions = SmoothedWindow & AtrOptions & {
+  readonly kMultiplier: number;
+  readonly maTypeAtr?: MovingAverageType;
+};
+type NoIndicatorOptions = Record<never, never>;
+
+/** Construction parameters for the native NautilusTrader indicator classes. */
+export interface NativeIndicatorOptions {
+  readonly ama: PriceSelection & {
+    readonly periodEfficiencyRatio: number;
+    readonly periodFast: number;
+    readonly periodSlow: number;
+  };
+  readonly dema: PriceWindow;
+  readonly ema: PriceWindow;
+  readonly hma: PriceWindow;
+  readonly lr: Period;
+  readonly rma: PriceWindow;
+  readonly sma: PriceWindow;
+  readonly vidya: PriceWindow & { readonly cmoPeriod?: number; readonly cmoMaType?: MovingAverageType };
+  readonly vwap: NoIndicatorOptions;
+  readonly wma: PriceWindow & { readonly weights?: readonly number[] };
+  readonly zscore: PriceWindow;
+  readonly imbalance: NoIndicatorOptions;
+  readonly amat: TwoPeriods & MovingAverage & { readonly signalPeriod: number };
+  readonly aroon: Period;
+  readonly bb: SmoothedWindow & { readonly k: number };
+  readonly bias: SmoothedWindow;
+  readonly cci: SmoothedWindow & { readonly scalar: number };
+  readonly cmo: SmoothedWindow;
+  readonly dm: Period;
+  readonly ichimoku: {
+    readonly tenkanPeriod: number;
+    readonly kijunPeriod: number;
+    readonly senkouPeriod: number;
+    readonly displacement: number;
+  };
+  readonly kvo: TwoPeriods & MovingAverage;
+  readonly macd: TwoPeriods & MovingAverage & PriceSelection & { readonly signalPeriod?: number };
+  readonly obv: NoIndicatorOptions;
+  readonly pressure: SmoothedWindow & { readonly atrFloor?: number };
+  readonly psl: SmoothedWindow;
+  readonly roc: Period & (
+    | { readonly mode?: RateOfChangeMode; readonly useLog?: never }
+    | { readonly mode?: never; readonly useLog: boolean }
+  );
+  readonly rsi: SmoothedWindow;
+  readonly stochastics: MovingAverage & {
+    readonly periodK: number;
+    readonly periodD: number;
+    readonly slowing?: number;
+    readonly dMethod?: StochasticsDMethod;
+  };
+  readonly swings: Period;
+  readonly vhf: SmoothedWindow;
+  readonly efficiency_ratio: PriceWindow;
+  readonly spread_analyzer: { readonly capacity: number };
+  readonly atr: SmoothedWindow & { readonly usePrevious?: boolean; readonly valueFloor?: number };
+  readonly dc: Period;
+  readonly fuzzy: Period & {
+    readonly threshold1: number;
+    readonly threshold2: number;
+    readonly threshold3: number;
+    readonly threshold4: number;
+  };
+  readonly kc: KeltnerOptions & { readonly atrPeriod?: number };
+  readonly kp: KeltnerOptions;
+  readonly rvi: SmoothedWindow & { readonly scalar?: number };
+  readonly vpin: { readonly bucketVolume: number; readonly window: number; readonly sigmaWindow?: number };
+  readonly vr: Period;
+}
+
+export type NativeIndicatorKind = keyof NativeIndicatorOptions;
+
+type QuoteTradeBarIndicator =
+  | "ama" | "dema" | "ema" | "hma" | "rma" | "sma" | "vidya" | "wma" | "zscore"
+  | "aroon" | "bb" | "macd" | "rsi" | "efficiency_ratio";
+
+type NativeInput<Kind extends NativeIndicatorKind> =
+  Kind extends QuoteTradeBarIndicator ? "quote" | "trade" | "bar"
+  : Kind extends "vpin" ? "trade" | "bar"
+  : Kind extends "spread_analyzer" ? "quote"
+  : Kind extends "imbalance" ? "book_deltas"
+  : "bar";
+
+type DefaultNativeInput<Kind extends NativeIndicatorKind> =
+  Kind extends "spread_analyzer" ? "quote"
+  : Kind extends "imbalance" ? "book_deltas"
+  : "bar";
+
+type TimeframeOption<Input extends IndicatorInput> = {
+  /** For bar input, omit to use the strategy's main candle period. */
+  readonly timeframe?: Input extends "bar" ? CandleTimeframe : never;
+};
+
+type NativeInputOptions<Kind extends NativeIndicatorKind> = {
+  [Input in NativeInput<Kind>]: TimeframeOption<Input> & (
+    Input extends DefaultNativeInput<Kind> ? { readonly input?: Input } : { readonly input: Input }
+  ) & ("priceType" extends keyof NativeIndicatorOptions[Kind]
+    ? { readonly priceType?: Input extends "quote" ? "BID" | "ASK" | "MID" : IndicatorPriceType }
+    : NoIndicatorOptions);
+}[NativeInput<Kind>];
+
+export type NativeIndicatorConfig<Kind extends NativeIndicatorKind> =
+  NativeIndicatorOptions[Kind] & NativeInputOptions<Kind>;
+
+type IndicatorValue = { value: number };
+type CountedValue = IndicatorValue & { count: number };
+type ChannelValues = { upper: number; middle: number; lower: number };
+
+export interface FuzzyCandle {
+  readonly direction: "BULL" | "NONE" | "BEAR";
+  readonly size: "NONE" | "VERY_SMALL" | "SMALL" | "MEDIUM" | "LARGE" | "VERY_LARGE" | "EXTREMELY_LARGE";
+  readonly body_size: "NONE" | "SMALL" | "MEDIUM" | "LARGE" | "TREND";
+  readonly upper_wick_size: "NONE" | "SMALL" | "MEDIUM" | "LARGE";
+  readonly lower_wick_size: "NONE" | "SMALL" | "MEDIUM" | "LARGE";
+}
+
+interface NativeIndicatorValues {
+  ama: CountedValue;
+  dema: CountedValue;
+  ema: CountedValue & { alpha: number };
+  hma: CountedValue;
+  lr: IndicatorValue & { slope: number; intercept: number; degree: number; cfo: number; r2: number };
+  rma: CountedValue & { alpha: number };
+  sma: CountedValue;
+  vidya: CountedValue & { alpha: number; cmo_pct: number };
+  vwap: IndicatorValue;
+  wma: IndicatorValue;
+  zscore: CountedValue & { mean: number; std: number };
+  imbalance: CountedValue;
+  amat: { long_run: boolean; short_run: boolean };
+  aroon: CountedValue & { aroon_up: number; aroon_down: number };
+  bb: ChannelValues & { stddev: number };
+  bias: CountedValue;
+  cci: IndicatorValue;
+  cmo: CountedValue;
+  dm: { pos: number; neg: number };
+  ichimoku: {
+    tenkan_sen: number;
+    kijun_sen: number;
+    senkou_span_a: number;
+    senkou_span_b: number;
+    chikou_span: number;
+    has_tenkan: boolean;
+    has_kijun: boolean;
+    has_senkou_a: boolean;
+    has_senkou_b: boolean;
+    has_chikou: boolean;
+    count: number;
+  };
+  kvo: IndicatorValue;
+  macd: CountedValue & { signal: number; histogram: number };
+  obv: IndicatorValue;
+  pressure: IndicatorValue & { value_cumulative: number };
+  psl: IndicatorValue;
+  roc: IndicatorValue;
+  rsi: CountedValue;
+  stochastics: { value_k: number; value_d: number };
+  swings: {
+    direction: number;
+    changed: boolean;
+    high_datetime: number;
+    low_datetime: number;
+    high_price: number;
+    low_price: number;
+    length: number;
+    duration: number;
+    since_high: number;
+    since_low: number;
+  };
+  vhf: IndicatorValue;
+  efficiency_ratio: IndicatorValue;
+  spread_analyzer: { current: number; average: number };
+  atr: CountedValue;
+  dc: ChannelValues;
+  fuzzy: { value: FuzzyCandle; vector: readonly number[] };
+  kc: ChannelValues;
+  kp: IndicatorValue;
+  rvi: IndicatorValue;
+  vpin: CountedValue;
+  vr: CountedValue;
+}
+
+export type NativeIndicatorResult<Kind extends NativeIndicatorKind> = Readonly<
+  NativeIndicatorValues[Kind] & { initialized: true; has_inputs: boolean }
+>;
+
+declare const indicatorOutput: unique symbol;
+
+/** An indicator declaration creates independent state for each strategy alias and run. */
+export interface IndicatorDeclaration<Output = unknown> {
+  readonly kind: NativeIndicatorKind | "custom";
+  readonly [indicatorOutput]?: Output;
+}
+
+export interface IndicatorHandle<Output> {
+  /** The latest result. Native indicators become readable after warming up. */
+  read(): Output | undefined;
+}
+
+type FactoryArguments<Kind extends NativeIndicatorKind> =
+  NoIndicatorOptions extends NativeIndicatorOptions[Kind]
+    ? [options?: NativeIndicatorConfig<Kind>]
+    : [options: NativeIndicatorConfig<Kind>];
+
+function nativeIndicator<Kind extends NativeIndicatorKind>(
+  kind: Kind,
+  defaultInput: DefaultNativeInput<Kind>,
+) {
+  return (...[options]: FactoryArguments<Kind>): IndicatorDeclaration<NativeIndicatorResult<Kind>> => {
+    const declaration = { ...options, kind, input: options?.input ?? defaultInput };
+    return declaration;
+  };
+}
+
+/** Indicator factories backed by NautilusTrader. A bar input is the default except for the order book and spread indicators. */
+export const Indicators = Object.freeze({
+  /** Adaptive Moving Average. */
+  ama: nativeIndicator("ama", "bar"),
+  /** Double Exponential Moving Average. */
+  dema: nativeIndicator("dema", "bar"),
+  /** Exponential Moving Average. */
+  ema: nativeIndicator("ema", "bar"),
+  /** Hull Moving Average. */
+  hma: nativeIndicator("hma", "bar"),
+  /** Linear Regression. */
+  lr: nativeIndicator("lr", "bar"),
+  /** Wilder Moving Average. */
+  rma: nativeIndicator("rma", "bar"),
+  /** Simple Moving Average. */
+  sma: nativeIndicator("sma", "bar"),
+  /** Variable Index Dynamic Average. */
+  vidya: nativeIndicator("vidya", "bar"),
+  /** Volume Weighted Average Price. */
+  vwap: nativeIndicator("vwap", "bar"),
+  /** Weighted Moving Average. */
+  wma: nativeIndicator("wma", "bar"),
+  /** Z-Score. */
+  zscore: nativeIndicator("zscore", "bar"),
+  /** Book Imbalance Ratio. */
+  imbalance: nativeIndicator("imbalance", "book_deltas"),
+  /** Archer Moving Averages Trends. */
+  amat: nativeIndicator("amat", "bar"),
+  /** Aroon Oscillator. */
+  aroon: nativeIndicator("aroon", "bar"),
+  /** Bollinger Bands. */
+  bb: nativeIndicator("bb", "bar"),
+  /** Bias. */
+  bias: nativeIndicator("bias", "bar"),
+  /** Commodity Channel Index. */
+  cci: nativeIndicator("cci", "bar"),
+  /** Chande Momentum Oscillator. */
+  cmo: nativeIndicator("cmo", "bar"),
+  /** Directional Movement. */
+  dm: nativeIndicator("dm", "bar"),
+  /** Ichimoku Cloud. */
+  ichimoku: nativeIndicator("ichimoku", "bar"),
+  /** Klinger Volume Oscillator. */
+  kvo: nativeIndicator("kvo", "bar"),
+  /** Moving Average Convergence Divergence. */
+  macd: nativeIndicator("macd", "bar"),
+  /** On-Balance Volume. */
+  obv: nativeIndicator("obv", "bar"),
+  /** Pressure. */
+  pressure: nativeIndicator("pressure", "bar"),
+  /** Psychological Line. */
+  psl: nativeIndicator("psl", "bar"),
+  /** Rate of Change. */
+  roc: nativeIndicator("roc", "bar"),
+  /** Relative Strength Index. */
+  rsi: nativeIndicator("rsi", "bar"),
+  /** Stochastics. */
+  stochastics: nativeIndicator("stochastics", "bar"),
+  /** Swing Highs and Lows. */
+  swings: nativeIndicator("swings", "bar"),
+  /** Vertical Horizontal Filter. */
+  vhf: nativeIndicator("vhf", "bar"),
+  /** Efficiency Ratio. */
+  efficiency_ratio: nativeIndicator("efficiency_ratio", "bar"),
+  /** Spread Analyzer. */
+  spread_analyzer: nativeIndicator("spread_analyzer", "quote"),
+  /** Average True Range. */
+  atr: nativeIndicator("atr", "bar"),
+  /** Donchian Channel. */
+  dc: nativeIndicator("dc", "bar"),
+  /** Fuzzy Candlesticks. */
+  fuzzy: nativeIndicator("fuzzy", "bar"),
+  /** Keltner Channel. */
+  kc: nativeIndicator("kc", "bar"),
+  /** Keltner Position. */
+  kp: nativeIndicator("kp", "bar"),
+  /** Relative Volatility Index. */
+  rvi: nativeIndicator("rvi", "bar"),
+  /** Volume-Synchronized Probability of Informed Trading. */
+  vpin: nativeIndicator("vpin", "bar"),
+  /** Volatility Ratio. */
+  vr: nativeIndicator("vr", "bar"),
+} satisfies Record<NativeIndicatorKind, unknown>);
+
+export type IndicatorSource = {
+  [Input in IndicatorInput]: { readonly type: Input } & TimeframeOption<Input>;
+}[IndicatorInput];
+
+export type IndicatorSources = Readonly<Record<string, IndicatorSource>>;
+
+type CustomUpdateArguments<Inputs extends IndicatorSources> = {
+  [Alias in keyof Inputs & string]: [alias: Alias, event: IndicatorInputData[Inputs[Alias]["type"]]];
+}[keyof Inputs & string];
+
+type SingleInputIndicator<Input extends IndicatorInput, Output> = TimeframeOption<Input> & {
+  readonly input: Input;
+  create(): { update(event: IndicatorInputData[Input]): Output | undefined };
+};
+
+type MultiInputIndicator<Inputs extends IndicatorSources, Output> = {
+  readonly inputs: Inputs;
+  create(): { update(...args: CustomUpdateArguments<Inputs>): Output | undefined };
+};
+
+type BarInputNames<Inputs extends IndicatorSources> = {
+  [Alias in keyof Inputs & string]: Inputs[Alias]["type"] extends "bar" ? Alias : never;
+}[keyof Inputs & string];
+
+type NamedTimeframeOptions<Inputs extends IndicatorSources> = {
+  /** Overrides candle periods for the selected aliases. */
+  readonly timeframes?: [BarInputNames<Inputs>] extends [never]
+    ? never
+    : Readonly<Partial<Record<BarInputNames<Inputs>, CandleTimeframe>>>;
+};
+
+type IndicatorFactoryOptions = {
+  readonly timeframe?: CandleTimeframe;
+  readonly timeframes?: Readonly<Record<string, CandleTimeframe | undefined>>;
+};
+
+type SynchronousOutput<Output> =
+  Extract<Output, PromiseLike<unknown>> extends never ? unknown : never;
+
+/** Create a factory for a custom indicator. `update` returns its latest result synchronously. */
+export function VeloIndicator<const Input extends IndicatorInput, Output>(
+  definition: SingleInputIndicator<Input, Output> & SynchronousOutput<Output>,
+): (...options: Input extends "bar" ? [options?: TimeframeOption<"bar">] : []) => IndicatorDeclaration<Output>;
+export function VeloIndicator<const Inputs extends IndicatorSources, Output>(
+  definition: MultiInputIndicator<Inputs, Output> & SynchronousOutput<Output>,
+): (options?: NamedTimeframeOptions<Inputs>) => IndicatorDeclaration<Output>;
+export function VeloIndicator(
+  definition: { readonly inputs: IndicatorSources; create(): object } | {
+    readonly input: IndicatorInput;
+    readonly timeframe?: CandleTimeframe;
+    create(): object;
+  },
+): (options?: IndicatorFactoryOptions) => IndicatorDeclaration {
+  if ("inputs" in definition) {
+    return (options) => {
+      const inputs = { ...definition.inputs };
+      for (const [alias, timeframe] of Object.entries(options?.timeframes ?? {})) {
+        if (timeframe === undefined) continue;
+        const input = inputs[alias];
+        if (input?.type !== "bar") throw new TypeError(`Candle period requires a bar input for '${alias}'`);
+        inputs[alias] = { ...input, timeframe };
+      }
+      return { kind: "custom", inputs, create: () => definition.create() };
+    };
+  }
+  return (options) => {
+    const { input } = definition;
+    const timeframe = options?.timeframe ?? definition.timeframe;
+    if (timeframe !== undefined && input !== "bar") throw new TypeError("Candle period requires a bar input");
+    return {
+      kind: "custom",
+      inputs: {
+        source: timeframe === undefined ? { type: input } : { type: input, timeframe },
+      },
+      create() {
+        // The host routes only the declared source to this instance.
+        const instance = definition.create() as {
+          then?: unknown;
+          update(event: IndicatorInputData[IndicatorInput]): unknown;
+        };
+        if (instance === null || typeof instance !== "object" ||
+            typeof instance.then === "function" || typeof instance.update !== "function") {
+          throw new TypeError("Indicator create() must synchronously return an object with an update method");
+        }
+        return {
+          update(_alias: string, event: IndicatorInputData[IndicatorInput]) {
+            return instance.update(event);
+          },
+        };
+      },
+    };
+  };
+}
+
+export type StrategyIndicators = Readonly<Record<string, IndicatorDeclaration>>;
+
+export type StrategyIndicatorHandles<Declarations extends StrategyIndicators> = {
+  readonly [Alias in keyof Declarations]: Declarations[Alias] extends IndicatorDeclaration<infer Output>
+    ? IndicatorHandle<Output>
+    : never;
+};
+
+export interface StrategyContext<Declarations extends StrategyIndicators = {}> {
   /** Access queries from within the current strategy callback. */
   readonly query: StrategyQueries;
   readonly trade: StrategyTrading;
+  readonly indicators: StrategyIndicatorHandles<Declarations>;
   log(message: string): void;
 }
 
-export interface StrategyStopContext extends Omit<StrategyContext, "trade"> {
+export interface StrategyStopContext<Declarations extends StrategyIndicators = {}>
+  extends Omit<StrategyContext<Declarations>, "trade"> {
   /** Submit a cancellation before the strategy host exits. */
   readonly trade: Pick<StrategyTrading, "cancel">;
 }
 
 /** Strategy hooks finish synchronously without a return value. */
-export interface Strategy {
-  on_start?(ctx: StrategyContext): void | undefined;
-  on_quote?(ctx: StrategyContext, quote: QuoteTick): void | undefined;
-  on_trade?(ctx: StrategyContext, trade: TradeTick): void | undefined;
-  on_book_deltas?(ctx: StrategyContext, deltas: OrderBookDeltas): void | undefined;
-  on_bar?(ctx: StrategyContext, bar: Bar): void | undefined;
-  on_stop?(ctx: StrategyStopContext): void | undefined;
+export interface Strategy<Declarations extends StrategyIndicators = {}> {
+  readonly indicators?: Declarations;
+  on_start?(ctx: StrategyContext<Declarations>): void | undefined;
+  on_quote?(ctx: StrategyContext<Declarations>, quote: QuoteTick): void | undefined;
+  on_trade?(ctx: StrategyContext<Declarations>, trade: TradeTick): void | undefined;
+  on_book_deltas?(ctx: StrategyContext<Declarations>, deltas: OrderBookDeltas): void | undefined;
+  on_bar?(ctx: StrategyContext<Declarations>, bar: Bar): void | undefined;
+  on_stop?(ctx: StrategyStopContext<Declarations>): void | undefined;
 }
 
-export function VeloStrategy(strategy: Strategy): Strategy {
+export function VeloStrategy<const Declarations extends StrategyIndicators = {}>(
+  strategy: Strategy<Declarations>,
+): Strategy<Declarations> {
   return strategy;
 }

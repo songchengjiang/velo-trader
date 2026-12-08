@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use nautilus_model::{
-    data::{Bar, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::OrderSide,
     identifiers::InstrumentId,
 };
@@ -14,6 +14,10 @@ use crate::protocol::CommandError;
 pub enum StrategyHostRequest {
     Start {
         instrument_id: InstrumentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bar_type: Option<BarType>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        indicator_bars: BTreeMap<String, BarType>,
     },
     Quote {
         quote: QuoteTick,
@@ -42,11 +46,25 @@ pub enum StrategyHostRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StrategyHostReply {
-    Ready { callbacks: StrategyMarketCallbacks },
-    Completed { logs: Vec<String> },
-    Failed { message: String },
-    Query { id: u32, query: StrategyQuery },
-    Trade { id: u32, trade: StrategyTrade },
+    Ready {
+        callbacks: StrategyMarketCallbacks,
+        #[serde(default)]
+        indicators: StrategyIndicatorSubscriptions,
+    },
+    Completed {
+        logs: Vec<String>,
+    },
+    Failed {
+        message: String,
+    },
+    Query {
+        id: u32,
+        query: StrategyQuery,
+    },
+    Trade {
+        id: u32,
+        trade: StrategyTrade,
+    },
 }
 
 /// Market callbacks registered by a strategy when its host loads the module.
@@ -56,6 +74,14 @@ pub struct StrategyMarketCallbacks {
     pub trade: bool,
     pub book_deltas: bool,
     pub bar: bool,
+}
+
+/// Additional market data required by declared indicators.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrategyIndicatorSubscriptions {
+    /// The bar flag indicates an indicator that inherits the strategy's main period.
+    pub inputs: StrategyMarketCallbacks,
+    pub timeframes: Vec<String>,
 }
 
 pub const MAX_STRATEGY_TRADES: usize = 8;
@@ -309,6 +335,8 @@ mod tests {
     fn strategy_start_binds_the_instrument() {
         let start = StrategyHostRequest::Start {
             instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
         };
         let wire = serde_json::to_value(&start).unwrap();
         assert_eq!(

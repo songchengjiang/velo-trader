@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr};
 
 use nautilus_model::{
     data::QuoteTick,
@@ -65,6 +65,8 @@ pub struct Request {
     pub expression: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

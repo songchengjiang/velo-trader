@@ -12,7 +12,7 @@
 
 测试网目录以 Hyperliquid 当时发布的数据为准。`query instruments [页码]` 将标准永续和 HIP-3 永续排在现货前面，默认查看第 1 页，每页最多 50 项。表格中的 `Symbol` 是交易所原生代码，例如标准永续 `BTC`、HIP-3 的 `dex:coin` 或部分现货的 `@编号`。使用实际列出的代码，场所没有发布的市场会返回不可用。[Hyperliquid 资产 ID](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids)
 
-CLI 默认以未选品种的状态启动。这时可以运行 `query instruments [页码]`，也可以用 `query instrument bTc` 按名称查询 BTC 永续及价格、数量最小步长。品种名称忽略大小写。用 `use <symbol>` 选中品种后，再运行下单命令及针对当前品种的查询，包括省略品种的 `query instrument`。未选品种时，这些命令会提示先选择品种。交互启动或运行单次命令时，可以在命令前传入 `--instrument <symbol>` 指定品种。`paper` 和 `velod --environment testnet --offline` 只提供 BTC 永续。多市场接入使用本地 IPC v4，升级时从同一构建版本重新启动 CLI 和 `velod`。
+CLI 默认以未选品种的状态启动。这时可以运行 `query instruments [页码]`，也可以用 `query instrument bTc` 按名称查询 BTC 永续及价格、数量最小步长。品种名称忽略大小写。用 `use <symbol>` 选中品种后，再运行下单命令及针对当前品种的查询，包括省略品种的 `query instrument`。未选品种时，这些命令会提示先选择品种。交互启动或运行单次命令时，可以在命令前传入 `--instrument <symbol>` 指定品种。`paper` 和 `velod --environment testnet --offline` 只提供 BTC 永续。升级时从同一构建版本重新启动 CLI 和 `velod`。
 
 买卖、平仓、保护、撤单和改单可用 `for <symbol>` 为本条命令指定品种，例如 `buy 100$ for BTC` 或 `cancel all for ETH`。显式品种优先于会话默认品种，执行后会话仍沿用默认品种。资金费及杠杆查询使用所选品种。`query balance`、`query positions`、`query orders`、`query history`、`query fills` 和 `query order <ID>` 在未选品种时按账户查询，选中后按所选品种查询。加 `for <symbol>` 可为本次查询指定品种。按品种查单时，OID 或 CLOID 必须属于该品种。`cancel all` 的范围是命令指定或会话默认市场的挂单。下单金额的 `$` 表示品种报价币种的名义金额，永续的保证金和结算币种由交易所规格决定。BTC 永续的 `500$` 表示 500 USDC 的名义金额。
 

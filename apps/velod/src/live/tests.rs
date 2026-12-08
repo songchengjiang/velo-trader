@@ -835,6 +835,7 @@ async fn command(endpoint: &Endpoint, expression: &str, instrument: Option<&str>
             &Request {
                 expression: expression.to_string(),
                 instrument: instrument.map(str::to_owned),
+                workdir: None,
             },
         )
         .await

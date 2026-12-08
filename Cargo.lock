@@ -832,6 +832,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3799,6 +3805,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-indicators"
+version = "0.69.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f92f3cb943ad0043b5a76e7b0408de11f910869bffc078fce427118fb14f9c27"
+dependencies = [
+ "anyhow",
+ "arraydeque",
+ "nautilus-core",
+ "nautilus-model",
+ "strum 0.28.0",
+]
+
+[[package]]
 name = "nautilus-live"
 version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6488,9 +6507,12 @@ dependencies = [
  "deno_core",
  "deno_error",
  "icu_calendar",
+ "nautilus-indicators",
  "nautilus-model",
  "oxc",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "velo-command",
 ]

@@ -1,4 +1,10 @@
-use std::{path::Path, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
@@ -6,7 +12,10 @@ use deno_core::{
     ResolutionKind, RuntimeOptions, op2, serde_v8, v8,
 };
 use deno_error::JsErrorBox;
-use nautilus_model::data::{Bar, OrderBookDeltas, QuoteTick, TradeTick};
+use nautilus_model::{
+    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    identifiers::InstrumentId,
+};
 use oxc::{
     allocator::Allocator,
     codegen::Codegen,
@@ -15,19 +24,29 @@ use oxc::{
     span::SourceType,
     transformer::{TransformOptions, Transformer},
 };
-use velo_command::strategy::{
-    MAX_STRATEGY_TRADES, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
-    StrategyTrade, StrategyTradeResult,
+use serde_json::Value;
+use velo_command::{
+    indicator_registry::{read_module, valid_name},
+    strategy::{
+        MAX_STRATEGY_TRADES, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+        StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+    },
 };
 
-use crate::connection::Connection;
+use crate::{
+    connection::Connection,
+    indicators::{IndicatorRegistry, Input},
+};
 
 const STRATEGY_MODULE: &str = "velo:strategy.ts";
 const SDK_IMPORT: &str = "@velo/strategy-sdk";
 const SDK_MODULE: &str = "velo:strategy-sdk";
+const INDICATOR_IMPORT: &str = "@velo/indicators/";
+const INDICATOR_MODULE: &str = "velo:indicator/";
 const SDK_SOURCE: &str = include_str!("../../../packages/strategy-sdk/index.ts");
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[op2]
 #[serde]
@@ -61,13 +80,42 @@ fn op_strategy_trade(state: &OpState, #[string] trade: String) -> Result<u32, Js
         .map_err(|error| JsErrorBox::generic(error.to_string()))
 }
 
-deno_core::extension!(strategy_ops, ops = [op_strategy_query, op_strategy_trade]);
+#[derive(Default)]
+struct NativeIndicators {
+    registry: IndicatorRegistry,
+    aliases: BTreeMap<String, u32>,
+}
+
+#[op2]
+#[serde]
+fn op_strategy_indicator_read(
+    state: &OpState,
+    #[string] alias: &str,
+) -> Result<Option<Value>, JsErrorBox> {
+    let indicators = state.borrow::<NativeIndicators>();
+    let id = indicators
+        .aliases
+        .get(alias)
+        .ok_or_else(|| JsErrorBox::type_error(format!("Unknown native indicator '{alias}'")))?;
+    indicators.registry.get(*id).map_err(JsErrorBox::generic)
+}
+
+deno_core::extension!(
+    strategy_ops,
+    ops = [
+        op_strategy_query,
+        op_strategy_trade,
+        op_strategy_indicator_read
+    ]
+);
 
 pub struct StrategyRuntime {
     invoke: v8::Global<v8::Function>,
     runtime: JsRuntime,
+    native_declarations: BTreeMap<String, Value>,
 }
 
+#[derive(Clone, Copy)]
 pub enum MarketEvent<'a> {
     Quote(&'a QuoteTick),
     Trade(&'a TradeTick),
@@ -80,11 +128,19 @@ impl StrategyRuntime {
         path: &Path,
         source: &str,
         connection: Option<Connection>,
-    ) -> Result<(Self, StrategyMarketCallbacks), String> {
+        indicators: Option<PathBuf>,
+    ) -> Result<
+        (
+            Self,
+            StrategyMarketCallbacks,
+            StrategyIndicatorSubscriptions,
+        ),
+        String,
+    > {
         let source = transpile(path, source)?;
         let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE)?;
         let mut runtime = JsRuntime::try_new(RuntimeOptions {
-            module_loader: Some(Rc::new(StrategyLoader { sdk })),
+            module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
             extensions: vec![strategy_ops::init()],
             create_params: Some(v8::CreateParams::default().heap_limits(0, HEAP_LIMIT_BYTES)),
             ..Default::default()
@@ -93,6 +149,10 @@ impl StrategyRuntime {
         if let Some(connection) = connection {
             runtime.op_state().borrow_mut().put(connection);
         }
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(NativeIndicators::default());
         let bootstrap = runtime
             .execute_script("velo:bootstrap", BOOTSTRAP)
             .map_err(|error| error.to_string())?;
@@ -125,7 +185,7 @@ impl StrategyRuntime {
             .call_with_args(&bootstrap, &args)
             .await
             .map_err(|error| error.to_string())?;
-        let (invoke, callbacks) = {
+        let (invoke, callbacks, subscriptions, native_declarations) = {
             deno_core::scope!(scope, &mut runtime);
             let prepared = v8::Local::new(scope, prepared);
             let prepared =
@@ -140,9 +200,81 @@ impl StrategyRuntime {
                 .ok_or("Missing strategy market callbacks")?;
             let callbacks =
                 serde_v8::from_v8(scope, callbacks).map_err(|error| error.to_string())?;
-            (v8::Global::new(scope, invoke), callbacks)
+            let subscriptions = prepared
+                .get_index(scope, 2)
+                .ok_or("Missing strategy indicator subscriptions")?;
+            let subscriptions =
+                serde_v8::from_v8(scope, subscriptions).map_err(|error| error.to_string())?;
+            let native = prepared
+                .get_index(scope, 3)
+                .ok_or("Missing native indicator declarations")?;
+            let native = v8::Local::<v8::String>::try_from(native)
+                .map_err(|error| error.to_string())?
+                .to_rust_string_lossy(scope);
+            let native_declarations =
+                serde_json::from_str(&native).map_err(|error| error.to_string())?;
+            (
+                v8::Global::new(scope, invoke),
+                callbacks,
+                subscriptions,
+                native_declarations,
+            )
         };
-        Ok((Self { invoke, runtime }, callbacks))
+        Ok((
+            Self {
+                invoke,
+                runtime,
+                native_declarations,
+            },
+            callbacks,
+            subscriptions,
+        ))
+    }
+
+    pub async fn start(
+        &mut self,
+        instrument_id: InstrumentId,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+    ) -> Result<Vec<String>, String> {
+        let mut indicators = NativeIndicators::default();
+        for (name, declaration) in std::mem::take(&mut self.native_declarations) {
+            let indicator_bar = if declaration.get("input").and_then(Value::as_str) == Some("bar") {
+                match declaration.get("timeframe").and_then(Value::as_str) {
+                    Some(timeframe) => indicator_bars.get(timeframe).copied(),
+                    None => bar_type,
+                }
+            } else {
+                None
+            };
+            let id = indicators
+                .registry
+                .add(declaration, instrument_id, indicator_bar)
+                .map_err(|error| format!("Indicator '{name}': {error}"))?;
+            indicators.aliases.insert(name, id);
+        }
+        self.runtime.op_state().borrow_mut().put(indicators);
+
+        let args = {
+            deno_core::scope!(scope, &mut self.runtime);
+            let hook =
+                v8::String::new(scope, "on_start").ok_or("Could not allocate startup hook name")?;
+            let event = v8::undefined(scope);
+            let details = serde_v8::to_v8(
+                scope,
+                serde_json::json!({
+                    "bar_type": bar_type,
+                    "indicator_bars": indicator_bars,
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            [
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(event)),
+                v8::Global::new(scope, details),
+            ]
+        };
+        self.call_logs(&args).await
     }
 
     pub async fn invoke(
@@ -170,12 +302,18 @@ impl StrategyRuntime {
     }
 
     pub async fn invoke_market(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
-        let hook = match event {
-            MarketEvent::Quote(_) => "on_quote",
-            MarketEvent::Trade(_) => "on_trade",
-            MarketEvent::BookDeltas(_) => "on_book_deltas",
-            MarketEvent::Bar(_) => "on_bar",
+        let (hook, input) = match event {
+            MarketEvent::Quote(quote) => ("on_quote", Input::Quote(quote)),
+            MarketEvent::Trade(trade) => ("on_trade", Input::Trade(trade)),
+            MarketEvent::BookDeltas(deltas) => ("on_book_deltas", Input::BookDeltas(deltas)),
+            MarketEvent::Bar(bar) => ("on_bar", Input::Bar(bar)),
         };
+        self.runtime
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<NativeIndicators>()
+            .registry
+            .update(input)?;
         self.invoke(hook, Some(event)).await
     }
 
@@ -242,8 +380,22 @@ fn transpile(path: &Path, source: &str) -> Result<String, String> {
     Ok(Codegen::new().build(&program).code)
 }
 
+pub(super) fn read_source(path: &Path) -> Result<String, String> {
+    let file =
+        File::open(path).map_err(|error| format!("Could not open strategy source: {error}"))?;
+    let mut source = String::new();
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| format!("Could not read UTF-8 strategy source: {error}"))?;
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!("Strategy source exceeds {MAX_SOURCE_BYTES} bytes"));
+    }
+    Ok(source)
+}
+
 struct StrategyLoader {
     sdk: String,
+    indicators: Option<PathBuf>,
 }
 
 impl ModuleLoader for StrategyLoader {
@@ -256,6 +408,13 @@ impl ModuleLoader for StrategyLoader {
         let resolved = match (kind, specifier) {
             (ResolutionKind::MainModule, STRATEGY_MODULE) => STRATEGY_MODULE,
             (ResolutionKind::Import, SDK_IMPORT) => SDK_MODULE,
+            (ResolutionKind::Import, specifier)
+                if let Some(name) = specifier.strip_prefix(INDICATOR_IMPORT)
+                    && valid_name(name) =>
+            {
+                return ModuleSpecifier::parse(&format!("{INDICATOR_MODULE}{name}"))
+                    .map_err(|error| JsErrorBox::generic(error.to_string()));
+            }
             _ => {
                 return Err(JsErrorBox::generic(format!(
                     "Strategy import is not allowed: {specifier}"
@@ -271,16 +430,34 @@ impl ModuleLoader for StrategyLoader {
         _referrer: Option<&ModuleLoadReferrer>,
         _options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        let result = if specifier.as_str() == SDK_MODULE {
-            Ok(ModuleSource::new(
-                ModuleType::JavaScript,
-                ModuleSourceCode::String(self.sdk.clone().into()),
-                specifier,
-                None,
-            ))
+        let source = if specifier.as_str() == SDK_MODULE {
+            Ok(self.sdk.clone())
+        } else if let Some(name) = specifier.as_str().strip_prefix(INDICATOR_MODULE)
+            && valid_name(name)
+        {
+            self.indicators
+                .as_ref()
+                .ok_or_else(|| format!("Indicator '{name}' is not registered"))
+                .and_then(|directory| {
+                    let path = directory.join(format!("{name}.ts"));
+                    read_module(&path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|source| transpile(&path, &source))
+                        .map_err(|error| format!("Indicator '{name}': {error}"))
+                })
         } else {
-            Err(JsErrorBox::generic("Unknown strategy module"))
+            Err("Unknown strategy module".to_owned())
         };
+        let result = source
+            .map(|source| {
+                ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(source.into()),
+                    specifier,
+                    None,
+                )
+            })
+            .map_err(JsErrorBox::generic);
         ModuleLoadResponse::Sync(result)
     }
 }
@@ -320,9 +497,10 @@ mod tests {
                 on_start(ctx) { ctx.log(`${quoteReads}/${tradeReads}`); },
             };
         "#;
-        let (mut runtime, callbacks) = StrategyRuntime::new(Path::new("hooks.ts"), source, None)
-            .await
-            .unwrap();
+        let (mut runtime, callbacks, _) =
+            StrategyRuntime::new(Path::new("hooks.ts"), source, None, None)
+                .await
+                .unwrap();
         assert_eq!(
             callbacks,
             StrategyMarketCallbacks {
@@ -332,6 +510,166 @@ mod tests {
             }
         );
         assert_eq!(runtime.invoke("on_start", None).await.unwrap(), ["1/1"]);
+    }
+
+    #[tokio::test]
+    async fn indicators_update_before_callbacks_without_invoking_secondary_bar_hooks() {
+        let source = r#"
+            import { VeloIndicator, Indicators, VeloStrategy } from '@velo/strategy-sdk';
+            const custom = VeloIndicator({
+                inputs: { primary: { type: 'bar' }, slow: { type: 'bar' } },
+                create() {
+                    return { update(input, bar) { return input === 'slow' ? bar.close : undefined; } };
+                },
+            });
+            export default VeloStrategy({
+                indicators: {
+                    native: Indicators.ema({ period: 1, timeframe: '5m' }),
+                    custom: custom({ timeframes: { slow: '5m' } }),
+                },
+                on_start(ctx) {
+                    ctx.log(String(ctx.indicators.native.read() === undefined && ctx.indicators.custom.read() === undefined));
+                },
+                on_bar(ctx, bar) {
+                    ctx.log(JSON.stringify([bar.bar_type, ctx.indicators.native.read().value,
+                        ctx.indicators.custom.read()]));
+                },
+            });
+        "#;
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let primary: BarType = "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL".into();
+        let secondary: BarType = "BTC-USD-PERP.HYPERLIQUID-5-MINUTE-LAST-EXTERNAL".into();
+        let (mut runtime, callbacks, subscriptions) =
+            StrategyRuntime::new(Path::new("indicators.ts"), source, None, None)
+                .await
+                .unwrap();
+        assert!(callbacks.bar);
+        assert!(subscriptions.inputs.bar);
+        assert_eq!(subscriptions.timeframes, ["5m"]);
+        assert_eq!(
+            runtime
+                .start(
+                    instrument,
+                    Some(primary),
+                    BTreeMap::from([("5m".to_owned(), secondary)])
+                )
+                .await
+                .unwrap(),
+            ["true"]
+        );
+
+        let bar = |bar_type, price| {
+            let price = Price::from(price);
+            Bar::new(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                Quantity::from("1"),
+                1.into(),
+                2.into(),
+            )
+        };
+        assert!(
+            runtime
+                .invoke_market(MarketEvent::Bar(&bar(secondary, "42.0")))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            runtime
+                .invoke_market(MarketEvent::Bar(&bar(primary, "70.0")))
+                .await
+                .unwrap(),
+            [r#"["BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL",42,"42.0"]"#],
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_indicator_modules_are_scoped_and_instantiate_per_runtime() {
+        let snapshot = tempfile::tempdir().unwrap();
+        std::fs::write(
+            snapshot.path().join("counter.ts"),
+            r#"
+            import { VeloIndicator } from '@velo/strategy-sdk';
+            export default VeloIndicator({
+                input: 'quote',
+                create() {
+                    let count = 0;
+                    return { update() { return ++count; } };
+                },
+            });
+        "#,
+        )
+        .unwrap();
+        let source = r#"
+            import counter from '@velo/indicators/counter';
+            export default {
+                indicators: { left: counter(), right: counter() },
+                on_quote(ctx) {
+                    ctx.log(JSON.stringify([ctx.indicators.left.read(), ctx.indicators.right.read()]));
+                },
+            };
+        "#;
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let quote = QuoteTick::new(
+            instrument,
+            Price::from("42"),
+            Price::from("43"),
+            Quantity::from("1"),
+            Quantity::from("1"),
+            1.into(),
+            2.into(),
+        );
+        for _ in 0..2 {
+            let (mut runtime, _, subscriptions) = StrategyRuntime::new(
+                Path::new("counter-probe.ts"),
+                source,
+                None,
+                Some(snapshot.path().to_owned()),
+            )
+            .await
+            .unwrap();
+            assert!(subscriptions.inputs.quote);
+            assert!(
+                runtime
+                    .start(instrument, None, BTreeMap::new())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                runtime
+                    .invoke_market(MarketEvent::Quote(&quote))
+                    .await
+                    .unwrap(),
+                ["[1,1]"]
+            );
+            assert_eq!(
+                runtime
+                    .invoke_market(MarketEvent::Quote(&quote))
+                    .await
+                    .unwrap(),
+                ["[2,2]"]
+            );
+        }
+        let invalid = "import '@velo/indicators/../counter'; export default {};";
+        let Err(message) = StrategyRuntime::new(
+            Path::new("escape.ts"),
+            invalid,
+            None,
+            Some(snapshot.path().to_owned()),
+        )
+        .await
+        else {
+            panic!("Expected escaped import rejection")
+        };
+        assert!(
+            message.contains("Strategy import is not allowed"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -352,7 +690,7 @@ mod tests {
             1_765_000_000_000_000_001u64.into(),
             1_765_000_000_000_000_002u64.into(),
         );
-        let (mut runtime, _) = StrategyRuntime::new(Path::new("quote.ts"), source, None)
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("quote.ts"), source, None, None)
             .await
             .unwrap();
         let logs = runtime
@@ -389,7 +727,7 @@ mod tests {
             1_765_000_000_000_000_001u64.into(),
             1_765_000_000_000_000_002u64.into(),
         );
-        let (mut runtime, _) = StrategyRuntime::new(Path::new("trade.ts"), source, None)
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("trade.ts"), source, None, None)
             .await
             .unwrap();
         let logs = runtime
@@ -473,9 +811,10 @@ mod tests {
         else {
             panic!("Expected native order book deltas");
         };
-        let (mut runtime, callbacks) = StrategyRuntime::new(Path::new("book.ts"), source, None)
-            .await
-            .unwrap();
+        let (mut runtime, callbacks, _) =
+            StrategyRuntime::new(Path::new("book.ts"), source, None, None)
+                .await
+                .unwrap();
         assert_eq!(
             callbacks,
             StrategyMarketCallbacks {
@@ -560,7 +899,7 @@ mod tests {
         else {
             panic!("Expected a native bar");
         };
-        let (mut runtime, _) = StrategyRuntime::new(Path::new("bar.ts"), source, None)
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("bar.ts"), source, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -620,7 +959,7 @@ mod tests {
                 },
             };
         "#;
-        let (mut runtime, _) = StrategyRuntime::new(Path::new("query.ts"), source, None)
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("query.ts"), source, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -642,7 +981,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_async_strategy_hooks() {
         let source = "export default { async on_start() {} };";
-        let (mut runtime, _) = StrategyRuntime::new(Path::new("async.ts"), source, None)
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("async.ts"), source, None, None)
             .await
             .unwrap();
         let error = runtime.invoke("on_start", None).await.unwrap_err();
@@ -695,7 +1034,11 @@ mod tests {
             .execute_script("velo:test-trades", [mock, BOOTSTRAP, strategy].concat())
             .unwrap();
         let invoke = as_function(&mut runtime, invoke).unwrap();
-        let mut runtime = StrategyRuntime { invoke, runtime };
+        let mut runtime = StrategyRuntime {
+            invoke,
+            runtime,
+            native_declarations: BTreeMap::new(),
+        };
 
         assert_eq!(
             runtime.invoke("on_start", None).await.unwrap(),

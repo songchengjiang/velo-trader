@@ -99,7 +99,10 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
     let mut supervisor = tokio::spawn(async move {
         supervise(
             host,
-            source,
+            StagedStrategy {
+                source,
+                indicators: None,
+            },
             instrument_id,
             market,
             queries,

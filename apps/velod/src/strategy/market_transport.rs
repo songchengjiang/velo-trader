@@ -42,7 +42,7 @@ pub(super) enum ActiveMarket {
     },
     Live {
         events: broadcast::Receiver<StrategyMarketEvent>,
-        _candle_subscription: Option<CandleSubscription>,
+        _candle_subscriptions: Vec<CandleSubscription>,
         _relay: Arc<LiveMarketRelay>,
     },
 }
@@ -55,19 +55,19 @@ pub(super) struct LiveMarketRelay {
     _feed: Option<Arc<SharedStrategyFeed>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct CallbackInterests {
     callbacks: StrategyMarketCallbacks,
-    bar_type: Option<BarType>,
+    bar_types: Vec<BarType>,
 }
 
 impl CallbackInterests {
-    fn accepts(self, event: &StrategyMarketEvent) -> bool {
+    fn accepts(&self, event: &StrategyMarketEvent) -> bool {
         match event {
             StrategyMarketEvent::Quote(_) => self.callbacks.quote,
             StrategyMarketEvent::Trade(_) => self.callbacks.trade,
             StrategyMarketEvent::BookDeltas(_) => self.callbacks.book_deltas,
-            StrategyMarketEvent::Bar(bar) => self.bar_type == Some(bar.bar_type),
+            StrategyMarketEvent::Bar(bar) => self.bar_types.contains(&bar.bar_type),
             StrategyMarketEvent::Unavailable(_) => true,
         }
     }
@@ -203,25 +203,32 @@ impl MarketTransport {
         })
     }
 
+    pub(super) fn bar_type(&self) -> Option<BarType> {
+        self.bar_type
+    }
+
     pub(super) async fn activate(
         self,
         mut callbacks: StrategyMarketCallbacks,
+        mut bar_types: Vec<BarType>,
     ) -> io::Result<ActiveMarket> {
         let Self { relay, bar_type } = self;
-        let bar_type = bar_type.filter(|_| callbacks.bar);
-        callbacks.bar = bar_type.is_some();
+        bar_types.extend(bar_type.filter(|_| callbacks.bar));
+        bar_types.sort_unstable();
+        bar_types.dedup();
+        callbacks.bar = !bar_types.is_empty();
         if callbacks == StrategyMarketCallbacks::default() {
             // Keep the shared feed available for queries and trading even without a callback queue.
             return Ok(ActiveMarket::Idle { _relay: relay });
         }
         let interests = CallbackInterests {
             callbacks,
-            bar_type,
+            bar_types: bar_types.clone(),
         };
         match relay {
             None => {
                 let ticks = tokio::task::spawn_blocking(move || {
-                    engine_dylib::strategy_fixture_ticks(bar_type)
+                    engine_dylib::strategy_fixture_ticks(bar_types)
                 })
                 .await
                 .map_err(io::Error::other)?
@@ -254,10 +261,13 @@ impl MarketTransport {
                         .or_insert_with(|| broadcast::channel(CALLBACK_QUEUE_CAPACITY).0)
                         .subscribe()
                 };
-                let subscription = bar_type.map(|bar_type| relay.source.subscribe_bar(bar_type));
+                let subscriptions = bar_types
+                    .into_iter()
+                    .map(|bar_type| relay.source.subscribe_bar(bar_type))
+                    .collect();
                 Ok(ActiveMarket::Live {
                     events,
-                    _candle_subscription: subscription,
+                    _candle_subscriptions: subscriptions,
                     _relay: relay,
                 })
             }
@@ -362,19 +372,28 @@ mod tests {
             bar: true,
             ..StrategyMarketCallbacks::default()
         };
-        let mut fast = start(Some(fast_type)).activate(callbacks).await.unwrap();
-        let mut slow = start(Some(slow_type)).activate(callbacks).await.unwrap();
-        let mut without_bars = start(None).activate(callbacks).await.unwrap();
+        let mut fast = start(Some(fast_type))
+            .activate(callbacks, vec![])
+            .await
+            .unwrap();
+        let mut slow = start(Some(slow_type))
+            .activate(callbacks, vec![])
+            .await
+            .unwrap();
+        let mut without_bars = start(None).activate(callbacks, vec![]).await.unwrap();
         let mut quotes_only = start(Some(fast_type))
-            .activate(StrategyMarketCallbacks {
-                quote: true,
-                ..StrategyMarketCallbacks::default()
-            })
+            .activate(
+                StrategyMarketCallbacks {
+                    quote: true,
+                    ..StrategyMarketCallbacks::default()
+                },
+                vec![],
+            )
             .await
             .unwrap();
         assert!(matches!(
             start(Some(fast_type))
-                .activate(StrategyMarketCallbacks::default())
+                .activate(StrategyMarketCallbacks::default(), vec![])
                 .await
                 .unwrap(),
             ActiveMarket::Idle { _relay: Some(_) }

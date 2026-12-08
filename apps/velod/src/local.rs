@@ -91,6 +91,7 @@ impl StrategyQueries {
         let request = Request {
             expression: format!("strategy {run_id}: {expression}"),
             instrument: Some(bound.to_string()),
+            workdir: None,
         };
         let result = dispatch_compiled(
             request,
@@ -175,6 +176,7 @@ impl StrategyQueries {
         let request = Request {
             expression: format!("query {target}"),
             instrument,
+            workdir: None,
         };
         let result = CommandResult {
             command: CompiledCommand {
@@ -684,6 +686,7 @@ async fn dispatch_request(
                     command,
                     result.command.instrument.as_deref(),
                     request.instrument.as_deref(),
+                    request.workdir.as_deref(),
                 )
                 .await?,
         ));
@@ -1164,6 +1167,7 @@ mod tests {
         let request = |expression: &str| Request {
             expression: expression.into(),
             instrument: None,
+            workdir: None,
         };
         let status = dispatch(
             request("query status"),
@@ -1211,6 +1215,7 @@ mod tests {
                 Request {
                     expression: expression.into(),
                     instrument: None,
+                    workdir: None,
                 },
                 Environment::Paper,
                 None,
@@ -1244,6 +1249,7 @@ mod tests {
                     Request {
                         expression: expression.into(),
                         instrument: None,
+                        workdir: None,
                     },
                     environment,
                     None,
@@ -1266,6 +1272,7 @@ mod tests {
             Request {
                 expression: "query instruments".into(),
                 instrument: None,
+                workdir: None,
             },
             Environment::Paper,
             None,
@@ -1284,6 +1291,7 @@ mod tests {
                 Request {
                     expression: expression.into(),
                     instrument: None,
+                    workdir: None,
                 },
                 Environment::Paper,
                 None,
@@ -1311,6 +1319,7 @@ mod tests {
                 Request {
                     expression: expression.into(),
                     instrument: Some(selected.into()),
+                    workdir: None,
                 },
                 Environment::Paper,
                 None,
@@ -1333,6 +1342,7 @@ mod tests {
             Request {
                 expression: "query instrument eTh".into(),
                 instrument: Some("BTC".into()),
+                workdir: None,
             },
             Environment::Paper,
             None,
@@ -1351,6 +1361,7 @@ mod tests {
                 Request {
                     expression: expression.into(),
                     instrument: Some("BTC".into()),
+                    workdir: None,
                 },
                 Environment::Mainnet,
                 None,

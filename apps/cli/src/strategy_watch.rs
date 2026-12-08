@@ -2,6 +2,7 @@ use std::{
     error::Error,
     future::pending,
     io::{self, Write},
+    path::Path,
     time::Duration,
 };
 
@@ -64,6 +65,7 @@ pub(crate) fn command(expression: &str) -> io::Result<Option<String>> {
 pub(crate) async fn run(
     environment: Environment,
     instrument: Option<&str>,
+    workdir: Option<&Path>,
     expression: &str,
     interrupt: &mut Interrupt,
     input: Option<&mut SessionInput>,
@@ -73,7 +75,7 @@ pub(crate) async fn run(
             let (frames, status) = watch::channel(String::new());
             return tokio::select! {
                 result = screen.run(status) => Ok(result?),
-                result = refresh(environment, instrument, expression, |frame| {
+                result = refresh(environment, instrument, workdir, expression, |frame| {
                     frames.send_replace(frame);
                     Ok(())
                 }) => result,
@@ -86,7 +88,7 @@ pub(crate) async fn run(
         };
         tokio::select! {
             result = quit_from_line_input(input) => Ok(result?),
-            result = refresh(environment, instrument, expression, |frame| {
+            result = refresh(environment, instrument, workdir, expression, |frame| {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(exit_hint.as_bytes())?;
                 stdout.write_all(frame.as_bytes())?;
@@ -116,6 +118,7 @@ async fn quit_from_line_input(input: Option<&mut SessionInput>) -> io::Result<()
 async fn refresh(
     environment: Environment,
     instrument: Option<&str>,
+    workdir: Option<&Path>,
     expression: &str,
     mut publish: impl FnMut(String) -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
@@ -126,7 +129,7 @@ async fn refresh(
     loop {
         clock.tick().await;
         let (simulated, result) =
-            match send_command(environment, expression, instrument, timeout).await? {
+            match send_command(environment, expression, instrument, workdir, timeout).await? {
                 Reply::CommandResult { simulated, result } => (simulated, result),
                 Reply::CommandError { error } => {
                     return Err(terminal_command_error(environment, error).into());

@@ -65,7 +65,7 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 
 两个入口默认选用离线的 `paper`。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
-多市场命令使用 IPC v4。升级后请同时停止旧的 CLI 和 `velod`，用同一构建版本重新启动两端。
+CLI 与 `velod` 使用 IPC v5。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
 
 ## 运行 TypeScript 策略
 
@@ -73,16 +73,17 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 
 如果此前用同一版本的代码只构建了 `velod`，在同一 Cargo 目标目录和构建配置下执行 `cargo build --locked -p ts-strategy-host` 即可补齐宿主。升级代码后，用同一次构建生成的 `velod` 和宿主启动策略。
 
-在两个 PowerShell 窗口分别启动服务和 CLI。
+Paper 服务就绪后，在仓库根目录打开另一个 PowerShell 窗口，用 `--workdir examples` 启动 CLI。
 
 ```powershell
-cargo run --locked -p velod -- --environment testnet
-cargo run --locked -p velo-cli -- --environment testnet
+cargo run --locked -p velo-cli -- --workdir examples
 ```
 
-跑主网行情时，两个命令都改用 `--environment mainnet`。公开行情验收无需提供账户信息。启动后在 CLI 输入以下命令。
+`--workdir <目录>` 为当前 CLI 会话或单次命令指定一个已有的目录。Velo 从其中的 `strategies/*.ts` 发现策略，从 `indicators/*.ts` 发现自定义指标。用 `strat list` 和 `indicator list` 查看可用文件。启动策略时，把去掉 `.ts` 的文件名传给 `strat start <name>`。
 
 ```text
+strat list
+indicator list
 strat start observe_btc for btc candle 1m
 strat status
 strat pause observe_btc
@@ -90,9 +91,11 @@ strat resume observe_btc
 strat stop observe_btc
 ```
 
+使用测试网或主网公开行情时，为 `velod` 和 CLI 加上同一个 `--environment testnet` 或 `--environment mainnet`。公开行情无需提供账户信息。
+
 按策略名启动时，若当前 CLI 已通过 `use <symbol>` 选中品种，可以直接运行 `strat start observe_btc`。同时指定 `for <symbol>` 时使用显式品种。两者都未指定时会提示选品，策略不会启动。后续的 `use` 只改变 CLI 会话选中的品种，已运行策略沿用启动时的品种。
 
-每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，各自只接收已定义回调对应的行情。
+每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，各自接收已订阅的回调及指标输入。
 
 `strat status` 显示活跃实例和留存故障实例的状态快照，包括 Run ID、绑定品种和回调计数。`Quotes`、`Trades`、`Books` 和 `Bars` 分别统计实例成功处理的报价、公开成交、盘口更新和收盘 K 线。`Candle Interval` 显示实例订阅的周期。用 `strat status <run-id>` 查看单个实例的最近日志。
 
@@ -102,11 +105,11 @@ strat stop observe_btc
 
 `strat stop` 成功时会等到宿主退出，再将该实例从状态列表和按名称或 Run ID 的查询结果中移除。停止命令的回执会显示最终的 `stopped` 状态和日志。`velod` 在内存中合计保留最近 32 个已结束实例的记录。已停止实例保留策略名、品种、周期和原 Run ID 供重启，故障实例保留状态和诊断日志。
 
-用 `strat start <run-id>` 重新启动仍有记录的已停止或故障实例。启动时读取当前的策略文件、沿用原品种和周期，并分配新 Run ID。添加 `for <symbol>` 或 `candle <interval>` 可更换本次运行的品种或周期。Run ID 在保存它的 `velod` 进程内有效。
+用 `strat start <run-id>` 重新启动仍有记录的已停止或故障实例。启动时从原工作目录读取当前的策略文件、沿用原品种和周期，并分配新 Run ID。添加 `for <symbol>` 或 `candle <interval>` 可更换本次运行的品种或周期。Run ID 在保存它的 `velod` 进程内有效。
 
 `velod` 将适配器产生的 `QuoteTick`、`TradeTick`、`OrderBookDeltas` 和 `Bar` 依次交给 NautilusTrader `DataEngine`。TS 宿主启动时报告已定义的行情回调，`velod` 在队列入口按订阅筛选，再通过子进程管道按回调顺序转发。每个实例独立消费，分发队列最多保留 4096 条匹配的事件。某个实例落后超过队列容量时会进入 `faulted`，其他实例继续运行。行情断开时可查看状态提示，从暂停恢复后从下一条新事件开始接收。CLI 报价查询和下单换算使用带时效校验的报价缓存。
 
-CLI 退出后策略继续由 `velod` 管理。默认从 `examples/strategies` 加载 `.ts` 文件，也可以在启动 `velod` 前用 `VELO_STRATEGY_DIR` 指定目录。[策略模块实施方案](doc/implementation/09-strategies-algos.md)
+CLI 退出后策略继续由 `velod` 管理。省略 `--workdir` 时，策略目录由 `VELO_STRATEGY_DIR` 指定，默认为 `examples/strategies`。自定义指标目录由 `VELO_INDICATOR_DIR` 指定，默认先查 `.velo/indicators`，再查 `examples/indicators`。两个默认目录存在同名指标时，沿用 `.velo/indicators` 中已注册的文件。[策略模块实施方案](doc/implementation/09-strategies-algos.md)
 
 ### 策略行情
 
@@ -139,6 +142,67 @@ export default VeloStrategy({
 strat start observe_market for btc candle 1m
 strat start observe_market for btc candle 5m
 ```
+
+### 策略指标
+
+在策略顶部的 `indicators` 中声明指标。SDK 的 `Indicators.` 提供 NautilusTrader 0.69.0 原生指标的名称、参数和结果类型补全。宿主在调用策略回调之前更新对应指标，预热完成后可通过 `ctx.indicators.<名称>.read()` 读取结果。
+
+```typescript
+import { Indicators, VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  indicators: {
+    ema20: Indicators.ema({ input: "bar", period: 20 }),
+    rsi14: Indicators.rsi({ input: "bar", timeframe: "1h", period: 14 }),
+    spread: Indicators.spread_analyzer({ input: "quote", capacity: 100 }),
+  },
+  on_bar(ctx) {
+    const ema = ctx.indicators.ema20.read();
+    const rsi = ctx.indicators.rsi14.read();
+    if (ema && rsi) ctx.log(`EMA20=${ema.value} RSI14=${rsi.value}`);
+  },
+});
+```
+
+用 `strat start <name> for btc candle 1m` 启动时，EMA 继承分钟周期，RSI 使用小时周期。指标和策略回调共用匹配的订阅，每个策略实例维护各自的指标状态。小时线更新 RSI，主周期分钟线触发 `on_bar`。如果策略没有指定 `candle`，为每个 K 线指标显式填写 `timeframe`。
+
+把下列代码保存到 `--workdir` 指定目录的 `indicators/quote-spread.ts`，即可在 `indicator list` 中看到该指标。
+
+```typescript
+import { VeloIndicator } from "@velo/strategy-sdk";
+
+export default VeloIndicator({
+  input: "quote",
+  create() {
+    return {
+      update(quote) {
+        return { value: Number(quote.ask_price) - Number(quote.bid_price) };
+      },
+    };
+  },
+});
+```
+
+在同一工作目录的策略中写 `import QuoteSpread from "@velo/indicators/quote-spread"`，然后在 `indicators` 中加入 `spread: QuoteSpread()`。启动策略时，宿主按名称加载该指标。也可用 `indicator register <name> <file.ts>` 导入外部文件，保存到 `--workdir` 下的 `indicators`，或省略 `--workdir` 时使用 `VELO_INDICATOR_DIR` 或 `.velo/indicators`。
+
+`VeloIndicator` 支持 `bar`、`quote`、`trade` 和 `book_deltas` 输入。指标可以使用 `inputs` 声明多路具名输入，此时同步的 `update(name, event)` 收到输入名称和对应的行情。自定义指标返回 `undefined` 时保留最近一次结果，首次产出前 `read()` 返回 `undefined`。
+
+单路 K 线自定义指标可以在调用工厂时用 `{ timeframe: "1h" }` 覆盖周期。多路指标可以用 `{ timeframes: { slow: "1h" } }` 覆盖名为 `slow` 的 K 线输入。每个宿主最多维护 64 个原生指标，指标窗口上限为 16384，各指标的原生限制仍适用。
+
+#### 均线交叉示例
+
+[`sma_crossover.ts`](examples/strategies/sma_crossover.ts) 使用 SMA3 和 SMA5。上穿时买入，下穿时仅减去本实例买入且仍持有的数量。独立的 [`close-change.ts`](examples/indicators/close-change.ts) 计算相邻收盘价的百分比变化。
+
+Paper 服务就绪后，从仓库根目录用 `cargo run --locked -p velo-cli -- --workdir examples` 启动 CLI，再依次运行以下命令。
+
+```text
+strat list
+indicator list
+strat start sma_crossover for btc candle 1m
+strat status sma_crossover --watch
+```
+
+示例默认每次买入 `0.001` BTC。Paper 的内置回放只有三根 K 线，状态日志会显示收盘变化和均线预热进度。策略在慢均线完成预热、观察到真实交叉后才发送交易请求。连接实盘账户时，示例会在启动时检查所选品种为空仓，以便按本实例的成交记录计算只减仓卖出的数量。
 
 ### 策略查询
 

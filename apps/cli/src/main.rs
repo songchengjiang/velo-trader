@@ -1,10 +1,12 @@
 mod aliases;
+mod indicators;
 mod output;
 mod strategy_watch;
 
 use std::{
     error::Error,
     io::{self, BufRead, IsTerminal, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc,
     thread,
@@ -22,6 +24,7 @@ use velo_command::{
         ScaleOrderOutcome,
     },
     strategy::STRATEGY_STOP_TIMEOUT,
+    strategy_workspace::{resolve_workdir, strategy_names, workspace_subdirectory},
 };
 
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +36,8 @@ const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level qu
 const ALIAS_SAVE_HELP: &str = "  alias <name> <command>  Save a local command alias";
 const ALIAS_LIST_HELP: &str = "  alias list             Show saved aliases";
 const ALIAS_REMOVE_HELP: &str = "  unalias <name>          Remove a saved alias";
+const STRATEGY_LIST_HELP: &str =
+    "  strat list                       List strategies in this workspace";
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +54,10 @@ struct Options {
     /// Select an instrument for this session or command.
     #[arg(long, value_name = "SYMBOL")]
     instrument: Option<String>,
+
+    /// Use this workspace's strategies and indicators directories.
+    #[arg(long, value_name = "PATH")]
+    workdir: Option<PathBuf>,
 
     /// Send one command. Omit it to enter commands interactively.
     #[arg(trailing_var_arg = true, value_name = "COMMAND")]
@@ -67,6 +76,20 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
+    let workdir = if let Some(path) = options.workdir.as_deref() {
+        let root = resolve_workdir(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("--workdir {}: {error}", path.display()),
+            )
+        })?;
+        workspace_subdirectory(&root, "strategies")?;
+        workspace_subdirectory(&root, "indicators")?;
+        Some(root)
+    } else {
+        None
+    };
+    let workdir = workdir.as_deref();
     let mut instrument = options.instrument;
     if options.command.is_empty() {
         if let Some(requested) = instrument.as_deref() {
@@ -75,6 +98,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 options.environment,
                 expression,
                 Some(requested),
+                workdir,
                 command_timeout(options.environment, expression),
             )
             .await?;
@@ -86,11 +110,12 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             };
             instrument = Some(confirmed_instrument(result.exchange.as_ref())?.to_owned());
         }
-        Ok(run_session(options.environment, instrument).await?)
+        Ok(run_session(options.environment, instrument, workdir).await?)
     } else {
         if let Some(expression) = execute(
             options.environment,
             &mut instrument,
+            workdir,
             &options.command.join(" "),
         )
         .await?
@@ -103,6 +128,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             strategy_watch::run(
                 options.environment,
                 instrument.as_deref(),
+                workdir,
                 &expression,
                 &mut interrupt,
                 input.as_mut(),
@@ -157,6 +183,7 @@ impl SessionInput {
 async fn run_session(
     environment: Environment,
     mut instrument: Option<String>,
+    workdir: Option<&Path>,
 ) -> io::Result<ExitCode> {
     let interactive = io::stdin().is_terminal();
     let show_prompt = interactive && io::stdout().is_terminal();
@@ -188,13 +215,14 @@ async fn run_session(
                 let command = tokio::select! {
                     biased;
                     _ = interrupt.recv() => break,
-                    command = execute(environment, &mut instrument, expression) => command,
+                    command = execute(environment, &mut instrument, workdir, expression) => command,
                 };
                 let result = match command {
                     Ok(Some(status)) => {
                         strategy_watch::run(
                             environment,
                             instrument.as_deref(),
+                            workdir,
                             &status,
                             &mut interrupt,
                             Some(&mut input),
@@ -221,11 +249,14 @@ async fn run_session(
 async fn execute(
     environment: Environment,
     instrument: &mut Option<String>,
+    workdir: Option<&Path>,
     expression: &str,
 ) -> Result<Option<String>, Box<dyn Error>> {
     {
         let mut stdout = io::stdout();
-        if aliases::execute_local(expression, &mut stdout)? {
+        if aliases::execute_local(expression, &mut stdout)?
+            || indicators::execute_local(expression, workdir, &mut stdout)?
+        {
             stdout.flush()?;
             return Ok(None);
         }
@@ -255,6 +286,24 @@ async fn execute(
         *instrument = None;
         return Ok(None);
     }
+    if verb == Some("strat") && words.next() == Some("list") {
+        if words.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: strat list").into());
+        }
+        let strategies = strategy_names(workdir)?;
+        let mut stdout = io::stdout().lock();
+        if strategies.is_empty() {
+            writeln!(stdout, "No strategies found.")?;
+        }
+        for (name, path) in strategies {
+            let path = workdir
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(&path);
+            writeln!(stdout, "{name}  {}", path.display())?;
+        }
+        stdout.flush()?;
+        return Ok(None);
+    }
     if let Some(status) = strategy_watch::command(expression)? {
         return Ok(Some(status));
     }
@@ -262,6 +311,7 @@ async fn execute(
         environment,
         expression,
         instrument.as_deref(),
+        workdir,
         command_timeout(environment, expression),
     )
     .await
@@ -475,6 +525,8 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
             writeln!(stdout, "{ALIAS_SAVE_HELP}")?;
             writeln!(stdout, "{ALIAS_LIST_HELP}")?;
             writeln!(stdout, "{ALIAS_REMOVE_HELP}")?;
+            writeln!(stdout, "{STRATEGY_LIST_HELP}")?;
+            indicators::write_help(&mut stdout)?;
             writeln!(stdout, "  exit or quit    Close the CLI")?;
             writeln!(stdout, "\nSyntax notes")?;
             for note in COMMAND_HELP_NOTES {
@@ -490,6 +542,7 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
             writeln!(stdout, "  etc20")?;
         }
         Some("unalias") => writeln!(stdout, "{ALIAS_REMOVE_HELP}")?,
+        Some("indicator") => indicators::write_help(&mut stdout)?,
         Some("exit" | "quit") => writeln!(stdout, "exit or quit  Close the CLI")?,
         Some(name) => {
             let item = COMMAND_HELP
@@ -517,6 +570,9 @@ fn write_command_help(stdout: &mut impl Write, item: &CommandHelp) -> io::Result
     if item.name == "use" {
         writeln!(stdout, "{CLEAR_SELECTION_HELP}")?;
     }
+    if item.name == "strat" {
+        writeln!(stdout, "{STRATEGY_LIST_HELP}")?;
+    }
     Ok(())
 }
 
@@ -524,12 +580,14 @@ async fn send_command(
     environment: Environment,
     expression: &str,
     instrument: Option<&str>,
+    workdir: Option<&Path>,
     command_timeout: Duration,
 ) -> Result<Reply, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(environment)?;
     let request = Request {
         expression: expression.to_owned(),
         instrument: instrument.map(str::to_owned),
+        workdir: workdir.map(Path::to_path_buf),
     };
 
     timeout(command_timeout, async {
@@ -566,6 +624,7 @@ mod tests {
         let defaults = Options::try_parse_from(["velo"]).unwrap();
         assert_eq!(defaults.environment, Environment::Paper);
         assert!(defaults.instrument.is_none());
+        assert!(defaults.workdir.is_none());
         assert!(defaults.command.is_empty());
 
         let one_shot = Options::try_parse_from(["velo", "limit buy 500$ at 50000"]).unwrap();
@@ -594,6 +653,14 @@ mod tests {
             Options::try_parse_from(["velo", "--instrument", "ETH", "query", "quote"]).unwrap();
         assert_eq!(scoped.instrument.as_deref(), Some("ETH"));
         assert_eq!(scoped.command.join(" "), "query quote");
+        let workspace =
+            Options::try_parse_from(["velo", "--workdir", "my workspace", "strat", "list"])
+                .unwrap();
+        assert_eq!(
+            workspace.workdir.as_deref(),
+            Some(Path::new("my workspace"))
+        );
+        assert_eq!(workspace.command.join(" "), "strat list");
         assert!(Options::try_parse_from(["velo", "--environment", "unknown", "query"]).is_err());
         assert!(Options::try_parse_from(["velo", "--data-dir", "velo data"]).is_err());
     }

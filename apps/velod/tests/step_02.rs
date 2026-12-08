@@ -49,6 +49,7 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
     assert!(help.contains("help [command]"));
     assert!(help.contains("exit or quit"));
     assert!(help.contains("use --clear"));
+    assert!(help.contains("strat list"));
 
     let scoped_help = cli_command(&namespace)
         .args(["help", "use"])
@@ -1079,6 +1080,216 @@ export default VeloStrategy({
 }
 
 #[test]
+fn strategies_share_registered_indicator_definitions_and_keep_separate_state() {
+    let files = tempfile::tempdir().unwrap();
+    let registry = files.path().join("registry");
+    let definition = files.path().join("quote indicator.ts");
+    let register = |version| {
+        std::fs::write(
+            &definition,
+            format!(
+                r#"
+import {{ VeloIndicator }} from "@velo/strategy-sdk";
+export default VeloIndicator({{
+  input: "quote",
+  create() {{
+    let count = 0;
+    return {{
+      update(quote) {{
+        return {{ version: {version}, count: ++count, spread: Number(quote.ask_price) - Number(quote.bid_price) }};
+      }},
+    }};
+  }},
+}});
+"#
+            ),
+        )
+        .unwrap();
+        let output = cli_command("indicator-registry")
+            .env("VELO_INDICATOR_DIR", &registry)
+            .args(["indicator", "register", "quote-probe"])
+            .arg(&definition)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    register(1);
+    std::fs::write(
+        files.path().join("indicator_probe.ts"),
+        r#"
+import { Indicators, VeloStrategy } from "@velo/strategy-sdk";
+import QuoteProbe from "@velo/indicators/quote-probe";
+
+export default VeloStrategy({
+  indicators: {
+    ema: Indicators.ema({ input: "bar", period: 2 }),
+    slow: Indicators.ema({ input: "bar", timeframe: "5m", period: 1 }),
+    quote: QuoteProbe(),
+  },
+  on_bar(ctx, bar) {
+    ctx.log(JSON.stringify({
+      barType: bar.bar_type,
+      ema: ctx.indicators.ema.read()?.value,
+      slow: ctx.indicators.slow.read()?.value,
+      quote: ctx.indicators.quote.read(),
+    }));
+  },
+  on_stop(ctx) {
+    ctx.log(`stopped-version=${ctx.indicators.quote.read()?.version}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+    let service = RunningService::spawn_offline_with_indicators(
+        lines,
+        Some(files.path()),
+        Some(&registry),
+        Environment::Paper,
+    );
+    let launch = || service.strategy("strat start indicator_probe for btc candle 1m");
+    let first = launch();
+    let first_id = first["run_id"].as_str().unwrap();
+    let completed = |id| service.strategy_until(id, |run| run["bars_processed"] == 6);
+    let first = completed(first_id);
+
+    register(2);
+    let second = launch();
+    let second_id = second["run_id"].as_str().unwrap();
+    let second = completed(second_id);
+    for (run, version) in [(&first, 1), (&second, 2)] {
+        assert_eq!(run["quotes_processed"], 3);
+        assert_eq!(run["trades_processed"], 0);
+        assert_eq!(run["bars_processed"], 6);
+        let logs = run["recent_logs"].as_array().unwrap();
+        assert_eq!(
+            logs.len(),
+            3,
+            "only main-period bars invoke on_bar: {logs:?}"
+        );
+        let first: Value = serde_json::from_str(logs[0].as_str().unwrap()).unwrap();
+        assert!(first.get("ema").is_none(), "EMA should be warming up");
+        let last: Value = serde_json::from_str(logs[2].as_str().unwrap()).unwrap();
+        assert_eq!(
+            last["barType"],
+            "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"
+        );
+        assert!((last["ema"].as_f64().unwrap() - 50_001.6).abs() < 1e-8);
+        assert!(last["slow"].is_number());
+        assert_eq!(last["quote"]["version"], version);
+        assert_eq!(last["quote"]["count"], 3);
+    }
+    let stopped = service.strategy(&format!("strat stop {first_id}"));
+    assert_eq!(stopped["recent_logs"][3], "stopped-version=1");
+    let stopped = service.strategy(&format!("strat stop {second_id}"));
+    assert_eq!(stopped["recent_logs"][3], "stopped-version=2");
+
+    let missing_period = service.strategy("strat start indicator_probe for btc");
+    let faulted = service.strategy_until(missing_period["run_id"].as_str().unwrap(), |run| {
+        run["state"] == "faulted"
+    });
+    assert!(
+        faulted["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("has no timeframe")
+    );
+    service.stop();
+}
+
+#[test]
+fn cli_workspaces_discover_and_isolate_strategies_and_indicators() {
+    let files = tempfile::tempdir().unwrap();
+    let workspaces = ["first workspace", "second workspace"];
+    let strategy = r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+import Probe from "@velo/indicators/workspace-probe";
+
+export default VeloStrategy({
+  indicators: { probe: Probe() },
+  on_bar(ctx) {
+    ctx.log(`workspace=${ctx.indicators.probe.read()}`);
+  },
+});
+"#;
+    for (version, workspace) in workspaces.iter().enumerate() {
+        let root = files.path().join(workspace);
+        std::fs::create_dir_all(root.join("strategies")).unwrap();
+        std::fs::create_dir_all(root.join("indicators")).unwrap();
+        std::fs::write(root.join("strategies/workspace_probe.ts"), strategy).unwrap();
+        std::fs::write(
+            root.join("indicators/workspace-probe.ts"),
+            format!(
+                r#"
+import {{ VeloIndicator }} from "@velo/strategy-sdk";
+
+export default VeloIndicator({{
+  input: "bar",
+  create: () => ({{ update: () => {version} }}),
+}});
+"#,
+            ),
+        )
+        .unwrap();
+    }
+
+    let service = RunningService::spawn_offline_with_indicators(
+        lines,
+        Some(files.path()),
+        Some(files.path()),
+        Environment::Paper,
+    );
+    let cli = |workspace: &str, expression: &str| {
+        let result = service
+            .cli_command()
+            .current_dir(files.path())
+            .args(["--workdir", workspace, expression])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{expression}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    assert!(cli(workspaces[0], "strat list").contains("workspace_probe"));
+    assert!(cli(workspaces[0], "indicator list").contains("@velo/indicators/workspace-probe"));
+    assert!(service.strategy_runs("strat status").is_empty());
+
+    let launch = |workspace, expression: &str| {
+        cli(workspace, expression);
+        let event = service.event("command_result");
+        let run_id = event["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap();
+        service.strategy_until(run_id, |run| run["bars_processed"] == 3)
+    };
+    let first = launch(
+        workspaces[0],
+        "strat start workspace_probe for btc candle 1m",
+    );
+    let second = launch(
+        workspaces[1],
+        "strat start workspace_probe for btc candle 1m",
+    );
+    assert_eq!(first["recent_logs"][0], "workspace=0");
+    assert_eq!(second["recent_logs"][0], "workspace=1");
+    let first_id = first["run_id"].as_str().unwrap();
+    service.strategy(&format!("strat stop {first_id}"));
+    let restarted = launch(workspaces[1], &format!("strat start {first_id}"));
+    assert_ne!(first["run_id"], restarted["run_id"]);
+    assert_eq!(restarted["recent_logs"][0], "workspace=0");
+
+    service.strategy_runs("strat stop *");
+    service.stop();
+}
+
+#[test]
 fn typescript_strategy_runs_synchronous_queries_in_each_callback() {
     let path = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1651,6 +1862,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
     let request = Request {
         expression: format!("query {target}"),
         instrument: Some("BTC".into()),
+        workdir: None,
     };
 
     timeout(WAIT, async {
@@ -1672,6 +1884,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
             &Request {
                 expression: LIMIT.into(),
                 instrument: Some("BTC".into()),
+                workdir: None,
             },
         )
         .await
@@ -1729,6 +1942,7 @@ async fn malformed_frames_do_not_interrupt_following_commands() {
             &Request {
                 expression: LIMIT.into(),
                 instrument: Some("BTC".into()),
+                workdir: None,
             },
         )
         .await
@@ -1789,6 +2003,9 @@ fn assert_incomplete_help(output: &Output, topic: &str) {
     assert!(stderr.contains("incomplete_input"), "{stderr}");
     let mut lines = std::str::from_utf8(&output.stdout).unwrap().lines();
     assert_command_help(&mut lines, topic);
+    if topic == "strat" {
+        assert!(lines.next().unwrap().trim_start().starts_with("strat list"));
+    }
     assert_eq!(lines.next(), None);
 }
 
@@ -1900,6 +2117,15 @@ impl RunningService {
         strategy_dir: Option<&Path>,
         environment: Environment,
     ) -> Self {
+        Self::spawn_offline_with_indicators(read_stdout, strategy_dir, None, environment)
+    }
+
+    fn spawn_offline_with_indicators(
+        read_stdout: impl FnOnce(ChildStdout) -> Receiver<String>,
+        strategy_dir: Option<&Path>,
+        indicator_dir: Option<&Path>,
+        environment: Environment,
+    ) -> Self {
         let namespace = format!(
             "step02-{}-{}",
             std::process::id(),
@@ -1908,6 +2134,9 @@ impl RunningService {
         let mut command = Command::new(env!("CARGO_BIN_EXE_velod"));
         if let Some(path) = strategy_dir {
             command.env("VELO_STRATEGY_DIR", path);
+        }
+        if let Some(path) = indicator_dir {
+            command.env("VELO_INDICATOR_DIR", path);
         }
         let mut child = command
             .env("VELO_IPC_NAMESPACE", &namespace)

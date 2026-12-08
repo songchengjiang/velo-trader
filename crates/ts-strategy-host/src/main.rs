@@ -1,21 +1,14 @@
 mod connection;
+mod indicators;
 mod runtime;
 
-use std::{
-    error::Error,
-    ffi::OsString,
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{error::Error, ffi::OsString, path::PathBuf, process::ExitCode};
 
-use velo_command::strategy::{StrategyHostReply, StrategyHostRequest, StrategyMarketCallbacks};
+use velo_command::strategy::{StrategyHostReply, StrategyHostRequest};
 
-use connection::{Connection, connect};
-use runtime::{MarketEvent, StrategyRuntime};
+use connection::connect;
+use runtime::{MarketEvent, StrategyRuntime, read_source};
 
-const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 2048;
 
 #[tokio::main(flavor = "current_thread")]
@@ -30,18 +23,23 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let path = source_path(std::env::args_os().skip(1))?;
+    let (path, indicator_dir) = source_paths(std::env::args_os().skip(1))?;
     let connection = connect();
-    let (mut runtime, callbacks) = match initialize(&path, connection.clone()).await {
+    let initialized = async {
+        let source = read_source(&path)?;
+        StrategyRuntime::new(&path, &source, Some(connection.clone()), indicator_dir).await
+    };
+    let (mut runtime, callbacks, indicators) = match initialized.await {
         Ok(prepared) => prepared,
         Err(message) => {
             connection.borrow_mut().send(&failure(message))?;
             return Ok(());
         }
     };
-    connection
-        .borrow_mut()
-        .send(&StrategyHostReply::Ready { callbacks })?;
+    connection.borrow_mut().send(&StrategyHostReply::Ready {
+        callbacks,
+        indicators,
+    })?;
 
     let mut bound_instrument = None;
     let mut stopping = false;
@@ -55,9 +53,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
             StrategyHostRequest::FinishStop if stopping => Ok(Vec::new()),
             _ if stopping => Err("Unexpected request while the strategy is stopping".to_owned()),
-            StrategyHostRequest::Start { instrument_id } if bound_instrument.is_none() => {
+            StrategyHostRequest::Start {
+                instrument_id,
+                bar_type,
+                indicator_bars,
+            } if bound_instrument.is_none() => {
                 bound_instrument = Some(instrument_id);
-                runtime.invoke("on_start", None).await
+                runtime.start(instrument_id, bar_type, indicator_bars).await
             }
             StrategyHostRequest::Quote { quote }
                 if bound_instrument == Some(quote.instrument_id) =>
@@ -109,25 +111,20 @@ fn failure(message: String) -> StrategyHostReply {
     }
 }
 
-fn source_path(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, &'static str> {
-    match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(path), None) if flag == "--source" => Ok(path.into()),
-        _ => Err("usage: ts-strategy-host --source <file>"),
+fn source_paths(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
+    const USAGE: &str = "usage: ts-strategy-host --source <file> [--indicators <dir>]";
+    let (Some(flag), Some(path)) = (args.next(), args.next()) else {
+        return Err(USAGE);
+    };
+    if flag != "--source" {
+        return Err(USAGE);
     }
-}
-
-async fn initialize(
-    path: &Path,
-    connection: Connection,
-) -> Result<(StrategyRuntime, StrategyMarketCallbacks), String> {
-    let file =
-        File::open(path).map_err(|error| format!("Could not open strategy source: {error}"))?;
-    let mut source = String::new();
-    file.take(MAX_SOURCE_BYTES as u64 + 1)
-        .read_to_string(&mut source)
-        .map_err(|error| format!("Could not read UTF-8 strategy source: {error}"))?;
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(format!("Strategy source exceeds {MAX_SOURCE_BYTES} bytes"));
-    }
-    StrategyRuntime::new(path, &source, Some(connection)).await
+    let indicators = match (args.next(), args.next(), args.next()) {
+        (Some(flag), Some(directory), None) if flag == "--indicators" => Some(directory.into()),
+        (None, None, None) => None,
+        _ => return Err(USAGE),
+    };
+    Ok((path.into(), indicators))
 }

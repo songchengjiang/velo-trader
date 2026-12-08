@@ -6,8 +6,9 @@
     "strict": true,
     "noEmit": true,
     "paths": {
-      "@velo/strategy-sdk": ["../../packages/strategy-sdk/index.ts"]
+      "@velo/strategy-sdk": ["../../packages/strategy-sdk/index.ts"],
+      "@velo/indicators/*": ["../indicators/*", "../../.velo/indicators/*"]
     }
   },
-  "include": ["*.ts"]
+  "include": ["*.ts", "../indicators/*.ts"]
 }

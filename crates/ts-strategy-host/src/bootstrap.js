@@ -2,7 +2,11 @@
   "use strict";
 
   const { runMicrotasks, ops } = globalThis.Deno.core;
-  const { op_strategy_query: queryOp, op_strategy_trade: tradeOp } = ops;
+  const {
+    op_strategy_query: queryOp,
+    op_strategy_trade: tradeOp,
+    op_strategy_indicator_read: indicatorReadOp,
+  } = ops;
   // deno_core's defaults include host printing, which would corrupt stdout frames.
   delete globalThis.Deno;
   delete globalThis.__bootstrap;
@@ -58,6 +62,135 @@
     freeze(event.deltas);
   }
 
+  function synchronous(result, label) {
+    if (result !== undefined && result !== null && typeof result.then === "function") {
+      throw new ErrorType(`${label} must complete synchronously`);
+    }
+    return result;
+  }
+
+  function requireObject(value, label) {
+    if (value === null || typeof value !== "object" || isArray(value)) {
+      throw new ErrorType(`${label} must be an object`);
+    }
+  }
+
+  function prepareIndicators(declarations) {
+    const subscriptions = {
+      inputs: { quote: false, trade: false, book_deltas: false, bar: false },
+      timeframes: setPrototypeOf([], null),
+    };
+    const native = create(null);
+    const custom = setPrototypeOf([], null);
+    const reads = create(null);
+    const updates = create(null);
+    const inputTypes = ["quote", "trade", "book_deltas", "bar"];
+
+    function registerInput(type, timeframe, label) {
+      if (!apply(arrayIncludes, inputTypes, [type])) {
+        throw new ErrorType(`${label} has an invalid market input`);
+      }
+      if (timeframe === undefined) {
+        subscriptions.inputs[type] = true;
+      } else {
+        if (type !== "bar" || typeof timeframe !== "string" || timeframe.length < 2 || timeframe.length > 3) {
+          throw new ErrorType(`${label} requires a valid bar timeframe`);
+        }
+        if (!apply(arrayIncludes, subscriptions.timeframes, [timeframe])) {
+          if (subscriptions.timeframes.length === 14) {
+            throw new ErrorType("Strategy indicators may use at most 14 explicit timeframes");
+          }
+          apply(arrayPush, subscriptions.timeframes, [timeframe]);
+        }
+      }
+    }
+
+    if (declarations !== undefined) {
+      requireObject(declarations, "Strategy indicators");
+      const aliases = keys(declarations);
+      for (let i = 0; i < aliases.length; i++) {
+        const alias = aliases[i];
+        const declaration = declarations[alias];
+        const label = `Indicator '${alias}'`;
+        requireObject(declaration, label);
+        const kind = declaration.kind;
+        if (kind === "custom") {
+          const { inputs, create: factory } = declaration;
+          requireObject(inputs, `${label} inputs`);
+          if (typeof factory !== "function") throw new ErrorType(`${label} create must be a function`);
+          const names = keys(inputs);
+          if (names.length === 0) throw new ErrorType(`${label} requires a market input`);
+          const bindings = setPrototypeOf([], null);
+          for (let j = 0; j < names.length; j++) {
+            const name = names[j];
+            const input = inputs[name];
+            requireObject(input, `${label} input '${name}'`);
+            const { type, timeframe } = input;
+            registerInput(type, timeframe, `${label} input '${name}'`);
+            apply(arrayPush, bindings, [{ name, type, timeframe }]);
+          }
+          apply(arrayPush, custom, [{ alias, label, factory, bindings }]);
+        } else {
+          const config = create(null);
+          config.kind = kind;
+          const fields = keys(declaration);
+          for (let j = 0; j < fields.length; j++) {
+            const field = fields[j];
+            if (field !== "kind") config[field] = declaration[field];
+          }
+          if (typeof kind !== "string") throw new ErrorType(`${label} kind must be a string`);
+          registerInput(config.input, config.timeframe, label);
+          native[alias] = config;
+          reads[alias] = freeze({ read: () => {
+            const result = indicatorReadOp(alias);
+            return result === null ? undefined : freeze(result);
+          } });
+        }
+      }
+    }
+
+    function bind(startup) {
+      for (let i = 0; i < custom.length; i++) {
+        const { alias, label, factory, bindings } = custom[i];
+        const instance = synchronous(apply(factory, undefined, []), `${label} create`);
+        requireObject(instance, `${label} instance`);
+        const update = instance.update;
+        if (typeof update !== "function") throw new ErrorType(`${label} update must be a function`);
+        let latest;
+        reads[alias] = freeze({ read: () => latest });
+        const applyInput = (name, event) => {
+          const result = synchronous(apply(update, instance, [name, event]), `${label} update`);
+          if (result !== undefined) latest = result;
+        };
+        for (let j = 0; j < bindings.length; j++) {
+          const { name, type, timeframe } = bindings[j];
+          const hook = `on_${type}`;
+          let barType;
+          if (type === "bar") {
+            barType = timeframe === undefined ? startup.bar_type : startup.indicator_bars[timeframe];
+            if (typeof barType !== "string") throw new ErrorType(`${label} input '${name}' has no candle subscription`);
+          }
+          if (updates[hook] === undefined) updates[hook] = setPrototypeOf([], null);
+          apply(arrayPush, updates[hook], [{ barType, name, applyInput }]);
+        }
+      }
+      freeze(reads);
+    }
+
+    function update(hook, event) {
+      const matching = updates[hook];
+      if (matching === undefined) return;
+      for (let i = 0; i < matching.length; i++) {
+        const { barType, name, applyInput } = matching[i];
+        if (barType === undefined || barType === event.bar_type) {
+          applyInput(name, event);
+        }
+      }
+    }
+
+    return { subscriptions, native, reads, bind, update };
+  }
+
   function tradePayload(kind, fields, options) {
     const trade = create(null);
     trade.kind = kind;
@@ -102,6 +235,8 @@
       }
       hooks[name] = hook;
     }
+    const indicators = prepareIndicators(strategy.indicators);
+    let mainBarType;
 
     const pendingTrades = create(null);
     let pendingTradeCount = 0;
@@ -134,8 +269,12 @@
       }
     }
 
-    function invoke(name, event, tradeResult) {
-      if (name === undefined) return completeTrade(event, tradeResult);
+    function invoke(name, event, details) {
+      if (name === undefined) return completeTrade(event, details);
+      if (name === "on_start" && details !== undefined) {
+        mainBarType = details.bar_type;
+        indicators.bind(details);
+      }
       logs = setPrototypeOf([], null);
       let active = true;
       function request(query, options) {
@@ -179,6 +318,7 @@
       }
       const ctx = create(null);
       ctx.log = log;
+      ctx.indicators = indicators.reads;
       ctx.query = freeze({
         quote: (instrument) => request({ kind: "quote", instrument }),
         instrument: (instrument) => request({ kind: "instrument", instrument }),
@@ -213,18 +353,18 @@
       });
       freeze(ctx);
       try {
-        const hook = hooks[name];
-        if (hook === undefined) return logs;
-
         if (event !== undefined) {
           if (name === "on_book_deltas") freezeBookDeltas(event);
           freezeTimedEvent(event);
+          indicators.update(name, event);
         }
-        const result = apply(hook, strategy, event === undefined ? [ctx] : [ctx, event]);
+        const mainBar = name !== "on_bar" || mainBarType === undefined || event.bar_type === mainBarType;
+        const hook = hooks[name];
+        const result = hook !== undefined && mainBar
+          ? apply(hook, strategy, event === undefined ? [ctx] : [ctx, event])
+          : undefined;
         active = false;
-        if (result !== undefined && result !== null && typeof result.then === "function") {
-          throw new ErrorType(`Strategy ${name} must complete synchronously`);
-        }
+        synchronous(result, `Strategy ${name}`);
         runMicrotasks();
         return logs;
       } finally {
@@ -238,6 +378,6 @@
       trade: hooks.on_trade !== undefined,
       book_deltas: hooks.on_book_deltas !== undefined,
       bar: hooks.on_bar !== undefined,
-    }];
+    }, indicators.subscriptions, stringify(indicators.native)];
   };
 })();
