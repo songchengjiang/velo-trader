@@ -6,6 +6,8 @@ use rust_decimal::Decimal;
 use tokio::{task::JoinSet, time::timeout};
 use velo_command::protocol::{CommandError, RiskStatus};
 
+#[cfg(test)]
+use crate::strategy::latency_probe;
 use crate::{
     journal::{JournalError, RiskAdmissionError, RiskOrderIntent, RiskSnapshot},
     live::LiveExecution,
@@ -42,11 +44,12 @@ impl LiveExecution {
     ) -> Result<(), CommandError> {
         let instrument = self.execution.instrument().id().to_string();
         let snapshot = if intents.iter().any(|intent| !intent.reduce_only) {
-            let (paused, limits) = self
-                .journal
-                .risk_settings()
-                .await
-                .map_err(|error| self.risk_error(error))?;
+            #[cfg(test)]
+            let settings_started = latency_probe::now();
+            let settings = self.journal.risk_settings().await;
+            #[cfg(test)]
+            latency_probe::elapsed("risk_settings", settings_started);
+            let (paused, limits) = settings.map_err(|error| self.risk_error(error))?;
             if paused {
                 return Err(self.admission_error(RiskAdmissionError::Paused));
             }
@@ -56,20 +59,26 @@ impl LiveExecution {
                         .check_order_notional(intent.notional)
                         .map_err(|error| self.admission_error(error))?;
                 }
-                Some(
-                    self.prepare_order(self.exposure_snapshot(&instrument))
-                        .await?,
-                )
+                #[cfg(test)]
+                let snapshot_started = latency_probe::now();
+                let snapshot = self
+                    .prepare_order(self.exposure_snapshot(&instrument))
+                    .await;
+                #[cfg(test)]
+                latency_probe::elapsed("risk_exchange_snapshot", snapshot_started);
+                Some(snapshot?)
             } else {
                 None
             }
         } else {
             None
         };
-        self.journal
-            .admit_risk(instrument, intents, snapshot)
-            .await
-            .map_err(|error| self.admission_error(error))
+        #[cfg(test)]
+        let journal_started = latency_probe::now();
+        let admission = self.journal.admit_risk(instrument, intents, snapshot).await;
+        #[cfg(test)]
+        latency_probe::elapsed("risk_journal_admission", journal_started);
+        admission.map_err(|error| self.admission_error(error))
     }
 
     async fn exposure_snapshot(&self, instrument: &str) -> Result<RiskSnapshot, CommandError> {

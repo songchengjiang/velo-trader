@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 
 use crate::{
-    journal::Journal,
+    journal::{Journal, RiskLimits},
     live::{LiveExecution, tests::StrategyPerfVenue},
     market_data,
     reporting::Reporter,
@@ -14,7 +14,8 @@ use crate::{
 
 use super::*;
 
-const CYCLES: usize = 60;
+const CYCLES: usize = 120;
+const EXPOSURE_CYCLES: usize = 20;
 const QUOTE_INTERVAL: Duration = Duration::from_millis(5);
 const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const SCRIPT: &str = include_str!("../../tests/fixtures/on_quote_trade_perf.ts");
@@ -31,12 +32,20 @@ async fn on_quote_trade_performance() {
         .find(|path| path.is_file())
         .expect("build ts-strategy-host in the benchmark's Cargo target directory and profile");
 
-    for (ack_delay_ms, pending_limit) in [(0, 1), (20, 1), (20, 8)] {
-        run_profile(&host, ack_delay_ms, pending_limit).await;
+    for (ack_delay_ms, pending_limit) in [(0, 1), (0, 8), (20, 1), (20, 8)] {
+        run_profile(&host, ack_delay_ms, pending_limit, CYCLES, false).await;
     }
+    // Keep this sample below the adapter's HTTP rate limit for the extra exposure queries.
+    run_profile(&host, 0, 1, EXPOSURE_CYCLES, true).await;
 }
 
-async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
+async fn run_profile(
+    host: &Path,
+    ack_delay_ms: u64,
+    pending_limit: usize,
+    cycles: usize,
+    exposure_limit: bool,
+) {
     let venue = StrategyPerfVenue::start(Duration::from_millis(ack_delay_ms)).await;
     let (execution, events, markets) = venue.connect().await;
     let instrument = Arc::new(execution.instrument().clone());
@@ -47,6 +56,15 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
         execution.account_address(),
     )
     .unwrap();
+    if exposure_limit {
+        journal
+            .configure_risk_limits(RiskLimits {
+                max_order_notional: None,
+                max_market_exposure: Some(1_000.into()),
+            })
+            .await
+            .unwrap();
+    }
     let reporter = Reporter::start().unwrap();
     let markets = Arc::new(markets);
     let live = LiveExecution::start(
@@ -64,7 +82,7 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
     let queries = StrategyQueries::new(
         Environment::Testnet,
         Some(market.latest),
-        Some(live),
+        Some(Arc::clone(&live)),
         Some(markets),
     );
     let mut source = tempfile::Builder::new()
@@ -72,7 +90,7 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
         .tempfile_in(directory.path())
         .unwrap();
     let script = SCRIPT
-        .replace("__PERF_CYCLES__", &CYCLES.to_string())
+        .replace("__PERF_CYCLES__", &cycles.to_string())
         .replace("__PERF_PENDING_LIMIT__", &pending_limit.to_string());
     source.write_all(script.as_bytes()).unwrap();
     source.flush().unwrap();
@@ -120,6 +138,7 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
     .expect("benchmark host startup timed out")
     .expect("benchmark host exited during startup");
 
+    let profile = latency_probe::Profile::start();
     let mut emitted = 0_u64;
     let mut clock = tokio::time::interval(QUOTE_INTERVAL);
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -154,6 +173,7 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
                         emitted.into(),
                         emitted.into(),
                     );
+                    latency_probe::quote_published(emitted);
                     market_data::publish_fixture(&publisher, &instrument, quote);
                 }
             }
@@ -168,21 +188,33 @@ async fn run_profile(host: &Path, ack_delay_ms: u64, pending_limit: usize) {
         .expect("benchmark host did not exit")
         .unwrap()
         .unwrap();
+    live.flush_acknowledgments().await.unwrap();
+    let stages = profile.finish();
     let (opens, closes, has_position) = venue.counts();
     println!(
         "on_quote_perf {}",
         json!({
             "ackDelayMs": ack_delay_ms,
             "ackWaitMs": venue.ack_wait_ms(),
+            "exposureLimit": exposure_limit,
             "pendingLimit": pending_limit,
             "quoteIntervalMs": QUOTE_INTERVAL.as_millis(),
             "quotesSent": emitted,
             "opens": opens,
             "closes": closes,
             "strategy": summary,
+            "stages": stages,
         })
     );
-    assert_eq!(summary["done"], CYCLES * 2, "{summary}");
+    assert_eq!(summary["done"], cycles * 2, "{summary}");
     assert_eq!(summary["errors"], 0, "{summary}");
-    assert_eq!((opens, closes, has_position), (CYCLES, CYCLES, false));
+    assert_eq!((opens, closes, has_position), (cycles, cycles, false));
+    assert_eq!(stages["adapter_to_mock_receive"].count, cycles * 2);
+    assert_eq!(stages["mock_receive_to_reply"].count, cycles * 2);
+    assert_eq!(stages["mock_reply_to_adapter_return"].count, cycles * 2);
+    assert_eq!(stages["sqlite_intent_commit"].count, cycles * 2);
+    assert!(stages["sqlite_ack_batch_commit"].count <= cycles * 2);
+    if exposure_limit {
+        assert_eq!(stages["risk_exchange_snapshot"].count, cycles);
+    }
 }

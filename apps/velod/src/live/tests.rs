@@ -42,8 +42,10 @@ use crate::{
     journal::{Journal, RiskLimits},
     local::StrategyQueries,
     reporting::Reporter,
+    strategy::latency_probe,
 };
 
+mod acknowledgments;
 mod disconnection;
 mod execution_callbacks;
 
@@ -1079,6 +1081,7 @@ struct VenueState {
     close_batch: Option<CloseBatchVenueState>,
     strategy_perf: Option<StrategyPerfState>,
     strategy_preview: Option<StrategyPreviewVenueState>,
+    order_acknowledgment: Option<Arc<PostGate>>,
     strategy_execution: bool,
     private_subscriptions: usize,
     hold_reconnect: bool,
@@ -1087,21 +1090,21 @@ struct VenueState {
 }
 
 #[derive(Default)]
-struct PreviewPost {
+struct PostGate {
     sent: Notify,
     acknowledge: Notify,
 }
 
 #[derive(Default)]
 struct StrategyPreviewVenueState {
-    placement: Arc<PreviewPost>,
-    cancellation: Arc<PreviewPost>,
+    placement: Arc<PostGate>,
+    cancellation: Arc<PostGate>,
     cloid: Option<String>,
     cancellations: Vec<u64>,
 }
 
 impl StrategyPreviewVenueState {
-    fn reply(&mut self, action: &Value) -> (Value, Arc<PreviewPost>) {
+    fn reply(&mut self, action: &Value) -> (Value, Arc<PostGate>) {
         match action["type"].as_str() {
             Some("order") => {
                 let mut orders = action["orders"].as_array().unwrap().clone();
@@ -1375,6 +1378,7 @@ async fn serve_websocket(
             let Message::Text(text) = message else {
                 continue;
             };
+            let received = latency_probe::now();
             let request: Value = serde_json::from_str(text.as_str()).unwrap();
             if request["method"] == "ping" {
                 socket
@@ -1416,23 +1420,29 @@ async fn serve_websocket(
             assert!(matches!(signature["v"].as_u64(), Some(27 | 28)));
             assert!(payload["nonce"].as_u64().is_some_and(|nonce| nonce > 0));
             let action = &payload["action"];
-            let (response, delay, preview_post) = {
+            let (response, delay, held_post, perf_cloid) = {
                 let mut state = state.lock().unwrap();
                 if let Some(preview) = &mut state.strategy_preview {
                     let (response, acknowledgment) = preview.reply(action);
-                    (Some(response), Duration::ZERO, Some(acknowledgment))
+                    (Some(response), Duration::ZERO, Some(acknowledgment), None)
                 } else {
-                    let delay = state
+                    let (delay, cloid) = state
                         .strategy_perf
                         .as_ref()
-                        .map_or(Duration::ZERO, |perf| perf.delay);
-                    (handle_action(&mut state, action), delay, None)
+                        .map_or((Duration::ZERO, None), |perf| {
+                            (perf.delay, action["orders"][0]["c"].as_str())
+                        });
+                    let held_post = state.order_acknowledgment.clone();
+                    (handle_action(&mut state, action), delay, held_post, cloid)
                 }
             };
+            if let (Some(cloid), Some(received)) = (perf_cloid, received) {
+                latency_probe::mock_received(cloid, received);
+            }
             if let Some(response) = response {
-                if let Some(preview_post) = preview_post {
-                    preview_post.sent.notify_one();
-                    preview_post.acknowledge.notified().await;
+                if let Some(held_post) = held_post {
+                    held_post.sent.notify_one();
+                    held_post.acknowledge.notified().await;
                 }
                 if !delay.is_zero() {
                     let started = Instant::now();
@@ -1453,10 +1463,11 @@ async fn serve_websocket(
                         "status": "ok", "response": response
                     }}}
                 });
-                socket
-                    .send(Message::Text(reply.to_string().into()))
-                    .await
-                    .unwrap();
+                let reply = Message::Text(reply.to_string().into());
+                if let Some(cloid) = perf_cloid {
+                    latency_probe::mock_reply_ready(cloid);
+                }
+                socket.send(reply).await.unwrap();
             } else {
                 let mut state = state.lock().unwrap();
                 if state.strategy_execution {
@@ -1544,9 +1555,11 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
     }
     assert_eq!(order["b"], true);
     assert_eq!(order["s"], "0.004");
-    // Keep the order on the venue and deliberately drop its acknowledgment.
     state.writes.push(order["c"].as_str().unwrap().to_owned());
-    None
+    state
+        .order_acknowledgment
+        .as_ref()
+        .map(|_| json!({"type": "order", "data": {"statuses": [{"resting": {"oid": ORDER_ID}}]}}))
 }
 
 fn fixture_order(coin: &str, oid: u64, price: &str, size: &str) -> Value {
@@ -1617,6 +1630,9 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                         Vec::new()
                     };
                     json!({"assetPositions": positions})
+                }
+                Some("frontendOpenOrders" | "twapHistory") if state.strategy_perf.is_some() => {
+                    json!([])
                 }
                 Some("clearinghouseState") if state.close_batch.is_some() => {
                     let close = state.close_batch.as_ref().unwrap();

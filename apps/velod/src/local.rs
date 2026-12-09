@@ -8,7 +8,10 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::timeout,
+};
 use velo_command::{
     dsl::{Action, ActionKind, CompiledCommand, RequiredCapability, Unit},
     ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
@@ -617,6 +620,7 @@ pub async fn run(
         markets,
         commands.clone(),
     ));
+    let (accepting, stop_accepting) = watch::channel(());
     tokio::pin!(shutdown);
     let result = loop {
         tokio::select! {
@@ -630,16 +634,29 @@ pub async fn run(
                     let commands = commands.clone();
                     let reports = reports.clone();
                     let strategies = strategies.clone();
+                    let stop_accepting = stop_accepting.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve(stream, &commands, &reports, &strategies).await;
+                        serve(stream, &commands, &reports, &strategies, stop_accepting).await;
                     });
                 }
             }
         }
     };
+    drop(listener);
+    drop(accepting);
     strategies.shutdown().await;
-    result
+    let _drained = available
+        .acquire_many(MAX_CONNECTIONS as u32)
+        .await
+        .map_err(io::Error::other)?;
+    let flushed = match &commands.execution {
+        Some(execution) => execution.flush_acknowledgments().await.map_err(|error| {
+            io::Error::other(format!("Could not flush order acknowledgments: {error}"))
+        }),
+        None => Ok(()),
+    };
+    result.and(flushed)
 }
 
 async fn serve(
@@ -647,11 +664,17 @@ async fn serve(
     commands: &StrategyQueries,
     reports: &Reports,
     strategies: &StrategyManager,
+    mut stop_accepting: watch::Receiver<()>,
 ) {
     let environment = commands.environment;
     let execution = commands.execution.as_deref();
     let markets = commands.markets.as_deref();
-    let reply = match timeout(FRAME_TIMEOUT, read_frame(&mut stream)).await {
+    let request = tokio::select! {
+        biased;
+        _ = stop_accepting.changed() => return,
+        request = timeout(FRAME_TIMEOUT, read_frame(&mut stream)) => request,
+    };
+    let reply = match request {
         Ok(Ok(Some(request))) => {
             match dispatch_request(
                 request,

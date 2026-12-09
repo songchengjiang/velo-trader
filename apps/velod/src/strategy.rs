@@ -52,6 +52,9 @@ use crate::{
 mod market_transport;
 use market_transport::{ActiveMarket, LiveMarketRelay, MarketTransport};
 
+#[cfg(test)]
+pub(crate) mod latency_probe;
+
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -826,6 +829,8 @@ type TradeIntent = Result<(StrategyTrade, Option<OrderGuard>), CommandError>;
 struct QueuedTrade {
     id: u32,
     trade: TradeIntent,
+    #[cfg(test)]
+    received_at: Option<std::time::Instant>,
 }
 
 type TradeTask = JoinHandle<(u32, StrategyTradeResult)>;
@@ -926,6 +931,13 @@ impl Host {
         let accepts_cancel = matches!(request, StrategyHostRequest::Stop);
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
         let mut query_budget = QUERY_BUDGET;
+        #[cfg(test)]
+        let quote_started = if let StrategyHostRequest::Quote { quote } = &request {
+            latency_probe::quote_dequeued(quote.ts_event.as_u64());
+            latency_probe::now()
+        } else {
+            None
+        };
         timeout_at(deadline, self.send_callback(request))
             .await
             .map_err(callback_timed_out)??;
@@ -934,9 +946,17 @@ impl Host {
                 .await
                 .map_err(callback_timed_out)??
             {
-                StrategyHostReply::Completed { logs } => return Ok(logs),
+                StrategyHostReply::Completed { logs } => {
+                    #[cfg(test)]
+                    if let Some(started) = quote_started {
+                        latency_probe::record("quote_callback", started.elapsed());
+                    }
+                    return Ok(logs);
+                }
                 StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
                 StrategyHostReply::Trade { id, trade } => {
+                    #[cfg(test)]
+                    let received_at = latency_probe::now();
                     if !(accepts_trade
                         || accepts_cancel && matches!(&trade, StrategyTrade::Cancel { .. }))
                         || id <= self.last_trade_id
@@ -949,6 +969,8 @@ impl Host {
                     self.pending_trades.push_back(QueuedTrade {
                         id,
                         trade: gate.map(|gate| (trade, gate)),
+                        #[cfg(test)]
+                        received_at,
                     });
                 }
                 StrategyHostReply::Query { id, query } => {
@@ -1067,7 +1089,7 @@ impl Host {
         logs: &mut Vec<String>,
     ) -> io::Result<()> {
         self.invalidate_trades();
-        while let Some(QueuedTrade { id, trade }) = self.pending_trades.pop_front() {
+        while let Some(QueuedTrade { id, trade, .. }) = self.pending_trades.pop_front() {
             let result = StrategyTradeResult::Error {
                 error: trade.err().filter(is_order_denial).unwrap_or_else(|| {
                     error(
@@ -1090,7 +1112,7 @@ impl Host {
         }
         logs.extend(self.callback(StrategyHostRequest::Stop).await?);
         let mut failed_cancel = None;
-        while let Some(QueuedTrade { id, trade }) = self.pending_trades.pop_front() {
+        while let Some(QueuedTrade { id, trade, .. }) = self.pending_trades.pop_front() {
             let result = dispatch_trade(&self.queries, self.instrument_id, run_id, trade).await;
             if let StrategyTradeResult::Error { error } = &result {
                 failed_cancel.get_or_insert_with(|| error.message.clone());
@@ -1394,12 +1416,23 @@ async fn supervise(
             result = async { trade_task.as_mut().unwrap().await }, if trade_task.is_some() => {
                 let (id, result) = result.map_err(io::Error::other)?;
                 trade_task = None;
+                #[cfg(test)]
+                let receipt_started = latency_probe::now();
                 let output = host.trade_result(&run_id, id, result, running).await?;
+                #[cfg(test)]
+                if let Some(started) = receipt_started {
+                    latency_probe::record("receipt_callback", started.elapsed());
+                }
                 publish(status, &mut logs, output, |_| {});
             }
             _ = wait_order_state(&mut order_gates), if !host.pending_trades.is_empty() => {}
             _ = std::future::ready(()), if trade_task.is_none() && !host.pending_trades.is_empty() => {
-                let QueuedTrade { id, trade } = host.pending_trades.pop_front().unwrap();
+                let queued = host.pending_trades.pop_front().unwrap();
+                #[cfg(test)]
+                if let Some(received_at) = queued.received_at {
+                    latency_probe::record("strategy_queue", received_at.elapsed());
+                }
+                let QueuedTrade { id, trade, .. } = queued;
                 let queries = host.queries.clone();
                 let run_id = run_id.clone();
                 trade_task = Some(tokio::spawn(async move {
@@ -1408,7 +1441,19 @@ async fn supervise(
                         Ok(_) => Err(error("strategy_paused", "Strategy paused before trade dispatch")),
                         Err(error) => Err(error),
                     };
-                    (id, dispatch_trade(&queries, instrument_id, &run_id, trade).await)
+                    #[cfg(test)]
+                    let dispatch = match &trade {
+                        Ok((StrategyTrade::Market { .. }, _)) => Some("dispatch_open"),
+                        Ok((StrategyTrade::Close { .. }, _)) => Some("dispatch_close"),
+                        _ => None,
+                    }
+                    .and_then(|stage| latency_probe::now().map(|started| (stage, started)));
+                    let result = dispatch_trade(&queries, instrument_id, &run_id, trade).await;
+                    #[cfg(test)]
+                    if let Some((stage, started)) = dispatch {
+                        latency_probe::record(stage, started.elapsed());
+                    }
+                    (id, result)
                 }));
             }
             event = async { execution.as_mut().unwrap().recv().await }, if execution.is_some() => {
