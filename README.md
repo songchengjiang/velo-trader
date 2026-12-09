@@ -251,19 +251,19 @@ Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分
 
 ### 订单和仓位回调
 
-以 `--execute` 运行 Hyperliquid 时，策略实例可以接收以下同步回调。所有回调都按运行 ID 和绑定品种路由。
+以 `--execute` 运行 Hyperliquid 时，策略实例通过同步的 `on_order_event` 接收订单事件，通过同步的 `on_position_event` 接收仓位事件。所有事件都按运行 ID 和绑定品种路由，在对应回调里按 `event.type` 区分。
 
-| 回调 | 触发条件 |
+| `event.type` | 触发条件 |
 | --- | --- |
-| `on_order_accepted` | 收到交易所接受报告，或由已确认的后续状态或成交确认接受 |
-| `on_order_triggered` | 收到 Nautilus 支持的限价条件单触发状态 |
-| `on_order_filled` | 收到归属该委托的一笔私有成交，每笔部分成交单独触发 |
-| `on_order_canceled` | 交易所确认取消，包括可确认的 IOC 未成交余量 |
-| `on_order_rejected` | 交易所明确拒绝提交 |
-| `on_order_denied` | 执行连接、对账或实例的行情连接在本地阻止提交 |
-| `on_position_opened`、`on_position_changed`、`on_position_closed` | 归属该策略的成交使其净仓打开、变化或归零。反向穿过零仓时依次触发关闭和打开 |
+| `OrderAccepted` | 收到交易所接受报告，或由已确认的后续状态或成交确认接受 |
+| `OrderTriggered` | 收到 Nautilus 支持的限价条件单触发状态 |
+| `OrderFilled` | 收到归属该委托的一笔私有成交，每笔部分成交单独触发 |
+| `OrderCanceled` | 交易所确认取消，包括可确认的 IOC 未成交余量 |
+| `OrderRejected` | 交易所明确拒绝提交 |
+| `OrderDenied` | 执行连接、对账或实例的行情连接在本地阻止提交 |
+| `PositionOpened`、`PositionChanged`、`PositionClosed` | 归属该策略的成交使其净仓打开、变化或归零。反向穿过零仓时依次触发关闭和打开 |
 
-`on_order_event` 和 `on_position_event` 接收对应类别的全部已投递事件，在各自的具体回调之后执行。事件的 `type` 可用于 TypeScript 类型收窄。价格、数量、纳秒时间和 ID 使用字符串，成交的 `last_qty` 是本次执行的数量。公开行情 `on_trade` 仍接收市场成交流。`ctx.query.positions()` 查询账户仓位，仓位回调维护的是该次运行从已归属成交推导的仓位。[SDK 事件类型](packages/strategy-sdk/index.ts)
+例如，在 `on_order_event(ctx, event)` 中用 `if (event.type === "OrderFilled")` 收窄类型后，就能读取本次成交的 `event.last_qty` 和 `event.last_px`。价格、数量、纳秒时间和 ID 使用字符串。公开行情 `on_trade` 接收市场成交流。`ctx.query.positions()` 查询账户仓位，仓位回调反映该次运行从已归属成交推导的仓位。[SDK 事件类型](packages/strategy-sdk/index.ts)
 
 策略暂停时跳过回调，服务继续更新该实例的成交与仓位状态。重连时按成交 ID 去重，现有近期成交核对可以补入新发现的成交，这些 `OrderFilled` 的 `reconciliation` 为 `true`。回调范围取决于交易所提供的委托标识与私有报告。TWAP、交易所原生追踪委托、无法归属的账户和手工成交、Paper 模拟回执没有这条事件路径。[事件来源和限制](doc/implementation/09-strategies-algos.md#订单与仓位事件)
 

@@ -18,7 +18,12 @@ async fn private_websocket_events_reach_only_the_owning_typescript_strategy() {
     .unwrap();
     fs::write(
         strategies.join("observer.ts"),
-        "export default { on_order_event() { throw new Error('Not the owner'); },          on_position_event() { throw new Error('Not the owner'); } };",
+        r#"
+        export default {
+          on_order_event() { throw new Error("Order event reached a different strategy"); },
+          on_position_event() { throw new Error("Position event reached a different strategy"); },
+        };
+        "#,
     )
     .unwrap();
     let namespace = format!("execution-callbacks-{}", std::process::id());

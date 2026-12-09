@@ -29,23 +29,20 @@
   const ignore = () => {};
   const executionHooks = freeze({
     __proto__: null,
-    OrderAccepted: ["on_order_accepted", "on_order_event"],
-    OrderCanceled: ["on_order_canceled", "on_order_event"],
-    OrderDenied: ["on_order_denied", "on_order_event"],
-    OrderFilled: ["on_order_filled", "on_order_event"],
-    OrderRejected: ["on_order_rejected", "on_order_event"],
-    OrderTriggered: ["on_order_triggered", "on_order_event"],
-    PositionOpened: ["on_position_opened", "on_position_event"],
-    PositionChanged: ["on_position_changed", "on_position_event"],
-    PositionClosed: ["on_position_closed", "on_position_event"],
+    OrderAccepted: "on_order_event",
+    OrderCanceled: "on_order_event",
+    OrderDenied: "on_order_event",
+    OrderFilled: "on_order_event",
+    OrderRejected: "on_order_event",
+    OrderTriggered: "on_order_event",
+    PositionOpened: "on_position_event",
+    PositionChanged: "on_position_event",
+    PositionClosed: "on_position_event",
   });
-  const executionNames = [
-    "on_order_accepted", "on_order_canceled", "on_order_denied", "on_order_filled", "on_order_rejected",
-    "on_order_triggered", "on_order_event", "on_position_opened", "on_position_changed",
-    "on_position_closed", "on_position_event",
+  const names = [
+    "on_start", "on_quote", "on_trade", "on_book_deltas", "on_bar",
+    "on_order_event", "on_position_event", "on_stop",
   ];
-  const names = ["on_start", "on_quote", "on_trade", "on_book_deltas", "on_bar", "on_stop",
-    ...executionNames];
   const maxLogLines = 16;
   const maxLogLength = 512;
 
@@ -291,12 +288,10 @@
 
     function invoke(name, event, details) {
       if (name === undefined) return completeTrade(event, details);
-      let generic;
       if (name === "execution") {
         const { type, data } = event;
-        const hooksForEvent = executionHooks[type];
-        name = hooksForEvent[0];
-        generic = hooksForEvent[1];
+        name = executionHooks[type];
+        if (name === undefined) throw new StrategyError(`Unknown execution event: ${type}`);
         event = data;
         event.type = type;
         if (event.ts_opened !== undefined) event.ts_opened = integerString(event.ts_opened);
@@ -398,12 +393,6 @@
           active = false;
           synchronous(result, `Strategy ${name}`);
         }
-        if (generic !== undefined && hooks[generic] !== undefined) {
-          active = true;
-          const result = apply(hooks[generic], strategy, [ctx, event]);
-          active = false;
-          synchronous(result, `Strategy ${generic}`);
-        }
         active = false;
         runMicrotasks();
         return logs;
@@ -413,10 +402,7 @@
       }
     }
 
-    let hasExecutionCallbacks = false;
-    for (let i = 0; i < executionNames.length; i++) {
-      if (hooks[executionNames[i]] !== undefined) hasExecutionCallbacks = true;
-    }
+    const hasExecutionCallbacks = hooks.on_order_event !== undefined || hooks.on_position_event !== undefined;
     return [invoke, {
       quote: hooks.on_quote !== undefined,
       trade: hooks.on_trade !== undefined,

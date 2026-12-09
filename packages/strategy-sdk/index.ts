@@ -1194,16 +1194,7 @@ export interface Strategy<Declarations extends StrategyIndicators = {}> {
   on_trade?(ctx: StrategyContext<Declarations>, trade: TradeTick): void | undefined;
   on_book_deltas?(ctx: StrategyContext<Declarations>, deltas: OrderBookDeltas): void | undefined;
   on_bar?(ctx: StrategyContext<Declarations>, bar: Bar): void | undefined;
-  on_order_accepted?(ctx: StrategyContext<Declarations>, event: OrderAccepted): void | undefined;
-  on_order_canceled?(ctx: StrategyContext<Declarations>, event: OrderCanceled): void | undefined;
-  on_order_denied?(ctx: StrategyContext<Declarations>, event: OrderDenied): void | undefined;
-  on_order_filled?(ctx: StrategyContext<Declarations>, event: OrderFilled): void | undefined;
-  on_order_rejected?(ctx: StrategyContext<Declarations>, event: OrderRejected): void | undefined;
-  on_order_triggered?(ctx: StrategyContext<Declarations>, event: OrderTriggered): void | undefined;
   on_order_event?(ctx: StrategyContext<Declarations>, event: OrderEvent): void | undefined;
-  on_position_opened?(ctx: StrategyContext<Declarations>, event: PositionOpened): void | undefined;
-  on_position_changed?(ctx: StrategyContext<Declarations>, event: PositionChanged): void | undefined;
-  on_position_closed?(ctx: StrategyContext<Declarations>, event: PositionClosed): void | undefined;
   on_position_event?(ctx: StrategyContext<Declarations>, event: PositionEvent): void | undefined;
   on_stop?(ctx: StrategyStopContext<Declarations>): void | undefined;
 }

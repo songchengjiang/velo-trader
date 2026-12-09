@@ -48,11 +48,18 @@ async fn disconnected_orders_get_cli_and_strategy_receipts_without_replay() {
           if (label) ctx.trade.limit({side:"SELL", amount:"0.001", price:"45000", reduce_only:true}).then(
             () => ctx.log(label + ":accepted"), error => ctx.log(label + ":" + error.code));
         },
-        on_order_denied(ctx, event) {
-          if (!Object.isFrozen(event) || "venue_order_id" in event) throw new Error("Bad local denial");
-          ctx.log("denied:" + event.client_order_id.split("-").at(-1));
+        on_order_event(ctx, event) {
+          switch (event.type) {
+            case "OrderDenied":
+              if (!Object.isFrozen(event) || "venue_order_id" in event || !event.reason) {
+                throw new Error("Bad local denial");
+              }
+              ctx.log("denied:" + event.client_order_id.split("-").at(-1));
+              break;
+            case "OrderRejected":
+              throw new Error("Local denial reported as a venue rejection");
+          }
         },
-        on_order_rejected() { throw new Error("Local denial reached exchange-rejected hook"); },
       });
     "#).unwrap();
     fs::write(
@@ -154,6 +161,14 @@ async fn disconnected_orders_get_cli_and_strategy_receipts_without_replay() {
     assert_eq!(new_cli["event"], "command_result", "{new_cli}");
     market.quote(1_700_000_001_003, "45003.0");
     let logs = wait_logs(&endpoint, &run, "recovered:accepted").await;
+    let denials: Vec<_> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .filter(|line| line.starts_with("denied:"))
+        .collect();
+    assert_eq!(denials, ["denied:2", "denied:3", "denied:4"], "{logs}");
     for label in [
         "queued:",
         "offline:",
