@@ -22,7 +22,21 @@ TS 策略宿主 → 结构化委托意图 → velod 风控与执行 → Nautilus
 
 ### 回调与事件
 
-TS SDK 沿用 NautilusTrader Rust 的回调名称和事件含义。当前支持 `on_start`、`on_quote(QuoteTick)`、`on_trade(TradeTick)`、`on_book_deltas(OrderBookDeltas)`、`on_bar(Bar)` 和 `on_stop`。TS 的 `on_start` 在实例绑定品种后、首笔行情回调前执行一次。策略订单成交、订单状态和仓位变化跟随引擎回调开放。如果 SDK 同时开放专用与通用订单回调，同一事件只跨进程发送一次，宿主依照上游顺序触发两个回调。
+TS SDK 沿用 NautilusTrader Rust 的回调名称和事件含义。行情支持 `on_quote(QuoteTick)`、`on_trade(TradeTick)`、`on_book_deltas(OrderBookDeltas)` 和 `on_bar(Bar)`。TS 的 `on_start` 在实例绑定品种后、首笔行情和订单回调前执行一次。生命周期由 `on_stop` 结束。[订单和仓位回调用法](../../README.md#订单和仓位回调)
+
+#### 订单与仓位事件
+
+`Cargo.lock` 锁定 NautilusTrader 0.69.0，对应提交 `09d9233f940a52eeba235063367dc3338cd15313`。Rust `nautilus_trading::strategy::Strategy` 继承 `DataActor`。`handle_order_event` 和 `handle_position_event` 在策略运行时分发，先调用该枚举变体对应的具体钩子，再调用通用钩子。`ExecutionEngine` 按事件的 `strategy_id` 发布订单与仓位事件，在应用成交后生成仓位事件并在订单事件之后发布。净额仓位以品种和策略 ID 定位。[Strategy trait](https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/crates/trading/src/strategy/mod.rs#L1391) · [ExecutionEngine](https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/crates/execution/src/engine/mod.rs#L4318)
+
+Velo 的执行入口接收锁定版 Hyperliquid 适配器的 `orderUpdates` 和 `userEvents`，分别解析为 `OrderStatusReport` 和 `FillReport`。下单回执可以确认接受、拒绝或 IOC 余量取消。只有带交易标识、成交量、成交价和费用的成交报告会触发 `OrderFilled`。带累计量的取消或拒绝报告在对应成交到齐后投递。订单日志用 CLOID、客户端订单 ID 或已经关联的交易所订单 ID 验证归属，并核对账户和品种。日志通过品种和稳定成交 ID 去重。缺少关联的早到成交暂存至订单标识出现，暂存队列最多保存 1024 笔。[私有报告解析](../../vendor/nautilus-hyperliquid/src/websocket/handler.rs) · [订单日志](../../apps/velod/src/journal.rs)
+
+Velo 使用 Nautilus `Position` 和对应事件的构造器维护每个运行实例的净额仓位。仓位数量、费用、价格及盈亏随已归属的成交更新，保持接收顺序。平仓后同一实例同品种仍使用原仓位 ID，翻仓时拆分成交量和费用并生成关闭、打开两个事件。账户已有仓位、手工交易、其他策略、标记价和账户快照不产生本实例的仓位事件。暂停期间状态继续更新，恢复时从新事件开始派发。[策略执行分发](../../apps/velod/src/live/strategy_execution.rs)
+
+当前事件覆盖接受、触发、成交、取消、提交拒绝、连接或对账导致的本地拒绝和三种仓位事件。Rust 的初始化、账户风控拒绝、模拟、待更新、待撤销、改单或撤单拒绝、过期、成交冲销等钩子需要额外的执行生命周期事件。Hyperliquid 原生 TWAP 和追踪委托没有普通委托的可验证关联。重连保留本次运行的仓位和去重状态，近期真实成交可通过已有对账补入。跨运行恢复、历史回放和完整断线补偿不在此接口范围内。每个实例的执行事件队列最多 256 条，超过容量时该实例进入 `faulted`。[支持的宿主事件](../../crates/velo-command/src/strategy.rs)
+
+提交时绑定 Nautilus 的执行连接代次和最近一次通过的对账。订阅行情回调或指标的 TS 实例也绑定对应行情连接，重连后等待一笔新报价确认行情可用。CLI 的持续交易通道独立于策略行情订阅。队列中的旧请求在任一绑定失效后通过原响应通道返回本地拒绝。宿主先拒绝原 Promise，再按 Rust 分发 `OrderDenied` 及 `on_order_event`。本地拒绝事件的 `client_order_id` 为 `VELO-<run_id>-<request_id>`，用于关联尚未发往场所的请求。
+
+WebSocket writer 将新委托绑定到原执行连接，避免跨连接重试。已开始写入且缺少可靠确认时返回未知结果并按原 CLOID 核对。原生 TWAP 或追踪止损的未知结果可能缺少可对账的场所 ID，服务保留未决记录并保持拒绝新委托状态。普通撤单可在执行连接可用时独立处理。[提交门槛](../../apps/velod/src/live.rs) · [WebSocket 发送边界](../../vendor/nautilus-hyperliquid/src/websocket/handler.rs)
 
 行情载荷沿用 NautilusTrader 的原生类型。`QuoteTick` 包含买一卖一，`TradeTick` 包含市场成交，`OrderBookDeltas` 包含 L2 盘口价位，`Bar` 包含周期、开高低收和成交量。价格、数量、盘口序号、订单 ID 和纳秒时间戳以字符串传给 TS。
 
@@ -33,7 +47,7 @@ TS SDK 沿用 NautilusTrader Rust 的回调名称和事件含义。当前支持 
 | 路径 | 方案 |
 | --- | --- |
 | CLI 到 `velod` | 复用 Windows 命名管道或 Unix 本地套接字，传输启动、状态查询、暂停、恢复和停止命令。 |
-| `velod` 到策略宿主 | 通过现有子进程管道发送带帧的原生行情、生命周期请求和交易回执，接收查询、交易请求和回调结果。 |
+| `velod` 到策略宿主 | 通过现有子进程管道发送带帧的原生行情、订单与仓位事件、生命周期请求和交易回执，接收查询、交易请求和回调结果。 |
 
 适配器产生的原生行情按接收顺序进入 `DataEngine`。TS 宿主在启动时报告策略定义的行情回调，桥接器按这些回调和 K 线周期筛选事件，保持 NautilusTrader 的实际回调顺序。分发队列最多保留 4096 条匹配事件，各实例独立串行消费。某个实例落后超过队列容量时会进入 `faulted`，其他实例继续运行。在线行情断开时会在策略状态中显示原因。CLI 的报价有效性和时效校验在命令侧缓存中执行。[行情桥接](../../apps/velod/src/strategy/market_transport.rs) · [命令侧报价缓存](../../apps/velod/src/market_data.rs)
 

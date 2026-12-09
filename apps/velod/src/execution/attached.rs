@@ -106,10 +106,14 @@ pub(super) async fn submit(
         .into_iter()
         .flatten()
         .any(|price| price.unit == Unit::Percent);
-    let ((), leverage) = tokio::try_join!(
-        require_opening_side(execution, side),
-        gain_loss::leverage_for(execution, needs_leverage),
-    )?;
+    let ((), leverage) = live
+        .prepare_order(async {
+            tokio::try_join!(
+                require_opening_side(execution, side),
+                gain_loss::leverage_for(execution, needs_leverage),
+            )
+        })
+        .await?;
     let market_quote = if matches!(command.action, Action::Market { .. }) {
         Some(require_quote(quote())?)
     } else {
@@ -159,10 +163,15 @@ pub(super) async fn submit(
 
     let parent = execution.new_order_identity().map_err(command_error)?;
     let intents = std::iter::once(live.risk_intent(expression, &parent, &order)?)
-        .chain(
-            legs.iter()
-                .map(|leg| risk::intent(expression, &leg.identity, true, None)),
-        )
+        .chain(legs.iter().map(|leg| {
+            risk::intent(
+                expression,
+                &leg.identity,
+                leg.spec().order_type(),
+                true,
+                None,
+            )
+        }))
         .collect::<Vec<_>>();
     live.admit_orders(intents).await?;
 
@@ -174,6 +183,13 @@ pub(super) async fn submit(
     let mut reports = Vec::with_capacity(legs.len());
     for (leg, outcome) in legs.into_iter().zip(outcomes) {
         reports.push(record_leg(live, leg, outcome).await);
+    }
+    if let Some(error) = entry
+        .entry_error
+        .as_ref()
+        .filter(|error| crate::live::is_order_denial(error))
+    {
+        return Err(error.clone());
     }
     Ok(ExchangeResult::ProtectedEntry(ProtectedEntryResult {
         legs: reports,
@@ -285,10 +301,10 @@ fn venue_outcomes(outcomes: Vec<ProtectionOutcome>, count: usize) -> Vec<LegOutc
     } else {
         (0..count)
             .map(|_| {
-                LegOutcome::Venue(ProtectionOutcome::Unknown(SubmitError {
-                    code: "order_outcome_unknown",
-                    message: "Venue reply did not identify this protection leg".into(),
-                }))
+                LegOutcome::Venue(ProtectionOutcome::Unknown(SubmitError::new(
+                    "order_outcome_unknown",
+                    "Venue reply did not identify this protection leg",
+                )))
             })
             .collect()
     }
@@ -297,10 +313,7 @@ fn venue_outcomes(outcomes: Vec<ProtectionOutcome>, count: usize) -> Vec<LegOutc
 fn common_outcomes(error: &SubmitError, count: usize) -> Vec<LegOutcome> {
     (0..count)
         .map(|_| {
-            let error = SubmitError {
-                code: error.code,
-                message: error.message.clone(),
-            };
+            let error = error.clone();
             let outcome = match error.code {
                 "order_outcome_unknown" | "protection_outcome_unknown" => {
                     ProtectionOutcome::Unknown(error)
@@ -339,10 +352,10 @@ async fn record_leg(live: &LiveExecution, leg: Leg, outcome: LegOutcome) -> Atta
     use AttachedProtectionState as State;
     match outcome {
         LegOutcome::NotPlaced => {
-            let reason = SubmitError {
-                code: "entry_fill_unconfirmed",
-                message: "No confirmed entry fill was available for this protection order".into(),
-            };
+            let reason = SubmitError::new(
+                "entry_fill_unconfirmed",
+                "No confirmed entry fill was available for this protection order",
+            );
             record_failure(live, &leg.identity, &reason).await;
             leg.result(State::NotPlaced, None, None)
         }

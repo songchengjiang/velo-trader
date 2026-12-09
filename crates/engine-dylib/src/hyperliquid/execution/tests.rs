@@ -514,8 +514,13 @@ async fn mock_execution_for(
     let account_address = signer.get_account_address().unwrap();
     let instrument = test_instrument();
     signer.cache_instrument(&InstrumentAny::CryptoPerpetual(instrument.clone()));
-    let mut socket =
-        HyperliquidWebSocketClient::new(Some(url), network, None, Default::default(), None);
+    let (mut socket, connection_gate) = watch_execution_socket(HyperliquidWebSocketClient::new(
+        Some(url),
+        network,
+        None,
+        Default::default(),
+        None,
+    ));
     socket.set_post_timeout(Duration::from_secs(2));
     connect_execution_socket(&mut socket, network)
         .await
@@ -528,6 +533,8 @@ async fn mock_execution_for(
             account_id,
             instrument: InstrumentAny::CryptoPerpetual(instrument),
             socket: socket.clone(),
+            connection_gate,
+            order_guard: None,
             #[cfg(feature = "recovery-fixture")]
             recovery_fixture_info: None,
         },

@@ -3,13 +3,17 @@ use std::{collections::BTreeMap, time::Duration};
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::OrderSide,
-    identifiers::InstrumentId,
+    events::{
+        OrderAccepted, OrderCanceled, OrderDenied, OrderFilled, OrderRejected, OrderTriggered,
+        PositionChanged, PositionClosed, PositionOpened,
+    },
+    identifiers::{InstrumentId, StrategyId},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::CommandError;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StrategyHostRequest {
     Start {
@@ -31,6 +35,9 @@ pub enum StrategyHostRequest {
     Bar {
         bar: Bar,
     },
+    Execution {
+        execution: Box<StrategyExecutionEvent>,
+    },
     Stop,
     FinishStop,
     QueryResult {
@@ -50,6 +57,8 @@ pub enum StrategyHostReply {
         callbacks: StrategyMarketCallbacks,
         #[serde(default)]
         indicators: StrategyIndicatorSubscriptions,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        execution_callbacks: bool,
     },
     Completed {
         logs: Vec<String>,
@@ -65,6 +74,37 @@ pub enum StrategyHostReply {
         id: u32,
         trade: StrategyTrade,
     },
+}
+
+/// Strategy-owned execution events backed by the corresponding Nautilus model types.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", content = "data")]
+pub enum StrategyExecutionEvent {
+    OrderAccepted(OrderAccepted),
+    OrderCanceled(OrderCanceled),
+    OrderDenied(OrderDenied),
+    OrderFilled(OrderFilled),
+    OrderRejected(OrderRejected),
+    OrderTriggered(OrderTriggered),
+    PositionOpened(PositionOpened),
+    PositionChanged(PositionChanged),
+    PositionClosed(PositionClosed),
+}
+
+impl StrategyExecutionEvent {
+    pub fn owner(&self) -> (StrategyId, InstrumentId) {
+        match self {
+            Self::OrderAccepted(e) => (e.strategy_id, e.instrument_id),
+            Self::OrderCanceled(e) => (e.strategy_id, e.instrument_id),
+            Self::OrderDenied(e) => (e.strategy_id, e.instrument_id),
+            Self::OrderFilled(e) => (e.strategy_id, e.instrument_id),
+            Self::OrderRejected(e) => (e.strategy_id, e.instrument_id),
+            Self::OrderTriggered(e) => (e.strategy_id, e.instrument_id),
+            Self::PositionOpened(e) => (e.strategy_id, e.instrument_id),
+            Self::PositionChanged(e) => (e.strategy_id, e.instrument_id),
+            Self::PositionClosed(e) => (e.strategy_id, e.instrument_id),
+        }
+    }
 }
 
 /// Market callbacks registered by a strategy when its host loads the module.
@@ -173,6 +213,15 @@ pub enum StrategyTrade {
         sl: String,
         tp: String,
     },
+}
+
+impl StrategyTrade {
+    pub fn creates_order(&self) -> bool {
+        !matches!(
+            self,
+            Self::Cancel { .. } | Self::CancelAll {} | Self::CancelTwap { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

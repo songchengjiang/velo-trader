@@ -26,7 +26,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, TcpStream},
     process::{Child, ChildStdout, Command},
-    sync::Notify,
+    sync::{Notify, broadcast},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -44,6 +44,9 @@ use crate::{
     reporting::Reporter,
 };
 
+mod disconnection;
+mod execution_callbacks;
+
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
 const JOURNAL_ENV: &str = "VELO_RECOVERY_FIXTURE_JOURNAL";
@@ -53,6 +56,7 @@ const WS_ENV: &str = "VELO_RECOVERY_FIXTURE_WS";
 const INFO_ENV: &str = "VELO_RECOVERY_FIXTURE_INFO";
 const RISK_ENV: &str = "VELO_RECOVERY_FIXTURE_RISK";
 const QUOTE_ENV: &str = "VELO_RECOVERY_FIXTURE_QUOTE";
+const MARKET_WS_ENV: &str = "VELO_RECOVERY_FIXTURE_MARKET_WS";
 const ORDER_ID: u64 = 59;
 const OPEN_ORDER_ID: u64 = 60;
 const REDUCE_ORDER_ID: u64 = 61;
@@ -87,6 +91,7 @@ async fn order_preview_cancels_its_exact_order_before_stop_completes() {
             &venue,
         );
         service.event("fixture_ready").await;
+        wait_for_state(&endpoint, "ready").await;
         let started = query(
             &endpoint,
             "strat start order_preview for btc",
@@ -221,6 +226,7 @@ async fn strategy_trades_share_risk_limits_and_order_journal() {
         tp: None,
         reduce_only,
     };
+    wait_live_ready(&live).await;
 
     let denied = queries
         .trade(
@@ -255,6 +261,19 @@ async fn strategy_trades_share_risk_limits_and_order_journal() {
         format!("strategy fixture-run: {ORDER}")
     );
 
+    let blocked = queries
+        .trade(
+            instrument,
+            "fixture-run",
+            limit(OrderSide::Sell, "0.001", true),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, "execution_recovering");
+    venue.state.lock().unwrap().lookup_visible = true;
+    live.request_recovery();
+    wait_live_ready(&live).await;
+
     let accepted = queries
         .trade(
             instrument,
@@ -281,6 +300,7 @@ async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
     let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
     let mut first = FixtureService::start(Environment::Testnet, &journal, &namespace, &venue);
     first.event("fixture_ready").await;
+    wait_for_state(&endpoint, "ready").await;
     assert_eq!(
         query(&endpoint, "query pending", "pending_orders").await["total"],
         0
@@ -582,15 +602,15 @@ async fn exercise_risk_controls(environment: Environment, namespace: &str) {
         environment.as_str()
     );
     assert_risk_status(&endpoint, "query risk", true).await;
-    assert_order_error(&endpoint, ORDER, "risk_paused").await;
+    assert_order_error(&endpoint, ORDER, "execution_recovering").await;
     assert_order_error(
         &endpoint,
         "scale buy 0.004 into 2 from 44000 to 45000",
-        "risk_paused",
+        "execution_recovering",
     )
     .await;
-    assert_order_error(&endpoint, "stop buy 0.004 at 46000", "risk_paused").await;
-    assert_order_error(&endpoint, "twap buy 0.004 over 5", "risk_paused").await;
+    assert_order_error(&endpoint, "stop buy 0.004 at 46000", "execution_recovering").await;
+    assert_order_error(&endpoint, "twap buy 0.004 over 5", "execution_recovering").await;
 
     let pending = query(&endpoint, "query pending", "pending_orders").await;
     assert_eq!(pending["total"], 1);
@@ -603,6 +623,13 @@ async fn exercise_risk_controls(environment: Environment, namespace: &str) {
     assert_eq!(exchange["kind"], "orders", "{orders}");
     assert_eq!(exchange["data"].as_array().unwrap().len(), 1);
 
+    assert_order_error(
+        &endpoint,
+        "limit sell 0.001 at 45000 reduce",
+        "execution_recovering",
+    )
+    .await;
+    venue.state.lock().unwrap().lookup_visible = true;
     let cancel = command(&endpoint, &format!("cancel {OPEN_ORDER_ID}"), Some("BTC")).await;
     assert_eq!(cancel["event"], "command_result", "{cancel}");
     assert_eq!(cancel["simulated"], false);
@@ -611,6 +638,8 @@ async fn exercise_risk_controls(environment: Environment, namespace: &str) {
         cancel["result"]["exchange"]["data"]["order_id"],
         OPEN_ORDER_ID.to_string()
     );
+    wait_for_state(&endpoint, "ready").await;
+    assert_order_error(&endpoint, ORDER, "risk_paused").await;
     let reduce = command(&endpoint, "limit sell 0.001 at 45000 reduce", Some("BTC")).await;
     assert_eq!(reduce["event"], "command_result", "{reduce}");
     assert_eq!(reduce["simulated"], false);
@@ -621,8 +650,7 @@ async fn exercise_risk_controls(environment: Environment, namespace: &str) {
     );
 
     assert_risk_status(&endpoint, "resume", false).await;
-    // Even with venue BTC exposure cleared, the unknown $180 still occupies capacity.
-    assert_order_error(&endpoint, ORDER, "risk_market_limit").await;
+    assert_order_error(&endpoint, "limit buy 0.006 at 45000", "risk_order_limit").await;
 
     drop(second.child.stdin.take());
     assert!(
@@ -779,21 +807,51 @@ async fn fixture_process() {
             .await
             .unwrap();
     assert_eq!(execution.network(), network);
-    let market_data = env::var_os(QUOTE_ENV).map(|_| {
-        let InstrumentAny::CryptoPerpetual(instrument) = execution.instrument() else {
-            panic!("expected a fixture perpetual");
-        };
-        let quote = QuoteTick::new(
-            instrument.id(),
-            Price::from("44999.9"),
-            Price::from("45000.0"),
-            Quantity::from("1.000"),
-            Quantity::from("1.000"),
-            1.into(),
-            1.into(),
-        );
-        crate::market_data::fixture_quote(quote)
-    });
+    let (market_lifetime, mut market_data) = if let Some(endpoint) = env::var_os(MARKET_WS_ENV) {
+        let endpoint = endpoint.into_string().unwrap().parse().unwrap();
+        let (publisher, feed) = crate::market_data::channel();
+        let (lifetime, stop) = tokio::sync::oneshot::channel();
+        tokio::spawn(crate::market_data::run_market_fixture(
+            network,
+            publisher,
+            stop,
+            Arc::new(execution.instrument().clone()),
+            endpoint,
+        ));
+        (Some(lifetime), Some(feed))
+    } else {
+        (
+            None,
+            env::var_os(QUOTE_ENV).map(|_| {
+                let InstrumentAny::CryptoPerpetual(instrument) = execution.instrument() else {
+                    panic!("expected a fixture perpetual");
+                };
+                let quote = QuoteTick::new(
+                    instrument.id(),
+                    Price::from("44999.9"),
+                    Price::from("45000.0"),
+                    Quantity::from("1.000"),
+                    Quantity::from("1.000"),
+                    1.into(),
+                    1.into(),
+                );
+                crate::market_data::fixture_quote(quote)
+            }),
+        )
+    };
+    if market_lifetime.is_some() {
+        timeout(
+            WAIT,
+            market_data
+                .as_mut()
+                .unwrap()
+                .latest
+                .wait_for(Option::is_some),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
     let journal = Journal::open(Path::new(&journal_file), execution.account_address()).unwrap();
     if env::var_os(RISK_ENV).is_some() {
         journal
@@ -825,6 +883,7 @@ async fn fixture_process() {
     )
     .await
     .unwrap();
+    drop(market_lifetime);
 }
 
 async fn command(endpoint: &Endpoint, expression: &str, instrument: Option<&str>) -> Value {
@@ -878,6 +937,16 @@ async fn wait_for_state(endpoint: &Endpoint, expected: &str) -> Value {
     .unwrap_or_else(|_| panic!("recovery never entered {expected}"))
 }
 
+async fn wait_live_ready(live: &LiveExecution) {
+    timeout(WAIT, async {
+        while live.order_guard(None).is_err() {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("Execution did not finish reconciliation");
+}
+
 struct FixtureService {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
@@ -885,16 +954,28 @@ struct FixtureService {
 
 impl FixtureService {
     fn start(environment: Environment, journal: &Path, namespace: &str, venue: &MockVenue) -> Self {
-        let (risk, needs_quote, strategy_preview) = {
+        Self::start_with_market(environment, journal, namespace, venue, None)
+    }
+
+    fn start_with_market(
+        environment: Environment,
+        journal: &Path,
+        namespace: &str,
+        venue: &MockVenue,
+        market: Option<SocketAddr>,
+    ) -> Self {
+        let (risk, needs_quote, needs_host) = {
             let state = venue.state.lock().unwrap();
             (
                 state.risk.is_some(),
-                state.percentage_orders.is_some() || state.strategy_preview.is_some(),
-                state.strategy_preview.is_some(),
+                state.percentage_orders.is_some()
+                    || state.strategy_preview.is_some()
+                    || state.strategy_execution,
+                state.strategy_preview.is_some() || state.strategy_execution,
             )
         };
         let test_executable = env::current_exe().unwrap();
-        let mut process = if strategy_preview {
+        let mut process = if needs_host || market.is_some() {
             let host_name = format!("ts-strategy-host{}", env::consts::EXE_SUFFIX);
             let host = env::var_os("CARGO_TARGET_DIR")
                 .and_then(|target| {
@@ -932,6 +1013,9 @@ impl FixtureService {
         } else {
             Command::new(test_executable)
         };
+        if let Some(market) = market {
+            process.env(MARKET_WS_ENV, market.to_string());
+        }
         if risk {
             process.env(RISK_ENV, "1");
         } else {
@@ -995,6 +1079,11 @@ struct VenueState {
     close_batch: Option<CloseBatchVenueState>,
     strategy_perf: Option<StrategyPerfState>,
     strategy_preview: Option<StrategyPreviewVenueState>,
+    strategy_execution: bool,
+    private_subscriptions: usize,
+    hold_reconnect: bool,
+    disconnect_scenario: bool,
+    withheld_post: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1124,6 +1213,7 @@ struct MockVenue {
     websocket: SocketAddr,
     info: SocketAddr,
     state: Arc<Mutex<VenueState>>,
+    private_frames: broadcast::Sender<Message>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -1200,11 +1290,13 @@ impl MockVenue {
         let websocket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let info = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = Arc::new(Mutex::new(state));
+        let (private_frames, _) = broadcast::channel(32);
         Self {
             websocket: websocket.local_addr().unwrap(),
             info: info.local_addr().unwrap(),
+            private_frames: private_frames.clone(),
             tasks: [
-                tokio::spawn(serve_websocket(websocket, state.clone())),
+                tokio::spawn(serve_websocket(websocket, state.clone(), private_frames)),
                 tokio::spawn(serve_info(info, state.clone())),
             ],
             state,
@@ -1253,12 +1345,33 @@ impl Drop for MockVenue {
     }
 }
 
-async fn serve_websocket(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
+async fn serve_websocket(
+    listener: TcpListener,
+    state: Arc<Mutex<VenueState>>,
+    private_frames: broadcast::Sender<Message>,
+) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
+        while state.lock().unwrap().hold_reconnect {
+            sleep(POLL).await;
+        }
         let mut socket = accept_async(stream).await.unwrap();
+        let mut private_frames = private_frames.subscribe();
         state.lock().unwrap().connections += 1;
-        while let Some(Ok(message)) = socket.next().await {
+        loop {
+            let message = tokio::select! {
+                incoming = socket.next() => match incoming {
+                    Some(Ok(message)) => message,
+                    _ => break,
+                },
+                outgoing = private_frames.recv() => {
+                    let message = outgoing.unwrap();
+                    let closing = message.is_close();
+                    socket.send(message).await.unwrap();
+                    if closing { break; }
+                    continue;
+                }
+            };
             let Message::Text(text) = message else {
                 continue;
             };
@@ -1266,6 +1379,24 @@ async fn serve_websocket(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
             if request["method"] == "ping" {
                 socket
                     .send(Message::Text(json!({"channel":"pong"}).to_string().into()))
+                    .await
+                    .unwrap();
+                continue;
+            }
+            if request["method"] == "subscribe" {
+                let subscription = &request["subscription"];
+                if subscription["type"] == "userEvents" {
+                    state.lock().unwrap().private_subscriptions += 1;
+                }
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "channel": "subscriptionResponse",
+                            "data": {"method": "subscribe", "subscription": subscription},
+                        })
+                        .to_string()
+                        .into(),
+                    ))
                     .await
                     .unwrap();
                 continue;
@@ -1326,6 +1457,11 @@ async fn serve_websocket(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                     .send(Message::Text(reply.to_string().into()))
                     .await
                     .unwrap();
+            } else {
+                let mut state = state.lock().unwrap();
+                if state.strategy_execution {
+                    state.withheld_post = request["id"].as_u64();
+                }
             }
         }
         state.lock().unwrap().disconnected += 1;
@@ -1345,6 +1481,25 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
     let orders = action["orders"].as_array().unwrap();
     assert_eq!(orders.len(), 1);
     let order = &orders[0];
+    if state.disconnect_scenario {
+        state.writes.push(order["c"].as_str().unwrap().to_owned());
+        if state.writes.len() == 1 {
+            return None;
+        }
+        let oid = ORDER_ID + state.writes.len() as u64;
+        return Some(json!({"type": "order", "data": {"statuses": [{"resting": {"oid": oid}}]}}));
+    }
+    if state.strategy_execution {
+        state.writes.push(order["c"].as_str().unwrap().to_owned());
+        let status = match state.writes.len() {
+            // The event stream will confirm this order after an ambiguous POST.
+            1 => return None,
+            2 => json!({"resting": {"oid": PREVIEW_ORDER_ID + 1}}),
+            3 => json!({"error": "fixture venue rejection"}),
+            _ => panic!("unexpected fixture order: {action}"),
+        };
+        return Some(json!({"type": "order", "data": {"statuses": [status]}}));
+    }
     if let Some(perf) = &mut state.strategy_perf {
         return Some(perf.fill(order));
     }

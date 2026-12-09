@@ -7,7 +7,8 @@ use std::{
 
 use engine_dylib::hyperliquid::HyperliquidOrderStatus;
 use nautilus_model::{
-    enums::OrderStatus,
+    enums::{OrderStatus, OrderType},
+    identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -22,7 +23,7 @@ mod risk;
 
 pub(crate) use risk::{RiskAdmissionError, RiskLimits, RiskOrderIntent, RiskSnapshot};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const UNCONFIRMED_LIST_LIMIT: u32 = 50;
 
 #[derive(Debug, thiserror::Error)]
@@ -58,8 +59,16 @@ pub(crate) enum NativeOutcome {
 struct OrderFact {
     venue_order_id: String,
     client_order_id: Option<String>,
+    instrument_id: Option<String>,
     state: OrderState,
     payload: String,
+}
+
+pub(crate) struct StrategyOrderOwner {
+    pub strategy_id: StrategyId,
+    pub client_order_id: ClientOrderId,
+    pub order_type: OrderType,
+    pub reduce_only: bool,
 }
 
 struct OrderState {
@@ -116,7 +125,7 @@ impl Journal {
                     );",
                 )?;
             }
-            1 | 2 | SCHEMA_VERSION => {}
+            1 | 2 | 3 | SCHEMA_VERSION => {}
             other => return Err(JournalError::Schema(other)),
         }
         if version < 2 {
@@ -136,6 +145,12 @@ impl Journal {
         }
         if version < 3 {
             risk::migrate(&transaction)?;
+        }
+        if version < 4 {
+            transaction.execute(
+                "ALTER TABLE account_risk_reservations ADD COLUMN order_type TEXT",
+                [],
+            )?;
         }
         if version < SCHEMA_VERSION {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -187,20 +202,39 @@ impl Journal {
         .await
     }
 
-    pub(crate) async fn record_ack(&self, report: &OrderStatusReport) -> Result<(), JournalError> {
+    pub(crate) async fn record_ack(
+        &self,
+        report: &OrderStatusReport,
+    ) -> Result<bool, JournalError> {
         // The adapter stamps submission acknowledgements with the local clock.
+        self.record_status(report, None).await
+    }
+
+    pub(crate) async fn record_order_update(
+        &self,
+        report: &OrderStatusReport,
+    ) -> Result<bool, JournalError> {
+        self.record_status(report, Some(timestamp(report.ts_last.as_u64())?))
+            .await
+    }
+
+    async fn record_status(
+        &self,
+        report: &OrderStatusReport,
+        venue_timestamp: Option<i64>,
+    ) -> Result<bool, JournalError> {
         self.record_fact(OrderFact {
             venue_order_id: report.venue_order_id.to_string(),
             client_order_id: report.client_order_id.map(|id| id.to_string()),
+            instrument_id: Some(report.instrument_id.to_string()),
             state: OrderState {
                 status: report.order_status,
-                venue_timestamp: None,
+                venue_timestamp,
                 filled_qty: Some(report.filled_qty.as_decimal()),
             },
             payload: serde_json::to_string(report)?,
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     pub(crate) async fn record_recovery(
@@ -246,6 +280,7 @@ impl Journal {
         self.record_fact(OrderFact {
             venue_order_id: oid.to_string(),
             client_order_id: Some(cloid.to_owned()),
+            instrument_id: None,
             state: OrderState {
                 status,
                 venue_timestamp: Some(timestamp(status_time)?),
@@ -260,16 +295,16 @@ impl Journal {
         &self,
         cloid: &str,
         code: &str,
-    ) -> Result<(), JournalError> {
+    ) -> Result<bool, JournalError> {
         let cloid = cloid.to_owned();
         let code = code.to_owned();
         self.run(move |connection, account| {
-            connection.execute(
+            let changed = connection.execute(
                 "UPDATE order_intents SET rejection = ?3
                  WHERE account = ?1 AND cloid = ?2 AND venue_order_id IS NULL AND rejection IS NULL",
                 params![account, cloid, code],
             )?;
-            Ok(())
+            Ok(changed != 0)
         })
         .await
     }
@@ -403,7 +438,15 @@ impl Journal {
         let payload = serde_json::to_string(report)?;
         self.run(move |connection, account| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            link_order(&transaction, account, &venue_order_id, client_order_id.as_deref())?;
+            if !link_order(
+                &transaction,
+                account,
+                &venue_order_id,
+                client_order_id.as_deref(),
+                Some(&instrument_id),
+            )? {
+                return Ok(false);
+            }
             let inserted = transaction.execute(
                 "INSERT INTO fills (account, instrument_id, trade_id, payload) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (account, instrument_id, trade_id) DO NOTHING",
@@ -415,16 +458,69 @@ impl Journal {
         .await
     }
 
+    pub(crate) async fn strategy_order_owner(
+        &self,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> Result<Option<StrategyOrderOwner>, JournalError> {
+        self.run(move |connection, account| {
+            let row = connection
+                .query_row(
+                    "SELECT i.intent, i.client_order_id, r.order_type, r.reduce_only
+                     FROM order_intents i JOIN account_risk_reservations r
+                         ON r.account = i.account AND r.cloid = i.cloid
+                     WHERE i.account = ?1 AND r.instrument = ?2 AND r.order_type IS NOT NULL
+                       AND i.intent LIKE 'strategy %: %'
+                       AND NOT EXISTS (SELECT 1 FROM order_intents other
+                           WHERE other.account = i.account AND other.venue_order_id = ?4
+                             AND other.cloid <> i.cloid)
+                       AND ((?3 IS NOT NULL AND (i.client_order_id = ?3 OR i.cloid = ?3 COLLATE NOCASE)
+                             AND (?4 IS NULL OR i.venue_order_id IS NULL OR i.venue_order_id = ?4))
+                         OR (?3 IS NULL AND i.venue_order_id = ?4))",
+                    params![
+                        account,
+                        instrument_id.to_string(),
+                        client_order_id.map(|id| id.to_string()),
+                        venue_order_id.map(|id| id.to_string()),
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                              row.get::<_, String>(2)?, row.get::<_, bool>(3)?)),
+                )
+                .optional()?;
+            row.map(|(intent, client_order_id, order_type, reduce_only)| {
+                let strategy_id = intent
+                    .strip_prefix("strategy ")
+                    .and_then(|intent| intent.split_once(": "))
+                    .and_then(|(id, _)| StrategyId::new_checked(id).ok())
+                    .ok_or(JournalError::Invalid("strategy ID"))?;
+                Ok(StrategyOrderOwner {
+                    strategy_id,
+                    client_order_id: ClientOrderId::new_checked(client_order_id)
+                        .map_err(|_| JournalError::Invalid("client order ID"))?,
+                    order_type: order_type.parse()
+                        .map_err(|_| JournalError::Invalid("order type"))?,
+                    reduce_only,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     async fn record_fact(&self, fact: OrderFact) -> Result<bool, JournalError> {
         self.run(move |connection, account| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            link_order(
+            if !link_order(
                 &transaction,
                 account,
                 &fact.venue_order_id,
                 fact.client_order_id.as_deref(),
-            )?;
+                fact.instrument_id.as_deref(),
+            )? {
+                return Ok(false);
+            }
             let previous = transaction
                 .query_row(
                     "SELECT status, venue_timestamp_ns, filled_qty FROM order_events
@@ -559,14 +655,31 @@ fn link_order(
     account: &str,
     venue_order_id: &str,
     client_order_id: Option<&str>,
-) -> rusqlite::Result<()> {
+    instrument_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    if let Some(instrument_id) = instrument_id
+        && connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM order_intents i JOIN account_risk_reservations r
+                     ON r.account = i.account AND r.cloid = i.cloid
+                 WHERE i.account = ?1 AND r.instrument <> ?4
+                   AND (i.venue_order_id = ?2 OR i.cloid = ?3 COLLATE NOCASE OR i.client_order_id = ?3)
+             )",
+            params![account, venue_order_id, client_order_id, instrument_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
     connection.execute(
         "UPDATE order_intents SET venue_order_id = ?2, rejection = NULL
-         WHERE account = ?1 AND (cloid = ?3 OR client_order_id = ?3)
-         AND venue_order_id IS NULL",
+         WHERE account = ?1 AND (cloid = ?3 COLLATE NOCASE OR client_order_id = ?3)
+         AND venue_order_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM order_intents i
+                         WHERE i.account = ?1 AND i.venue_order_id = ?2)",
         params![account, venue_order_id, client_order_id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 fn parse_quantity(value: &str) -> Result<Decimal, JournalError> {

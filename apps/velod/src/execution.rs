@@ -159,7 +159,9 @@ pub async fn execute(
             "This command requires a perpetual market. For spot or outcomes use buy or sell.",
         ));
     }
-    let sizing = percentage::resolve(execution, command).await?;
+    let sizing = live
+        .prepare_order(percentage::resolve(execution, command))
+        .await?;
     match &command.action {
         Action::Query { target, .. } if target == "quote" => {
             result.quote = Some(require_quote(quote())?);
@@ -259,10 +261,14 @@ pub async fn execute(
                 .map(|amount| exact_quantity(execution.instrument(), amount))
                 .transpose()?;
             let identity = execution.new_order_identity().map_err(command_error)?;
-            let amendment = execution
-                .prepare_amend_limit(order_id.as_str(), price, quantity, &identity)
-                .await
-                .map_err(command_error)?;
+            let amendment = live
+                .prepare_order(async {
+                    execution
+                        .prepare_amend_limit(order_id.as_str(), price, quantity, &identity)
+                        .await
+                        .map_err(command_error)
+                })
+                .await?;
             let reduce_only = amendment.reduce_only();
             let notional = if reduce_only {
                 None
@@ -275,6 +281,7 @@ pub async fn execute(
             live.admit_orders(vec![risk::intent(
                 expression,
                 &identity,
+                OrderType::Limit,
                 reduce_only,
                 notional,
             )])
@@ -301,7 +308,7 @@ pub async fn execute(
             );
         }
         Action::Close { amount } => {
-            let (side, position_quantity) = current_position(execution).await?;
+            let (side, position_quantity) = live.prepare_order(current_position(execution)).await?;
             let quantity =
                 close_quantity(execution.instrument(), amount.as_ref(), position_quantity)?;
             let order = close::order(execution, side, quantity, require_quote(quote())?)?;
@@ -416,7 +423,7 @@ async fn submit_order(
 }
 
 async fn record_ack(live: &LiveExecution, report: &OrderStatusReport) {
-    if let Err(error) = live.journal.record_ack(report).await {
+    if let Err(error) = live.order_report(report.clone(), true).await {
         live.journal_error("order_acknowledgment", error);
         live.request_recovery();
     }
@@ -428,11 +435,7 @@ async fn record_failure(live: &LiveExecution, identity: &OrderIdentity, error: &
         "order_outcome_unknown" | "amend_outcome_unknown" | "protection_outcome_unknown"
     ) {
         live.request_recovery();
-    } else if let Err(error) = live
-        .journal
-        .record_rejection(&identity.cloid, error.code)
-        .await
-    {
+    } else if let Err(error) = live.record_rejection(identity, error).await {
         live.journal_error("order_rejection", error);
     }
 }

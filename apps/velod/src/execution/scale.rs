@@ -47,10 +47,10 @@ pub(super) async fn submit(
         Ok(_) => orders
             .iter()
             .map(|_| {
-                Err(SubmitError {
-                    code: "order_outcome_unknown",
-                    message: "The exchange reply did not identify this order".into(),
-                })
+                Err(SubmitError::new(
+                    "order_outcome_unknown",
+                    "The exchange reply did not identify this order",
+                ))
             })
             .collect(),
         Err(error) => {

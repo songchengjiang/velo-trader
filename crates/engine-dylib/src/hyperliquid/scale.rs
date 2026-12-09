@@ -106,6 +106,7 @@ impl TestnetExecution {
                 })
             })
             .collect::<Result<_, _>>()?;
+        self.check_order_guard()?;
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
@@ -119,6 +120,7 @@ impl TestnetExecution {
             builder: self.signer.builder_attribution(),
         };
         let receipts = match self.socket.post_action_exec(&self.signer, &action).await {
+            Err(ExchangeError::OrderNotSent(denial)) => return Err(SubmitError::not_sent(denial)),
             Ok(response) => self.scale_receipts(orders, &response),
             Err(error) => orders
                 .iter()
@@ -246,17 +248,20 @@ fn valid_ack(status: &HyperliquidExchangeOrderStatus, order: &TestnetOrder) -> b
 
 fn scale_post_error(error: &ExchangeError, identity: &OrderIdentity) -> SubmitError {
     match error {
-        ExchangeError::Auth(_) => rejected_receipt(
-            "Scale child",
-            identity,
-            "Hyperliquid rejected authorization",
+        ExchangeError::Auth(_) => SubmitError::new(
+            "order_rejected",
+            format!(
+                "Scale child rejected: Hyperliquid rejected authorization (CLOID {})",
+                identity.cloid
+            ),
         ),
         ExchangeError::BadRequest(message) if message.starts_with("API error: ") => {
             rejected_receipt("Scale child", identity, message)
         }
-        ExchangeError::RateLimit { .. } | ExchangeError::NonceWindow(_) => {
-            rejected_receipt("Scale child", identity, &error.to_string())
-        }
+        ExchangeError::RateLimit { .. } | ExchangeError::NonceWindow(_) => SubmitError::new(
+            "order_rejected",
+            format!("Scale child rejected: {error} (CLOID {})", identity.cloid),
+        ),
         _ => scale_unknown(identity),
     }
 }

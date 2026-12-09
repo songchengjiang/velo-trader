@@ -6,7 +6,7 @@ use std::{
 };
 
 use engine_dylib::hyperliquid::{
-    HyperliquidBookFeed, HyperliquidEnvironment, QuoteEvent, TestnetQuotes,
+    HyperliquidBookFeed, HyperliquidEnvironment, OrderDenial, OrderGate, QuoteEvent, TestnetQuotes,
 };
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
@@ -124,11 +124,22 @@ pub enum StrategyMarketEvent {
 type StrategyMarketReceiver = mpsc::UnboundedReceiver<StrategyMarketEvent>;
 type StrategyMarketSender = mpsc::UnboundedSender<StrategyMarketEvent>;
 
-#[derive(Default)]
 pub struct StrategyMarketSource {
     book_feed: HyperliquidBookFeed,
     events: Mutex<Weak<StrategyMarketSender>>,
     candles: watch::Sender<HashMap<BarType, usize>>,
+    pub(crate) order_gate: OrderGate,
+}
+
+impl Default for StrategyMarketSource {
+    fn default() -> Self {
+        Self {
+            book_feed: HyperliquidBookFeed::default(),
+            events: Mutex::default(),
+            candles: watch::Sender::default(),
+            order_gate: OrderGate::new(OrderDenial::MarketDisconnected),
+        }
+    }
 }
 
 impl StrategyMarketSource {
@@ -302,6 +313,7 @@ pub(crate) fn fixture_quote(quote: QuoteTick) -> MarketFeed {
         quote,
         received: Instant::now(),
     }));
+    publisher.strategy_events.order_gate.open(0);
     feed
 }
 
@@ -311,6 +323,10 @@ pub(crate) fn publish_fixture(
     instrument: &Arc<InstrumentAny>,
     quote: QuoteTick,
 ) {
+    publisher
+        .strategy_events
+        .order_gate
+        .open(publisher.strategy_events.order_gate.state().generation);
     publisher
         .strategy_events
         .publish(StrategyMarketEvent::Quote(quote));
@@ -340,26 +356,74 @@ impl Snapshot {
 pub async fn run_for(
     network: HyperliquidEnvironment,
     quotes: MarketPublisher,
-    mut shutdown: oneshot::Receiver<()>,
+    shutdown: oneshot::Receiver<()>,
     reports: Option<Reports>,
     instrument: Option<Arc<InstrumentAny>>,
 ) {
+    run_market(
+        network,
+        quotes,
+        shutdown,
+        reports,
+        instrument,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+#[cfg(test)]
+pub(crate) async fn run_market_fixture(
+    network: HyperliquidEnvironment,
+    quotes: MarketPublisher,
+    shutdown: oneshot::Receiver<()>,
+    instrument: Arc<InstrumentAny>,
+    endpoint: std::net::SocketAddr,
+) {
+    run_market(
+        network,
+        quotes,
+        shutdown,
+        None,
+        Some(instrument),
+        Some(endpoint),
+    )
+    .await;
+}
+
+async fn run_market(
+    network: HyperliquidEnvironment,
+    quotes: MarketPublisher,
+    mut shutdown: oneshot::Receiver<()>,
+    reports: Option<Reports>,
+    instrument: Option<Arc<InstrumentAny>>,
+    #[cfg(test)] fixture: Option<std::net::SocketAddr>,
+) {
     let mut candle_interests = quotes.strategy_events.candles.subscribe();
+    let gate = &quotes.strategy_events.order_gate;
     loop {
         let connect = async {
             let book_feed = quotes.strategy_events.book_feed;
-            match &instrument {
-                Some(instrument) => {
-                    TestnetQuotes::connect_market_instrument(network, instrument, book_feed)
-                        .await
-                        .map(|feed| (feed, Arc::clone(instrument)))
-                }
-                None => TestnetQuotes::connect_market_for(network, book_feed)
-                    .await
-                    .map(|(feed, instrument)| {
-                        (feed, Arc::new(InstrumentAny::CryptoPerpetual(instrument)))
-                    }),
+            #[cfg(test)]
+            if let Some(endpoint) = fixture {
+                let instrument = instrument.as_deref().expect("A fixture has a market");
+                return TestnetQuotes::connect_recovery_market_fixture(
+                    network,
+                    instrument,
+                    endpoint,
+                    book_feed,
+                    gate.clone(),
+                )
+                .await
+                .map(|feed| (feed, instrument.clone()));
             }
+            TestnetQuotes::connect_monitored_market(
+                network,
+                instrument.as_deref(),
+                book_feed,
+                gate.clone(),
+            )
+            .await
         };
         let connection = tokio::select! {
             _ = &mut shutdown => return,
@@ -367,7 +431,9 @@ pub async fn run_for(
         };
         match connection {
             Ok((mut feed, instrument)) => {
+                let instrument = Arc::new(instrument);
                 let instrument_id = instrument.id();
+                let mut generation = gate.state().generation;
                 let mut health = interval(Duration::from_secs(1));
                 health.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 let mut subscribed_bars = HashSet::new();
@@ -398,9 +464,11 @@ pub async fn run_for(
                         }
                         event = feed.next_event() => match event {
                             Some(QuoteEvent::Quote(quote)) => {
-                                quotes.strategy_events.publish(StrategyMarketEvent::Quote(quote));
                                 if feed.is_active() {
-                                    publish_quote_cache(&quotes, &instrument, quote, reports.as_ref());
+                                    if publish_quote_cache(&quotes, &instrument, quote, reports.as_ref()) {
+                                        gate.open(generation);
+                                    }
+                                    quotes.strategy_events.publish(StrategyMarketEvent::Quote(quote));
                                 } else {
                                     invalidate(&quotes, format!("Hyperliquid {network} {instrument_id} WebSocket disconnected"), reports.as_ref());
                                 }
@@ -422,6 +490,7 @@ pub async fn run_for(
                                 // The adapter replays its registered subscriptions on reconnect.
                                 // Reconcile any interest changes from while it was disconnected.
                                 candles_dirty = true;
+                                generation = gate.state().generation;
                                 candle_retry_at = Instant::now();
                                 quotes.latest.send_replace(None);
                                 unavailable(&quotes, format!("Awaiting a fresh {instrument_id} quote after reconnect"), reports.as_ref());
@@ -438,6 +507,7 @@ pub async fn run_for(
                         }
                     }
                 };
+                gate.close();
                 quotes.latest.send_replace(None);
                 let should_stop = match reason {
                     Some(reason) => {
@@ -484,7 +554,7 @@ fn publish_quote_cache(
     instrument: &Arc<InstrumentAny>,
     quote: QuoteTick,
     reports: Option<&Reports>,
-) {
+) -> bool {
     if quote.instrument_id != instrument.id()
         || !quote.bid_price.is_positive()
         || !quote.ask_price.is_positive()
@@ -495,7 +565,7 @@ fn publish_quote_cache(
             .as_ref()
             .is_some_and(|current| quote.ts_event < current.quote.ts_event)
     {
-        return;
+        return false;
     }
     let received = Instant::now();
     let previous = quotes
@@ -506,6 +576,7 @@ fn publish_quote_cache(
     {
         reports.send(Report::Market(MarketStatus::MarketDataReady { quote }));
     }
+    true
 }
 
 fn invalidate(quotes: &MarketPublisher, reason: String, reports: Option<&Reports>) {

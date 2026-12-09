@@ -27,6 +27,11 @@ The workspace uses its library source and unit-test fixtures under the original 
 The local changes encode the nested `twapOrder` payload and add the `trailingStop` action
 and its rate-limit weight. Both use the adapter's existing MessagePack signing and
 WebSocket request correlation. The wire tests fix the exact JSON and MessagePack bytes.
+The private WebSocket fill cache keys venue trade IDs by coin so one market's
+trade ID cannot suppress a fill in another market.
+Velo can bind new order actions to readiness and transport generations. Guarded
+posts use the original connection once and report proven local denials separately
+from writes whose outcome is unknown.
 
 ## NautilusTrader
 

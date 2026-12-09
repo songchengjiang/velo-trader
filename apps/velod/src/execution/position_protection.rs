@@ -39,10 +39,14 @@ pub(super) async fn update(
     };
     let execution = &live.execution;
     let needs_leverage = [stop, take].iter().any(|price| price.unit == Unit::Percent);
-    let (positions, leverage) = tokio::try_join!(
-        position_reports(execution),
-        gain_loss::leverage_for(execution, needs_leverage),
-    )?;
+    let (positions, leverage) = live
+        .prepare_order(async {
+            tokio::try_join!(
+                position_reports(execution),
+                gain_loss::leverage_for(execution, needs_leverage),
+            )
+        })
+        .await?;
     let (side, position_size) = closing_quantity(&positions)?;
     let quantity = protection_quantity(execution.instrument(), amount, position_size)?;
     let basis = leverage
@@ -82,10 +86,14 @@ pub(super) async fn update(
                     "Could not read previous full-position protect orders",
                 )
             })?;
-        let existing = execution
-            .full_position_protection(side, &cloids)
-            .await
-            .map_err(command_error)?;
+        let existing = live
+            .prepare_order(async {
+                execution
+                    .full_position_protection(side, &cloids)
+                    .await
+                    .map_err(command_error)
+            })
+            .await?;
         let (kept, targets) = replacement_plan(existing, triggers, &cloids)?;
         (kept, targets, cloids)
     } else {
@@ -120,13 +128,16 @@ pub(super) async fn update(
             .into_iter()
             .filter(|leg| kept[leg_index(leg.kind)].is_none())
             .collect();
-        execution
-            .validate_protection_against_mark(side, &replacements)
-            .await
-            .map_err(command_error)?;
+        live.prepare_order(async {
+            execution
+                .validate_protection_against_mark(side, &replacements)
+                .await
+                .map_err(command_error)
+        })
+        .await?;
         let intents: Vec<_> = replacements
             .iter()
-            .map(|leg| crate::risk::intent(expression, leg.identity, true, None))
+            .map(|leg| crate::risk::intent(expression, leg.identity, leg.order_type(), true, None))
             .collect();
         live.admit_orders(intents).await?;
 
@@ -144,6 +155,7 @@ pub(super) async fn update(
             for leg in &replacements {
                 record_failure(live, leg.identity, &error).await;
             }
+            live.request_recovery();
             return Err(command_error(error));
         }
 
@@ -155,6 +167,9 @@ pub(super) async fn update(
             Err(error) => {
                 for leg in &replacements {
                     record_failure(live, leg.identity, &error).await;
+                }
+                if !targets.is_empty() {
+                    live.request_recovery();
                 }
                 return Err(command_error(error));
             }
@@ -186,6 +201,9 @@ pub(super) async fn update(
                 order,
                 error,
             });
+        }
+        if !targets.is_empty() {
+            live.request_recovery();
         }
     }
     Ok(ExchangeResult::Protection(
@@ -274,14 +292,15 @@ async fn confirm_replacement(
 ) -> Result<(), SubmitError> {
     let execution = &live.execution;
     let cancellation = execution.cancel_position_protection(targets).await;
-    live.request_recovery();
     cancellation?;
 
-    let incomplete = |detail: String| SubmitError {
-        code: "protection_update_incomplete",
-        message: format!(
-            "Old protection canceled, replacement not sent. {detail} Check query orders and query positions."
-        ),
+    let incomplete = |detail: String| {
+        SubmitError::new(
+            "protection_update_incomplete",
+            format!(
+                "Old protection canceled, replacement not sent. {detail} Check query orders and query positions."
+            ),
+        )
     };
     let (positions, active) = tokio::try_join!(position_reports(execution), async {
         execution

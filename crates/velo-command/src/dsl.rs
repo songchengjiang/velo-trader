@@ -256,6 +256,26 @@ pub enum ActionKind {
 }
 
 impl Action {
+    pub fn creates_order(&self) -> bool {
+        matches!(
+            self,
+            Self::Limit { .. }
+                | Self::Amend { .. }
+                | Self::Protect { .. }
+                | Self::Close { .. }
+                | Self::CloseAll
+                | Self::Market { .. }
+                | Self::Stop { .. }
+                | Self::Take { .. }
+                | Self::Chase { .. }
+                | Self::Scale { .. }
+                | Self::Swarm { .. }
+                | Self::Twap { .. }
+                | Self::NativeTwap { .. }
+                | Self::TrailingStop { .. }
+        )
+    }
+
     /// Whether this action can specify its own market with `for <symbol>`.
     pub fn supports_explicit_trade_instrument(&self) -> bool {
         matches!(

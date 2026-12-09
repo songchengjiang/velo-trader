@@ -106,6 +106,7 @@ impl TestnetExecution {
                     .map_err(|error| SubmitError::new("invalid_order", error.to_string()))
             })
             .transpose()?;
+        self.check_order_guard()?;
         if !self.socket.is_active() {
             return Err(execution_unavailable(
                 "Hyperliquid order WebSocket is disconnected",
@@ -169,6 +170,7 @@ impl TestnetExecution {
         } = amend;
         let action = HyperliquidExchangeAction::Modify { modify };
         let result = match self.socket.post_action_exec(&self.signer, &action).await {
+            Err(ExchangeError::OrderNotSent(denial)) => Err(SubmitError::not_sent(denial)),
             Ok(response) => check_amend_response(response),
             Err(ExchangeError::BadRequest(message)) if message.starts_with("API error: ") => {
                 Err(rejected(message))

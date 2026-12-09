@@ -7,6 +7,9 @@ export type MoneyString = string;
 /** A Unix timestamp in nanoseconds, serialized as an exact integer string. */
 export type UnixNanos = string;
 
+/** Elapsed nanoseconds, as an exact integer string. */
+export type DurationNanos = string;
+
 /** A Unix timestamp in milliseconds. Values outside the safe integer range are strings. */
 export type UnixMillis = number | string;
 
@@ -63,6 +66,115 @@ export type TrailingOffsetType =
   | "PRICE_TIER";
 export type PositionSide = "FLAT" | "LONG" | "SHORT";
 export type MarginMode = "cross" | "isolated";
+
+interface ExecutionEvent {
+  readonly trader_id: string;
+  readonly strategy_id: string;
+  readonly instrument_id: string;
+  readonly event_id: string;
+  readonly ts_event: UnixNanos;
+  readonly ts_init: UnixNanos;
+}
+
+interface OrderEventFields extends ExecutionEvent {
+  readonly client_order_id: string;
+  readonly reconciliation: boolean;
+  readonly causation_id?: string;
+}
+
+export interface OrderAccepted extends OrderEventFields {
+  readonly type: "OrderAccepted";
+  readonly venue_order_id: string;
+  readonly account_id: string;
+}
+
+export interface OrderCanceled extends OrderEventFields {
+  readonly type: "OrderCanceled";
+  readonly venue_order_id: string | null;
+  readonly account_id: string | null;
+  readonly reason?: string;
+}
+
+/** A local order denial before the request was handed to the venue. */
+export interface OrderDenied extends ExecutionEvent {
+  readonly type: "OrderDenied";
+  readonly client_order_id: string;
+  readonly reason: string;
+  readonly causation_id?: string;
+}
+
+export interface OrderRejected extends OrderEventFields {
+  readonly type: "OrderRejected";
+  readonly account_id: string;
+  readonly reason: string;
+  readonly due_post_only: boolean;
+}
+
+export interface OrderTriggered extends OrderEventFields {
+  readonly type: "OrderTriggered";
+  readonly venue_order_id: string | null;
+  readonly account_id: string | null;
+}
+
+/** One private execution, including each partial fill. */
+export interface OrderFilled extends OrderEventFields {
+  readonly type: "OrderFilled";
+  readonly venue_order_id: string;
+  readonly account_id: string;
+  readonly trade_id: string;
+  readonly order_side: OrderSide;
+  readonly order_type: OrderType;
+  readonly last_qty: DecimalString;
+  readonly last_px: DecimalString;
+  readonly currency: string;
+  readonly liquidity_side: "NO_LIQUIDITY_SIDE" | "MAKER" | "TAKER";
+  readonly position_id: string | null;
+  readonly commission: MoneyString | null;
+  readonly info: Readonly<Record<string, string>> | null;
+}
+
+export type OrderEvent =
+  | OrderAccepted | OrderCanceled | OrderDenied | OrderRejected | OrderTriggered | OrderFilled;
+
+interface PositionEventFields extends ExecutionEvent {
+  readonly position_id: string;
+  readonly account_id: string;
+  readonly opening_order_id: string;
+  readonly entry: OrderSide;
+  readonly side: PositionSide;
+  readonly signed_qty: DecimalString;
+  readonly quantity: DecimalString;
+  readonly last_qty: DecimalString;
+  readonly last_px: DecimalString;
+  readonly currency: string;
+  readonly avg_px_open: DecimalString;
+  readonly realized_pnl: MoneyString | null;
+}
+
+interface PositionAfterOpen extends PositionEventFields {
+  readonly peak_quantity: DecimalString;
+  readonly avg_px_close: DecimalString | null;
+  readonly realized_return: number;
+  readonly unrealized_pnl: MoneyString;
+  readonly ts_opened: UnixNanos;
+}
+
+export interface PositionOpened extends PositionEventFields {
+  readonly type: "PositionOpened";
+}
+
+export interface PositionChanged extends PositionAfterOpen {
+  readonly type: "PositionChanged";
+}
+
+export interface PositionClosed extends PositionAfterOpen {
+  readonly type: "PositionClosed";
+  readonly closing_order_id: string | null;
+  readonly duration: DurationNanos;
+  readonly ts_closed: UnixNanos | null;
+}
+
+export type PositionEvent = PositionOpened | PositionChanged | PositionClosed;
 
 export interface QuoteTick {
   readonly type?: "QuoteTick";
@@ -404,6 +516,7 @@ export interface CommandError {
 /** A rejected trade request. A velod command failure includes a command code. */
 export interface StrategyTradeError extends Error {
   readonly code?: string;
+  readonly request_id?: number;
 }
 
 export interface LimitResult {
@@ -1081,6 +1194,17 @@ export interface Strategy<Declarations extends StrategyIndicators = {}> {
   on_trade?(ctx: StrategyContext<Declarations>, trade: TradeTick): void | undefined;
   on_book_deltas?(ctx: StrategyContext<Declarations>, deltas: OrderBookDeltas): void | undefined;
   on_bar?(ctx: StrategyContext<Declarations>, bar: Bar): void | undefined;
+  on_order_accepted?(ctx: StrategyContext<Declarations>, event: OrderAccepted): void | undefined;
+  on_order_canceled?(ctx: StrategyContext<Declarations>, event: OrderCanceled): void | undefined;
+  on_order_denied?(ctx: StrategyContext<Declarations>, event: OrderDenied): void | undefined;
+  on_order_filled?(ctx: StrategyContext<Declarations>, event: OrderFilled): void | undefined;
+  on_order_rejected?(ctx: StrategyContext<Declarations>, event: OrderRejected): void | undefined;
+  on_order_triggered?(ctx: StrategyContext<Declarations>, event: OrderTriggered): void | undefined;
+  on_order_event?(ctx: StrategyContext<Declarations>, event: OrderEvent): void | undefined;
+  on_position_opened?(ctx: StrategyContext<Declarations>, event: PositionOpened): void | undefined;
+  on_position_changed?(ctx: StrategyContext<Declarations>, event: PositionChanged): void | undefined;
+  on_position_closed?(ctx: StrategyContext<Declarations>, event: PositionClosed): void | undefined;
+  on_position_event?(ctx: StrategyContext<Declarations>, event: PositionEvent): void | undefined;
   on_stop?(ctx: StrategyStopContext<Declarations>): void | undefined;
 }
 

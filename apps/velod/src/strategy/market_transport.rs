@@ -207,6 +207,12 @@ impl MarketTransport {
         self.bar_type
     }
 
+    pub(super) fn order_gate(&self) -> Option<engine_dylib::hyperliquid::OrderGate> {
+        self.relay
+            .as_ref()
+            .map(|relay| relay.source.order_gate.clone())
+    }
+
     pub(super) async fn activate(
         self,
         mut callbacks: StrategyMarketCallbacks,

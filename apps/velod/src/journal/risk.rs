@@ -35,6 +35,7 @@ pub(crate) struct RiskOrderIntent {
     pub(crate) client_order_id: String,
     pub(crate) intent: String,
     pub(crate) reduce_only: bool,
+    pub(crate) order_type: nautilus_model::enums::OrderType,
     pub(crate) notional: Option<Decimal>,
 }
 
@@ -216,7 +217,8 @@ impl Journal {
         snapshot: Option<RiskSnapshot>,
     ) -> Result<(), RiskAdmissionError> {
         self.run(move |connection, account| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (paused, limits) = risk_settings(&transaction, account)?;
             let openings = || intents.iter().filter(|intent| !intent.reduce_only);
             let increases_exposure = openings().next().is_some();
@@ -233,7 +235,8 @@ impl Journal {
                 }
             }
             if let Some(limit) = limits.max_market_exposure.filter(|_| increases_exposure) {
-                let snapshot = snapshot.ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
+                let snapshot =
+                    snapshot.ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
                 if snapshot.baseline < Decimal::ZERO {
                     return Err(JournalError::Invalid("risk exposure snapshot"));
                 }
@@ -264,8 +267,9 @@ impl Journal {
             )?;
             {
                 let mut insert = transaction.prepare(
-                    "INSERT INTO account_risk_reservations (account, instrument, cloid, reduce_only, notional)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO account_risk_reservations
+                         (account, instrument, cloid, reduce_only, notional, order_type)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 for intent in intents {
                     insert.execute(params![
@@ -274,6 +278,7 @@ impl Journal {
                         intent.cloid,
                         intent.reduce_only,
                         intent.notional.map(|amount| amount.to_string()),
+                        intent.order_type.as_ref(),
                     ])?;
                 }
             }
@@ -739,6 +744,7 @@ mod tests {
             client_order_id: format!("test-{id}"),
             intent: "buy 20$".into(),
             reduce_only: false,
+            order_type: nautilus_model::enums::OrderType::Market,
             notional: Some(notional.into()),
         }
     }

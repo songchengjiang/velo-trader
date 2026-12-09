@@ -56,6 +56,7 @@ use super::{
         PostRequest, SubscriptionRequest, WsActiveAssetCtxData, WsAllDexsAssetCtxsData,
         WsCompactBookData, WsMessageHeader, WsUserEventData,
     },
+    order_guard::{GuardedPost, OrderDenial},
     parse::{
         parse_ws_asset_context, parse_ws_candle, parse_ws_fill_report, parse_ws_open_interest,
         parse_ws_order_book_deltas, parse_ws_order_book_depth, parse_ws_order_status_report,
@@ -120,6 +121,7 @@ pub enum HandlerCommand {
         request: PostRequest,
         deadline: tokio::time::Instant,
         cancellation_token: CancellationToken,
+        guarded: Option<GuardedPost>,
     },
     /// Initialize the instruments cache with the given instruments.
     InitializeInstruments(Vec<InstrumentAny>),
@@ -270,7 +272,7 @@ pub(super) struct FeedHandler {
     all_dex_asset_ctxs_instrument_ids: AHashMap<Ustr, Vec<Option<InstrumentId>>>,
     depth_subs: AHashSet<Ustr>,
     compact_books: AHashMap<Ustr, CompactBookStream>,
-    processed_trade_ids: FifoCache<u64, 10_000>,
+    processed_trade_ids: FifoCache<(Ustr, u64), 10_000>,
     processed_public_trade_ids: FifoCache<(Ustr, u64), 10_000>,
     asset_context_caches: AssetContextCaches,
 }
@@ -446,6 +448,7 @@ impl FeedHandler {
                             request,
                             deadline,
                             cancellation_token,
+                            guarded,
                         } => {
                             if cancellation_token.is_cancelled()
                                 || tokio::time::Instant::now() >= deadline
@@ -460,6 +463,16 @@ impl FeedHandler {
                             match serde_json::to_string(&request) {
                                 Ok(payload) => {
                                     log::debug!("Sending post payload: id={id}");
+                                    if let Some(post) = guarded {
+                                        let result = self.send_guarded_post(&post, payload, deadline, &cancellation_token).await;
+                                        if let Err(error) = result {
+                                            if let Some(denial) = error {
+                                                post.deny(denial);
+                                            }
+                                            self.post_router.cancel_registration(id, &cancellation_token).await;
+                                        }
+                                        continue;
+                                    }
                                     let result = if let Some(client) = &self.client {
                                         let rate_key = self.rate_limits.message_key();
                                         send_post_with_retry(
@@ -993,6 +1006,47 @@ impl FeedHandler {
         }
     }
 
+    async fn send_guarded_post(
+        &self,
+        post: &GuardedPost,
+        payload: String,
+        deadline: tokio::time::Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<(), Option<OrderDenial>> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(Some(OrderDenial::Disconnected))?;
+        let rate_key = self.rate_limits.message_key();
+        tokio::select! {
+            biased;
+            denial = post.guard.invalidated() => return Err(Some(denial)),
+            () = cancellation.cancelled() => return Err(None),
+            () = tokio::time::sleep_until(deadline) => return Err(None),
+            () = self.rate_limits.messages.until_key_ready(&rate_key) => {}
+        }
+        if !post.claim_write() {
+            return Err(None);
+        }
+        post.guard.check().map_err(Some)?;
+        if !client.is_active() || client.connection_epoch() != post.epoch {
+            return Err(Some(OrderDenial::Disconnected));
+        }
+        // Once handed to the writer, only an explicit pre-write failure can prove no send.
+        tokio::time::timeout_at(
+            deadline,
+            client.send_text_on_connection(payload, None, post.epoch),
+        )
+        .await
+        .map_err(|_| None)?
+        .map_err(|error| match error {
+            SendError::ConnectionChanged | SendError::Closed | SendError::Timeout => {
+                Some(OrderDenial::Disconnected)
+            }
+            _ => None,
+        })
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn parse_to_nautilus_messages(
         msg: HyperliquidWsMessage,
@@ -1004,7 +1058,7 @@ impl FeedHandler {
         asset_context_subs: &AHashMap<Ustr, AHashSet<AssetContextDataType>>,
         trade_subs: &AHashMap<Ustr, TradeStreamUses>,
         depth_subs: &AHashSet<Ustr>,
-        processed_trade_ids: &mut FifoCache<u64, 10_000>,
+        processed_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
         processed_public_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
         asset_context_caches: &mut AssetContextCaches,
         all_dex_asset_ctxs_instrument_ids: &AHashMap<Ustr, Vec<Option<InstrumentId>>>,
@@ -1244,13 +1298,18 @@ impl FeedHandler {
         cloid_cache: &CloidCache,
         account_id: AccountId,
         ts_init: UnixNanos,
-        processed_trade_ids: &mut FifoCache<u64, 10_000>,
+        processed_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
     ) -> Option<NautilusWsMessage> {
         let mut exec_reports = Vec::new();
 
         for fill in fills {
-            if processed_trade_ids.contains(&fill.tid) {
-                log::debug!("Skipping duplicate fill: tid={}", fill.tid);
+            let key = (fill.coin, fill.tid);
+            if processed_trade_ids.contains(&key) {
+                log::debug!(
+                    "Skipping duplicate fill: coin={}, tid={}",
+                    fill.coin,
+                    fill.tid
+                );
                 continue;
             }
 
@@ -1259,7 +1318,7 @@ impl FeedHandler {
                 match parse_ws_fill_report(fill, instrument, account_id, ts_init) {
                     Ok(mut report) => {
                         // Mark processed only after successful parse
-                        processed_trade_ids.add(fill.tid);
+                        processed_trade_ids.add(key);
 
                         if let Some(cloid) = &fill.cloid {
                             let cloid_ustr = Ustr::from(cloid.as_str());
@@ -3048,6 +3107,7 @@ pub(super) mod tests {
                 },
                 deadline: tokio::time::Instant::now() + Duration::from_secs(1),
                 cancellation_token,
+                guarded: None,
             })
             .unwrap();
         drop(cmd_tx);
