@@ -134,6 +134,7 @@ async fn check_market_socket(book_feed: HyperliquidBookFeed) {
         &instrument,
         Some(book_feed),
         Some(url),
+        None,
     )
     .await
     .unwrap();

@@ -19,6 +19,10 @@ use thiserror::Error;
 /// Error type for Hyperliquid operations
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Velo's local order guard prevented dispatch.
+    #[error(transparent)]
+    OrderNotSent(#[from] crate::websocket::OrderDenial),
+
     /// Transport layer errors (network, connection issues)
     #[error("transport error: {0}")]
     Transport(String),

@@ -56,7 +56,10 @@ impl LiveExecution {
                         .check_order_notional(intent.notional)
                         .map_err(|error| self.admission_error(error))?;
                 }
-                Some(self.exposure_snapshot(&instrument).await?)
+                Some(
+                    self.prepare_order(self.exposure_snapshot(&instrument))
+                        .await?,
+                )
             } else {
                 None
             }
@@ -160,7 +163,13 @@ impl LiveExecution {
                 .map_err(|error| CommandError::new(error.code, error.message))?;
             Some(notional(order.quantity.as_decimal(), price)?)
         };
-        Ok(intent(expression, identity, order.reduce_only, amount))
+        Ok(intent(
+            expression,
+            identity,
+            order.order_type,
+            order.reduce_only,
+            amount,
+        ))
     }
 
     pub(crate) fn admission_error(&self, error: RiskAdmissionError) -> CommandError {
@@ -231,6 +240,7 @@ fn value_open_orders(
 pub(crate) fn intent(
     expression: &str,
     identity: &OrderIdentity,
+    order_type: nautilus_model::enums::OrderType,
     reduce_only: bool,
     notional: Option<Decimal>,
 ) -> RiskOrderIntent {
@@ -239,6 +249,7 @@ pub(crate) fn intent(
         client_order_id: identity.client_order_id.to_string(),
         intent: expression.to_owned(),
         reduce_only,
+        order_type,
         notional,
     }
 }

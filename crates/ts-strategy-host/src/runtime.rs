@@ -28,8 +28,9 @@ use serde_json::Value;
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        MAX_STRATEGY_TRADES, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-        StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+        MAX_STRATEGY_TRADES, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
+        StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyTrade,
+        StrategyTradeResult,
     },
 };
 
@@ -113,6 +114,7 @@ pub struct StrategyRuntime {
     invoke: v8::Global<v8::Function>,
     runtime: JsRuntime,
     native_declarations: BTreeMap<String, Value>,
+    pub execution_callbacks: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +187,7 @@ impl StrategyRuntime {
             .call_with_args(&bootstrap, &args)
             .await
             .map_err(|error| error.to_string())?;
-        let (invoke, callbacks, subscriptions, native_declarations) = {
+        let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) = {
             deno_core::scope!(scope, &mut runtime);
             let prepared = v8::Local::new(scope, prepared);
             let prepared =
@@ -213,11 +215,15 @@ impl StrategyRuntime {
                 .to_rust_string_lossy(scope);
             let native_declarations =
                 serde_json::from_str(&native).map_err(|error| error.to_string())?;
+            let execution_callbacks = prepared
+                .get_index(scope, 4)
+                .is_some_and(|value| value.is_true());
             (
                 v8::Global::new(scope, invoke),
                 callbacks,
                 subscriptions,
                 native_declarations,
+                execution_callbacks,
             )
         };
         Ok((
@@ -225,6 +231,7 @@ impl StrategyRuntime {
                 invoke,
                 runtime,
                 native_declarations,
+                execution_callbacks,
             },
             callbacks,
             subscriptions,
@@ -315,6 +322,22 @@ impl StrategyRuntime {
             .registry
             .update(input)?;
         self.invoke(hook, Some(event)).await
+    }
+
+    pub async fn invoke_execution(
+        &mut self,
+        event: &StrategyExecutionEvent,
+    ) -> Result<Vec<String>, String> {
+        let args = {
+            deno_core::scope!(scope, &mut self.runtime);
+            let hook = v8::String::new(scope, "execution").ok_or("Could not allocate hook name")?;
+            let event = serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?;
+            [
+                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                v8::Global::new(scope, event),
+            ]
+        };
+        self.call_logs(&args).await
     }
 
     pub async fn complete_trade(
@@ -1035,6 +1058,7 @@ mod tests {
             .unwrap();
         let invoke = as_function(&mut runtime, invoke).unwrap();
         let mut runtime = StrategyRuntime {
+            execution_callbacks: false,
             invoke,
             runtime,
             native_declarations: BTreeMap::new(),

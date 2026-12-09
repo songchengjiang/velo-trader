@@ -1,6 +1,6 @@
 use std::{future::Future, io, sync::Arc, time::Duration};
 
-use engine_dylib::hyperliquid::{TestnetMarketCatalog, request_quote_for};
+use engine_dylib::hyperliquid::{OrderGate, OrderGuard, TestnetMarketCatalog, request_quote_for};
 use nautilus_model::{
     enums::OrderSide,
     identifiers::InstrumentId,
@@ -23,7 +23,7 @@ use velo_command::{
 use crate::market_data::MarketData;
 use crate::{
     execution::{AccountQuery, close},
-    live::LiveExecution,
+    live::{LiveExecution, order_denial},
     market_data::{MarketFeed, MarketQuotes, StrategyFeeds},
     reporting::{Report, Reports},
     strategy::StrategyManager,
@@ -61,11 +61,53 @@ impl StrategyQueries {
         self.quotes.feeds()
     }
 
+    pub(crate) async fn execution_events(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+        instrument_id: InstrumentId,
+    ) -> Option<tokio::sync::mpsc::Receiver<velo_command::strategy::StrategyExecutionEvent>> {
+        let live = self.execution.as_ref()?;
+        Some(
+            live.subscribe_strategy_execution(strategy_id, instrument_id)
+                .await,
+        )
+    }
+
+    pub(crate) fn order_gates(&self) -> Option<[OrderGate; 2]> {
+        self.execution.as_ref().map(|live| live.order_gates())
+    }
+
+    pub(crate) fn trade_guard(
+        &self,
+        trade: &StrategyTrade,
+        market: Option<&OrderGate>,
+    ) -> Result<Option<OrderGuard>, CommandError> {
+        match self
+            .execution
+            .as_ref()
+            .filter(|_| self.environment != Environment::Paper && trade.creates_order())
+        {
+            Some(live) => live.order_guard(market).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn trade(
         &self,
         bound: InstrumentId,
         run_id: &str,
         trade: StrategyTrade,
+    ) -> Result<Value, CommandError> {
+        self.trade_with_guard(bound, run_id, trade, None).await
+    }
+
+    pub(crate) async fn trade_with_guard(
+        &self,
+        bound: InstrumentId,
+        run_id: &str,
+        trade: StrategyTrade,
+        guard: Option<OrderGuard>,
     ) -> Result<Value, CommandError> {
         let simulated = self.environment == Environment::Paper;
         if !simulated && self.execution.is_none() {
@@ -100,6 +142,7 @@ impl StrategyQueries {
             &self.quotes,
             self.execution.as_deref().filter(|_| !simulated),
             self.markets.as_deref(),
+            guard,
         )
         .await?;
 
@@ -207,6 +250,7 @@ impl StrategyQueries {
             &self.quotes,
             self.execution.as_deref(),
             self.markets.as_deref(),
+            None,
         )
         .await?;
 
@@ -692,7 +736,16 @@ async fn dispatch_request(
         ));
         return Ok(result);
     }
-    dispatch_compiled(request, result, environment, quotes, execution, markets).await
+    dispatch_compiled(
+        request,
+        result,
+        environment,
+        quotes,
+        execution,
+        markets,
+        None,
+    )
+    .await
 }
 
 async fn dispatch_compiled(
@@ -702,7 +755,24 @@ async fn dispatch_compiled(
     quotes: &MarketQuotes,
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
+    guard: Option<OrderGuard>,
 ) -> Result<CommandResult, CommandError> {
+    // Capture readiness before market lookup or any async sizing/risk preparation.
+    let guarded;
+    let execution = match execution {
+        Some(live) if result.command.action.creates_order() => {
+            let guard = match guard {
+                Some(guard) => {
+                    guard.check().map_err(order_denial)?;
+                    guard
+                }
+                None => live.order_guard(None)?,
+            };
+            guarded = live.guarded(guard);
+            Some(&guarded)
+        }
+        execution => execution,
+    };
     if environment == Environment::Mainnet
         && execution.is_none()
         && !matches!(
@@ -878,13 +948,19 @@ async fn dispatch_compiled(
         && let Some(markets) = markets
         && (perpetual || !matches!(result.command.action, Action::Close { .. }))
     {
-        let current = timeout(
-            FRAME_TIMEOUT,
-            request_quote_for(markets.network(), instrument),
-        )
-        .await
-        .map_err(|_| CommandError::new("market_data_unavailable", "Quote request timed out"))?
-        .map_err(|error| CommandError::new("market_data_unavailable", error.to_string()))?;
+        let quote_request = async {
+            timeout(
+                FRAME_TIMEOUT,
+                request_quote_for(markets.network(), instrument),
+            )
+            .await
+            .map_err(|_| CommandError::new("market_data_unavailable", "Quote request timed out"))?
+            .map_err(|error| CommandError::new("market_data_unavailable", error.to_string()))
+        };
+        let current = match execution {
+            Some(live) => live.prepare_order(quote_request).await?,
+            None => quote_request.await?,
+        };
         quotes.remember_rest(markets.network(), current);
         quote = Some(current);
     }

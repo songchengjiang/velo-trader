@@ -10,11 +10,14 @@ use std::{
 };
 
 use engine_dylib::hyperliquid::{
-    HyperliquidBarInterval, HyperliquidEnvironment, TestnetMarketCatalog, candle_bar_type,
+    HyperliquidBarInterval, HyperliquidEnvironment, OrderGate, OrderGateState, OrderGuard,
+    TestnetMarketCatalog, candle_bar_type,
 };
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    identifiers::InstrumentId,
+    events::OrderDenied,
+    identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
 };
 use sha2::{Digest, Sha256};
@@ -31,9 +34,9 @@ use velo_command::{
     ipc::{FrameError, read_frame, write_frame},
     protocol::{CommandError, Environment},
     strategy::{
-        MAX_STRATEGY_TRADES, STRATEGY_STOP_TIMEOUT, StrategyHostReply, StrategyHostRequest,
-        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyQueryResult,
-        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        MAX_STRATEGY_TRADES, STRATEGY_STOP_TIMEOUT, StrategyExecutionEvent, StrategyHostReply,
+        StrategyHostRequest, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
     },
     strategy_workspace::{
         default_strategy_directory, resolve_workdir, valid_strategy_name, workspace_subdirectory,
@@ -41,6 +44,7 @@ use velo_command::{
 };
 
 use crate::{
+    live::{is_order_denial, order_denial},
     local::StrategyQueries,
     market_data::{StrategyFeeds, StrategyMarketEvent, StrategyMarketSource},
 };
@@ -813,11 +817,15 @@ struct Host {
     queries: StrategyQueries,
     last_trade_id: u32,
     pending_trades: VecDeque<QueuedTrade>,
+    market_gate: Option<OrderGate>,
+    execution_callbacks: bool,
 }
+
+type TradeIntent = Result<(StrategyTrade, Option<OrderGuard>), CommandError>;
 
 struct QueuedTrade {
     id: u32,
-    trade: Result<StrategyTrade, CommandError>,
+    trade: TradeIntent,
 }
 
 type TradeTask = JoinHandle<(u32, StrategyTradeResult)>;
@@ -864,12 +872,18 @@ impl Host {
             queries,
             last_trade_id: 0,
             pending_trades: VecDeque::new(),
+            market_gate: None,
+            execution_callbacks: false,
         })
     }
 
     async fn ready(
         &mut self,
-    ) -> io::Result<(StrategyMarketCallbacks, StrategyIndicatorSubscriptions)> {
+    ) -> io::Result<(
+        StrategyMarketCallbacks,
+        StrategyIndicatorSubscriptions,
+        bool,
+    )> {
         match timeout(HOST_START_TIMEOUT, self.read())
             .await
             .map_err(|_| {
@@ -878,7 +892,8 @@ impl Host {
             StrategyHostReply::Ready {
                 callbacks,
                 indicators,
-            } => Ok((callbacks, indicators)),
+                execution_callbacks,
+            } => Ok((callbacks, indicators, execution_callbacks)),
             StrategyHostReply::Failed { message } => Err(io::Error::other(message)),
             _ => Err(io::Error::other("Host did not send its ready frame")),
         }
@@ -906,6 +921,7 @@ impl Host {
                 | StrategyHostRequest::TradeTick { .. }
                 | StrategyHostRequest::BookDeltas { .. }
                 | StrategyHostRequest::Bar { .. }
+                | StrategyHostRequest::Execution { .. }
         );
         let accepts_cancel = matches!(request, StrategyHostRequest::Stop);
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
@@ -929,9 +945,10 @@ impl Host {
                         return Err(io::Error::other("Invalid strategy trade request"));
                     }
                     self.last_trade_id = id;
+                    let gate = self.queries.trade_guard(&trade, self.market_gate.as_ref());
                     self.pending_trades.push_back(QueuedTrade {
                         id,
-                        trade: Ok(trade),
+                        trade: gate.map(|gate| (trade, gate)),
                     });
                 }
                 StrategyHostReply::Query { id, query } => {
@@ -1049,20 +1066,23 @@ impl Host {
         in_flight: Option<TradeTask>,
         logs: &mut Vec<String>,
     ) -> io::Result<()> {
-        if let Some(task) = in_flight {
-            let (id, result) = task.await.map_err(io::Error::other)?;
+        self.invalidate_trades();
+        while let Some(QueuedTrade { id, trade }) = self.pending_trades.pop_front() {
+            let result = StrategyTradeResult::Error {
+                error: trade.err().filter(is_order_denial).unwrap_or_else(|| {
+                    error(
+                        "strategy_stopping",
+                        "Strategy stopped before trade dispatch",
+                    )
+                }),
+            };
             logs.extend(
                 self.callback(StrategyHostRequest::TradeResult { id, result })
                     .await?,
             );
         }
-        while let Some(QueuedTrade { id, .. }) = self.pending_trades.pop_front() {
-            let result = StrategyTradeResult::Error {
-                error: error(
-                    "strategy_stopping",
-                    "Strategy stopped before trade dispatch",
-                ),
-            };
+        if let Some(task) = in_flight {
+            let (id, result) = task.await.map_err(io::Error::other)?;
             logs.extend(
                 self.callback(StrategyHostRequest::TradeResult { id, result })
                     .await?,
@@ -1101,21 +1121,101 @@ impl Host {
         }
         Ok(())
     }
+
+    fn invalidate_trades(&mut self) {
+        for request in &mut self.pending_trades {
+            if let Ok((_, Some(guard))) = &request.trade
+                && let Err(denial) = guard.check()
+            {
+                request.trade = Err(order_denial(denial));
+            }
+        }
+    }
+
+    fn denied_trade(&self) -> Option<usize> {
+        self.pending_trades
+            .iter()
+            .position(|request| request.trade.as_ref().is_err_and(is_order_denial))
+    }
+
+    fn pop_denied_trade(&mut self, index: usize) -> (u32, CommandError) {
+        let request = self
+            .pending_trades
+            .remove(index)
+            .expect("Found a denied trade");
+        (request.id, request.trade.err().expect("Trade was denied"))
+    }
+
+    async fn trade_result(
+        &mut self,
+        run_id: &str,
+        id: u32,
+        result: StrategyTradeResult,
+        running: bool,
+    ) -> io::Result<Vec<String>> {
+        let denied = match &result {
+            StrategyTradeResult::Error { error }
+                if self.execution_callbacks && running && is_order_denial(error) =>
+            {
+                Some(error.message.clone())
+            }
+            _ => None,
+        };
+        let mut logs = self
+            .callback(StrategyHostRequest::TradeResult { id, result })
+            .await?;
+        if let Some(reason) = denied {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let denied = OrderDenied::new(
+                TraderId::new("VELO-001"),
+                StrategyId::new(run_id),
+                self.instrument_id,
+                ClientOrderId::new(format!("VELO-{run_id}-{id}")),
+                reason.as_str().into(),
+                UUID4::new(),
+                now,
+                now,
+            );
+            logs.extend(
+                self.callback(StrategyHostRequest::Execution {
+                    execution: Box::new(StrategyExecutionEvent::OrderDenied(denied)),
+                })
+                .await?,
+            );
+        }
+        Ok(logs)
+    }
 }
 
 async fn dispatch_trade(
     queries: &StrategyQueries,
     instrument_id: InstrumentId,
     run_id: &str,
-    trade: Result<StrategyTrade, CommandError>,
+    trade: TradeIntent,
 ) -> StrategyTradeResult {
     let result = match trade {
-        Ok(trade) => queries.trade(instrument_id, run_id, trade).await,
+        Ok((trade, guard)) => {
+            queries
+                .trade_with_guard(instrument_id, run_id, trade, guard)
+                .await
+        }
         Err(error) => Err(error),
     };
     match result {
         Ok(data) => StrategyTradeResult::Ok { data },
         Err(error) => StrategyTradeResult::Error { error },
+    }
+}
+
+async fn wait_order_state(gates: &mut [watch::Receiver<OrderGateState>]) {
+    let mut waits = gates
+        .iter_mut()
+        .map(watch::Receiver::changed)
+        .collect::<FuturesUnordered<_>>();
+    if waits.is_empty() {
+        std::future::pending().await
+    } else {
+        let _ = waits.next().await;
     }
 }
 
@@ -1133,7 +1233,11 @@ fn query_timed_out() -> StrategyQueryResult {
 }
 
 enum Startup {
-    Ready(ActiveMarket, Vec<String>),
+    Ready(
+        ActiveMarket,
+        Vec<String>,
+        Option<mpsc::Receiver<StrategyExecutionEvent>>,
+    ),
     Stop(Option<ControlReply>),
 }
 
@@ -1154,9 +1258,11 @@ async fn supervise(
                 format!("Could not start ts-strategy-host: {failure}"),
             )
         })?;
+    let run_id = status.borrow().run_id.clone();
     let startup = {
         let start = async {
-            let (callbacks, indicators) = host.ready().await?;
+            let (callbacks, indicators, execution_callbacks) = host.ready().await?;
+            host.execution_callbacks = execution_callbacks;
             let bar_type = market.bar_type();
             if indicators.inputs.bar && bar_type.is_none() {
                 return Err(io::Error::new(
@@ -1182,10 +1288,20 @@ async fn supervise(
                 book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
                 bar: callbacks.bar || indicators.inputs.bar,
             };
+            if subscribed != StrategyMarketCallbacks::default() {
+                host.market_gate = market.order_gate();
+            }
             if !subscribed.bar {
                 status.send_modify(|current| current.candle_interval = None);
             }
             let extra_bars = indicator_bars.values().copied().collect();
+            let execution = if execution_callbacks {
+                host.queries
+                    .execution_events(StrategyId::new(&run_id), instrument_id)
+                    .await
+            } else {
+                None
+            };
             let startup = host
                 .callback(StrategyHostRequest::Start {
                     instrument_id,
@@ -1196,6 +1312,7 @@ async fn supervise(
             Ok::<_, io::Error>(Startup::Ready(
                 market.activate(subscribed, extra_bars).await?,
                 startup,
+                execution,
             ))
         };
         tokio::pin!(start);
@@ -1215,8 +1332,8 @@ async fn supervise(
             }
         }
     };
-    let (mut market, startup) = match startup {
-        Startup::Ready(market, logs) => (market, logs),
+    let (mut market, startup, mut execution) = match startup {
+        Startup::Ready(market, logs, execution) => (market, logs, execution),
         Startup::Stop(reply) => return stop_outcome(reply, host.terminate().await),
     };
     let mut logs = VecDeque::new();
@@ -1225,9 +1342,18 @@ async fn supervise(
     });
 
     let mut trade_task: Option<TradeTask> = None;
-    let run_id = status.borrow().run_id.clone();
+    let mut order_gates = host
+        .queries
+        .order_gates()
+        .into_iter()
+        .flatten()
+        .chain(host.market_gate.clone())
+        .map(|gate| gate.subscribe())
+        .collect::<Vec<_>>();
     let reply = loop {
         let running = status.borrow().state == StrategyState::Running;
+        host.invalidate_trades();
+        let denied = host.denied_trade();
         tokio::select! {
             biased;
             _ = &mut stopping => break None,
@@ -1260,12 +1386,18 @@ async fn supervise(
             exit = host.child.wait() => {
                 return Err(io::Error::other(format!("Strategy host exited unexpectedly ({})", exit?)));
             }
+            _ = std::future::ready(()), if denied.is_some() => {
+                let (id, error) = host.pop_denied_trade(denied.unwrap());
+                let output = host.trade_result(&run_id, id, StrategyTradeResult::Error { error }, running).await?;
+                publish(status, &mut logs, output, |_| {});
+            }
             result = async { trade_task.as_mut().unwrap().await }, if trade_task.is_some() => {
                 let (id, result) = result.map_err(io::Error::other)?;
                 trade_task = None;
-                let output = host.callback(StrategyHostRequest::TradeResult { id, result }).await?;
+                let output = host.trade_result(&run_id, id, result, running).await?;
                 publish(status, &mut logs, output, |_| {});
             }
+            _ = wait_order_state(&mut order_gates), if !host.pending_trades.is_empty() => {}
             _ = std::future::ready(()), if trade_task.is_none() && !host.pending_trades.is_empty() => {
                 let QueuedTrade { id, trade } = host.pending_trades.pop_front().unwrap();
                 let queries = host.queries.clone();
@@ -1278,6 +1410,16 @@ async fn supervise(
                     };
                     (id, dispatch_trade(&queries, instrument_id, &run_id, trade).await)
                 }));
+            }
+            event = async { execution.as_mut().unwrap().recv().await }, if execution.is_some() => {
+                let event = event.ok_or_else(|| io::Error::other("Strategy execution event stream closed"))?;
+                if execution.as_ref().is_some_and(mpsc::Receiver::is_closed) {
+                    return Err(io::Error::other("Strategy execution event stream closed"));
+                }
+                if running {
+                    let output = host.callback(StrategyHostRequest::Execution { execution: Box::new(event) }).await?;
+                    publish(status, &mut logs, output, |_| {});
+                }
             }
             update = market.next(), if running => {
                 let event = update?;

@@ -66,7 +66,7 @@ pub struct BracketOutcome {
 }
 
 impl ProtectionSpec<'_> {
-    fn order_type(&self) -> OrderType {
+    pub fn order_type(&self) -> OrderType {
         match self.kind {
             ProtectionKind::StopLoss => OrderType::StopMarket,
             ProtectionKind::TakeProfit => OrderType::MarketIfTouched,
@@ -443,6 +443,7 @@ impl TestnetExecution {
         orders: Vec<HyperliquidExchangePlaceOrderRequest>,
         grouping: HyperliquidExchangeGrouping,
     ) -> Result<HyperliquidExchangeResponse, SubmitError> {
+        self.check_order_guard()?;
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
@@ -706,10 +707,10 @@ fn matching_cloid(order: &Value, identity: &OrderIdentity) -> bool {
 }
 
 pub(super) fn rejected_receipt(label: &str, identity: &OrderIdentity, reason: &str) -> SubmitError {
-    SubmitError::new(
-        "order_rejected",
-        format!("{label} rejected: {reason} (CLOID {})", identity.cloid),
-    )
+    SubmitError::venue_rejected(format!(
+        "{label} rejected: {reason} (CLOID {})",
+        identity.cloid
+    ))
 }
 
 pub(super) fn unknown_receipt(label: &str, identity: &OrderIdentity) -> SubmitError {
@@ -749,15 +750,13 @@ fn protection_post_error(error: ExchangeError, action: &HyperliquidExchangeActio
         .collect::<Vec<_>>()
         .join(", ");
     match error {
+        ExchangeError::OrderNotSent(denial) => SubmitError::not_sent(denial),
         ExchangeError::Auth(_) => SubmitError::new(
             "order_rejected",
             format!("Hyperliquid rejected authorization ({ids})"),
         ),
         ExchangeError::BadRequest(ref message) if message.starts_with("API error: ") => {
-            SubmitError::new(
-                "order_rejected",
-                format!("Protection rejected: {error} ({ids})"),
-            )
+            SubmitError::venue_rejected(format!("Protection rejected: {error} ({ids})"))
         }
         ExchangeError::RateLimit { .. } | ExchangeError::NonceWindow(_) => SubmitError::new(
             "order_rejected",

@@ -231,7 +231,7 @@ export default VeloStrategy({
 
 策略交易使用实例绑定的品种和 `velod` 当前账户。测试网和主网以 `--execute` 启动服务后可提交交易。以公开行情模式启动时，策略仍可运行、接收行情并查询当前环境可用的数据。Paper 的交易请求始终走模拟执行路径，回执中的 `simulated` 为 `true`。
 
-`ctx.trade` 的方法全部返回 `Promise`。在同步的 `on_start` 或行情回调中可以发出交易请求，并用 `.then()` 和 `.catch()` 处理回执。停止时先处理该实例已发送请求的回执，再调用同步的 `on_stop`。`on_stop` 支持用 `ctx.trade.cancel({ order_id })` 撤销实例绑定品种的一笔指定委托，停止流程会等待撤单结果。
+`ctx.trade` 的方法全部返回 `Promise`。在同步的 `on_start`、行情、订单和仓位回调中可以发出交易请求，并用 `.then()` 和 `.catch()` 处理回执。停止时先处理该实例已发送请求的回执，再调用同步的 `on_stop`。`on_stop` 支持用 `ctx.trade.cancel({ order_id })` 撤销实例绑定品种的一笔指定委托，停止流程会等待撤单结果。
 
 `order_preview` 在 `on_start` 中提交一次 Stop Limit 买单。示例数量为 `0.001`，触发价为 `51000`，触发后的买入限价为 `51100`，三个参数均可在源码中修改。Paper 记录模拟委托回执。测试网和主网以 `--execute` 启动时，由交易所等待触发并处理限价单，策略日志记录提交回执中的状态和订单 ID。[示例源码](examples/strategies/order_preview.ts)
 
@@ -246,6 +246,26 @@ strat stop <run-id>
 下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`twap` 和 `trailing`。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
 
 一次回调正常结束后，服务按提交顺序派发该实例的交易，最多保留 8 笔待回执请求。等待交易所回执期间，策略可继续接收行情。Promise 完成时可更新策略状态或写日志，下一笔交易在后续生命周期回调里提交。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
+
+Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分别收到 `execution_disconnected` 或 `execution_recovering`，包括减仓、平仓和改单或保护单替换。订阅行情回调或指标输入的 TS 实例在行情流断开时也会收到 `strategy_market_disconnected`。TS Promise 拒绝携带对应的 `request_id`。排队的未发送委托在连接丢失时作废，恢复后仅接受新请求。已交给传输层且结果未知的请求沿用原标识对账。普通撤单仍沿用其独立回执。
+
+### 订单和仓位回调
+
+以 `--execute` 运行 Hyperliquid 时，策略实例可以接收以下同步回调。所有回调都按运行 ID 和绑定品种路由。
+
+| 回调 | 触发条件 |
+| --- | --- |
+| `on_order_accepted` | 收到交易所接受报告，或由已确认的后续状态或成交确认接受 |
+| `on_order_triggered` | 收到 Nautilus 支持的限价条件单触发状态 |
+| `on_order_filled` | 收到归属该委托的一笔私有成交，每笔部分成交单独触发 |
+| `on_order_canceled` | 交易所确认取消，包括可确认的 IOC 未成交余量 |
+| `on_order_rejected` | 交易所明确拒绝提交 |
+| `on_order_denied` | 执行连接、对账或实例的行情连接在本地阻止提交 |
+| `on_position_opened`、`on_position_changed`、`on_position_closed` | 归属该策略的成交使其净仓打开、变化或归零。反向穿过零仓时依次触发关闭和打开 |
+
+`on_order_event` 和 `on_position_event` 接收对应类别的全部已投递事件，在各自的具体回调之后执行。事件的 `type` 可用于 TypeScript 类型收窄。价格、数量、纳秒时间和 ID 使用字符串，成交的 `last_qty` 是本次执行的数量。公开行情 `on_trade` 仍接收市场成交流。`ctx.query.positions()` 查询账户仓位，仓位回调维护的是该次运行从已归属成交推导的仓位。[SDK 事件类型](packages/strategy-sdk/index.ts)
+
+策略暂停时跳过回调，服务继续更新该实例的成交与仓位状态。重连时按成交 ID 去重，现有近期成交核对可以补入新发现的成交，这些 `OrderFilled` 的 `reconciliation` 为 `true`。回调范围取决于交易所提供的委托标识与私有报告。TWAP、交易所原生追踪委托、无法归属的账户和手工成交、Paper 模拟回执没有这条事件路径。[事件来源和限制](doc/implementation/09-strategies-algos.md#订单与仓位事件)
 
 ## Hyperliquid 测试网行情模拟
 

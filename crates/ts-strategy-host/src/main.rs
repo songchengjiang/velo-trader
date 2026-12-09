@@ -39,6 +39,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     connection.borrow_mut().send(&StrategyHostReply::Ready {
         callbacks,
         indicators,
+        execution_callbacks: runtime.execution_callbacks,
     })?;
 
     let mut bound_instrument = None;
@@ -80,6 +81,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
             StrategyHostRequest::Bar { bar } if bound_instrument == Some(bar.instrument_id()) => {
                 runtime.invoke_market(MarketEvent::Bar(&bar)).await
+            }
+            StrategyHostRequest::Execution { execution }
+                if bound_instrument == Some(execution.owner().1) =>
+            {
+                runtime.invoke_execution(&execution).await
+            }
+            StrategyHostRequest::Execution { .. } => {
+                Err("Execution event does not match the strategy's instrument".to_owned())
             }
             StrategyHostRequest::Quote { .. }
             | StrategyHostRequest::TradeTick { .. }

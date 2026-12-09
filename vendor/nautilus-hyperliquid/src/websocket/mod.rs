@@ -36,3 +36,6 @@ pub use enums::HyperliquidWsChannel;
 pub use error::HyperliquidWsError;
 pub use handler::HandlerCommand;
 pub use messages::{ExecutionReport, NautilusWsMessage};
+pub use nautilus_network::{SocketState, SocketStateSink};
+pub use order_guard::{OrderDenial, OrderGate, OrderGateState, OrderGuard};
+mod order_guard;

@@ -102,6 +102,7 @@ use crate::{
         messages::{
             NautilusWsMessage, PostRequest, PostResponse, PostResponsePayload, SubscriptionRequest,
         },
+        order_guard::{GuardedPost, OrderGuard},
         post::{PostIds, PostRouter},
         rate_limits::{WebSocketRateLimits, shared_websocket_limits},
         trades::{TradeStreamRegistry, TradeStreamUse},
@@ -136,6 +137,8 @@ pub(super) enum AssetContextDataType {
 pub struct HyperliquidWebSocketClient {
     url: ConnectionUrl,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
+    connection_epoch: Arc<ArcSwap<AtomicU64>>,
+    order_guard: Option<OrderGuard>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>,
@@ -172,6 +175,8 @@ impl Clone for HyperliquidWebSocketClient {
         Self {
             url: self.url.clone(),
             connection_mode: Arc::clone(&self.connection_mode),
+            connection_epoch: Arc::clone(&self.connection_epoch),
+            order_guard: self.order_guard.clone(),
             signal: Arc::clone(&self.signal),
             cmd_tx: Arc::clone(&self.cmd_tx),
             out_rx: None,
@@ -249,6 +254,8 @@ impl HyperliquidWebSocketClient {
         Self {
             url: url.into(),
             connection_mode,
+            connection_epoch: Arc::new(ArcSwap::from_pointee(AtomicU64::new(0))),
+            order_guard: None,
             signal: Arc::new(AtomicBool::new(false)),
             auth_tracker: AuthTracker::new(),
             subscriptions: SubscriptionState::new(':'),
@@ -285,6 +292,12 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub fn with_state_sink(mut self, state_sink: SocketStateSink) -> Self {
         self.socket_sink = Some(state_sink);
+        self
+    }
+
+    /// Applies a Velo order lease to new and replacement actions on this clone.
+    pub fn with_order_guard(mut self, guard: OrderGuard) -> Self {
+        self.order_guard = Some(guard);
         self
     }
 
@@ -387,6 +400,8 @@ impl HyperliquidWebSocketClient {
 
         self.out_rx = Some(out_rx);
         let connection_mode = client.connection_mode_atomic();
+        self.connection_epoch
+            .store(client.connection_epoch_atomic());
         let (initialized_tx, initialized_rx) = tokio::sync::oneshot::channel();
 
         if let Err(e) = cmd_tx.send(HandlerCommand::SetClient {
@@ -739,8 +754,16 @@ impl HyperliquidWebSocketClient {
         let payload = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
+        let guard = match action {
+            HyperliquidExchangeAction::Order { .. }
+            | HyperliquidExchangeAction::Modify { .. }
+            | HyperliquidExchangeAction::BatchModify { .. }
+            | HyperliquidExchangeAction::TwapPlace { .. }
+            | HyperliquidExchangeAction::TrailingStop { .. } => self.order_guard.as_ref(),
+            _ => None,
+        };
         let response = self
-            .send_post_request_result(PostRequest::Action { payload }, timeout)
+            .send_post_request_checked(PostRequest::Action { payload }, timeout, guard)
             .await?;
 
         match response.response {
@@ -1315,6 +1338,32 @@ impl HyperliquidWebSocketClient {
         request: PostRequest,
         timeout: Duration,
     ) -> Result<PostResponse, PostRequestError> {
+        self.send_post_request_checked(request, timeout, None).await
+    }
+
+    async fn send_post_request_checked(
+        &self,
+        request: PostRequest,
+        timeout: Duration,
+        guard: Option<&OrderGuard>,
+    ) -> Result<PostResponse, PostRequestError> {
+        use super::order_guard::OrderDenial;
+        let not_sent =
+            |denial| PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial));
+        let epoch = self.connection_epoch.load().load(Ordering::Acquire);
+        if let Some(guard) = guard {
+            guard.check().map_err(not_sent)?;
+            if !self.is_active() {
+                return Err(not_sent(OrderDenial::Disconnected));
+            }
+        }
+        let invalidated = async {
+            match guard {
+                Some(guard) => guard.invalidated().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(invalidated);
         let id = self.post_ids.next();
         let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
             return Err(PostRequestError::BeforeDispatch(HyperliquidError::Timeout));
@@ -1323,15 +1372,27 @@ impl HyperliquidWebSocketClient {
         let cancellation_token = CancellationToken::new();
         let rx = tokio::select! {
             biased;
+            denial = &mut invalidated => return Err(not_sent(denial)),
             () = tokio::time::sleep_until(deadline) => return Err(PostRequestError::BeforeDispatch(HyperliquidError::Timeout)),
             result = self.post_router.register_with_cancellation(id, &cancellation_token) => result.map_err(PostRequestError::BeforeDispatch)?,
         };
 
         let _cancellation_guard = cancellation_token.drop_guard_ref();
+        let (guarded, dispatch_claim, denial_rx) = match guard {
+            Some(guard) => {
+                let (guarded, claim, receiver) = GuardedPost::new(guard.clone(), epoch);
+                (Some(guarded), Some(claim), Some(receiver))
+            }
+            None => (None, None, None),
+        };
 
         let send_result = {
             let cmd_tx = tokio::select! {
                 biased;
+                denial = &mut invalidated => {
+                    self.cancel_post_registration(id, &cancellation_token).await;
+                    return Err(not_sent(denial));
+                }
                 () = tokio::time::sleep_until(deadline) => {
                     self.cancel_post_registration(id, &cancellation_token).await;
                     return Err(PostRequestError::BeforeDispatch(HyperliquidError::Timeout));
@@ -1349,6 +1410,7 @@ impl HyperliquidWebSocketClient {
                 request,
                 deadline,
                 cancellation_token: cancellation_token.clone(),
+                guarded,
             })
         };
 
@@ -1359,9 +1421,38 @@ impl HyperliquidWebSocketClient {
             ));
         }
 
-        self.await_post_response(id, rx, deadline, &cancellation_token)
-            .await
-            .map_err(PostRequestError::AfterDispatch)
+        let response = self.await_post_response(id, rx, deadline, &cancellation_token);
+        tokio::pin!(response);
+        let wait_for_denial = async {
+            if let Some(rx) = denial_rx
+                && let Ok(denial) = rx.await
+            {
+                return denial;
+            }
+            std::future::pending().await
+        };
+        tokio::pin!(wait_for_denial);
+        let result = tokio::select! {
+            biased;
+            denial = &mut wait_for_denial => Err(not_sent(denial)),
+            denial = &mut invalidated => {
+                let claim = dispatch_claim.as_ref().expect("Only guarded orders can be invalidated");
+                if !claim.swap(true, Ordering::AcqRel) {
+                    Err(not_sent(denial))
+                } else {
+                    tokio::select! {
+                        biased;
+                        denial = &mut wait_for_denial => Err(not_sent(denial)),
+                        result = &mut response => result.map_err(PostRequestError::AfterDispatch),
+                    }
+                }
+            }
+            result = &mut response => result.map_err(PostRequestError::AfterDispatch),
+        };
+        if matches!(result, Err(PostRequestError::BeforeDispatch(_))) {
+            self.cancel_post_registration(id, &cancellation_token).await;
+        }
+        result
     }
 
     async fn await_post_response(
@@ -4020,6 +4111,7 @@ pub(crate) mod tests {
                 request,
                 deadline,
                 cancellation_token,
+                ..
             } = rx.try_recv().unwrap()
             else {
                 panic!("Expected post command");

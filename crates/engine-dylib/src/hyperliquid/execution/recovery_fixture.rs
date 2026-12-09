@@ -44,15 +44,18 @@ impl TestnetExecution {
         let eth = fixture_perpetual(Currency::ETH(), 1)?;
         signer.cache_instrument(&instrument);
         signer.cache_instrument(&eth);
-        let mut socket = HyperliquidWebSocketClient::new(
-            Some(format!("ws://{websocket}")),
-            network,
-            None,
-            Default::default(),
-            None,
-        );
+        let (mut socket, connection_gate) =
+            watch_execution_socket(HyperliquidWebSocketClient::new(
+                Some(format!("ws://{websocket}")),
+                network,
+                Some(account_id),
+                Default::default(),
+                None,
+            ));
+        socket.cache_instruments(vec![instrument.clone(), eth.clone()]);
         socket.set_post_timeout(Duration::from_secs(1));
         connect_execution_socket(&mut socket, network).await?;
+        socket.subscribe_all_user_channels(&account_address).await?;
         let markets =
             TestnetMarketCatalog::recovery_fixture(network, vec![instrument.clone(), eth]);
         Ok((
@@ -63,6 +66,8 @@ impl TestnetExecution {
                 account_id,
                 instrument,
                 socket: socket.clone(),
+                connection_gate,
+                order_guard: None,
                 recovery_fixture_info: Some(raw),
             },
             TestnetExecutionEvents { socket },

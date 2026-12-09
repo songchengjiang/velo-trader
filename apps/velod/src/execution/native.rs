@@ -123,6 +123,7 @@ async fn record_outcome(
                 "twap_order_outcome_unknown" | "trailing_stop_outcome_unknown"
             ) =>
         {
+            live.request_recovery();
             return Err(CommandError::new(
                 error.code,
                 format!("{} (request native-{attempt})", error.message),

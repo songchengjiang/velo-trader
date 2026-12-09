@@ -50,13 +50,17 @@ pub(crate) async fn all(
     if let Some(instrument) = selected {
         markets.push(instrument);
     } else {
-        let positions = timeout(
-            ACCOUNT_QUERY_TIMEOUT,
-            live.execution.account_perpetual_positions(),
-        )
-        .await
-        .map_err(|_| position_unavailable("the account position request timed out"))?
-        .map_err(position_unavailable)?;
+        let positions = live
+            .prepare_order(async {
+                timeout(
+                    ACCOUNT_QUERY_TIMEOUT,
+                    live.execution.account_perpetual_positions(),
+                )
+                .await
+                .map_err(|_| position_unavailable("the account position request timed out"))?
+                .map_err(position_unavailable)
+            })
+            .await?;
         let identifiers: BTreeSet<_> = positions
             .into_iter()
             .filter(|position| !position.quantity.is_zero() && !position.is_flat())
@@ -111,28 +115,32 @@ async fn close_one(
     deadline: Instant,
 ) -> CloseBatchOutcome {
     let execution = &live.execution;
-    let prepared = timeout_at(deadline, async {
-        let (side, quantity) = current_position(execution).await?;
-        let network = execution.network();
-        let quote = match quotes.fresh(network, execution.instrument().id()) {
-            Some(quote) => quote,
-            None => {
-                let quote = timeout(QUOTE_TIMEOUT, execution.request_close_quote())
-                    .await
-                    .map_err(|_| quote_unavailable("quote request timed out"))?
-                    .map_err(quote_unavailable)?;
-                quotes.remember_rest(network, quote);
-                quote
-            }
-        };
-        order(execution, side, quantity, quote)
-    })
-    .await;
+    let prepared = live
+        .prepare_order(async {
+            timeout_at(deadline, async {
+                let (side, quantity) = current_position(execution).await?;
+                let network = execution.network();
+                let quote = match quotes.fresh(network, execution.instrument().id()) {
+                    Some(quote) => quote,
+                    None => {
+                        let quote = timeout(QUOTE_TIMEOUT, execution.request_close_quote())
+                            .await
+                            .map_err(|_| quote_unavailable("quote request timed out"))?
+                            .map_err(quote_unavailable)?;
+                        quotes.remember_rest(network, quote);
+                        quote
+                    }
+                };
+                order(execution, side, quantity, quote)
+            })
+            .await
+            .map_err(|_| batch_expired())?
+        })
+        .await;
     let order = match prepared {
-        Ok(Ok(order)) => order,
-        Ok(Err(error)) if error.code == "no_open_position" => return CloseBatchOutcome::Flat,
-        Ok(Err(error)) => return CloseBatchOutcome::Failed(error),
-        Err(_) => return CloseBatchOutcome::Failed(batch_expired()),
+        Ok(order) => order,
+        Err(error) if error.code == "no_open_position" => return CloseBatchOutcome::Flat,
+        Err(error) => return CloseBatchOutcome::Failed(error),
     };
     if Instant::now() >= deadline {
         return CloseBatchOutcome::Failed(batch_expired());

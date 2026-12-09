@@ -194,18 +194,20 @@ impl TestnetExecution {
         rejection_code: &'static str,
         outcome_unknown: fn() -> SubmitError,
     ) -> Result<Value, SubmitError> {
+        if !matches!(action, HyperliquidExchangeAction::TwapCancel { .. }) {
+            self.check_order_guard()?;
+        }
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
                 "Hyperliquid execution WebSocket is disconnected",
             ));
         }
-        native_action_response(
-            self.socket.post_action_exec(&self.signer, action).await,
-            action_type,
-            rejection_code,
-            outcome_unknown,
-        )
+        let response = self.socket.post_action_exec(&self.signer, action).await;
+        if let Err(nautilus_hyperliquid::http::error::Error::OrderNotSent(denial)) = response {
+            return Err(SubmitError::not_sent(denial));
+        }
+        native_action_response(response, action_type, rejection_code, outcome_unknown)
     }
 
     pub(super) fn native_order_size(

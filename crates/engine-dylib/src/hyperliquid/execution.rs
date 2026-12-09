@@ -30,6 +30,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::{HTTP_TIMEOUT_SECS, TestnetMarketCatalog, WS_INIT_TIMEOUT, info_step, init_step};
+use super::{OrderDenial, OrderGate, OrderGuard};
+use nautilus_hyperliquid::websocket::{ExecutionReport, SocketState, SocketStateSink};
 
 #[cfg(feature = "recovery-fixture")]
 mod recovery_fixture;
@@ -45,16 +47,25 @@ pub struct OrderIdentity {
     pub cloid: String,
 }
 
-/// Reconnect notifications from the WebSocket used to submit orders.
+/// Private execution reports and reconnect notifications from the order socket.
 pub struct TestnetExecutionEvents {
     socket: HyperliquidWebSocketClient,
 }
 
+pub enum TestnetExecutionEvent {
+    Reports(Vec<ExecutionReport>),
+    Reconnected,
+}
+
 impl TestnetExecutionEvents {
-    pub async fn next_reconnect(&mut self) -> Option<()> {
+    pub async fn next_event(&mut self) -> Option<TestnetExecutionEvent> {
         while let Some(message) = self.socket.next_event().await {
-            if matches!(message, NautilusWsMessage::Reconnected) {
-                return Some(());
+            match message {
+                NautilusWsMessage::Reconnected => return Some(TestnetExecutionEvent::Reconnected),
+                NautilusWsMessage::ExecutionReports(reports) => {
+                    return Some(TestnetExecutionEvent::Reports(reports));
+                }
+                _ => {}
             }
         }
         None
@@ -72,18 +83,35 @@ pub struct TestnetOrder {
     pub reduce_only: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SubmitError {
     pub code: &'static str,
     pub message: String,
+    venue_rejection: bool,
 }
 
 impl SubmitError {
-    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
+            venue_rejection: false,
         }
+    }
+
+    pub(super) fn venue_rejected(message: impl Into<String>) -> Self {
+        Self {
+            venue_rejection: true,
+            ..Self::new("order_rejected", message)
+        }
+    }
+
+    pub fn is_confirmed_venue_rejection(&self) -> bool {
+        self.venue_rejection
+    }
+
+    pub(super) fn not_sent(denial: OrderDenial) -> Self {
+        Self::new(denial.code(), denial.to_string())
     }
 
     fn invalid(message: impl Into<String>) -> Self {
@@ -107,6 +135,8 @@ pub struct TestnetExecution {
     pub(super) account_id: AccountId,
     instrument: InstrumentAny,
     pub(super) socket: HyperliquidWebSocketClient,
+    connection_gate: OrderGate,
+    order_guard: Option<OrderGuard>,
     #[cfg(feature = "recovery-fixture")]
     pub(super) recovery_fixture_info: Option<HyperliquidRawHttpClient>,
 }
@@ -154,13 +184,14 @@ impl TestnetExecution {
             );
         }
 
-        let mut socket = HyperliquidWebSocketClient::new(
-            None,
-            network,
-            Some(account_id),
-            Default::default(),
-            None,
-        );
+        let (mut socket, connection_gate) =
+            watch_execution_socket(HyperliquidWebSocketClient::new(
+                None,
+                network,
+                Some(account_id),
+                Default::default(),
+                None,
+            ));
         socket.cache_instruments(markets.instruments().to_vec());
         socket.set_post_timeout(POST_TIMEOUT);
         connect_execution_socket(&mut socket, network).await?;
@@ -184,6 +215,8 @@ impl TestnetExecution {
                 account_id,
                 instrument,
                 socket: socket.clone(),
+                connection_gate,
+                order_guard: None,
                 #[cfg(feature = "recovery-fixture")]
                 recovery_fixture_info: None,
             },
@@ -200,8 +233,36 @@ impl TestnetExecution {
         &self.account_address
     }
 
+    pub fn account_id(&self) -> AccountId {
+        self.account_id
+    }
+
     pub fn execution_connected(&self) -> bool {
         self.socket.is_active()
+    }
+
+    pub fn connection_gate(&self) -> OrderGate {
+        self.connection_gate.clone()
+    }
+
+    pub fn with_order_guard(mut self, guard: OrderGuard) -> Self {
+        self.socket = self.socket.with_order_guard(guard.clone());
+        self.order_guard = Some(guard);
+        self
+    }
+
+    pub fn submission_guard(&self) -> Option<&OrderGuard> {
+        self.order_guard.as_ref()
+    }
+
+    pub(super) fn check_order_guard(&self) -> Result<(), SubmitError> {
+        if let Some(guard) = &self.order_guard {
+            guard.check().map_err(SubmitError::not_sent)?;
+            if !self.socket.is_active() {
+                return Err(SubmitError::not_sent(OrderDenial::Disconnected));
+            }
+        }
+        Ok(())
     }
 
     pub fn instrument(&self) -> &InstrumentAny {
@@ -392,6 +453,7 @@ impl TestnetExecution {
             .trigger_price
             .map(|value| self.exact_venue_price(value, "Trigger price"))
             .transpose()?;
+        self.check_order_guard()?;
         if !self.socket.is_active() {
             return Err(SubmitError::new(
                 "execution_unavailable",
@@ -421,6 +483,7 @@ impl TestnetExecution {
             .await;
 
         match result {
+            Err(ExchangeError::OrderNotSent(denial)) => Err(SubmitError::not_sent(denial)),
             Ok(Some(report)) => {
                 let mut report = report
                     .with_reduce_only(order.reduce_only)
@@ -440,6 +503,17 @@ impl TestnetExecution {
                     report = report.with_cancel_reason("Unfilled remainder canceled".to_owned());
                 }
                 Ok(report)
+            }
+            // The adapter's POST response validator prefixes venue verdicts.
+            // Other BadRequest values can come from its local preparation.
+            Err(ref error @ ExchangeError::BadRequest(ref reason))
+                if reason.starts_with("Order submission rejected: ")
+                    || reason.starts_with("Order submission failed: ")
+                    || reason.starts_with("API error: ") =>
+            {
+                Err(SubmitError::venue_rejected(format!(
+                    "{error} (client order ID {client_order_id}, CLOID {cloid})"
+                )))
             }
             Err(
                 error @ (ExchangeError::BadRequest(_)
@@ -487,6 +561,18 @@ impl TestnetExecution {
         .map_err(|error| SubmitError::invalid(error.to_string()))?;
         Ok(price)
     }
+}
+
+fn watch_execution_socket(
+    socket: HyperliquidWebSocketClient,
+) -> (HyperliquidWebSocketClient, OrderGate) {
+    let gate = OrderGate::new(OrderDenial::Disconnected);
+    let observer = gate.clone();
+    let socket = socket.with_state_sink(SocketStateSink::new(move |state| match state {
+        SocketState::Connected => observer.open(observer.state().generation),
+        SocketState::Disconnected => observer.close(),
+    }));
+    (socket, gate)
 }
 
 fn execution_signer(

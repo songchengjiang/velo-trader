@@ -6738,6 +6738,7 @@ dependencies = [
  "clap",
  "engine-dylib",
  "futures-util",
+ "nautilus-core",
  "nautilus-model",
  "rusqlite",
  "rust_decimal",

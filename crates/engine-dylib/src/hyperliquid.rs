@@ -20,12 +20,15 @@ pub use account::{FundingPayment, PositionDetails};
 pub use amend::PreparedAmend;
 pub use cancel::BatchCancelResult;
 pub use execution::{
-    OrderIdentity, SubmitError, TestnetExecution, TestnetExecutionEvents, TestnetOrder,
+    OrderIdentity, SubmitError, TestnetExecution, TestnetExecutionEvent, TestnetExecutionEvents,
+    TestnetOrder,
 };
 pub use markets::{TestnetMarketCatalog, request_quote_for, request_testnet_quote};
 pub use nautilus_hyperliquid::{
+    common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
     common::enums::{HyperliquidBarInterval, HyperliquidEnvironment, HyperliquidOrderStatus},
     config::HyperliquidBookFeed,
+    websocket::{ExecutionReport, OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };
 pub use position_protection::PositionProtectionOrder;
 pub use protection::{BracketOutcome, ProtectionKind, ProtectionOutcome, ProtectionSpec};
@@ -40,7 +43,7 @@ use nautilus_hyperliquid::{
         HyperliquidHttpClient, client::HyperliquidRawHttpClient, error::Error as HyperliquidError,
         models::PerpMeta, parse::parse_perp_instruments, query::InfoRequest,
     },
-    websocket::{HyperliquidWebSocketClient, NautilusWsMessage},
+    websocket::{HyperliquidWebSocketClient, NautilusWsMessage, SocketState, SocketStateSink},
 };
 use nautilus_model::{
     data::{Bar, BarSpecification, BarType, OrderBookDeltas, QuoteTick, TradeTick},
@@ -307,7 +310,7 @@ impl TestnetQuotes {
         network: HyperliquidEnvironment,
         instrument: &InstrumentAny,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Self::connect_instrument_feeds(network, instrument, None, None).await
+        Self::connect_instrument_feeds(network, instrument, None, None, None).await
     }
 
     /// Subscribes to quotes, trades and L2 for the selected instrument.
@@ -316,7 +319,48 @@ impl TestnetQuotes {
         instrument: &InstrumentAny,
         book_feed: HyperliquidBookFeed,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Self::connect_instrument_feeds(network, instrument, Some(book_feed), None).await
+        Self::connect_instrument_feeds(network, instrument, Some(book_feed), None, None).await
+    }
+
+    pub async fn connect_monitored_market(
+        network: HyperliquidEnvironment,
+        instrument: Option<&InstrumentAny>,
+        book_feed: HyperliquidBookFeed,
+        gate: OrderGate,
+    ) -> Result<(Self, InstrumentAny), Box<dyn Error + Send + Sync>> {
+        let instrument = match instrument {
+            Some(instrument) => instrument.clone(),
+            None => {
+                let http = HyperliquidHttpClient::new(network, HTTP_TIMEOUT_SECS, None)?;
+                InstrumentAny::CryptoPerpetual(load_btc_perpetual(network, &http).await?)
+            }
+        };
+        let feed =
+            Self::connect_instrument_feeds(network, &instrument, Some(book_feed), None, Some(gate))
+                .await?;
+        Ok((feed, instrument))
+    }
+
+    #[cfg(feature = "recovery-fixture")]
+    #[doc(hidden)]
+    pub async fn connect_recovery_market_fixture(
+        network: HyperliquidEnvironment,
+        instrument: &InstrumentAny,
+        endpoint: std::net::SocketAddr,
+        book_feed: HyperliquidBookFeed,
+        gate: OrderGate,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        if !endpoint.ip().is_loopback() {
+            return Err(io::Error::other("Recovery fixture endpoints must use loopback").into());
+        }
+        Self::connect_instrument_feeds(
+            network,
+            instrument,
+            Some(book_feed),
+            Some(format!("ws://{endpoint}")),
+            Some(gate),
+        )
+        .await
     }
 
     async fn connect_instrument_feeds(
@@ -324,6 +368,7 @@ impl TestnetQuotes {
         instrument: &InstrumentAny,
         book_feed: Option<HyperliquidBookFeed>,
         url: Option<String>,
+        gate: Option<OrderGate>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         markets::ensure_hyperliquid_instrument(instrument)?;
         let instrument_id = instrument.id();
@@ -335,6 +380,13 @@ impl TestnetQuotes {
             None,
             book_feed.unwrap_or_default(),
         );
+        if let Some(gate) = gate {
+            client = client.with_state_sink(SocketStateSink::new(move |state| {
+                if state == SocketState::Disconnected {
+                    gate.close();
+                }
+            }));
+        }
         client.cache_instrument(instrument.clone());
         init_step(
             &format!("Hyperliquid {network} market WebSocket handshake"),
