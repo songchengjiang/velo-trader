@@ -35,10 +35,13 @@ async fn disconnected_orders_get_cli_and_strategy_receipts_without_replay() {
       import { VeloStrategy } from "@velo/strategy-sdk";
       export default VeloStrategy({
         on_start(ctx) {
-          for (const label of ["in-flight", "queued"]) {
-            ctx.trade.limit({side:"BUY", amount:"0.004", price:"45000"}).then(
+          const order = {side:"BUY", amount:"0.004", price:"45000"} as const;
+          const first = ctx.trade.limit(order);
+          const queued = ctx.trade.limit({...order, after:first});
+          for (const [label, pending, id] of [["in-flight", first, 1], ["queued", queued, 2]] as const) {
+            void pending.then(
               () => ctx.log(label + ":accepted"), error => {
-                if (error.request_id !== (label === "in-flight" ? 1 : 2)) throw new Error("Wrong original trade id");
+                if (error.request_id !== id) throw new Error("Wrong original trade id");
                 ctx.log(label + ":" + error.code);
               });
           }

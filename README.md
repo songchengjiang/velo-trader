@@ -65,7 +65,7 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 
 两个入口默认选用离线的 `paper`。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
-CLI 与 `velod` 使用 IPC v5。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
+CLI 与 `velod` 使用 IPC v6。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
 
 ## 运行 TypeScript 策略
 
@@ -245,7 +245,14 @@ strat stop <run-id>
 
 下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`twap` 和 `trailing`。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
 
-一次回调正常结束后，服务按提交顺序派发该实例的交易，最多保留 8 笔待回执请求。等待交易所回执期间，策略可继续接收行情。Promise 完成时可更新策略状态或写日志，下一笔交易在后续生命周期回调里提交。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
+一次回调正常结束后，服务会并发派发已就绪的交易。同一实例最多有 8 笔未完成的请求，包括等依赖和等场所回执的请求。要让第二笔等第一笔成功返回，在第二笔的选项中传入 `after: first`，其中 `first` 是同一实例里 `ctx.trade` 直接返回的 Promise。
+
+```typescript
+const first = ctx.trade.limit({ side: "BUY", price: firstPrice, amount: "0.001" });
+const second = ctx.trade.limit({ side: "BUY", price: secondPrice, amount: "0.001", after: first });
+```
+
+限价单已挂单即可满足依赖。要根据实际成交派发后续委托，可以在 `on_order_event` 收到对应的 `OrderFilled` 后提交。依赖失败、结果未知或批量请求只部分成功时，后续请求返回 `strategy_trade_dependency_failed`。等待交易所回执期间，策略可继续接收行情。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
 
 Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分别收到 `execution_disconnected` 或 `execution_recovering`，包括减仓、平仓和改单或保护单替换。订阅行情回调或指标输入的 TS 实例在行情流断开时也会收到 `strategy_market_disconnected`。TS Promise 拒绝携带对应的 `request_id`。排队的未发送委托在连接丢失时作废，恢复后仅接受新请求。已交给传输层且结果未知的请求沿用原标识对账。普通撤单仍沿用其独立回执。
 
@@ -386,7 +393,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 变更杠杆或保证金方式后，CLI 分别显示请求值和从交易所回读的值。回执显示 `Pending` 时，可用 `query leverage` 核对。[仓位和账户操作](doc/implementation/07-hyperliquid-testnet.md#仓位和账户操作)
 
-测试网下单模式会在启动目录建立 `.velo-testnet.sqlite3`，按账户保存订单与成交。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
+测试网下单模式在启动目录的 `.velo-testnet.sqlite3` 按账户保存订单意图与成交。普通成功回执由独立写入器保存到 `.velo-testnet.sqlite3-receipts`。主网使用同样的文件布局，文件名前缀为 `.velo-mainnet`。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
 `query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求，最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 和追踪止损在场所返回 ID 前使用本地请求编号，可在所列市场用 `query twap` 或 `query history for <symbol>` 核对。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
 

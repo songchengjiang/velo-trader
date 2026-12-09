@@ -10,7 +10,7 @@ use std::{
 use engine_dylib::hyperliquid::{
     HyperliquidEnvironment, TestnetExecution, TestnetExecutionEvents, TestnetMarketCatalog,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
@@ -48,6 +48,7 @@ use crate::{
 mod acknowledgments;
 mod disconnection;
 mod execution_callbacks;
+mod trade_concurrency;
 
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
@@ -968,12 +969,13 @@ impl FixtureService {
     ) -> Self {
         let (risk, needs_quote, needs_host) = {
             let state = venue.state.lock().unwrap();
+            let needs_host = state.strategy_preview.is_some()
+                || state.strategy_execution
+                || state.trade_concurrency.is_some();
             (
                 state.risk.is_some(),
-                state.percentage_orders.is_some()
-                    || state.strategy_preview.is_some()
-                    || state.strategy_execution,
-                state.strategy_preview.is_some() || state.strategy_execution,
+                state.percentage_orders.is_some() || needs_host,
+                needs_host,
             )
         };
         let test_executable = env::current_exe().unwrap();
@@ -1083,6 +1085,7 @@ struct VenueState {
     strategy_preview: Option<StrategyPreviewVenueState>,
     order_acknowledgment: Option<Arc<PostGate>>,
     strategy_execution: bool,
+    trade_concurrency: Option<trade_concurrency::ConcurrentTradeVenue>,
     private_subscriptions: usize,
     hold_reconnect: bool,
     disconnect_scenario: bool,
@@ -1162,19 +1165,30 @@ impl StrategyPreviewVenueState {
 #[derive(Default)]
 struct StrategyPerfState {
     delay: Duration,
+    limit_orders: bool,
     ack_waits: Vec<Duration>,
+    peak_unacknowledged: usize,
     opens: usize,
     closes: usize,
     position: bool,
 }
 
 impl StrategyPerfState {
-    fn fill(&mut self, order: &Value) -> Value {
+    fn order_reply(&mut self, order: &Value) -> Value {
         assert_eq!(order["a"], 0, "expected BTC order: {order}");
-        assert_eq!(order["t"], json!({"limit": {"tif": "Ioc"}}));
         assert_eq!(order["s"], "0.001");
         let buy = order["b"].as_bool().unwrap();
         assert_eq!(order["r"], !buy);
+        if self.limit_orders {
+            assert!(buy, "expected a BUY limit order: {order}");
+            assert_eq!(order["p"], "45000");
+            assert_eq!(order["t"], json!({"limit": {"tif": "Gtc"}}));
+            self.opens += 1;
+            return json!({"type": "order", "data": {"statuses": [{
+                "resting": {"oid": 10_000 + self.opens}
+            }]}});
+        }
+        assert_eq!(order["t"], json!({"limit": {"tif": "Ioc"}}));
         assert_ne!(self.position, buy, "expected alternating opens and closes");
         self.position = buy;
         if buy {
@@ -1224,10 +1238,19 @@ pub(crate) struct StrategyPerfVenue(MockVenue);
 
 impl StrategyPerfVenue {
     pub(crate) async fn start(delay: Duration) -> Self {
+        Self::with_workload(delay, false).await
+    }
+
+    pub(crate) async fn start_limit(delay: Duration) -> Self {
+        Self::with_workload(delay, true).await
+    }
+
+    async fn with_workload(delay: Duration, limit_orders: bool) -> Self {
         Self(
             MockVenue::with_state(VenueState {
                 strategy_perf: Some(StrategyPerfState {
                     delay,
+                    limit_orders,
                     ..StrategyPerfState::default()
                 }),
                 ..VenueState::default()
@@ -1252,6 +1275,11 @@ impl StrategyPerfVenue {
         let state = self.0.state.lock().unwrap();
         let perf = state.strategy_perf.as_ref().unwrap();
         (perf.opens, perf.closes, perf.position)
+    }
+
+    pub(crate) fn peak_unacknowledged(&self) -> usize {
+        let state = self.0.state.lock().unwrap();
+        state.strategy_perf.as_ref().unwrap().peak_unacknowledged
     }
 
     pub(crate) fn ack_wait_ms(&self) -> [u64; 3] {
@@ -1360,6 +1388,7 @@ async fn serve_websocket(
         }
         let mut socket = accept_async(stream).await.unwrap();
         let mut private_frames = private_frames.subscribe();
+        let mut delayed_replies = FuturesUnordered::new();
         state.lock().unwrap().connections += 1;
         loop {
             let message = tokio::select! {
@@ -1372,6 +1401,13 @@ async fn serve_websocket(
                     let closing = message.is_close();
                     socket.send(message).await.unwrap();
                     if closing { break; }
+                    continue;
+                }
+                ready = delayed_replies.next(), if !delayed_replies.is_empty() => {
+                    let (reply, cloid, started): (Message, String, Instant) = ready.unwrap();
+                    record_perf_ack_wait(&state, started.elapsed());
+                    latency_probe::mock_reply_ready(&cloid);
+                    socket.send(reply).await.unwrap();
                     continue;
                 }
             };
@@ -1420,20 +1456,41 @@ async fn serve_websocket(
             assert!(matches!(signature["v"].as_u64(), Some(27 | 28)));
             assert!(payload["nonce"].as_u64().is_some_and(|nonce| nonce > 0));
             let action = &payload["action"];
-            let (response, delay, held_post, perf_cloid) = {
+            let (response, delay, held_post, perf_cloid, overlap_acks) = {
                 let mut state = state.lock().unwrap();
                 if let Some(preview) = &mut state.strategy_preview {
                     let (response, acknowledgment) = preview.reply(action);
-                    (Some(response), Duration::ZERO, Some(acknowledgment), None)
+                    (
+                        Some(response),
+                        Duration::ZERO,
+                        Some(acknowledgment),
+                        None,
+                        false,
+                    )
+                } else if let Some(concurrency) = &mut state.trade_concurrency {
+                    let response = concurrency.reply(action, request["id"].as_u64().unwrap());
+                    (response, Duration::ZERO, None, None, false)
                 } else {
-                    let (delay, cloid) = state
-                        .strategy_perf
-                        .as_ref()
-                        .map_or((Duration::ZERO, None), |perf| {
-                            (perf.delay, action["orders"][0]["c"].as_str())
-                        });
+                    let (delay, cloid, overlap_acks) = state.strategy_perf.as_mut().map_or(
+                        (Duration::ZERO, None, false),
+                        |perf| {
+                            perf.peak_unacknowledged =
+                                perf.peak_unacknowledged.max(delayed_replies.len() + 1);
+                            (
+                                perf.delay,
+                                action["orders"][0]["c"].as_str(),
+                                perf.limit_orders,
+                            )
+                        },
+                    );
                     let held_post = state.order_acknowledgment.clone();
-                    (handle_action(&mut state, action), delay, held_post, cloid)
+                    (
+                        handle_action(&mut state, action),
+                        delay,
+                        held_post,
+                        cloid,
+                        overlap_acks,
+                    )
                 }
             };
             if let (Some(cloid), Some(received)) = (perf_cloid, received) {
@@ -1444,19 +1501,6 @@ async fn serve_websocket(
                     held_post.sent.notify_one();
                     held_post.acknowledge.notified().await;
                 }
-                if !delay.is_zero() {
-                    let started = Instant::now();
-                    sleep(delay).await;
-                    let waited = started.elapsed();
-                    state
-                        .lock()
-                        .unwrap()
-                        .strategy_perf
-                        .as_mut()
-                        .unwrap()
-                        .ack_waits
-                        .push(waited);
-                }
                 let reply = json!({
                     "channel": "post",
                     "data": {"id": request["id"], "response": {"type": "action", "payload": {
@@ -1464,6 +1508,20 @@ async fn serve_websocket(
                     }}}
                 });
                 let reply = Message::Text(reply.to_string().into());
+                if !delay.is_zero() {
+                    let started = Instant::now();
+                    let timer = sleep(delay);
+                    if overlap_acks {
+                        let cloid = perf_cloid.unwrap().to_owned();
+                        delayed_replies.push(async move {
+                            timer.await;
+                            (reply, cloid, started)
+                        });
+                        continue;
+                    }
+                    timer.await;
+                    record_perf_ack_wait(&state, started.elapsed());
+                }
                 if let Some(cloid) = perf_cloid {
                     latency_probe::mock_reply_ready(cloid);
                 }
@@ -1477,6 +1535,17 @@ async fn serve_websocket(
         }
         state.lock().unwrap().disconnected += 1;
     }
+}
+
+fn record_perf_ack_wait(state: &Mutex<VenueState>, waited: Duration) {
+    state
+        .lock()
+        .unwrap()
+        .strategy_perf
+        .as_mut()
+        .unwrap()
+        .ack_waits
+        .push(waited);
 }
 
 fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
@@ -1512,7 +1581,7 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
         return Some(json!({"type": "order", "data": {"statuses": [status]}}));
     }
     if let Some(perf) = &mut state.strategy_perf {
-        return Some(perf.fill(order));
+        return Some(perf.order_reply(order));
     }
     if let Some(close) = &mut state.close_batch {
         let index = order["a"].as_u64().unwrap() as usize;

@@ -1,7 +1,9 @@
-import { VeloStrategy, type StrategyContext } from "@velo/strategy-sdk";
+import { VeloStrategy, type StrategyContext, type TradeResult } from "@velo/strategy-sdk";
 
 const pendingLimit = Number("__PERF_PENDING_LIMIT__");
 const cycles = Number("__PERF_CYCLES__");
+const workload = String("__PERF_WORKLOAD__");
+const limitOnly = workload !== "open_close";
 const totalActions = cycles * 2;
 const openMs: number[] = [];
 const closeMs: number[] = [];
@@ -13,6 +15,7 @@ let quotes = 0;
 let quotesWhilePending = 0;
 let startedAt = 0;
 let finished = false;
+let previous: Promise<TradeResult> | undefined;
 
 function percentiles(samples: readonly number[]): number[] {
   if (samples.length === 0) return [];
@@ -32,18 +35,62 @@ function complete(ctx: StrategyContext, receivedAt: number): void {
 
   finished = true;
   const ok = openMs.length + closeMs.length;
+  const latencies = limitOnly
+    ? { limitMs: percentiles(openMs) }
+    : { openMs: percentiles(openMs), closeMs: percentiles(closeMs) };
   const summary = {
     done: ok + errors,
     ok,
     errors,
-    openMs: percentiles(openMs),
-    closeMs: percentiles(closeMs),
+    ...latencies,
     quotes,
     quotesWhilePending,
     elapsedMs: receivedAt - startedAt,
     maxPending,
   };
   ctx.log(`perf ${JSON.stringify(summary)}`);
+}
+
+function submit(ctx: StrategyContext): void {
+  const opening = limitOnly || submitted % 2 === 0;
+  const operation = limitOnly ? "limit" : opening ? "open" : "close";
+  const sentAt = Date.now();
+  if (submitted === 0) startedAt = sentAt;
+  submitted += 1;
+  pending += 1;
+  maxPending = Math.max(pending, maxPending);
+
+  const after = workload === "independent_limits" ? undefined : previous;
+  const receipt = limitOnly
+    ? ctx.trade.limit({ side: "BUY", amount: "0.001", price: "45000", tif: "gtc", after })
+    : opening
+    ? ctx.trade.market({ side: "BUY", amount: "0.001", after })
+    : ctx.trade.close({ after });
+  previous = receipt;
+  void receipt.then(({ simulated, exchange }) => {
+    const receivedAt = Date.now();
+    const side = opening ? "BUY" : "SELL";
+    const expected = limitOnly ? "ACCEPTED" : "FILLED";
+    if (
+      simulated || exchange?.kind !== "order" ||
+      exchange.data.order_status !== expected ||
+      exchange.data.order_side !== side
+    ) {
+      throw new Error(`Expected a ${expected} ${side} receipt`);
+    }
+
+    const samples = opening ? openMs : closeMs;
+    samples.push(receivedAt - sentAt);
+    complete(ctx, receivedAt);
+  }).catch((error: unknown) => {
+    const receivedAt = Date.now();
+    errors += 1;
+    if (errors === 1) {
+      const detail = error instanceof Error ? error.message : String(error);
+      ctx.log(`perf_error ${operation} ${detail.slice(0, 140)}`);
+    }
+    complete(ctx, receivedAt);
+  });
 }
 
 export default VeloStrategy({
@@ -66,40 +113,9 @@ export default VeloStrategy({
       return;
     }
 
-    // velod dispatches a run's trades in submission order.
-    const opening = submitted % 2 === 0;
-    const sentAt = Date.now();
-    if (submitted === 0) startedAt = sentAt;
-    submitted += 1;
-    pending += 1;
-    maxPending = Math.max(pending, maxPending);
-
-    const receipt = opening
-      ? ctx.trade.market({ side: "BUY", amount: "0.001" })
-      : ctx.trade.close();
-    void receipt.then(({ simulated, exchange }) => {
-      const receivedAt = Date.now();
-      const side = opening ? "BUY" : "SELL";
-      if (
-        simulated || exchange?.kind !== "order" ||
-        exchange.data.order_status !== "FILLED" ||
-        exchange.data.order_side !== side
-      ) {
-        throw new Error(`Expected a FILLED ${side} receipt`);
-      }
-
-      const samples = opening ? openMs : closeMs;
-      samples.push(receivedAt - sentAt);
-      complete(ctx, receivedAt);
-    }).catch((error: unknown) => {
-      const receivedAt = Date.now();
-      errors += 1;
-      if (errors === 1) {
-        const operation = opening ? "open" : "close";
-        const detail = error instanceof Error ? error.message : String(error);
-        ctx.log(`perf_error ${operation} ${detail.slice(0, 140)}`);
-      }
-      complete(ctx, receivedAt);
-    });
+    const perQuote = Math.min(totalActions - submitted, limitOnly ? pendingLimit - pending : 1);
+    for (let count = 0; count < perQuote; count++) {
+      submit(ctx);
+    }
   },
 });

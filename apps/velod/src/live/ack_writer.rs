@@ -1,22 +1,16 @@
 use std::{sync::Arc, time::Duration};
 
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
+use tokio::time::sleep;
 
 use super::LiveExecution;
 use crate::{journal::JournalError, reporting::ExecutionStatus};
 
-const ACK_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const ACK_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 impl LiveExecution {
     pub(super) async fn write_acknowledgments(self: Arc<Self>) {
-        let mut ticks = interval_at(Instant::now() + ACK_FLUSH_INTERVAL, ACK_FLUSH_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            ticks.tick().await;
-            if self.journal.queued_acks() == 0 {
-                continue;
-            }
+            self.journal.wait_for_acks().await;
             let mut result = self.flush_ack_batch().await;
             while result.is_err() {
                 sleep(ACK_RETRY_DELAY).await;

@@ -55,9 +55,9 @@ impl Pipes {
         }
     }
 
-    pub(crate) fn trade(&mut self, trade: StrategyTrade) -> io::Result<u32> {
+    pub(crate) fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
         let id = self.allocate_id()?;
-        self.send(&StrategyHostReply::Trade { id, trade })
+        self.send(&StrategyHostReply::Trade { id, trade, after })
             .map_err(io::Error::other)?;
         Ok(id)
     }

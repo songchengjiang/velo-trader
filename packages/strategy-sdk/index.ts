@@ -652,7 +652,12 @@ export interface TradeResult {
 /** Exact amount text such as "0.01", "100$", or "25%", as supported by the order. */
 export type TradeAmount = string;
 
-interface TradeOrderOptions {
+export interface TradeDependencyOptions {
+  /** Use the original Promise from an earlier `ctx.trade` call in this instance. Submit only after it succeeds. */
+  readonly after?: Promise<TradeResult>;
+}
+
+interface TradeOrderOptions extends TradeDependencyOptions {
   readonly side: OrderSide;
   readonly amount: TradeAmount;
   readonly reduce_only?: boolean;
@@ -703,7 +708,7 @@ export interface TradeTrailingOptions extends TradeOrderOptions {
   readonly activation_price?: DecimalString;
 }
 
-export interface TradeCancelOptions {
+export interface TradeCancelOptions extends TradeDependencyOptions {
   readonly order_id: string;
 }
 
@@ -712,11 +717,11 @@ export interface TradeAmendOptions extends TradeCancelOptions {
   readonly amount?: TradeAmount;
 }
 
-export interface TradeCancelTwapOptions {
+export interface TradeCancelTwapOptions extends TradeDependencyOptions {
   readonly twap_id: string;
 }
 
-export interface TradeCloseOptions {
+export interface TradeCloseOptions extends TradeDependencyOptions {
   readonly amount?: TradeAmount;
 }
 
@@ -735,7 +740,7 @@ export interface StrategyTrading {
   /** Cancel a specific order, including from `on_stop`. */
   cancel(options: TradeCancelOptions): Promise<TradeResult>;
   amend(options: TradeAmendOptions): Promise<TradeResult>;
-  cancelAll(): Promise<TradeResult>;
+  cancelAll(options?: TradeDependencyOptions): Promise<TradeResult>;
   cancelTwap(options: TradeCancelTwapOptions): Promise<TradeResult>;
   close(options?: TradeCloseOptions): Promise<TradeResult>;
   protect(options: TradeProtectOptions): Promise<TradeResult>;

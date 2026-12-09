@@ -19,6 +19,9 @@
   const arrayPush = Array.prototype.push;
   const PromiseType = Promise;
   const promiseThen = Promise.prototype.then;
+  const WeakMapType = WeakMap;
+  const weakMapGet = WeakMap.prototype.get;
+  const weakMapSet = WeakMap.prototype.set;
   const stringSlice = String.prototype.slice;
   const stringify = JSON.stringify;
   const isFiniteNumber = Number.isFinite;
@@ -216,7 +219,7 @@
     const supplied = keys(options);
     for (let i = 0; i < supplied.length; i++) {
       const field = supplied[i];
-      if (field !== "kind" && !apply(arrayIncludes, fields, [field])) {
+      if (field !== "kind" && field !== "after" && !apply(arrayIncludes, fields, [field])) {
         throw new ErrorType(`Unknown strategy trade option: ${field}`);
       }
     }
@@ -253,6 +256,7 @@
     const indicators = prepareIndicators(strategy.indicators);
     let mainBarType;
 
+    const tradePromises = new WeakMapType();
     const pendingTrades = create(null);
     let pendingTradeCount = 0;
     let logs;
@@ -275,8 +279,10 @@
         if (result.status === "error") {
           const error = commandError(result.error);
           error.request_id = id;
+          pending.record.state = "failed";
           pending.reject(error);
         } else {
+          pending.record.state = result.dependency_succeeded === true ? "succeeded" : "failed";
           pending.resolve(result.data);
         }
         runMicrotasks();
@@ -284,6 +290,21 @@
       } finally {
         logs = undefined;
       }
+    }
+
+    function tradeDependency(after) {
+      if (after === undefined) return 0;
+      const predecessor = apply(weakMapGet, tradePromises, [after]);
+      if (predecessor === undefined) {
+        throw new ErrorType("Strategy trade after must be a Promise returned directly by ctx.trade");
+      }
+      if (predecessor.state === "failed") {
+        throw commandError({
+          code: "strategy_trade_dependency_failed",
+          message: "The preceding strategy trade failed",
+        });
+      }
+      return predecessor.state === "pending" ? predecessor.id : 0;
     }
 
     function invoke(name, event, details) {
@@ -325,6 +346,7 @@
         return result.data;
       }
       function submitTrade(kind, fields, options) {
+        const record = { id: 0, state: "failed" };
         const promise = new PromiseType((resolve, reject) => {
           if (!active) {
             throw new StrategyError("Strategy trades require the current callback context");
@@ -333,13 +355,17 @@
             throw new StrategyError("Strategy on_stop may only cancel a specific order");
           }
           const trade = stringify(tradePayload(kind, fields, options));
+          const after = tradeDependency(options?.after);
           if (pendingTradeCount >= maxPendingTrades) {
             throw new StrategyError(`At most ${maxPendingTrades} strategy trades may be pending`);
           }
-          const id = tradeOp(trade);
-          pendingTrades[id] = { resolve, reject };
+          const id = tradeOp(trade, after);
+          record.id = id;
+          record.state = "pending";
+          pendingTrades[id] = { resolve, reject, record };
           pendingTradeCount++;
         });
+        apply(weakMapSet, tradePromises, [promise, record]);
         // Keep fire-and-forget rejections handled and let callers observe the original Promise.
         apply(promiseThen, promise, [undefined, ignore]);
         return promise;
