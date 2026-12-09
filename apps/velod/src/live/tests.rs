@@ -798,7 +798,7 @@ async fn fixture_process() {
     let network = match environment {
         Environment::Testnet => HyperliquidEnvironment::Testnet,
         Environment::Mainnet => HyperliquidEnvironment::Mainnet,
-        Environment::Paper => panic!("expected a signed fixture environment"),
+        Environment::Paper | Environment::Replay => panic!("expected a signed fixture environment"),
     };
     let ws = env::var(WS_ENV).unwrap().parse().unwrap();
     let info = env::var(INFO_ENV).unwrap().parse().unwrap();
@@ -880,6 +880,7 @@ async fn fixture_process() {
         Some(execution),
         Some(markets),
         reports,
+        None,
     )
     .await
     .unwrap();

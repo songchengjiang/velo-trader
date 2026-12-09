@@ -19,9 +19,10 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time", "process"] }
 velo-command.workspace = true
+velo-replay.workspace = true
 
 [dev-dependencies]
 engine-dylib = { workspace = true, features = ["recovery-fixture"] }
 futures-util = { version = "0.3", features = ["sink"] }
-tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }
 tokio-tungstenite = "0.30"

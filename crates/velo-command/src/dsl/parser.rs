@@ -9,8 +9,8 @@ use rust_decimal::Decimal;
 
 use super::{
     Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
-    MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, RequiredCapability,
-    StrategyCommand, StrategyParameter, UnaryOp, Unit,
+    MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, ReplayCommand, ReplayInput,
+    RequiredCapability, StrategyCommand, StrategyParameter, UnaryOp, Unit,
     expr::require,
     lex::{Kind, Token, lex},
 };
@@ -253,6 +253,9 @@ impl<'a> Parser<'a> {
             ActionKind::Trailing => self.trailing()?,
             ActionKind::Strategy => Action::Strategy {
                 command: self.strategy()?,
+            },
+            ActionKind::Replay => Action::Replay {
+                command: self.replay()?,
             },
             ActionKind::Handover => {
                 let instrument = self.identifier("an instrument")?.to_owned();
@@ -506,6 +509,106 @@ impl<'a> Parser<'a> {
                 },
             },
         })
+    }
+
+    fn replay(&mut self) -> Result<ReplayCommand, DslError> {
+        let operation = self.next("input, account, start, pause, resume, stop, or status")?;
+        let command = if operation.is("input") {
+            let path = self.next("a quoted Parquet path")?;
+            if path.kind != Kind::Quoted || path.text.is_empty() {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    path.start,
+                    "Expected a nonempty quoted Parquet path",
+                ));
+            }
+            self.expect("from")?;
+            let from = self.replay_time()?;
+            self.expect("to")?;
+            let to = self.replay_time()?;
+            if from > to {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    operation.start,
+                    "Replay from must be at or before to",
+                ));
+            }
+            self.expect("speed")?;
+            let token = self.next("a positive replay speed")?;
+            let speed = Decimal::from_str_exact(token.text)
+                .ok()
+                .filter(|speed| token.kind == Kind::Number(Unit::Scalar) && *speed > Decimal::ZERO)
+                .ok_or_else(|| {
+                    DslError::new(
+                        "invalid_argument",
+                        token.start,
+                        "Expected a positive replay speed",
+                    )
+                })?;
+            ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: path.text.into(),
+                    from,
+                    to,
+                    speed,
+                },
+            }
+        } else if operation.is("status") {
+            ReplayCommand::Status {
+                watch: self.accept("--watch"),
+            }
+        } else if operation.is("start") {
+            ReplayCommand::Start
+        } else if operation.is("pause") {
+            ReplayCommand::Pause
+        } else if operation.is("resume") {
+            ReplayCommand::Resume
+        } else if operation.is("stop") {
+            ReplayCommand::Stop
+        } else if operation.is("account") {
+            self.expect("balance")?;
+            self.accept("USDC");
+            ReplayCommand::Account {
+                balance_usdc: self.replay_decimal("a nonnegative USDC balance", true)?,
+            }
+        } else {
+            return Err(unexpected(operation));
+        };
+        self.expect_end()?;
+        Ok(command)
+    }
+
+    fn replay_decimal(&mut self, expected: &str, allow_zero: bool) -> Result<Decimal, DslError> {
+        let token = self.next(expected)?;
+        Decimal::from_str_exact(token.text)
+            .ok()
+            .filter(|value| {
+                token.kind == Kind::Number(Unit::Scalar)
+                    && (*value > Decimal::ZERO || (allow_zero && value.is_zero()))
+            })
+            .ok_or_else(|| {
+                DslError::new(
+                    "invalid_argument",
+                    token.start,
+                    format!("Expected {expected}"),
+                )
+            })
+    }
+
+    fn replay_time(&mut self) -> Result<u64, DslError> {
+        let token = self.next("Unix milliseconds")?;
+        token
+            .text
+            .parse::<u64>()
+            .ok()
+            .filter(|_| token.kind == Kind::Number(Unit::Scalar))
+            .ok_or_else(|| {
+                DslError::new(
+                    "invalid_argument",
+                    token.start,
+                    "Expected nonnegative Unix milliseconds",
+                )
+            })
     }
 
     fn strategy(&mut self) -> Result<StrategyCommand, DslError> {

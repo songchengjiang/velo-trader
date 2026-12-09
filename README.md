@@ -67,6 +67,47 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 
 CLI 与 `velod` 使用 IPC v5。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
 
+## 回放 BTC 永续 L2 行情
+
+在仓库根目录构建 CLI 和服务。`time` 列为 Unix 毫秒 `int64`，`levels` 列依次包含买档和卖档，每档包含 `px`、`sz` 小数字符串及 `n` 整数。输入行须按 `time` 升序排列，相同毫秒按文件行序回放。
+
+```powershell
+cargo build --locked -p velo-cli -p velod
+$env:Path = "$(rustc --print target-libdir);$env:Path"
+.\target\debug\velod.exe --environment replay --execute
+```
+
+在另一个 PowerShell 窗口启动客户端。
+
+```powershell
+$env:Path = "$(rustc --print target-libdir);$env:Path"
+.\target\debug\velo.exe --environment replay
+```
+
+```text
+velo> replay status
+velo> replay input "C:\Market Data\hyperliquid-btc-perp-l2-2024-01-01-time-levels.parquet" from 1704067200000 to 1704153600000 speed 1000
+velo> replay account balance 10000.00
+velo> replay start
+velo> replay status
+velo> replay status --watch
+velo> query quote
+```
+
+`velod` 启动时初始化本地 BTC 永续回放模块，初始状态为 `idle`。`replay input` 校验文件结构和窗口，然后进入 `ready`。`from` 包含在窗口内，`to` 排除在窗口外。将路径放在引号中，绝对路径可跨不同工作目录使用。`replay start` 才开始处理行情，命令受理后返回提示符，同一服务一次处理一个作业。回放使用本地合约信息和模拟场所，无需交易所连接或凭证。
+
+`replay pause` 在完整帧边界冻结行情进度；`replay resume` 从下一帧继续，等待节奏扣除暂停时间。`replay stop` 可停止运行或暂停中的作业，保留输入配置。再次 `replay start` 会从窗口起点开始。`replay status` 显示当前或最近一次作业的状态、已消费帧数、当前行情时间和失败信息。`--watch` 在作业结束后返回提示符，输入 `q` 并回车或按 Ctrl+C 也可退出观察，服务端继续运行作业。观察期间可用另一个 `velo --environment replay` 客户端控制同一个作业。
+
+`replay account balance <金额>` 可选，用精确小数设定模拟账户的初始 USDC 额度，省略时模拟从零余额开始。每次 `replay start` 应用当前额度并从空仓开始，暂停和继续沿用当前作业的账户与委托。`replay status` 同时显示配置额度和作业实际应用的初始额度。
+
+回放支持普通 `buy`、`sell`、GTC 和 IOC 限价单、`cancel` 与 `cancel all`。通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 检查回报、成交、仓位与权益。订单及成交列表每次返回最近 40 条符合条件的记录。已有回放行情时也可在暂停期间受理委托，成交等待继续后的下一条合格行情。TS 策略可用 `strat start <策略名> for BTC` 在活动回放中启动，使用 `ctx.trade` 走同一模拟执行入口。`strat status` 可查看运行和已完成回放策略的近期回调日志。策略可订阅回放报价和盘口；K 线和公开成交订阅以及带止损止盈、FOK、TWAP、杠杆调整等其他执行命令会返回明确错误。
+
+每个作业按委托受理先后分配同一快照的可见深度，买单从最低卖价开始，卖单从最高买价开始，限价约束每档成交。委托须等待提交帧之后的源文件行，即使相邻两帧的交易所毫秒相同。已经挂起的限价单需要后续可见对手价严格越过限价才能主动成交，盘口触价或同侧挂量减少不构成被动成交，post-only 单仅保留为挂单或被拒绝。IOC 余量立即取消，未成交的 GTC 余量在窗口结束或 `replay stop` 时取消。期末持仓按最后报价中间价估值。
+
+模拟场所使用 BTC 线性永续的加权平均成本。手续费为成交名义金额的 5 bps，按 USDC 精度逐笔舍入。模拟账户以 1 倍名义敞口占用权益，受理和实际成交都受权益检查，已挂委托不预留保证金。现金等于初始额度加已实现盈亏再减手续费，权益再计入按中间价计算的未实现盈亏。该模型省略资金费、清算、被动排队、滑点冲击和跨快照深度持续性。
+
+回放在处理每帧前将虚拟时钟推进到源毫秒。报价缓存按该时钟计算 30 秒有效期，同毫秒的两帧之间经过 0 毫秒。`velod` 的 `replay_frame` 行情诊断中，`source_sequence` 是从 1 开始的 Parquet 行号，`quote_fresh_before_publish` 和 `quote_fresh_after_publish` 记录发布前后的缓存查询结果。
+
 ## 运行 TypeScript 策略
 
 在仓库根目录运行 `cargo build --locked --workspace`。示例 `observe_btc` 是只读策略，可以在 `paper`、`testnet` 和 `mainnet` 运行。`paper` 按顺序回放三组固定的 BTC 报价和公开成交。测试网和主网支持订阅所选 Hyperliquid 永续或现货品种的公开行情。

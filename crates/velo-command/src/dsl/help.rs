@@ -264,6 +264,21 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         ],
     },
     CommandHelp {
+        name: ActionKind::Replay.as_str(),
+        syntax: "replay input \"<Parquet path>\" from <unix-ms> to <unix-ms> speed <multiplier> | replay <start|pause|resume|stop> | replay status [--watch] | replay account balance [USDC] <amount>",
+        description: "Configure a BTC L2 replay in velod, then run it with replay start. The start is inclusive and the end is exclusive. Pause and resume preserve the current position. Stop retains the configured input for another start. Status reports the current or most recent job. Watch returns when playback ends or when you quit watching.",
+        examples: &[
+            r#"replay input "C:\Market Data\btc.parquet" from 1704067200000 to 1704153600000 speed 1000"#,
+            "replay start",
+            "replay pause",
+            "replay resume",
+            "replay stop",
+            "replay account balance 10000.00",
+            "replay status",
+            "replay status --watch",
+        ],
+    },
+    CommandHelp {
         name: ActionKind::Handover.as_str(),
         syntax: "handover <instrument> to <strategy>",
         description: "Hand over an instrument to another strategy.",

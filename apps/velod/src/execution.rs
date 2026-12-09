@@ -659,7 +659,7 @@ fn prepare_live_order(
     )
 }
 
-fn prepare_order_with(
+pub(crate) fn prepare_order_with(
     command: &CompiledCommand,
     instrument: &dyn Instrument,
     market_price: impl FnOnce(OrderSide, Option<u32>) -> Result<Price, CommandError>,
@@ -755,7 +755,7 @@ fn prepare_order_with(
     Ok(order)
 }
 
-fn explicit_order_quantity(
+pub(crate) fn explicit_order_quantity(
     instrument: &dyn Instrument,
     order: &TestnetOrder,
     amount: &Expr,

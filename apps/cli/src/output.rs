@@ -10,8 +10,8 @@ use velo_command::{
     protocol::{
         AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
         CloseBatchResult, CommandResult, ExchangeResult, InstrumentInfo, MarketProduct,
-        ProtectedEntryResult, ProtectionKind, RecoveryState, ScaleOrderOutcome, ScaleResult,
-        TwapHistoryRow,
+        ProtectedEntryResult, ProtectionKind, RecoveryState, ReplayAccount, ReplayStatus,
+        ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -74,6 +74,44 @@ pub fn write_result(output: &mut impl Write, result: &CommandResult) -> io::Resu
         write_exchange(output, exchange)?;
     }
     Ok(())
+}
+
+pub(crate) fn write_replay_status(
+    output: &mut impl Write,
+    status: &ReplayStatus,
+) -> io::Result<()> {
+    let job = status
+        .job_id
+        .map_or_else(|| "-".to_owned(), |id| id.to_string());
+    let time = status
+        .time_ms
+        .map_or_else(|| "-".to_owned(), |time| time.to_string());
+    writeln!(
+        output,
+        "  Replay {} | Job {job} | Frames {} | Market time (ms) {time}",
+        status.state.as_str(),
+        status.frames
+    )?;
+    write_replay_account(output, "Configured account", &status.configured_account, "")?;
+    if let Some(account) = &status.job_account {
+        write_replay_account(output, "Job account", account, " | Initial position flat")?;
+    }
+    if let Some(error) = &status.error {
+        writeln!(output, "  Error  {error}")?;
+    }
+    Ok(())
+}
+
+fn write_replay_account(
+    output: &mut impl Write,
+    label: &str,
+    account: &ReplayAccount,
+    position: &str,
+) -> io::Result<()> {
+    let balance = account
+        .balance_usdc
+        .map_or_else(|| "unset".to_owned(), |amount| amount.to_string());
+    writeln!(output, "  {label} | Balance (USDC) {balance}{position}")
 }
 
 fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Result<()> {
@@ -165,6 +203,29 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             Ok(())
         }
         ExchangeResult::StrategyRuns(runs) => write_strategy_runs(output, runs),
+        ExchangeResult::ReplayStatus(status) => write_replay_status(output, status),
+        ExchangeResult::ReplayBalance(balance) => table(
+            output,
+            "Replay Account (USDC)",
+            [
+                "Initial",
+                "Cash",
+                "Realized PnL",
+                "Unrealized PnL",
+                "Fees",
+                "Equity",
+            ],
+            [[
+                balance.initial_usdc,
+                balance.cash_usdc,
+                balance.realized_pnl_usdc,
+                balance.unrealized_pnl_usdc,
+                balance.fees_usdc,
+                balance.equity_usdc,
+            ]
+            .map(|amount| amount.to_string())],
+            "",
+        ),
         ExchangeResult::Order(report) => write_order(output, report),
         ExchangeResult::Scale(result) => write_scale(output, result),
         ExchangeResult::ProtectedEntry(result) => write_protected_entry(output, result),
@@ -870,7 +931,14 @@ fn write_order(output: &mut impl Write, order: &OrderStatusReport) -> io::Result
             field("Time in Force", time_in_force(order)),
             field("Reduce Only", order.reduce_only),
             field("Updated (ns)", order.ts_last),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            order
+                .cancel_reason
+                .as_deref()
+                .map(|reason| field("Reason", reason)),
+        ),
         "",
     )
 }

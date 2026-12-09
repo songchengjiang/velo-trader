@@ -26,7 +26,7 @@ const CALLBACK_CAPACITY: usize = 256;
 const MAX_UNLINKED_FILLS: usize = 1024;
 
 #[derive(Default)]
-pub(super) struct StrategyExecution {
+pub(crate) struct StrategyExecution {
     runs: HashMap<(StrategyId, InstrumentId), Run>,
     unlinked_fills: VecDeque<(FillReport, bool)>,
 }
@@ -47,7 +47,7 @@ struct Order {
 }
 
 impl StrategyExecution {
-    pub(super) fn subscribe(
+    pub(crate) fn subscribe(
         &mut self,
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
@@ -63,6 +63,36 @@ impl StrategyExecution {
             },
         );
         receiver
+    }
+
+    pub(crate) fn project_order(&mut self, owner: &StrategyOrderOwner, report: &OrderStatusReport) {
+        let key = (owner.strategy_id, report.instrument_id);
+        if let Some(run) = self.runs.get_mut(&key) {
+            let mut events = Vec::new();
+            run.order_report(owner, report, &mut events);
+            self.publish(key, events);
+        }
+    }
+
+    pub(crate) fn project_fill(
+        &mut self,
+        owner: &StrategyOrderOwner,
+        instrument: &InstrumentAny,
+        report: &FillReport,
+    ) {
+        let key = (owner.strategy_id, report.instrument_id);
+        if let Some(run) = self.runs.get_mut(&key) {
+            let mut events = Vec::new();
+            run.fill_at(
+                owner,
+                instrument,
+                report,
+                false,
+                report.ts_init,
+                &mut events,
+            );
+            self.publish(key, events);
+        }
     }
 
     pub(super) async fn order(
@@ -361,6 +391,25 @@ impl Run {
         reconciliation: bool,
         events: &mut Vec<Event>,
     ) {
+        self.fill_at(
+            owner,
+            instrument,
+            report,
+            reconciliation,
+            get_atomic_clock_realtime().get_time_ns(),
+            events,
+        );
+    }
+
+    fn fill_at(
+        &mut self,
+        owner: &StrategyOrderOwner,
+        instrument: &InstrumentAny,
+        report: &FillReport,
+        reconciliation: bool,
+        position_time: UnixNanos,
+        events: &mut Vec<Event>,
+    ) {
         let order = self.orders.entry(owner.client_order_id).or_default();
         let id = report.instrument_id;
         // A confirmed execution proves the venue accepted the order even if open never arrived.
@@ -403,7 +452,9 @@ impl Run {
             None,
         );
         events.push(Event::OrderFilled(fill.clone()));
-        if let Err(error) = self.update_position(instrument, &fill, owner.reduce_only, events) {
+        if let Err(error) =
+            self.update_position(instrument, &fill, owner.reduce_only, position_time, events)
+        {
             eprintln!(
                 "Could not apply strategy position fill {}: {error}",
                 fill.trade_id
@@ -419,9 +470,9 @@ impl Run {
         instrument: &InstrumentAny,
         fill: &OrderFilled,
         reduce_only: bool,
+        now: UnixNanos,
         events: &mut Vec<Event>,
     ) -> Result<(), Box<dyn std::error::Error + '_>> {
-        let now = get_atomic_clock_realtime().get_time_ns();
         let event_id = |kind: &str| stable_id(&[fill.event_id.as_str(), kind]);
         let Some(position) = &mut self.position else {
             if !reduce_only {
@@ -554,7 +605,7 @@ fn order_event_id(owner: &StrategyOrderOwner, instrument_id: InstrumentId, kind:
     ])
 }
 
-fn stable_id(parts: &[&str]) -> UUID4 {
+pub(crate) fn stable_id(parts: &[&str]) -> UUID4 {
     let mut hash = Sha256::new();
     for part in parts {
         hash.update(part.as_bytes());

@@ -125,13 +125,25 @@ pub fn parse_ws_order_book_deltas(
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderBookDeltas> {
+    parse_ws_order_book_deltas_with_sequence(book, instrument, ts_init, 0)
+}
+
+/// Parses a complete L2 snapshot with a sequence supplied by the data source.
+pub fn parse_ws_order_book_deltas_with_sequence(
+    book: &WsBookData,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+    sequence: u64,
+) -> anyhow::Result<OrderBookDeltas> {
     let ts_event = millis_to_nanos(book.time)?;
     let bids = &book.levels[0];
     let asks = &book.levels[1];
     let mut deltas = Vec::with_capacity(1 + bids.len() + asks.len());
 
     // Treat every book payload as a snapshot: clear existing depth and rebuild it
-    deltas.push(OrderBookDelta::clear(instrument.id(), 0, ts_event, ts_init));
+    deltas.push(OrderBookDelta::clear(
+        instrument.id(), sequence, ts_event, ts_init,
+    ));
 
     for level in bids {
         let price = parse_price(level.px, instrument, "book.bid.px")?;
@@ -148,7 +160,7 @@ pub fn parse_ws_order_book_deltas(
             BookAction::Add,
             order,
             RecordFlag::F_SNAPSHOT as u8,
-            0, // sequence
+            sequence,
             ts_event,
             ts_init,
         );
@@ -171,7 +183,7 @@ pub fn parse_ws_order_book_deltas(
             BookAction::Add,
             order,
             RecordFlag::F_SNAPSHOT as u8,
-            0, // sequence
+            sequence,
             ts_event,
             ts_init,
         );

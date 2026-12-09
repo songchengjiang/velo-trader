@@ -3,7 +3,7 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 use engine_dylib::hyperliquid::{OrderGate, OrderGuard, TestnetMarketCatalog, request_quote_for};
 use nautilus_model::{
     enums::OrderSide,
-    identifiers::InstrumentId,
+    identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
 use rust_decimal::Decimal;
@@ -25,6 +25,7 @@ use crate::{
     execution::{AccountQuery, close},
     live::{LiveExecution, order_denial},
     market_data::{MarketFeed, MarketQuotes, StrategyFeeds},
+    replay::{ReplayBinding, ReplayJobs, execution::SimVenue},
     reporting::{Report, Reports},
     strategy::StrategyManager,
 };
@@ -39,6 +40,13 @@ pub(crate) struct StrategyQueries {
     quotes: MarketQuotes,
     execution: Option<Arc<LiveExecution>>,
     markets: Option<Arc<TestnetMarketCatalog>>,
+    replay: Option<ReplayBinding>,
+}
+
+struct ReplayDispatch<'a> {
+    instrument: &'a InstrumentAny,
+    execution: Option<&'a SimVenue>,
+    owner: Option<StrategyId>,
 }
 
 impl StrategyQueries {
@@ -54,6 +62,7 @@ impl StrategyQueries {
             quotes: MarketQuotes::new(market_data),
             execution,
             markets,
+            replay: None,
         }
     }
 
@@ -61,11 +70,28 @@ impl StrategyQueries {
         self.quotes.feeds()
     }
 
+    pub(crate) fn with_replay(mut self, binding: ReplayBinding) -> Self {
+        self.quotes = binding.quotes.clone();
+        self.replay = Some(binding);
+        self
+    }
+
+    fn replay_scope(&self, owner: Option<StrategyId>) -> Option<ReplayDispatch<'_>> {
+        self.replay.as_ref().map(|binding| ReplayDispatch {
+            instrument: &binding.instrument,
+            execution: Some(&binding.execution),
+            owner,
+        })
+    }
+
     pub(crate) async fn execution_events(
         &self,
         strategy_id: nautilus_model::identifiers::StrategyId,
         instrument_id: InstrumentId,
     ) -> Option<tokio::sync::mpsc::Receiver<velo_command::strategy::StrategyExecutionEvent>> {
+        if let Some(binding) = &self.replay {
+            return Some(binding.execution.subscribe(strategy_id));
+        }
         let live = self.execution.as_ref()?;
         Some(
             live.subscribe_strategy_execution(strategy_id, instrument_id)
@@ -109,7 +135,7 @@ impl StrategyQueries {
         trade: StrategyTrade,
         guard: Option<OrderGuard>,
     ) -> Result<Value, CommandError> {
-        let simulated = self.environment == Environment::Paper;
+        let simulated = matches!(self.environment, Environment::Paper | Environment::Replay);
         if !simulated && self.execution.is_none() {
             return Err(crate::command::unconfigured_account(
                 self.environment,
@@ -143,6 +169,7 @@ impl StrategyQueries {
             self.execution.as_deref().filter(|_| !simulated),
             self.markets.as_deref(),
             guard,
+            self.replay_scope(Some(StrategyId::new(run_id))),
         )
         .await?;
 
@@ -251,13 +278,18 @@ impl StrategyQueries {
             self.execution.as_deref(),
             self.markets.as_deref(),
             None,
+            self.replay_scope(None),
         )
         .await?;
 
         let serialization_error = |error: serde_json::Error| {
             CommandError::new("strategy_query_serialization_failed", error.to_string())
         };
-        let mut data = if let Some(exchange) = result.exchange {
+        let mut data = if let (Some(binding), Some(ExchangeResult::ReplayBalance(_))) =
+            (&self.replay, &result.exchange)
+        {
+            serde_json::to_value(binding.execution.account_state()?).map_err(serialization_error)?
+        } else if let Some(exchange) = result.exchange {
             serde_json::to_value(exchange)
                 .map_err(serialization_error)?
                 .as_object_mut()
@@ -586,6 +618,7 @@ pub async fn run(
     execution: Option<Arc<LiveExecution>>,
     markets: Option<Arc<TestnetMarketCatalog>>,
     reports: Reports,
+    replay: Option<Arc<ReplayJobs>>,
 ) -> io::Result<()> {
     let network = crate::hyperliquid_network(environment);
     if execution
@@ -610,12 +643,14 @@ pub async fn run(
         quotes: MarketQuotes::with_strategy_source(market_data, strategy_events.as_deref()),
         execution,
         markets: markets.clone(),
+        replay: None,
     };
     let strategies = Arc::new(StrategyManager::new(
         environment,
         strategy_events,
         markets,
         commands.clone(),
+        replay.clone(),
     ));
     tokio::pin!(shutdown);
     let result = loop {
@@ -630,14 +665,18 @@ pub async fn run(
                     let commands = commands.clone();
                     let reports = reports.clone();
                     let strategies = strategies.clone();
+                    let replay = replay.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve(stream, &commands, &reports, &strategies).await;
+                        serve(stream, &commands, &reports, &strategies, replay.as_deref()).await;
                     });
                 }
             }
         }
     };
+    if let Some(replay) = replay {
+        replay.shutdown();
+    }
     strategies.shutdown().await;
     result
 }
@@ -647,6 +686,7 @@ async fn serve(
     commands: &StrategyQueries,
     reports: &Reports,
     strategies: &StrategyManager,
+    replay: Option<&ReplayJobs>,
 ) {
     let environment = commands.environment;
     let execution = commands.execution.as_deref();
@@ -660,15 +700,26 @@ async fn serve(
                 execution,
                 markets,
                 Some(strategies),
+                replay,
             )
             .await
             {
                 Ok(result) => {
-                    let simulated = match &result.exchange {
-                        Some(ExchangeResult::StrategyRuns(_)) => environment == Environment::Paper,
-                        _ => {
-                            execution.is_none()
-                                && (environment != Environment::Mainnet || markets.is_none())
+                    let simulated = if environment == Environment::Replay {
+                        result.command.action.creates_order()
+                            || matches!(
+                                result.command.action,
+                                Action::Cancel { .. } | Action::CancelAll
+                            )
+                    } else {
+                        match &result.exchange {
+                            Some(ExchangeResult::StrategyRuns(_)) => {
+                                environment == Environment::Paper
+                            }
+                            _ => {
+                                execution.is_none()
+                                    && (environment != Environment::Mainnet || markets.is_none())
+                            }
                         }
                     };
                     Reply::CommandResult { simulated, result }
@@ -703,7 +754,16 @@ async fn dispatch(
     markets: Option<&TestnetMarketCatalog>,
 ) -> Result<CommandResult, CommandError> {
     let quotes = MarketQuotes::new(market_data.cloned());
-    dispatch_request(request, environment, &quotes, execution, markets, None).await
+    dispatch_request(
+        request,
+        environment,
+        &quotes,
+        execution,
+        markets,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn dispatch_request(
@@ -713,8 +773,20 @@ async fn dispatch_request(
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
     strategies: Option<&StrategyManager>,
+    replay: Option<&ReplayJobs>,
 ) -> Result<CommandResult, CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
+    if let Action::Replay { command } = &result.command.action {
+        let replay = replay.ok_or_else(|| {
+            CommandError::new(
+                "replay_environment_required",
+                "Connect to velod --environment replay to use replay commands",
+            )
+        })?;
+        let status = replay.handle(command).await?;
+        result.exchange = Some(ExchangeResult::ReplayStatus(status));
+        return Ok(result);
+    }
     if let Action::Strategy { command } = &result.command.action
         && let Some(strategies) = strategies
     {
@@ -736,14 +808,21 @@ async fn dispatch_request(
         ));
         return Ok(result);
     }
+    let binding = replay.and_then(ReplayJobs::binding);
+    let scope = replay.map(|replay| ReplayDispatch {
+        instrument: replay.instrument(),
+        execution: binding.as_ref().map(|binding| binding.execution.as_ref()),
+        owner: None,
+    });
     dispatch_compiled(
         request,
         result,
         environment,
-        quotes,
+        binding.as_ref().map_or(quotes, |binding| &binding.quotes),
         execution,
         markets,
         None,
+        scope,
     )
     .await
 }
@@ -756,7 +835,9 @@ async fn dispatch_compiled(
     execution: Option<&LiveExecution>,
     markets: Option<&TestnetMarketCatalog>,
     guard: Option<OrderGuard>,
+    replay: Option<ReplayDispatch<'_>>,
 ) -> Result<CommandResult, CommandError> {
+    let replay_instrument = replay.as_ref().map(|scope| scope.instrument);
     // Capture readiness before market lookup or any async sizing/risk preparation.
     let guarded;
     let execution = match execution {
@@ -785,61 +866,64 @@ async fn dispatch_compiled(
             "Mainnet order and account commands require velod --environment mainnet --execute",
         ));
     }
-    match &result.command.action {
-        Action::Halt | Action::Resume => {
-            let live = risk_execution(execution, environment)?;
-            let paused = matches!(result.command.action, Action::Halt);
-            result.exchange = Some(ExchangeResult::RiskStatus(
-                live.set_risk_paused(paused).await?,
-            ));
+    if replay.is_none() {
+        match &result.command.action {
+            Action::Halt | Action::Resume => {
+                let live = risk_execution(execution, environment)?;
+                let paused = matches!(result.command.action, Action::Halt);
+                result.exchange = Some(ExchangeResult::RiskStatus(
+                    live.set_risk_paused(paused).await?,
+                ));
+                return Ok(result);
+            }
+            Action::Query { target, .. } if target == "risk" => {
+                let live = risk_execution(execution, environment)?;
+                result.exchange = Some(ExchangeResult::RiskStatus(live.risk_status().await?));
+                return Ok(result);
+            }
+            _ => {}
+        }
+        if let Action::Query { target, .. } = &result.command.action {
+            let exchange = match target.as_str() {
+                "status" => Some(ExchangeResult::RecoveryStatus(match execution {
+                    Some(live) => live.recovery_status().await?,
+                    None => RecoveryStatus::default(),
+                })),
+                "pending" => Some(ExchangeResult::PendingOrders(match execution {
+                    Some(live) => live.pending_orders().await?,
+                    None => PendingOrders::default(),
+                })),
+                _ => None,
+            };
+            if exchange.is_some() {
+                result.exchange = exchange;
+                return Ok(result);
+            }
+        }
+        if request.instrument.is_none()
+            && let Some(query) = AccountQuery::from_action(&result.command.action)
+        {
+            let live = execution.ok_or_else(|| {
+                crate::command::unconfigured_account(environment, "query the account")
+            })?;
+            let exchange = query
+                .execute(live)
+                .await
+                .map_err(|error| execution_error(environment, error))?;
+            result.exchange = Some(exchange);
             return Ok(result);
         }
-        Action::Query { target, .. } if target == "risk" => {
-            let live = risk_execution(execution, environment)?;
-            result.exchange = Some(ExchangeResult::RiskStatus(live.risk_status().await?));
-            return Ok(result);
+        if matches!(result.command.action, Action::CloseAll)
+            && result.command.instrument.is_none()
+            && request.instrument.is_none()
+        {
+            return close_all(result, execution, &request.expression, None, quotes).await;
         }
-        _ => {}
-    }
-    if let Action::Query { target, .. } = &result.command.action {
-        let exchange = match target.as_str() {
-            "status" => Some(ExchangeResult::RecoveryStatus(match execution {
-                Some(live) => live.recovery_status().await?,
-                None => RecoveryStatus::default(),
-            })),
-            "pending" => Some(ExchangeResult::PendingOrders(match execution {
-                Some(live) => live.pending_orders().await?,
-                None => PendingOrders::default(),
-            })),
-            _ => None,
-        };
-        if exchange.is_some() {
-            result.exchange = exchange;
-            return Ok(result);
-        }
-    }
-    if request.instrument.is_none()
-        && let Some(query) = AccountQuery::from_action(&result.command.action)
-    {
-        let live = execution.ok_or_else(|| {
-            crate::command::unconfigured_account(environment, "query the account")
-        })?;
-        let exchange = query
-            .execute(live)
-            .await
-            .map_err(|error| execution_error(environment, error))?;
-        result.exchange = Some(exchange);
-        return Ok(result);
-    }
-    if matches!(result.command.action, Action::CloseAll)
-        && result.command.instrument.is_none()
-        && request.instrument.is_none()
-    {
-        return close_all(result, execution, &request.expression, None, quotes).await;
     }
     let offline;
     let catalog = match markets {
         Some(markets) => markets.instruments(),
+        None if let Some(instrument) = replay_instrument => std::slice::from_ref(instrument),
         None => {
             offline = [InstrumentAny::CryptoPerpetual(crate::command::instrument()?)];
             &offline
@@ -865,6 +949,7 @@ async fn dispatch_compiled(
             .instrument
             .as_deref()
             .or(request.instrument.as_deref())
+            .or_else(|| replay_instrument.map(|_| "BTC"))
             .ok_or_else(|| {
                 let hint = if action.supports_explicit_trade_instrument() {
                     "Add 'for <symbol>' to this command, or select an instrument with 'use <symbol>' or '--instrument <symbol>'."
@@ -895,7 +980,7 @@ async fn dispatch_compiled(
                 )
             })?,
     };
-    if matches!(result.command.action, Action::CloseAll) {
+    if replay.is_none() && matches!(result.command.action, Action::CloseAll) {
         if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
             return Err(CommandError::new(
                 "unsupported_market_command",
@@ -915,6 +1000,27 @@ async fn dispatch_compiled(
         || matches!(&result.command.action, Action::Query { target, .. } if target == "instrument")
     {
         result.exchange = Some(ExchangeResult::Instrument(instrument_info(instrument)));
+        return Ok(result);
+    }
+
+    if let Some(scope) = replay
+        && !matches!(&result.command.action, Action::Query { target, .. } if target == "quote")
+    {
+        let simulation = scope.execution.ok_or_else(|| {
+            CommandError::new(
+                "replay_not_started",
+                "Start a replay job before querying its simulated account or trading",
+            )
+        })?;
+        let scoped_positions = matches!(
+            &result.command.action,
+            Action::Query { target, instrument, .. } if target == "positions" && (instrument.is_some() || request.instrument.is_some())
+        );
+        result.exchange = Some(if scoped_positions {
+            simulation.position_details()?
+        } else {
+            simulation.dispatch(&result.command, scope.owner)?
+        });
         return Ok(result);
     }
 
@@ -941,8 +1047,12 @@ async fn dispatch_compiled(
                 ..
             } | Action::Close { .. }
         );
-    let mut quote = crate::hyperliquid_network(environment)
-        .and_then(|network| quotes.fresh(network, instrument.id()));
+    let mut quote = if environment == Environment::Replay {
+        quotes.fresh_default(instrument.id())
+    } else {
+        crate::hyperliquid_network(environment)
+            .and_then(|network| quotes.fresh(network, instrument.id()))
+    };
     if quote_required
         && quote.is_none()
         && let Some(markets) = markets
@@ -970,7 +1080,9 @@ async fn dispatch_compiled(
             .await
             .map_err(|error| execution_error(environment, error))
     } else {
-        let environment = if markets.is_some() || environment == Environment::Mainnet {
+        let environment = if markets.is_some()
+            || matches!(environment, Environment::Mainnet | Environment::Replay)
+        {
             environment
         } else {
             Environment::Paper
