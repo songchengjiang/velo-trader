@@ -23,6 +23,7 @@ use crate::{
     reporting::{ExecutionStatus, Report, Reports},
 };
 
+mod ack_writer;
 pub(crate) mod strategy_execution;
 use strategy_execution::StrategyExecution;
 
@@ -48,6 +49,7 @@ pub struct LiveExecution {
     recovery: watch::Sender<()>,
     recovery_progress: watch::Sender<RecoveryProgress>,
     recovery_gate: OrderGate,
+    ack_flush_failed: Arc<Mutex<bool>>,
     strategy_execution: Arc<Mutex<StrategyExecution>>,
     reports: Reports,
 }
@@ -75,10 +77,12 @@ impl LiveExecution {
             recovery,
             recovery_progress,
             recovery_gate: OrderGate::new(OrderDenial::Recovering),
+            ack_flush_failed: Arc::default(),
             strategy_execution: Arc::default(),
             reports,
         });
         tokio::spawn(Arc::clone(&live).consume_execution(events));
+        tokio::spawn(Arc::clone(&live).write_acknowledgments());
         tokio::spawn(Arc::clone(&live).recover(requests));
         live
     }
@@ -295,18 +299,14 @@ impl LiveExecution {
             self.recovery_progress.send_modify(|progress| {
                 progress.state = RecoveryState::Initializing;
             });
-            let (orders, fills) = tokio::join!(self.recover_orders(), self.recover_fills());
-            let native = self.journal.unconfirmed_counts().await;
-            let complete = orders.as_ref().is_ok_and(|complete| *complete)
-                && fills.is_ok()
-                && native.as_ref().is_ok_and(|(_, native)| *native == 0)
+            let reconciled = self.reconcile().await;
+            let complete = reconciled.as_ref().is_ok_and(|complete| *complete)
                 && connection.ready
                 && connection_gate.state().ready
                 && connection_gate.state().generation == connection.generation
                 && self.recovery_gate.state().generation == gate_generation;
-            let last_error = orders
+            let last_error = reconciled
                 .err()
-                .or_else(|| fills.err())
                 .map(|error| error.chars().take(240).collect());
             self.recovery_progress.send_replace(RecoveryProgress {
                 state: if complete {
@@ -329,6 +329,21 @@ impl LiveExecution {
                 }
             }
         }
+    }
+
+    async fn reconcile(&self) -> Result<bool, String> {
+        let flush_error = |error| format!("Could not persist order acknowledgments: {error}");
+        self.flush_acknowledgments().await.map_err(flush_error)?;
+        let (orders, fills) = tokio::join!(self.recover_orders(), self.recover_fills());
+        let orders = orders?;
+        fills?;
+        let (_, native) = self
+            .journal
+            .unconfirmed_counts()
+            .await
+            .map_err(|error| format!("Could not read unconfirmed order counts: {error}"))?;
+        self.flush_acknowledgments().await.map_err(flush_error)?;
+        Ok(orders && native == 0)
     }
 
     async fn recover_orders(&self) -> Result<bool, String> {

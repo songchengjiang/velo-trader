@@ -19,6 +19,10 @@ use velo_command::{
     protocol::{PendingOrder, PendingOrders},
 };
 
+#[cfg(test)]
+use crate::strategy::latency_probe;
+
+mod acknowledgments;
 mod risk;
 
 pub(crate) use risk::{RiskAdmissionError, RiskLimits, RiskOrderIntent, RiskSnapshot};
@@ -48,6 +52,7 @@ pub(crate) enum JournalError {
 pub(crate) struct Journal {
     connection: Arc<Mutex<Connection>>,
     account: Arc<str>,
+    acknowledgments: Arc<acknowledgments::AckBuffer>,
     risk_recovery_cursors: Arc<Mutex<HashMap<String, i64>>>,
 }
 
@@ -71,6 +76,7 @@ pub(crate) struct StrategyOrderOwner {
     pub reduce_only: bool,
 }
 
+#[derive(Clone)]
 struct OrderState {
     status: OrderStatus,
     venue_timestamp: Option<i64>,
@@ -160,6 +166,7 @@ impl Journal {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             account: Arc::from(account),
+            acknowledgments: Arc::new(acknowledgments::AckBuffer::open(path)?),
             risk_recovery_cursors: Arc::default(),
         })
     }
@@ -207,34 +214,16 @@ impl Journal {
         report: &OrderStatusReport,
     ) -> Result<bool, JournalError> {
         // The adapter stamps submission acknowledgements with the local clock.
-        self.record_status(report, None).await
+        self.stage_ack(OrderFact::from_report(report, None)?).await
     }
 
     pub(crate) async fn record_order_update(
         &self,
         report: &OrderStatusReport,
     ) -> Result<bool, JournalError> {
-        self.record_status(report, Some(timestamp(report.ts_last.as_u64())?))
+        let venue_timestamp = Some(timestamp(report.ts_last.as_u64())?);
+        self.record_fact(OrderFact::from_report(report, venue_timestamp)?)
             .await
-    }
-
-    async fn record_status(
-        &self,
-        report: &OrderStatusReport,
-        venue_timestamp: Option<i64>,
-    ) -> Result<bool, JournalError> {
-        self.record_fact(OrderFact {
-            venue_order_id: report.venue_order_id.to_string(),
-            client_order_id: report.client_order_id.map(|id| id.to_string()),
-            instrument_id: Some(report.instrument_id.to_string()),
-            state: OrderState {
-                status: report.order_status,
-                venue_timestamp,
-                filled_qty: Some(report.filled_qty.as_decimal()),
-            },
-            payload: serde_json::to_string(report)?,
-        })
-        .await
     }
 
     pub(crate) async fn record_recovery(
@@ -298,7 +287,7 @@ impl Journal {
     ) -> Result<bool, JournalError> {
         let cloid = cloid.to_owned();
         let code = code.to_owned();
-        self.run(move |connection, account| {
+        self.write_authoritative_order_fact(move |connection, account| {
             let changed = connection.execute(
                 "UPDATE order_intents SET rejection = ?3
                  WHERE account = ?1 AND cloid = ?2 AND venue_order_id IS NULL AND rejection IS NULL",
@@ -346,16 +335,15 @@ impl Journal {
     }
 
     pub(crate) async fn unconfirmed_counts(&self) -> Result<(u32, u32), JournalError> {
-        self.run(|connection, account| Ok(count_unconfirmed(connection, account)?))
+        self.run_ack_read(|connection, account| Ok(count_unconfirmed(connection, account)?))
             .await
     }
 
     pub(crate) async fn unconfirmed_orders(&self) -> Result<PendingOrders, JournalError> {
-        self.run(|connection, account| {
-            let transaction = connection.transaction()?;
-            let (regular, native) = count_unconfirmed(&transaction, account)?;
+        self.run_ack_read(|connection, account| {
+            let (regular, native) = count_unconfirmed(connection, account)?;
             let orders = {
-                let mut statement = transaction.prepare(
+                let mut statement = connection.prepare(
                     "SELECT request_id, cloid, instrument, intent FROM (
                         SELECT 0 AS native, rowid AS sequence, client_order_id AS request_id,
                             cloid, NULL AS instrument, intent
@@ -377,7 +365,6 @@ impl Journal {
                     })?
                     .collect::<Result<_, _>>()?
             };
-            transaction.commit()?;
             Ok(PendingOrders {
                 total: regular.saturating_add(native),
                 orders,
@@ -387,7 +374,7 @@ impl Journal {
     }
 
     pub(crate) async fn pending(&self) -> Result<Vec<String>, JournalError> {
-        self.run(|connection, account| {
+        self.run_ack_read(|connection, account| {
             let mut statement = connection.prepare(
                 "SELECT intent.cloid FROM order_intents AS intent
                  WHERE intent.account = ?1 AND intent.rejection IS NULL AND COALESCE((
@@ -406,7 +393,7 @@ impl Journal {
     pub(crate) async fn full_position_protection_cloids(
         &self,
     ) -> Result<HashSet<String>, JournalError> {
-        self.run(|connection, account| {
+        self.run_ack_read(|connection, account| {
             let mut statement = connection.prepare(
                 "SELECT cloid, intent FROM order_intents
                  WHERE account = ?1 AND rejection IS NULL
@@ -436,10 +423,9 @@ impl Journal {
         let venue_order_id = report.venue_order_id.to_string();
         let client_order_id = report.client_order_id.map(|id| id.to_string());
         let payload = serde_json::to_string(report)?;
-        self.run(move |connection, account| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write_authoritative_order_fact(move |connection, account| {
             if !link_order(
-                &transaction,
+                connection,
                 account,
                 &venue_order_id,
                 client_order_id.as_deref(),
@@ -447,12 +433,11 @@ impl Journal {
             )? {
                 return Ok(false);
             }
-            let inserted = transaction.execute(
+            let inserted = connection.execute(
                 "INSERT INTO fills (account, instrument_id, trade_id, payload) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (account, instrument_id, trade_id) DO NOTHING",
                 params![account, instrument_id, trade_id, payload],
             )?;
-            transaction.commit()?;
             Ok(inserted > 0)
         })
         .await
@@ -464,7 +449,7 @@ impl Journal {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
     ) -> Result<Option<StrategyOrderOwner>, JournalError> {
-        self.run(move |connection, account| {
+        self.run_ack_read(move |connection, account| {
             let row = connection
                 .query_row(
                     "SELECT i.intent, i.client_order_id, r.order_type, r.reduce_only
@@ -509,63 +494,8 @@ impl Journal {
     }
 
     async fn record_fact(&self, fact: OrderFact) -> Result<bool, JournalError> {
-        self.run(move |connection, account| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !link_order(
-                &transaction,
-                account,
-                &fact.venue_order_id,
-                fact.client_order_id.as_deref(),
-                fact.instrument_id.as_deref(),
-            )? {
-                return Ok(false);
-            }
-            let previous = transaction
-                .query_row(
-                    "SELECT status, venue_timestamp_ns, filled_qty FROM order_events
-                     WHERE account = ?1 AND venue_order_id = ?2 ORDER BY sequence DESC LIMIT 1",
-                    params![account, fact.venue_order_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let mut state = fact.state;
-            if let Some((status, venue_timestamp, filled_qty)) = previous {
-                let previous = OrderState {
-                    status: status
-                        .parse()
-                        .map_err(|_| JournalError::Invalid("stored order status"))?,
-                    venue_timestamp,
-                    filled_qty: filled_qty.as_deref().map(parse_quantity).transpose()?,
-                };
-                state.filled_qty = state.filled_qty.or(previous.filled_qty);
-                if !state.advances(&previous) {
-                    transaction.commit()?;
-                    return Ok(false);
-                }
-            }
-            transaction.execute(
-                "INSERT INTO order_events
-                    (account, venue_order_id, venue_timestamp_ns, status, terminal, filled_qty, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    account,
-                    fact.venue_order_id,
-                    state.venue_timestamp,
-                    state.status.as_ref(),
-                    state.status.is_closed(),
-                    state.filled_qty.map(|qty| qty.to_string()),
-                    fact.payload,
-                ],
-            )?;
-            transaction.commit()?;
-            Ok(true)
+        self.write_authoritative_order_fact(move |connection, account| {
+            fact.persist(connection, account)
         })
         .await
     }
@@ -575,14 +505,133 @@ impl Journal {
         run: impl FnOnce(&mut Connection, &str) -> Result<T, JournalError> + Send + 'static,
     ) -> Result<T, JournalError> {
         let journal = self.clone();
+        #[cfg(test)]
+        let queued = latency_probe::now();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            latency_probe::elapsed("journal_worker_queue", queued);
+            #[cfg(test)]
+            let locking = latency_probe::now();
             let mut connection = journal
                 .connection
                 .lock()
                 .map_err(|_| JournalError::Poisoned)?;
+            #[cfg(test)]
+            latency_probe::elapsed("journal_mutex_wait", locking);
             run(&mut connection, &journal.account)
         })
         .await?
+    }
+}
+
+impl OrderFact {
+    fn from_report(
+        report: &OrderStatusReport,
+        venue_timestamp: Option<i64>,
+    ) -> Result<Self, JournalError> {
+        Ok(Self {
+            venue_order_id: report.venue_order_id.to_string(),
+            client_order_id: report.client_order_id.map(|id| id.to_string()),
+            instrument_id: Some(report.instrument_id.to_string()),
+            state: OrderState {
+                status: report.order_status,
+                venue_timestamp,
+                filled_qty: Some(report.filled_qty.as_decimal()),
+            },
+            payload: serde_json::to_string(report)?,
+        })
+    }
+
+    fn advanced_state(
+        &self,
+        connection: &Connection,
+        account: &str,
+    ) -> Result<Option<OrderState>, JournalError> {
+        let previous = connection
+            .query_row(
+                "SELECT status, venue_timestamp_ns, filled_qty FROM order_events
+                 WHERE account = ?1 AND venue_order_id = ?2 ORDER BY sequence DESC LIMIT 1",
+                params![account, self.venue_order_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let mut state = self.state.clone();
+        if let Some((status, venue_timestamp, filled_qty)) = previous {
+            let previous = OrderState {
+                status: status
+                    .parse()
+                    .map_err(|_| JournalError::Invalid("stored order status"))?,
+                venue_timestamp,
+                filled_qty: filled_qty.as_deref().map(parse_quantity).transpose()?,
+            };
+            state.filled_qty = state.filled_qty.or(previous.filled_qty);
+            if !state.advances(&previous) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(state))
+    }
+
+    fn persist(&self, connection: &Connection, account: &str) -> Result<bool, JournalError> {
+        if self.state.venue_timestamp.is_none() {
+            self.check_ack_identity(connection, account)?;
+        }
+        if !link_order(
+            connection,
+            account,
+            &self.venue_order_id,
+            self.client_order_id.as_deref(),
+            self.instrument_id.as_deref(),
+        )? {
+            return Ok(false);
+        }
+        let Some(state) = self.advanced_state(connection, account)? else {
+            return Ok(false);
+        };
+        connection.execute(
+            "INSERT INTO order_events
+                (account, venue_order_id, venue_timestamp_ns, status, terminal, filled_qty, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                account,
+                self.venue_order_id,
+                state.venue_timestamp,
+                state.status.as_ref(),
+                state.status.is_closed(),
+                state.filled_qty.map(|qty| qty.to_string()),
+                self.payload,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    fn check_ack_identity(
+        &self,
+        connection: &Connection,
+        account: &str,
+    ) -> Result<(), JournalError> {
+        let Some(client_order_id) = &self.client_order_id else {
+            return Ok(());
+        };
+        let conflict = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM order_intents WHERE account = ?1 AND venue_order_id IS NOT NULL
+                 AND ((venue_order_id = ?2 AND NOT (cloid = ?3 COLLATE NOCASE OR client_order_id = ?3))
+                   OR (venue_order_id <> ?2 AND (cloid = ?3 COLLATE NOCASE OR client_order_id = ?3)))
+             )",
+            params![account, self.venue_order_id, client_order_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if conflict {
+            return Err(JournalError::Invalid("acknowledgment identity"));
+        }
+        Ok(())
     }
 }
 
@@ -657,6 +706,33 @@ fn link_order(
     client_order_id: Option<&str>,
     instrument_id: Option<&str>,
 ) -> rusqlite::Result<bool> {
+    if !order_matches_instrument(
+        connection,
+        account,
+        venue_order_id,
+        client_order_id,
+        instrument_id,
+    )? {
+        return Ok(false);
+    }
+    connection.execute(
+        "UPDATE order_intents SET venue_order_id = ?2, rejection = NULL
+         WHERE account = ?1 AND (cloid = ?3 COLLATE NOCASE OR client_order_id = ?3)
+         AND venue_order_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM order_intents i
+                          WHERE i.account = ?1 AND i.venue_order_id = ?2)",
+        params![account, venue_order_id, client_order_id],
+    )?;
+    Ok(true)
+}
+
+fn order_matches_instrument(
+    connection: &Connection,
+    account: &str,
+    venue_order_id: &str,
+    client_order_id: Option<&str>,
+    instrument_id: Option<&str>,
+) -> rusqlite::Result<bool> {
     if let Some(instrument_id) = instrument_id
         && connection.query_row(
             "SELECT EXISTS (
@@ -671,14 +747,6 @@ fn link_order(
     {
         return Ok(false);
     }
-    connection.execute(
-        "UPDATE order_intents SET venue_order_id = ?2, rejection = NULL
-         WHERE account = ?1 AND (cloid = ?3 COLLATE NOCASE OR client_order_id = ?3)
-         AND venue_order_id IS NULL
-         AND NOT EXISTS (SELECT 1 FROM order_intents i
-                         WHERE i.account = ?1 AND i.venue_order_id = ?2)",
-        params![account, venue_order_id, client_order_id],
-    )?;
     Ok(true)
 }
 
@@ -943,6 +1011,32 @@ mod tests {
         let reopened = rest_order("open", "0.000", 3);
         assert!(!journal.record_recovery(CLOID, &reopened).await.unwrap());
         assert!(journal.pending().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn buffered_ack_is_visible_locally_until_batch_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let journal = Journal::open(&path, ACCOUNT).unwrap();
+        journal
+            .record_intent(CLOID, CLIENT_ID, "buy 0.002")
+            .await
+            .unwrap();
+        let ack = submit_ack();
+        assert!(journal.record_ack(&ack).await.unwrap());
+        assert!(!journal.record_ack(&ack).await.unwrap());
+        assert_eq!(journal.queued_acks(), 1);
+        let unconfirmed = journal.unconfirmed_orders().await.unwrap();
+        assert_eq!(unconfirmed.total, 0);
+        assert!(unconfirmed.orders.is_empty());
+        assert_eq!(journal.pending().await.unwrap(), [CLOID]);
+
+        let reopened = Journal::open(&path, ACCOUNT).unwrap();
+        assert_eq!(reopened.unconfirmed_counts().await.unwrap(), (1, 0));
+        journal.flush_acks().await.unwrap();
+        assert_eq!(journal.queued_acks(), 0);
+        assert_eq!(reopened.unconfirmed_counts().await.unwrap(), (0, 0));
+        assert_eq!(reopened.pending().await.unwrap(), [CLOID]);
     }
 
     #[tokio::test]

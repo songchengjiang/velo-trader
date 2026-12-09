@@ -21,6 +21,7 @@ function percentiles(samples: readonly number[]): number[] {
   return [
     sorted[Math.ceil(length * 0.5) - 1],
     sorted[Math.ceil(length * 0.95) - 1],
+    sorted[Math.ceil(length * 0.99) - 1],
     sorted[length - 1],
   ];
 }

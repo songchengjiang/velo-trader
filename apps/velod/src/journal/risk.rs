@@ -6,6 +6,8 @@ use rust_decimal::Decimal;
 use velo_command::dsl::{Action, compile};
 
 use super::{Journal, JournalError, insert_intents, intent_expression};
+#[cfg(test)]
+use crate::strategy::latency_probe;
 
 const RISK_RECOVERY_LIMIT: usize = 10;
 
@@ -90,8 +92,7 @@ pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
 
 impl Journal {
     pub(crate) async fn risk_settings(&self) -> Result<(bool, RiskLimits), JournalError> {
-        self.run(|connection, account| risk_settings(connection, account))
-            .await
+        self.run_ack_read(risk_settings).await
     }
 
     pub(crate) async fn configure_risk_limits(
@@ -146,7 +147,7 @@ impl Journal {
         instrument: &str,
     ) -> Result<Vec<String>, JournalError> {
         let instrument = instrument.to_owned();
-        self.run(move |connection, account| {
+        self.run_ack_read(move |connection, account| {
             // Only venue lookups provide the authoritative timestamp used for release.
             let mut statement = connection.prepare(
                 "SELECT reservation.cloid FROM account_risk_reservations AS reservation
@@ -173,7 +174,7 @@ impl Journal {
         let instrument = instrument.to_owned();
         let active_cloids: HashSet<_> = active_cloids.iter().cloned().collect();
         let cursors = Arc::clone(&self.risk_recovery_cursors);
-        self.run(move |connection, account| {
+        self.run_ack_read(move |connection, account| {
             let mut cursors = cursors.lock().map_err(|_| JournalError::Poisoned)?;
             let previous = cursors.get(&instrument).copied().unwrap_or_default();
             // Rotate past missing CLOIDs so they cannot starve newer reservations.
@@ -282,7 +283,12 @@ impl Journal {
                     ])?;
                 }
             }
-            transaction.commit()?;
+            #[cfg(test)]
+            let started = latency_probe::now();
+            let commit = transaction.commit();
+            #[cfg(test)]
+            latency_probe::elapsed("sqlite_intent_commit", started);
+            commit?;
             Ok(Ok(()))
         })
         .await?

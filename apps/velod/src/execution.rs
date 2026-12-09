@@ -31,6 +31,8 @@ use velo_command::{
     },
 };
 
+#[cfg(test)]
+use crate::strategy::latency_probe;
 use crate::{
     command::{calculate_amount, invalid},
     live::LiveExecution,
@@ -408,11 +410,33 @@ async fn submit_order(
     order: TestnetOrder,
 ) -> Result<OrderStatusReport, CommandError> {
     let identity = live.execution.new_order_identity().map_err(command_error)?;
-    live.admit_orders(vec![live.risk_intent(expression, &identity, &order)?])
-        .await?;
-    match live.execution.submit_with_identity(order, &identity).await {
+    #[cfg(test)]
+    let admission_started = latency_probe::now();
+    let admission = live
+        .admit_orders(vec![live.risk_intent(expression, &identity, &order)?])
+        .await;
+    #[cfg(test)]
+    latency_probe::elapsed("risk_and_journal", admission_started);
+    admission?;
+
+    #[cfg(test)]
+    let submit_started = {
+        latency_probe::ws_submit(&identity.cloid);
+        latency_probe::now()
+    };
+    let result = live.execution.submit_with_identity(order, &identity).await;
+    #[cfg(test)]
+    {
+        latency_probe::ws_return(&identity.cloid);
+        latency_probe::elapsed("adapter_submit_total", submit_started);
+    }
+    match result {
         Ok(report) => {
+            #[cfg(test)]
+            let ack_started = latency_probe::now();
             record_ack(live, &report).await;
+            #[cfg(test)]
+            latency_probe::elapsed("ack_apply", ack_started);
             Ok(report)
         }
         Err(error) => {
@@ -453,8 +477,12 @@ async fn current_position(
 async fn position_reports(
     execution: &TestnetExecution,
 ) -> Result<Vec<PositionStatusReport>, CommandError> {
-    timeout(CLOSE_POSITION_TIMEOUT, execution.positions())
-        .await
+    #[cfg(test)]
+    let started = latency_probe::now();
+    let result = timeout(CLOSE_POSITION_TIMEOUT, execution.positions()).await;
+    #[cfg(test)]
+    latency_probe::elapsed("close_positions_http", started);
+    result
         .map_err(|_| position_unavailable("the request timed out"))?
         .map_err(position_unavailable)
 }
