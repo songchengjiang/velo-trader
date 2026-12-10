@@ -17,7 +17,10 @@ use clap::Parser;
 use nautilus_model::enums::OrderStatus;
 use tokio::{sync::oneshot, time::timeout};
 use velo_command::{
-    dsl::{Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, compile, help_for_expression},
+    dsl::{
+        Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand, compile,
+        help_for_expression,
+    },
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
         AttachedProtectionState, CommandError, Environment, ExchangeResult, Reply, Request,
@@ -44,10 +47,10 @@ const STRATEGY_LIST_HELP: &str =
     name = "velo",
     version,
     about = "Enter commands for the local velod service",
-    after_help = "Type help at the velo> prompt or run velo help to list DSL commands."
+    after_help = "Run velo help to list commands or velo help replay for historical L2 replay."
 )]
 struct Options {
-    /// Select the velod environment (paper, testnet, or mainnet).
+    /// Select the velod environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     environment: Environment,
 
@@ -112,7 +115,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         }
         Ok(run_session(options.environment, instrument, workdir).await?)
     } else {
-        if let Some(expression) = execute(
+        if let Some(watch) = execute(
             options.environment,
             &mut instrument,
             workdir,
@@ -125,11 +128,11 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 .is_terminal()
                 .then(SessionInput::new)
                 .transpose()?;
-            strategy_watch::run(
+            run_watch(
+                watch,
                 options.environment,
                 instrument.as_deref(),
                 workdir,
-                &expression,
                 &mut interrupt,
                 input.as_mut(),
             )
@@ -218,12 +221,12 @@ async fn run_session(
                     command = execute(environment, &mut instrument, workdir, expression) => command,
                 };
                 let result = match command {
-                    Ok(Some(status)) => {
-                        strategy_watch::run(
+                    Ok(Some(watch)) => {
+                        run_watch(
+                            watch,
                             environment,
                             instrument.as_deref(),
                             workdir,
-                            &status,
                             &mut interrupt,
                             Some(&mut input),
                         )
@@ -251,7 +254,7 @@ async fn execute(
     instrument: &mut Option<String>,
     workdir: Option<&Path>,
     expression: &str,
-) -> Result<Option<String>, Box<dyn Error>> {
+) -> Result<Option<WatchCommand>, Box<dyn Error>> {
     {
         let mut stdout = io::stdout();
         if aliases::execute_local(expression, &mut stdout)?
@@ -305,7 +308,19 @@ async fn execute(
         return Ok(None);
     }
     if let Some(status) = strategy_watch::command(expression)? {
-        return Ok(Some(status));
+        return Ok(Some(WatchCommand::Strategy(status)));
+    }
+    if verb == Some("replay")
+        && compile(expression).is_ok_and(|command| {
+            matches!(
+                command.action,
+                Action::Replay {
+                    command: ReplayCommand::Status { watch: true }
+                }
+            )
+        })
+    {
+        return Ok(Some(WatchCommand::Replay));
     }
     let reply = match send_command(
         environment,
@@ -348,7 +363,14 @@ async fn execute(
     } else {
         None
     };
-    let incomplete = incomplete_exchange(result.exchange.as_ref());
+    let incomplete = if environment == Environment::Replay
+        && result.command.action.creates_order()
+        && matches!(result.exchange.as_ref(), Some(ExchangeResult::Order(report)) if report.order_status == OrderStatus::Rejected)
+    {
+        Some("The simulated order was rejected")
+    } else {
+        incomplete_exchange(result.exchange.as_ref())
+    };
     let status = command_status(environment, simulated, incomplete.is_some());
     let command = expression.replace(['\r', '\n'], " ");
     let mut stdout = io::stdout().lock();
@@ -362,6 +384,90 @@ async fn execute(
         *instrument = Some(symbol.to_owned());
     }
     Ok(None)
+}
+
+enum WatchCommand {
+    Strategy(String),
+    Replay,
+}
+
+async fn run_watch(
+    watch: WatchCommand,
+    environment: Environment,
+    instrument: Option<&str>,
+    workdir: Option<&Path>,
+    interrupt: &mut strategy_watch::Interrupt,
+    input: Option<&mut SessionInput>,
+) -> Result<(), Box<dyn Error>> {
+    match watch {
+        WatchCommand::Strategy(expression) => {
+            strategy_watch::run(
+                environment,
+                instrument,
+                workdir,
+                &expression,
+                interrupt,
+                input,
+            )
+            .await
+        }
+        WatchCommand::Replay => tokio::select! {
+            biased;
+            _ = interrupt.recv() => Ok(()),
+            result = strategy_watch::quit_from_line_input(input) => Ok(result?),
+            result = watch_replay(environment, workdir) => result,
+        },
+    }
+}
+
+async fn watch_replay(
+    environment: Environment,
+    workdir: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    const EXPRESSION: &str = "replay status";
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut previous: Option<velo_command::protocol::ReplayStatus> = None;
+    loop {
+        interval.tick().await;
+        let reply = send_command(
+            environment,
+            EXPRESSION,
+            None,
+            workdir,
+            command_timeout(environment, EXPRESSION),
+        )
+        .await?;
+        let status = match reply {
+            Reply::CommandResult { result, .. } => match result.exchange {
+                Some(ExchangeResult::ReplayStatus(status)) => status,
+                _ => return Err(io::Error::other("velod did not return replay status").into()),
+            },
+            Reply::CommandError { error } => {
+                return Err(terminal_command_error(environment, error).into());
+            }
+        };
+        if previous
+            .as_ref()
+            .is_some_and(|last| last.job_id != status.job_id)
+        {
+            writeln!(
+                io::stdout(),
+                "velo: replay job changed. Run replay status for the latest job."
+            )?;
+            return Ok(());
+        }
+        if previous.as_ref() != Some(&status) {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "velo: ok | replay status --watch")?;
+            output::write_replay_status(&mut stdout, &status)?;
+            stdout.flush()?;
+        }
+        if !status.state.is_active() {
+            return Ok(());
+        }
+        previous = Some(status);
+    }
 }
 
 fn command_status(environment: Environment, simulated: bool, incomplete: bool) -> &'static str {

@@ -125,7 +125,7 @@ pub(crate) fn unconfigured_account(environment: Environment, action: &str) -> Co
     let code = match environment {
         Environment::Mainnet => "mainnet_account_not_configured",
         Environment::Testnet => "testnet_account_not_configured",
-        Environment::Paper => {
+        Environment::Paper | Environment::Replay => {
             return CommandError::new(
                 "account_not_configured",
                 "Account queries require an exchange account connection",
@@ -147,6 +147,14 @@ fn require_market(
             "market_data_unavailable",
             "Hyperliquid quotes require testnet or mainnet mode",
         ));
+    }
+    if environment == Environment::Replay {
+        return quote.ok_or_else(|| {
+            CommandError::new(
+                "market_data_unavailable",
+                "A fresh replay quote is unavailable for this instrument",
+            )
+        });
     }
     quote.ok_or_else(|| {
         CommandError::new(

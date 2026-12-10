@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn replay_commands_keep_quoted_windows_paths_and_check_the_window() {
+    let path = r"C:\Market Data\BTC L2.parquet";
+    let command = compile(&format!(
+        r#"replay input "{path}" from 1000 to 2000 speed 2.5"#
+    ))
+    .unwrap();
+    assert_eq!(
+        command.action,
+        Action::Replay {
+            command: ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: path.into(),
+                    from: 1000,
+                    to: 2000,
+                    speed: Decimal::new(25, 1)
+                },
+            }
+        }
+    );
+    assert_eq!(
+        compile("replay status --watch").unwrap().action,
+        Action::Replay {
+            command: ReplayCommand::Status { watch: true }
+        }
+    );
+    assert!(compile(r#"replay input "btc.parquet" from 2000 to 1000 speed 1"#).is_err());
+    assert!(compile(r#"replay input "btc.parquet" from 1000 to 2000 speed 0"#).is_err());
+    assert!(compile("replay status --watch --watch").is_err());
+    assert_eq!(
+        compile("replay account balance USDC 12345.678901")
+            .unwrap()
+            .action,
+        Action::Replay {
+            command: ReplayCommand::Account {
+                balance_usdc: Decimal::new(12_345_678_901, 6)
+            }
+        }
+    );
+    assert!(compile("replay account balance -1").is_err());
+    assert!(compile("replay account position long 1 entry 40000").is_err());
+}
+
+#[test]
 fn limit_and_cancel_keep_upstream_direction_and_identifier() {
     let parsed = compile("limit buy 500$ at 50000").unwrap();
     let Action::Limit {

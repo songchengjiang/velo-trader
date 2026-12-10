@@ -5,6 +5,7 @@ mod journal;
 mod live;
 mod local;
 mod market_data;
+mod replay;
 mod reporting;
 mod risk;
 mod strategy;
@@ -28,7 +29,7 @@ use reporting::{Reporter, report};
 #[derive(Parser)]
 #[command(version, about = "Run the local Velo trading service")]
 struct Args {
-    /// Select the isolated execution environment (paper, testnet, or mainnet).
+    /// Select the isolated environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     environment: Environment,
 
@@ -36,7 +37,7 @@ struct Args {
     #[arg(long)]
     offline: bool,
 
-    /// Enable orders and private account queries on the selected Hyperliquid network.
+    /// Enable exchange execution in testnet/mainnet or job submission in replay.
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
 
@@ -44,11 +45,11 @@ struct Args {
     #[arg(long, default_value = "l2Book")]
     book_feed: HyperliquidBookFeed,
 
-    /// Persist the largest opening order notional in the selected market's quote currency.
+    /// Limit opening orders in the market's quote currency (persisted for live accounts).
     #[arg(long, requires = "execute", value_parser = positive_decimal)]
     max_order_notional: Option<Decimal>,
 
-    /// Persist the largest gross opening exposure per market in its quote currency.
+    /// Limit gross opening exposure per market (persisted for live accounts).
     #[arg(long, requires = "execute", value_parser = positive_decimal)]
     max_market_exposure: Option<Decimal>,
 
@@ -70,8 +71,12 @@ fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
 
 #[derive(Debug, Error)]
 enum RunError {
-    #[error("--execute requires --environment testnet or --environment mainnet")]
+    #[error("could not initialize replay: {0}")]
+    Replay(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("--execute requires --environment testnet, mainnet, or replay")]
     ExecutionEnvironment,
+    #[error("--clear-risk-limits requires a live account with persisted limits")]
+    ReplayClearRiskLimits,
     #[error("could not start Hyperliquid {0} execution: {1}")]
     Execution(
         HyperliquidEnvironment,
@@ -94,7 +99,10 @@ enum RunError {
 impl RunError {
     const fn code(&self) -> &'static str {
         match self {
-            Self::ExecutionEnvironment => "invalid_execution_environment",
+            Self::Replay(_) => "replay_failed",
+            Self::ExecutionEnvironment | Self::ReplayClearRiskLimits => {
+                "invalid_execution_environment"
+            }
             Self::Execution(HyperliquidEnvironment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(HyperliquidEnvironment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Journal(HyperliquidEnvironment::Testnet, _) => "testnet_journal_init_failed",
@@ -110,7 +118,7 @@ impl RunError {
 
 fn hyperliquid_network(environment: Environment) -> Option<HyperliquidEnvironment> {
     match environment {
-        Environment::Paper => None,
+        Environment::Paper | Environment::Replay => None,
         Environment::Testnet => Some(HyperliquidEnvironment::Testnet),
         Environment::Mainnet => Some(HyperliquidEnvironment::Mainnet),
     }
@@ -134,8 +142,15 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), RunError> {
+    if args.environment == Environment::Replay && args.clear_risk_limits {
+        return Err(RunError::ReplayClearRiskLimits);
+    }
+    let limits = journal::RiskLimits {
+        max_order_notional: args.max_order_notional,
+        max_market_exposure: args.max_market_exposure,
+    };
     let network = hyperliquid_network(args.environment);
-    let credentials = if args.execute {
+    let credentials = if args.execute && args.environment != Environment::Replay {
         let network = network.ok_or(RunError::ExecutionEnvironment)?;
         let credentials = credentials::load(network)
             .map_err(|error| RunError::Execution(network, error.into()))?;
@@ -165,6 +180,13 @@ fn run(args: Args) -> Result<(), RunError> {
         let shutdown = wait_for_shutdown(signals, stdin_eof);
         tokio::pin!(shutdown);
         let reports = reporter.sender();
+        if args.environment == Environment::Replay {
+            let jobs = Arc::new(replay::ReplayJobs::new(args.execute, reports.clone(), limits).map_err(RunError::Replay)?);
+            report(service.status()).map_err(RunError::Status)?;
+            return local::run(listener, args.environment, shutdown, None, None, None, reports, Some(jobs))
+                .await
+                .map_err(RunError::Ipc);
+        }
         let (execution, markets) = if let Some((network, credentials)) = credentials {
             let connect = TestnetExecution::connect_for(network, credentials.private_key, credentials.account_address);
             let (execution, events, catalog) = tokio::select! {
@@ -181,10 +203,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     .map_err(|error| RunError::Journal(network, error))?;
             } else if args.max_order_notional.is_some() || args.max_market_exposure.is_some() {
                 journal
-                    .configure_risk_limits(journal::RiskLimits {
-                        max_order_notional: args.max_order_notional,
-                        max_market_exposure: args.max_market_exposure,
-                    })
+                    .configure_risk_limits(limits)
                     .await
                     .map_err(|error| RunError::Journal(network, error))?;
             }
@@ -234,6 +253,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     execution,
                     markets,
                     reports,
+                    None,
                 )
                 .await;
                 let _ = stop_feed.send(());
@@ -245,7 +265,7 @@ fn run(args: Args) -> Result<(), RunError> {
             );
             result.map_err(RunError::Ipc)
         } else {
-            local::run(listener, args.environment, shutdown, None, None, markets, reports)
+            local::run(listener, args.environment, shutdown, None, None, markets, reports, None)
                 .await
                 .map_err(RunError::Ipc)
         }

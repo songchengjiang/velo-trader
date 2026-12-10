@@ -21,14 +21,18 @@ pub use amend::PreparedAmend;
 pub use cancel::BatchCancelResult;
 pub use execution::{
     OrderIdentity, SubmitError, TestnetExecution, TestnetExecutionEvent, TestnetExecutionEvents,
-    TestnetOrder,
+    TestnetOrder, market_order_price, validate_order_price,
 };
 pub use markets::{TestnetMarketCatalog, request_quote_for, request_testnet_quote};
 pub use nautilus_hyperliquid::{
-    common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
     common::enums::{HyperliquidBarInterval, HyperliquidEnvironment, HyperliquidOrderStatus},
+    common::{consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH, parse::DEFAULT_MARKET_SLIPPAGE_BPS},
     config::HyperliquidBookFeed,
-    websocket::{ExecutionReport, OrderDenial, OrderGate, OrderGateState, OrderGuard},
+    websocket::{
+        ExecutionReport, OrderDenial, OrderGate, OrderGateState, OrderGuard,
+        messages::{WsBboData, WsBookData, WsLevelData},
+        parse::{parse_ws_order_book_deltas_with_sequence, parse_ws_quote_tick},
+    },
 };
 pub use position_protection::PositionProtectionOrder;
 pub use protection::{BracketOutcome, ProtectionKind, ProtectionOutcome, ProtectionSpec};

@@ -19,7 +19,8 @@ pub use platform::{LocalClient, LocalConnection, LocalListener, connect};
 use crate::protocol::Environment;
 
 // Older daemons could ignore an explicit strategy trade dependency.
-pub const FRAME_VERSION: (u16, u16) = (6, 0);
+// Replay balances, starting funds, and single-order queries now use Nautilus models.
+pub const FRAME_VERSION: (u16, u16) = (7, 0);
 pub const FRAME_HEADER_BYTES: usize = 8;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
@@ -174,13 +175,15 @@ mod tests {
             Environment::Paper,
             Environment::Testnet,
             Environment::Mainnet,
+            Environment::Replay,
         ]
         .map(|environment| Endpoint::with_namespace(environment, "environment-test").unwrap());
-        let [paper, testnet, mainnet] = endpoints.each_ref().map(Endpoint::name);
+        let [paper, testnet, mainnet, replay] = endpoints.each_ref().map(Endpoint::name);
         let hash = paper.strip_prefix("paper-").unwrap();
         assert_eq!(hash.len(), 16);
         assert_eq!(testnet, format!("testnet-{hash}"));
         assert_eq!(mainnet, format!("mainnet-{hash}"));
+        assert_eq!(replay, format!("replay-{hash}"));
     }
 
     fn header(length: u32, major: u16, minor: u16) -> [u8; FRAME_HEADER_BYTES] {

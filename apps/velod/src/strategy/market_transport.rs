@@ -14,7 +14,7 @@ use nautilus_model::{
     identifiers::InstrumentId,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, Interval, MissedTickBehavior, interval_at},
 };
 use velo_command::strategy::StrategyMarketCallbacks;
@@ -23,15 +23,21 @@ use super::{FIXTURE_INTERVAL, MarketSource};
 use crate::market_data::{
     CandleSubscription, SharedStrategyFeed, StrategyMarketEvent, StrategyMarketSource,
 };
+use crate::replay::callbacks::{ReplayCallbacks, ReplayDelivery};
 
 const CALLBACK_QUEUE_CAPACITY: usize = 4096;
 
-pub(super) struct MarketTransport {
+pub(crate) struct MarketTransport {
     relay: Option<Arc<LiveMarketRelay>>,
     bar_type: Option<BarType>,
+    replay: Option<Arc<ReplayCallbacks>>,
 }
 
-pub(super) enum ActiveMarket {
+pub(crate) enum ActiveMarket {
+    Replay {
+        events: mpsc::Receiver<ReplayDelivery>,
+        done: Option<oneshot::Sender<()>>,
+    },
     Idle {
         _relay: Option<Arc<LiveMarketRelay>>,
     },
@@ -47,7 +53,7 @@ pub(super) enum ActiveMarket {
     },
 }
 
-pub(super) struct LiveMarketRelay {
+pub(crate) struct LiveMarketRelay {
     callbacks: Arc<CallbackQueues>,
     ready: watch::Receiver<Option<Result<(), Arc<str>>>>,
     input_lease: Arc<mpsc::UnboundedSender<StrategyMarketEvent>>,
@@ -56,7 +62,7 @@ pub(super) struct LiveMarketRelay {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct CallbackInterests {
+pub(crate) struct CallbackInterests {
     callbacks: StrategyMarketCallbacks,
     bar_types: Vec<BarType>,
 }
@@ -110,7 +116,15 @@ impl Drop for CallbackPublisher {
 }
 
 impl MarketTransport {
-    pub(super) fn create(
+    pub(super) fn replay(callbacks: Arc<ReplayCallbacks>) -> Self {
+        Self {
+            relay: None,
+            bar_type: None,
+            replay: Some(callbacks),
+        }
+    }
+
+    pub(crate) fn create(
         instrument_id: InstrumentId,
         source: MarketSource,
         bar_type: Option<BarType>,
@@ -120,6 +134,7 @@ impl MarketTransport {
             return Ok(Self {
                 relay: None,
                 bar_type,
+                replay: None,
             });
         }
 
@@ -130,12 +145,14 @@ impl MarketTransport {
             return Ok(Self {
                 relay: Some(relay),
                 bar_type,
+                replay: None,
             });
         }
 
         let (source, instrument, feed) = match source {
             MarketSource::Fixture => unreachable!("paper market was handled above"),
-            MarketSource::Live { events, instrument } => (events, instrument, None),
+            MarketSource::Live { events, instrument }
+            | MarketSource::Replay { events, instrument } => (events, instrument, None),
             MarketSource::Selected {
                 network,
                 instrument,
@@ -200,6 +217,7 @@ impl MarketTransport {
         Ok(Self {
             relay: Some(relay),
             bar_type,
+            replay: None,
         })
     }
 
@@ -213,16 +231,26 @@ impl MarketTransport {
             .map(|relay| relay.source.order_gate.clone())
     }
 
-    pub(super) async fn activate(
+    pub(crate) async fn activate(
         self,
         mut callbacks: StrategyMarketCallbacks,
         mut bar_types: Vec<BarType>,
     ) -> io::Result<ActiveMarket> {
-        let Self { relay, bar_type } = self;
+        let Self {
+            relay,
+            bar_type,
+            replay,
+        } = self;
         bar_types.extend(bar_type.filter(|_| callbacks.bar));
         bar_types.sort_unstable();
         bar_types.dedup();
         callbacks.bar = !bar_types.is_empty();
+        if let Some(replay) = replay {
+            return Ok(ActiveMarket::Replay {
+                events: replay.subscribe(callbacks)?,
+                done: None,
+            });
+        }
         if callbacks == StrategyMarketCallbacks::default() {
             // Keep the shared feed available for queries and trading even without a callback queue.
             return Ok(ActiveMarket::Idle { _relay: relay });
@@ -282,14 +310,38 @@ impl MarketTransport {
 }
 
 impl ActiveMarket {
+    pub(super) fn is_replay(&self) -> bool {
+        matches!(self, Self::Replay { .. })
+    }
+
+    pub(super) fn replay_closed(&self) -> bool {
+        matches!(self, Self::Replay { events, .. } if events.is_closed() && events.is_empty())
+    }
+
+    pub(super) fn acknowledge_replay(&mut self) {
+        if let Self::Replay { done, .. } = self
+            && let Some(done) = done.take()
+        {
+            let _ = done.send(());
+        }
+    }
+
     pub(super) fn resume(&mut self) {
         if let Self::Live { events, .. } = self {
             *events = events.resubscribe();
         }
     }
 
-    pub(super) async fn next(&mut self) -> io::Result<StrategyMarketEvent> {
+    pub(crate) async fn next(&mut self) -> io::Result<StrategyMarketEvent> {
         match self {
+            Self::Replay { events, done } => loop {
+                let delivery = events.recv().await.ok_or_else(market_bridge_closed)?;
+                if let Some(event) = delivery.event {
+                    *done = Some(delivery.done);
+                    return Ok(event);
+                }
+                let _ = delivery.done.send(());
+            },
             Self::Idle { .. } => pending().await,
             Self::Fixture {
                 ticks,

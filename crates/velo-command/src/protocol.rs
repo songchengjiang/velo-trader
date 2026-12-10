@@ -10,7 +10,6 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
@@ -25,6 +24,7 @@ pub enum Environment {
     Paper,
     Testnet,
     Mainnet,
+    Replay,
 }
 
 impl Environment {
@@ -33,6 +33,7 @@ impl Environment {
             Self::Paper => "paper",
             Self::Testnet => "testnet",
             Self::Mainnet => "mainnet",
+            Self::Replay => "replay",
         }
     }
 }
@@ -51,13 +52,14 @@ impl FromStr for Environment {
             "paper" => Ok(Self::Paper),
             "testnet" => Ok(Self::Testnet),
             "mainnet" => Ok(Self::Mainnet),
+            "replay" => Ok(Self::Replay),
             _ => Err(UnknownEnvironment(input.to_owned())),
         }
     }
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
-#[error("unknown environment {0:?}. Expected paper, testnet, or mainnet")]
+#[error("unknown environment {0:?}. Expected paper, testnet, mainnet, or replay")]
 pub struct UnknownEnvironment(String);
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -115,6 +117,7 @@ pub enum ExchangeResult {
     RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
+    ReplayStatus(ReplayStatus),
     Order(OrderStatusReport),
     Scale(ScaleResult),
     ProtectedEntry(ProtectedEntryResult),
@@ -137,7 +140,49 @@ pub enum ExchangeResult {
     MarginSettingsChange(MarginSettingsChange),
     MarginAdjustment(MarginAdjustment),
     Account(AccountState),
-    OrderStatus(Option<Value>),
+    OrderStatus(Option<OrderStatusReport>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayState {
+    #[default]
+    Idle,
+    Ready,
+    Running,
+    Paused,
+    Stopped,
+    Completed,
+    Failed,
+}
+
+impl ReplayState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReplayStatus {
+    pub state: ReplayState,
+    pub job_id: Option<u64>,
+    pub frames: u64,
+    pub time_ms: Option<u64>,
+    pub error: Option<String>,
+    pub configured_initial_balance: Option<Money>,
+    pub job_initial_balance: Option<Money>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -501,6 +546,7 @@ mod tests {
             (Environment::Paper, "paper"),
             (Environment::Testnet, "testnet"),
             (Environment::Mainnet, "mainnet"),
+            (Environment::Replay, "replay"),
         ] {
             assert_eq!(environment.to_string(), label);
             assert_eq!(label.parse::<Environment>(), Ok(environment));

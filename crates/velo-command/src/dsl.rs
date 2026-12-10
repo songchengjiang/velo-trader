@@ -9,6 +9,7 @@ use nautilus_model::{
     enums::{OrderSide, TimeInForce},
     identifiers::ClientOrderId,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -187,6 +188,9 @@ pub enum Action {
     Strategy {
         command: StrategyCommand,
     },
+    Replay {
+        command: ReplayCommand,
+    },
     Handover {
         instrument: String,
         strategy: String,
@@ -194,6 +198,26 @@ pub enum Action {
     Nuke {
         all: bool,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum ReplayCommand {
+    Input { spec: ReplayInput },
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    Status { watch: bool },
+    Account { balance_usdc: Decimal },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplayInput {
+    pub path: std::path::PathBuf,
+    pub from: u64,
+    pub to: u64,
+    pub speed: Decimal,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -251,6 +275,7 @@ pub enum ActionKind {
     Twap,
     Trailing,
     Strategy,
+    Replay,
     Handover,
     Nuke,
 }
@@ -322,6 +347,7 @@ impl Action {
             Self::Twap { .. } | Self::NativeTwap { .. } => ActionKind::Twap,
             Self::TrailingStop { .. } => ActionKind::Trailing,
             Self::Strategy { .. } => ActionKind::Strategy,
+            Self::Replay { .. } => ActionKind::Replay,
             Self::Handover { .. } => ActionKind::Handover,
             Self::Nuke { .. } => ActionKind::Nuke,
         }
@@ -358,6 +384,7 @@ impl ActionKind {
             Self::Twap => "twap",
             Self::Trailing => "trailing",
             Self::Strategy => "strat",
+            Self::Replay => "replay",
             Self::Handover => "handover",
             Self::Nuke => "nuke",
         }
@@ -367,7 +394,7 @@ impl ActionKind {
         use RequiredCapability::{Algorithms, Emergency, Read, Strategy, Trade};
 
         match self {
-            Self::Use | Self::Query => &[Read],
+            Self::Use | Self::Query | Self::Replay => &[Read],
             Self::Limit
             | Self::Cancel
             | Self::Halt
@@ -410,6 +437,7 @@ pub const BUILTIN_ACTIONS: &[ActionKind] = &[
     ActionKind::Twap,
     ActionKind::Trailing,
     ActionKind::Strategy,
+    ActionKind::Replay,
     ActionKind::Handover,
     ActionKind::Nuke,
 ];

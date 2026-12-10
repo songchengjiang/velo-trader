@@ -18,6 +18,35 @@ pub(crate) struct RiskLimits {
 }
 
 impl RiskLimits {
+    pub(crate) fn check_openings(
+        paused: bool,
+        increases_exposure: bool,
+    ) -> Result<(), RiskAdmissionError> {
+        if paused && increases_exposure {
+            return Err(RiskAdmissionError::Paused);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_market_exposure(
+        self,
+        observed: Decimal,
+        reserved: Decimal,
+        proposed: Decimal,
+    ) -> Result<(), RiskAdmissionError> {
+        if let Some(limit) = self.max_market_exposure
+            && add_exposure(add_exposure(observed, reserved)?, proposed)? > limit
+        {
+            return Err(RiskAdmissionError::MarketLimit {
+                observed,
+                reserved,
+                proposed,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_order_notional(
         self,
         notional: Option<Decimal>,
@@ -265,8 +294,8 @@ impl Journal {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !reduce_only {
                 let (paused, limits) = risk_settings(&transaction, account)?;
-                if paused {
-                    return Ok(Err(RiskAdmissionError::Paused));
+                if let Err(error) = RiskLimits::check_openings(paused, true) {
+                    return Ok(Err(error));
                 }
                 if limits.max_market_exposure.is_some() || limits.max_order_notional.is_some() {
                     return Ok(Err(RiskAdmissionError::PriceUnbounded));
@@ -342,9 +371,7 @@ fn apply_risk_admission(
     let (paused, limits) = risk_settings(connection, account)?;
     let openings = || intents.iter().filter(|intent| !intent.reduce_only);
     let increases_exposure = openings().next().is_some();
-    if paused && increases_exposure {
-        return Err(RiskAdmissionError::Paused);
-    }
+    RiskLimits::check_openings(paused, increases_exposure)?;
     if instrument.is_empty() || intents.is_empty() {
         return Err(JournalError::Invalid("risk admission").into());
     }
@@ -352,7 +379,7 @@ fn apply_risk_admission(
         validate_amount(intent.notional)?;
         limits.check_order_notional(intent.notional)?;
     }
-    if let Some(limit) = limits.max_market_exposure.filter(|_| increases_exposure) {
+    if limits.max_market_exposure.is_some() && increases_exposure {
         let snapshot = snapshot.ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
         if snapshot.baseline < Decimal::ZERO {
             return Err(JournalError::Invalid("risk exposure snapshot").into());
@@ -368,14 +395,7 @@ fn apply_risk_admission(
         let proposed = openings().try_fold(Decimal::ZERO, |total, intent| {
             add_exposure(total, known_notional(intent.notional)?)
         })?;
-        if add_exposure(add_exposure(observed, reserved)?, proposed)? > limit {
-            return Err(RiskAdmissionError::MarketLimit {
-                observed,
-                reserved,
-                proposed,
-                limit,
-            });
-        }
+        limits.check_market_exposure(observed, reserved, proposed)?;
     }
     insert_intents(
         connection,

@@ -47,9 +47,10 @@ use crate::{
     live::{is_order_denial, order_denial},
     local::StrategyQueries,
     market_data::{StrategyFeeds, StrategyMarketEvent, StrategyMarketSource},
+    replay::ReplayJobs,
 };
 
-mod market_transport;
+pub(crate) mod market_transport;
 use market_transport::{ActiveMarket, LiveMarketRelay, MarketTransport};
 
 #[cfg(test)]
@@ -71,6 +72,7 @@ pub(crate) struct StrategyManager {
     markets: Option<StrategyMarkets>,
     queries: StrategyQueries,
     runs: Arc<Mutex<RunRegistry>>,
+    replay: Option<Arc<ReplayJobs>>,
 }
 
 #[derive(Default)]
@@ -84,7 +86,7 @@ struct RunRegistry {
 }
 
 impl RunRegistry {
-    fn record_stop(&mut self, started: u128, status: &StrategyStatus) {
+    fn record_stop(&mut self, started: u128, status: &StrategyStatus, replay: bool) {
         let Some(index) = self.entries.iter().position(|run| run.started == started) else {
             return;
         };
@@ -96,6 +98,7 @@ impl RunRegistry {
             instrument_id: status.instrument_id,
             candle_interval: run.candle_interval,
             workdir: run.workdir,
+            replay_status: replay.then(|| status.clone()),
         });
         self.record_finish(started);
     }
@@ -118,6 +121,7 @@ struct StoppedRun {
     instrument_id: Option<InstrumentId>,
     candle_interval: Option<HyperliquidBarInterval>,
     workdir: Option<PathBuf>,
+    replay_status: Option<StrategyStatus>,
 }
 
 enum StrategyMarkets {
@@ -129,8 +133,12 @@ enum StrategyMarkets {
     },
 }
 
-enum MarketSource {
+pub(crate) enum MarketSource {
     Fixture,
+    Replay {
+        events: Arc<StrategyMarketSource>,
+        instrument: Arc<InstrumentAny>,
+    },
     Live {
         events: Arc<StrategyMarketSource>,
         instrument: Arc<InstrumentAny>,
@@ -182,10 +190,12 @@ impl StrategyManager {
         strategy_events: Option<Arc<StrategyMarketSource>>,
         catalog: Option<Arc<TestnetMarketCatalog>>,
         queries: StrategyQueries,
+        replay: Option<Arc<ReplayJobs>>,
     ) -> Self {
         Self {
             markets: match environment {
                 Environment::Paper => Some(StrategyMarkets::Paper),
+                Environment::Replay => None,
                 Environment::Testnet | Environment::Mainnet => {
                     strategy_events.zip(catalog).map(|(btc_events, catalog)| {
                         StrategyMarkets::Live {
@@ -198,6 +208,7 @@ impl StrategyManager {
             },
             queries,
             runs: Arc::new(Mutex::new(RunRegistry::default())),
+            replay,
         }
     }
 
@@ -255,6 +266,15 @@ impl StrategyManager {
                             .is_none_or(|target| matches_target(&status, target))
                             .then(|| status.clone())
                     })
+                    .chain(runs.stopped.iter().filter_map(|run| {
+                        let status = run.replay_status.as_ref()?;
+                        target
+                            .as_deref()
+                            .is_none_or(|target| {
+                                target == status.run_id || matches_target(status, target)
+                            })
+                            .then(|| status.clone())
+                    }))
                     .collect();
                 Ok(summarize_runs(statuses))
             }
@@ -437,7 +457,42 @@ impl StrategyManager {
         candle_interval: Option<&str>,
         workdir: Option<PathBuf>,
     ) -> Result<StrategyStatus, CommandError> {
-        let (instrument_id, market_source) = self.market_source(selector)?;
+        let replay = self
+            .replay
+            .as_ref()
+            .map(|replay| {
+                let binding = replay.strategy_binding().ok_or_else(|| {
+                    error(
+                        "replay_not_running",
+                        "Start a replay job before starting a strategy",
+                    )
+                })?;
+                let market = &binding.instrument;
+                if !market.raw_symbol().as_str().eq_ignore_ascii_case(selector)
+                    && !market.symbol().as_str().eq_ignore_ascii_case(selector)
+                    && !market.id().to_string().eq_ignore_ascii_case(selector)
+                {
+                    return Err(error(
+                        "unknown_instrument",
+                        "Replay strategies use the BTC perpetual",
+                    ));
+                }
+                if candle_interval.is_some() {
+                    return Err(error(
+                        "unsupported_replay_market",
+                        "Replay has no candle input",
+                    ));
+                }
+                Ok(binding)
+            })
+            .transpose()?;
+        let (instrument_id, market_source) = match &replay {
+            Some(binding) => (binding.instrument.id(), None),
+            None => {
+                let (id, source) = self.market_source(selector)?;
+                (id, Some(source))
+            }
+        };
         let candle_interval = candle_interval
             .map(str::parse::<HyperliquidBarInterval>)
             .transpose()
@@ -495,18 +550,26 @@ impl StrategyManager {
             recent_logs: Vec::new(),
             last_error: None,
         };
-        let market = MarketTransport::create(
-            instrument_id,
-            market_source,
-            bar_type,
-            &mut runs.market_relays,
-        )
-        .map_err(|failure| error("strategy_market_transport_failed", failure.to_string()))?;
+        let market = match market_source {
+            Some(source) => {
+                MarketTransport::create(instrument_id, source, bar_type, &mut runs.market_relays)
+                    .map_err(|failure| {
+                        error("strategy_market_transport_failed", failure.to_string())
+                    })?
+            }
+            None => MarketTransport::replay(Arc::clone(
+                &replay.as_ref().expect("replay binding").callbacks,
+            )),
+        };
         let (status, observed) = watch::channel(initial.clone());
         let (commands, receiver) = mpsc::channel(8);
         let (shutdown, stopping) = oneshot::channel();
-        let queries = self.queries.clone();
+        let queries = match replay {
+            Some(binding) => self.queries.clone().with_replay(binding),
+            None => self.queries.clone(),
+        };
         let registry = Arc::downgrade(&self.runs);
+        let replay_run = self.replay.is_some();
         let supervisor = tokio::spawn(async move {
             let outcome = supervise(
                 host,
@@ -519,7 +582,7 @@ impl StrategyManager {
                 stopping,
             )
             .await;
-            finish_run(registry, started, status, outcome).await;
+            finish_run(registry, started, status, outcome, replay_run).await;
         });
         runs.entries.push_front(ManagedRun {
             started,
@@ -605,13 +668,14 @@ async fn finish_run(
     started: u128,
     status: watch::Sender<StrategyStatus>,
     outcome: io::Result<Option<ControlReply>>,
+    replay: bool,
 ) {
     match outcome {
         Ok(reply) => {
             let mut stopped = status.borrow().clone();
             stopped.state = StrategyState::Stopped;
             if let Some(registry) = registry.upgrade() {
-                registry.lock().await.record_stop(started, &stopped);
+                registry.lock().await.record_stop(started, &stopped, replay);
             }
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(stopped));
@@ -1185,14 +1249,18 @@ impl Host {
         (request.id, request.trade.err().expect("Trade was rejected"))
     }
 
-    fn ready_trade(&self) -> Option<usize> {
+    fn ready_trade(&self, in_flight: &TradeTasks) -> Option<usize> {
+        // Replay assigns order IDs and allocates book depth in submission order.
+        if self.queries.is_replay() && !in_flight.is_empty() {
+            return None;
+        }
         self.pending_trades
             .iter()
             .position(|request| request.after.is_none() && request.trade.is_ok())
     }
 
     fn dispatch_ready(&mut self, run_id: &str, in_flight: &TradeTasks) {
-        while let Some(index) = self.ready_trade() {
+        while let Some(index) = self.ready_trade(in_flight) {
             let queued = self
                 .pending_trades
                 .remove(index)
@@ -1457,9 +1525,16 @@ async fn supervise(
         .collect::<Vec<_>>();
     let reply = loop {
         let running = status.borrow().state == StrategyState::Running;
+        if in_flight.is_empty()
+            && host.pending_trades.is_empty()
+            && execution.as_ref().is_none_or(mpsc::Receiver::is_empty)
+        {
+            market.acknowledge_replay();
+        }
+        let replay = market.is_replay();
         host.invalidate_trades();
         let rejected = host.rejected_trade();
-        let ready = running && host.ready_trade().is_some();
+        let ready = running && host.ready_trade(&in_flight).is_some();
         tokio::select! {
             biased;
             _ = &mut stopping => break None,
@@ -1522,8 +1597,15 @@ async fn supervise(
                     publish(status, &mut logs, output, |_| {});
                 }
             }
-            update = market.next(), if running => {
-                let event = update?;
+            update = market.next(), if running || replay => {
+                let event = match update {
+                    Err(_) if market.replay_closed() => break None,
+                    result => result?,
+                };
+                if !running {
+                    market.acknowledge_replay();
+                    continue;
+                }
                 let request = match &event {
                     StrategyMarketEvent::Quote(quote) => StrategyHostRequest::Quote { quote: *quote },
                     StrategyMarketEvent::Trade(trade) => StrategyHostRequest::TradeTick { trade: *trade },
@@ -1619,6 +1701,7 @@ mod tests {
                 instrument_id: None,
                 candle_interval: None,
                 workdir: None,
+                replay_status: None,
             });
             registry.record_finish(started);
         }

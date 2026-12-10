@@ -103,7 +103,7 @@ pub(crate) async fn run(
     }
 }
 
-async fn quit_from_line_input(input: Option<&mut SessionInput>) -> io::Result<()> {
+pub(crate) async fn quit_from_line_input(input: Option<&mut SessionInput>) -> io::Result<()> {
     let Some(input) = input else {
         return pending().await;
     };

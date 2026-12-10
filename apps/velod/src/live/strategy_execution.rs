@@ -26,7 +26,7 @@ const CALLBACK_CAPACITY: usize = 256;
 const MAX_UNLINKED_FILLS: usize = 1024;
 
 #[derive(Default)]
-pub(super) struct StrategyExecution {
+pub(crate) struct StrategyExecution {
     runs: HashMap<(StrategyId, InstrumentId), Run>,
     unlinked_fills: VecDeque<(FillReport, bool)>,
 }
@@ -47,7 +47,7 @@ struct Order {
 }
 
 impl StrategyExecution {
-    pub(super) fn subscribe(
+    pub(crate) fn subscribe(
         &mut self,
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
@@ -65,7 +65,30 @@ impl StrategyExecution {
         receiver
     }
 
-    pub(super) async fn order(
+    pub(crate) fn project_order(&mut self, owner: &StrategyOrderOwner, report: &OrderStatusReport) {
+        let key = (owner.strategy_id, report.instrument_id);
+        if let Some(run) = self.runs.get_mut(&key) {
+            let mut events = Vec::new();
+            run.order_report(owner, report, &mut events);
+            self.publish(key, events);
+        }
+    }
+
+    pub(crate) fn project_fill(
+        &mut self,
+        owner: &StrategyOrderOwner,
+        instrument: &InstrumentAny,
+        report: &FillReport,
+    ) {
+        let key = (owner.strategy_id, report.instrument_id);
+        if let Some(run) = self.runs.get_mut(&key) {
+            let mut events = Vec::new();
+            run.fill(owner, instrument, report, false, &mut events);
+            self.publish(key, events);
+        }
+    }
+
+    pub(crate) async fn order(
         &mut self,
         journal: &Journal,
         instrument: &InstrumentAny,
@@ -116,7 +139,7 @@ impl StrategyExecution {
         Ok(())
     }
 
-    pub(super) async fn fill(
+    pub(crate) async fn fill(
         &mut self,
         journal: &Journal,
         instrument: &InstrumentAny,
@@ -377,33 +400,16 @@ impl Run {
         order.filled_qty += report.last_qty.as_decimal();
         let pending_terminal = order.pending_terminal.take();
 
-        let position_id = report
-            .venue_position_id
-            .unwrap_or_else(|| PositionId::new(format!("{id}-{}", owner.strategy_id)));
-        let fill = OrderFilled::new(
-            trader_id(),
-            owner.strategy_id,
-            id,
-            owner.client_order_id,
-            report.venue_order_id,
-            report.account_id,
-            report.trade_id,
-            report.order_side,
-            owner.order_type,
-            report.last_qty,
-            report.last_px,
-            instrument.quote_currency(),
-            report.liquidity_side,
-            order_event_id(owner, id, report.trade_id.as_str()),
-            report.ts_event,
-            report.ts_init,
-            reconciliation,
-            Some(position_id),
-            Some(report.commission),
-            None,
-        );
+        let fill = fill_event(owner, instrument, report, reconciliation);
         events.push(Event::OrderFilled(fill.clone()));
-        if let Err(error) = self.update_position(instrument, &fill, owner.reduce_only, events) {
+        if let Err(error) = apply_position(
+            &mut self.position,
+            instrument,
+            &fill,
+            owner.reduce_only,
+            report.ts_init,
+            |event| events.push(event),
+        ) {
             eprintln!(
                 "Could not apply strategy position fill {}: {error}",
                 fill.trade_id
@@ -413,72 +419,103 @@ impl Run {
             self.order_report(owner, &terminal, events);
         }
     }
+}
 
-    fn update_position(
-        &mut self,
-        instrument: &InstrumentAny,
-        fill: &OrderFilled,
-        reduce_only: bool,
-        events: &mut Vec<Event>,
-    ) -> Result<(), Box<dyn std::error::Error + '_>> {
-        let now = get_atomic_clock_realtime().get_time_ns();
-        let event_id = |kind: &str| stable_id(&[fill.event_id.as_str(), kind]);
-        let Some(position) = &mut self.position else {
-            if !reduce_only {
-                let position = Position::new_checked(instrument, fill.clone())?;
-                events.push(Event::PositionOpened(PositionOpened::create(
-                    &position,
-                    fill,
-                    event_id("opened"),
-                    now,
-                )));
-                self.position = Some(position);
-            }
-            return Ok(());
-        };
+pub(crate) fn fill_event(
+    owner: &StrategyOrderOwner,
+    instrument: &InstrumentAny,
+    report: &FillReport,
+    reconciliation: bool,
+) -> OrderFilled {
+    let id = report.instrument_id;
+    let position_id = report
+        .venue_position_id
+        .unwrap_or_else(|| PositionId::new(format!("{id}-{}", owner.strategy_id)));
+    OrderFilled::new(
+        trader_id(),
+        owner.strategy_id,
+        id,
+        owner.client_order_id,
+        report.venue_order_id,
+        report.account_id,
+        report.trade_id,
+        report.order_side,
+        owner.order_type,
+        report.last_qty,
+        report.last_px,
+        instrument.quote_currency(),
+        report.liquidity_side,
+        order_event_id(owner, id, report.trade_id.as_str()),
+        report.ts_event,
+        report.ts_init,
+        reconciliation,
+        Some(position_id),
+        Some(report.commission),
+        None,
+    )
+}
 
-        if position.is_opposite_side(fill.order_side) && fill.last_qty > position.quantity {
-            let (close, open) = fill.split_for_position_flip(
-                position.quantity,
-                fill.position_id,
-                event_id("flip"),
-            )?;
-            let reopened = Position::new_checked(instrument, open.clone())?;
-            position.try_apply(&close)?;
-            events.push(Event::PositionClosed(PositionClosed::create(
-                position,
-                &close,
-                event_id("closed"),
-                now,
-            )));
-            events.push(Event::PositionOpened(PositionOpened::create(
-                &reopened,
-                &open,
+pub(crate) fn apply_position(
+    current: &mut Option<Position>,
+    instrument: &InstrumentAny,
+    fill: &OrderFilled,
+    reduce_only: bool,
+    now: UnixNanos,
+    mut emit: impl FnMut(Event),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let event_id = |kind: &str| stable_id(&[fill.event_id.as_str(), kind]);
+    let Some(position) = current else {
+        if !reduce_only {
+            let position = Position::new_checked(instrument, fill.clone())?;
+            emit(Event::PositionOpened(PositionOpened::create(
+                &position,
+                fill,
                 event_id("opened"),
                 now,
             )));
-            self.position = Some(reopened);
-        } else {
-            position.try_apply(fill)?;
-            if position.is_closed() {
-                events.push(Event::PositionClosed(PositionClosed::create(
-                    position,
-                    fill,
-                    event_id("closed"),
-                    now,
-                )));
-                self.position = None;
-            } else {
-                events.push(Event::PositionChanged(PositionChanged::create(
-                    position,
-                    fill,
-                    event_id("changed"),
-                    now,
-                )));
-            }
+            *current = Some(position);
         }
-        Ok(())
+        return Ok(());
+    };
+
+    if position.is_opposite_side(fill.order_side) && fill.last_qty > position.quantity {
+        let (close, open) =
+            fill.split_for_position_flip(position.quantity, fill.position_id, event_id("flip"))?;
+        let reopened = Position::new_checked(instrument, open.clone())?;
+        position.try_apply(&close)?;
+        emit(Event::PositionClosed(PositionClosed::create(
+            position,
+            &close,
+            event_id("closed"),
+            now,
+        )));
+        emit(Event::PositionOpened(PositionOpened::create(
+            &reopened,
+            &open,
+            event_id("opened"),
+            now,
+        )));
+        *current = Some(reopened);
+    } else {
+        position.try_apply(fill)?;
+        if position.is_closed() {
+            emit(Event::PositionClosed(PositionClosed::create(
+                position,
+                fill,
+                event_id("closed"),
+                now,
+            )));
+            *current = None;
+        } else {
+            emit(Event::PositionChanged(PositionChanged::create(
+                position,
+                fill,
+                event_id("changed"),
+                now,
+            )));
+        }
     }
+    Ok(())
 }
 
 impl Order {
@@ -541,7 +578,7 @@ impl Order {
     }
 }
 
-fn trader_id() -> TraderId {
+pub(crate) fn trader_id() -> TraderId {
     TraderId::new("VELO-001")
 }
 
@@ -554,7 +591,7 @@ fn order_event_id(owner: &StrategyOrderOwner, instrument_id: InstrumentId, kind:
     ])
 }
 
-fn stable_id(parts: &[&str]) -> UUID4 {
+pub(crate) fn stable_id(parts: &[&str]) -> UUID4 {
     let mut hash = Sha256::new();
     for part in parts {
         hash.update(part.as_bytes());

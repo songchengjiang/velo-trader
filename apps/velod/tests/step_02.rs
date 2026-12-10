@@ -1957,6 +1957,137 @@ async fn malformed_frames_do_not_interrupt_following_commands() {
     service.stop();
 }
 
+#[test]
+#[ignore = "Parquet CLI and strategy loopback; build the standalone CLI and TS host first"]
+fn replay_parquet_runs_the_same_strategy_and_account_at_two_speeds() {
+    use std::{fs, sync::Arc};
+
+    use arrow_array::{
+        Int64Array, RecordBatch,
+        builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+    };
+    use arrow_schema::{DataType, Field};
+    use parquet::arrow::ArrowWriter;
+
+    const ENTRY_MS: i64 = 1_704_083_259_443;
+    let directory = tempfile::tempdir().unwrap();
+    let strategy_dir = directory.path().join("strategies");
+    fs::create_dir(&strategy_dir).unwrap();
+    fs::write(
+        strategy_dir.join("replay_backtest.ts"),
+        include_str!("fixtures/replay_backtest.ts"),
+    )
+    .unwrap();
+    let path = directory.path().join("quotes.parquet");
+    let times = [ENTRY_MS, ENTRY_MS, ENTRY_MS + 1, ENTRY_MS + 2];
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        times.len() * 2,
+    )));
+    for _ in times {
+        for price in ["99.0", "100.0"] {
+            let sides = levels.values();
+            let level = sides.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(price);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("1.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times.to_vec())) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let service = RunningService::spawn_offline(lines, Some(&strategy_dir), Environment::Replay);
+    let command = |expression: &str| {
+        let output = service.cli(&[expression]);
+        assert!(
+            output.status.success(),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let event = service.event("command_result");
+        (
+            event["result"]["exchange"].clone(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    command("replay account balance 1000");
+    for speed in [1, 2] {
+        command(&format!(
+            "replay input \"{}\" from {} to {} speed {speed}",
+            path.display(),
+            ENTRY_MS - 2_000,
+            ENTRY_MS + 3,
+        ));
+        command("replay start");
+        command("replay pause");
+        let run = service.strategy("strat start replay_backtest for btc");
+        let id = run["run_id"].as_str().unwrap();
+        service.strategy_until(id, |run| run["state"] == "running");
+        command("replay resume");
+        let finished = service.event("replay_finished");
+        assert_eq!(finished["status"]["state"], "completed", "{finished}");
+        assert_eq!(finished["status"]["frames"], 4);
+        assert_eq!(finished["summary"]["net_realized_pnl"], "-0.00109950 USDC");
+        assert_eq!(finished["summary"]["commission"], "0.00009950 USDC");
+        let run = service.strategy_until(id, |run| run["state"] == "stopped");
+        assert_eq!(
+            run["recent_logs"],
+            json!([
+                "Replay entry intent 1704083259443000000",
+                "Replay OrderAccepted",
+                "Replay OrderFilled BUY 0.00100 100.0",
+                "Replay PositionOpened",
+                "Replay OrderAccepted",
+                "Replay OrderFilled SELL 0.00100 99.0",
+                "Replay PositionClosed",
+            ])
+        );
+        let (balance, printed) = command("query balance");
+        assert_eq!(balance["kind"], "account");
+        assert_eq!(balance["data"], finished["summary"]["account"]);
+        assert!(printed.contains("Balances"), "{printed}");
+        let (positions, _) = command("query positions");
+        assert_eq!(positions["data"], json!([]));
+        let (fills, _) = command("query fills");
+        assert_eq!(fills["data"].as_array().unwrap().len(), 2);
+        assert_eq!(fills["data"][1]["ts_event"], ENTRY_MS * 1_000_000);
+        assert_eq!(fills["data"][0]["ts_event"], (ENTRY_MS + 1) * 1_000_000);
+        let order_id = fills["data"][0]["venue_order_id"].as_str().unwrap();
+        let (order, printed) = command(&format!("query order {order_id}"));
+        assert_eq!(order["kind"], "order_status");
+        assert_eq!(order["data"]["venue_order_id"], order_id);
+        assert_eq!(order["data"]["order_status"], "FILLED");
+        assert!(printed.contains("Order Status"), "{printed}");
+        let (missing, printed) = command("query order 999999");
+        assert_eq!(missing, json!({"kind": "order_status", "data": null}));
+        assert!(printed.contains("Order not found"), "{printed}");
+    }
+    service.stop();
+}
+
 fn assert_frame_rejected(reply: Result<Option<Value>, FrameError>) {
     match reply {
         Ok(Some(reply)) => assert_eq!(reply["event"], "command_error", "{reply}"),
@@ -2140,7 +2271,15 @@ impl RunningService {
         }
         let mut child = command
             .env("VELO_IPC_NAMESPACE", &namespace)
-            .args(["--offline", "--environment", environment.as_str()])
+            .args([
+                if environment == Environment::Replay {
+                    "--execute"
+                } else {
+                    "--offline"
+                },
+                "--environment",
+                environment.as_str(),
+            ])
             .arg("--shutdown-on-stdin-eof")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

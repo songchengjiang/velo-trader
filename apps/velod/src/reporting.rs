@@ -47,6 +47,7 @@ pub enum Report {
     Command(Reply),
     Market(MarketStatus),
     Execution(ExecutionStatus),
+    Replay(serde_json::Value),
 }
 
 #[derive(Default)]
@@ -114,6 +115,7 @@ fn drain(pending: Receiver<Report>, state: &State) -> io::Result<()> {
             Report::Command(reply) => report(&reply)?,
             Report::Market(status) => report(&status)?,
             Report::Execution(status) => report(&status)?,
+            Report::Replay(status) => report(&status)?,
         }
         report_dropped(state)?;
     }

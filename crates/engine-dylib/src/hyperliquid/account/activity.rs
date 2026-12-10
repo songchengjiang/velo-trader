@@ -6,7 +6,7 @@ use std::{
 
 use super::{
     QueryError, RECENT_FILL_LIMIT, RECENT_ORDER_LIMIT, TestnetExecution, details::in_time_range,
-    historical_report, parse_checked_fill,
+    historical_report, parse_checked_fill, queried_order_report,
 };
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_hyperliquid::http::models::HyperliquidFills;
@@ -17,6 +17,25 @@ use nautilus_model::{
 };
 
 impl TestnetExecution {
+    /// Returns the standard report for a single order in any known market.
+    pub async fn account_order_status_report(
+        &self,
+        id: &str,
+        catalog: &[InstrumentAny],
+    ) -> Result<Option<OrderStatusReport>, QueryError> {
+        let Some(entry) = self.account_order_status(id).await? else {
+            return Ok(None);
+        };
+        let markets = instruments_by_coin(catalog)?;
+        let instrument = markets.get(entry.order.coin.as_str()).ok_or_else(|| {
+            io::Error::other(format!(
+                "Cannot report Hyperliquid order {} for unknown market {}",
+                entry.order.oid, entry.order.coin
+            ))
+        })?;
+        queried_order_report(entry, *instrument, self.account_id).map(Some)
+    }
+
     /// Returns up to 50 distinct historical orders in known markets, newest update first.
     pub async fn account_order_history(
         &self,

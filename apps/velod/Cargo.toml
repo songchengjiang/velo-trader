@@ -8,8 +8,10 @@ rust-version.workspace = true
 clap.workspace = true
 engine-dylib.workspace = true
 futures-util = "0.3"
+nautilus-common.workspace = true
 nautilus-core.workspace = true
 nautilus-model.workspace = true
+nautilus-portfolio.workspace = true
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 rust_decimal.workspace = true
 serde.workspace = true
@@ -19,9 +21,13 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time", "process"] }
 velo-command.workspace = true
+velo-replay.workspace = true
 
 [dev-dependencies]
+arrow-array = "60.2"
+arrow-schema = "60.2"
 engine-dylib = { workspace = true, features = ["recovery-fixture"] }
 futures-util = { version = "0.3", features = ["sink"] }
-tokio = { workspace = true, features = ["io-util", "net", "process"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }
 tokio-tungstenite = "0.30"

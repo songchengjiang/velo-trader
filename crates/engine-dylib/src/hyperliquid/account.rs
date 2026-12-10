@@ -335,6 +335,28 @@ impl TestnetExecution {
 
     /// Queries an open or terminal order by its venue order ID or venue CLOID.
     pub async fn order_status(&self, id: &str) -> Result<Option<Value>, QueryError> {
+        Ok(self
+            .selected_order_status(id)
+            .await?
+            .map(serde_json::to_value)
+            .transpose()?)
+    }
+
+    /// Returns the standard report for a single order in the selected market.
+    pub async fn order_status_report(
+        &self,
+        id: &str,
+    ) -> Result<Option<OrderStatusReport>, QueryError> {
+        self.selected_order_status(id)
+            .await?
+            .map(|entry| queried_order_report(entry, self.instrument(), self.account_id))
+            .transpose()
+    }
+
+    async fn selected_order_status(
+        &self,
+        id: &str,
+    ) -> Result<Option<HyperliquidOrderStatusEntry>, QueryError> {
         let order = self.account_order_status(id).await?;
         if order.as_ref().is_some_and(|entry| {
             entry.order.coin.as_str() != self.instrument().raw_symbol().as_str()
@@ -345,7 +367,7 @@ impl TestnetExecution {
             )
             .into());
         }
-        Ok(order.map(serde_json::to_value).transpose()?)
+        Ok(order)
     }
 
     /// Recovers an order for the configured account across all markets.
@@ -501,6 +523,83 @@ fn historical_report(
         report = report.with_trigger_type(TriggerType::MarkPrice);
     }
     apply_trailing_order_fields(&mut report, &order, instrument.price_precision())?;
+    Ok(report)
+}
+
+fn queried_order_report(
+    entry: HyperliquidOrderStatusEntry,
+    instrument: &dyn Instrument,
+    account_id: AccountId,
+) -> Result<OrderStatusReport, QueryError> {
+    let order = &entry.order;
+    // These fields are required by the native report. History's fallback values
+    // are unsuitable when the caller asks for the details of a specific order.
+    let label = order.order_type.as_deref().unwrap_or_default();
+    if !matches!(
+        label,
+        "Limit"
+            | "Market"
+            | "Stop Limit"
+            | "Stop Market"
+            | "Take Profit Limit"
+            | "Take Profit Market"
+            | "Trailing Stop"
+            | "Trailing Stop Market"
+            | "Trailing Stop Limit"
+    ) {
+        return Err(io::Error::other(format!(
+            "Cannot report Hyperliquid order {} with missing or unsupported orderType {label:?}",
+            order.oid
+        ))
+        .into());
+    }
+    for (field, is_missing) in [
+        ("tif", order.tif.is_none()),
+        ("reduceOnly", order.reduce_only.is_none()),
+    ] {
+        if is_missing {
+            return Err(io::Error::other(format!(
+                "Cannot report Hyperliquid order {} without {field}",
+                order.oid
+            ))
+            .into());
+        }
+    }
+    let limit = order.limit_px;
+    let status = entry.status;
+    let ts_init = get_atomic_clock_realtime().get_time_ns();
+    let mut report = historical_report(entry, instrument, account_id, ts_init)?;
+    if report.order_status == OrderStatus::Accepted
+        && report.filled_qty.is_positive()
+        && report.filled_qty < report.quantity
+    {
+        report.order_status = OrderStatus::PartiallyFilled;
+    }
+    // Order lookup can display a known limit price even for a filled order.
+    // Reconciliation continues to use the original venue response separately.
+    report.price = match report.order_type {
+        OrderType::Limit
+        | OrderType::StopLimit
+        | OrderType::LimitIfTouched
+        | OrderType::TrailingStopLimit
+            if limit > Decimal::ZERO =>
+        {
+            Some(Price::from_decimal_dp(limit, instrument.price_precision())?)
+        }
+        _ => None,
+    };
+    if report.cancel_reason.is_none()
+        && matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Rejected
+        )
+        && !matches!(
+            status,
+            VenueOrderStatus::Canceled | VenueOrderStatus::Rejected
+        )
+    {
+        report.cancel_reason = serde_json::to_value(status)?.as_str().map(str::to_owned);
+    }
     Ok(report)
 }
 

@@ -38,6 +38,66 @@ mod recovery_fixture;
 #[cfg(test)]
 pub(super) mod tests;
 
+/// Computes Hyperliquid's price bound using supplied quote and market metadata.
+pub fn market_order_price(
+    instrument: &dyn Instrument,
+    quote: &QuoteTick,
+    side: OrderSide,
+    slippage_bps: Option<u32>,
+    default_slippage_bps: u32,
+) -> Result<Price, Box<dyn Error + Send + Sync>> {
+    if quote.instrument_id != instrument.id()
+        || !quote.bid_price.is_positive()
+        || !quote.ask_price.is_positive()
+        || quote.bid_price > quote.ask_price
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid quote for the selected instrument",
+        )
+        .into());
+    }
+    let is_buy = side == OrderSide::Buy;
+    let precision = instrument.price_precision();
+    let Some(slippage_bps) = slippage_bps else {
+        let price = Price::from_decimal(derive_market_order_price(
+            quote,
+            is_buy,
+            precision,
+            default_slippage_bps,
+        ))?;
+        return Ok(instrument.try_normalize_price(price)?);
+    };
+
+    let best = if is_buy {
+        quote.ask_price
+    } else {
+        quote.bid_price
+    };
+    let cap = derive_limit_from_trigger(best.as_decimal(), is_buy, slippage_bps);
+    if !cap.is_sign_positive() || cap.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Market slippage must leave a positive execution price",
+        )
+        .into());
+    }
+    let magnitude = cap.mantissa().unsigned_abs().ilog10() as i32 - cap.scale() as i32;
+    // Integer prices are always legal. At lower prices up to five significant digits can be used.
+    let precision = precision.min((4 - magnitude).max(0) as u8);
+    // A buy may spend less than its cap and a sell may accept more than its floor.
+    let price = Price::from_decimal(clamp_price_to_precision(cap, precision, !is_buy))?;
+    let price = instrument.try_normalize_price(price)?;
+    if (is_buy && price < best) || (!is_buy && price > best) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The requested market slippage is too small to reach the best quote at a valid price",
+        )
+        .into());
+    }
+    Ok(price)
+}
+
 const POST_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +141,39 @@ pub struct TestnetOrder {
     pub price: Option<Price>,
     pub trigger_price: Option<Price>,
     pub reduce_only: bool,
+}
+
+impl TestnetOrder {
+    pub fn validate_form(&self) -> Result<(), SubmitError> {
+        match (
+            self.order_type,
+            self.time_in_force,
+            self.post_only,
+            self.price,
+            self.trigger_price,
+        ) {
+            (OrderType::Market, TimeInForce::Ioc, false, Some(_), None)
+            | (OrderType::Limit, TimeInForce::Gtc, _, Some(_), None)
+            | (OrderType::Limit, TimeInForce::Ioc, false, Some(_), None)
+            | (
+                OrderType::StopMarket | OrderType::MarketIfTouched,
+                TimeInForce::Gtc,
+                false,
+                None,
+                Some(_),
+            )
+            | (
+                OrderType::StopLimit | OrderType::LimitIfTouched,
+                TimeInForce::Gtc,
+                false,
+                Some(_),
+                Some(_),
+            ) => Ok(()),
+            _ => Err(SubmitError::invalid(
+                "Invalid order prices, time in force, or post-only instruction",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -339,52 +432,13 @@ impl TestnetExecution {
         side: OrderSide,
         slippage_bps: Option<u32>,
     ) -> Result<Price, Box<dyn Error + Send + Sync>> {
-        if quote.instrument_id != self.instrument.id()
-            || !quote.bid_price.is_positive()
-            || !quote.ask_price.is_positive()
-            || quote.bid_price > quote.ask_price
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid quote for the selected instrument",
-            )
-            .into());
-        }
-        let is_buy = side == OrderSide::Buy;
-        let precision = self.instrument.price_precision();
-        let Some(slippage_bps) = slippage_bps else {
-            let price = Price::from_decimal(derive_market_order_price(
-                quote,
-                is_buy,
-                precision,
-                self.signer.market_order_slippage_bps(),
-            ))?;
-            return Ok(self.instrument.try_normalize_price(price)?);
-        };
-
-        let best = if is_buy {
-            quote.ask_price
-        } else {
-            quote.bid_price
-        };
-        let cap = derive_limit_from_trigger(best.as_decimal(), is_buy, slippage_bps);
-        if !cap.is_sign_positive() || cap.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Market slippage must leave a positive execution price",
-            )
-            .into());
-        }
-        let magnitude = cap.mantissa().unsigned_abs().ilog10() as i32 - cap.scale() as i32;
-        // Integer prices are always legal. At lower prices up to five significant digits can be used.
-        let precision = precision.min((4 - magnitude).max(0) as u8);
-        // A buy may spend less than its cap and a sell may accept more than its floor.
-        let price = Price::from_decimal(clamp_price_to_precision(cap, precision, !is_buy))?;
-        let price = self.instrument.try_normalize_price(price)?;
-        if (is_buy && price < best) || (!is_buy && price > best) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "The requested market slippage is too small to reach the best quote at a valid price").into());
-        }
-        Ok(price)
+        market_order_price(
+            &self.instrument,
+            quote,
+            side,
+            slippage_bps,
+            self.signer.market_order_slippage_bps(),
+        )
     }
 
     /// Allocates both order identifiers before any exchange dispatch.
@@ -408,36 +462,7 @@ impl TestnetExecution {
         order: TestnetOrder,
         identity: &OrderIdentity,
     ) -> Result<OrderStatusReport, SubmitError> {
-        match (
-            order.order_type,
-            order.time_in_force,
-            order.post_only,
-            order.price,
-            order.trigger_price,
-        ) {
-            (OrderType::Market, TimeInForce::Ioc, false, Some(_), None)
-            | (OrderType::Limit, TimeInForce::Gtc, _, Some(_), None)
-            | (OrderType::Limit, TimeInForce::Ioc, false, Some(_), None)
-            | (
-                OrderType::StopMarket | OrderType::MarketIfTouched,
-                TimeInForce::Gtc,
-                false,
-                None,
-                Some(_),
-            )
-            | (
-                OrderType::StopLimit | OrderType::LimitIfTouched,
-                TimeInForce::Gtc,
-                false,
-                Some(_),
-                Some(_),
-            ) => {}
-            _ => {
-                return Err(SubmitError::invalid(
-                    "Invalid order prices, time in force, or post-only instruction",
-                ));
-            }
-        }
+        order.validate_form()?;
         let quantity = self
             .instrument
             .try_normalize_qty(order.quantity)
@@ -544,23 +569,32 @@ impl TestnetExecution {
         price: Price,
         label: &str,
     ) -> Result<Price, SubmitError> {
-        let price = self
-            .instrument
-            .try_normalize_price(price)
-            .map_err(|error| SubmitError::invalid(error.to_string()))?;
-        if !price.is_positive() {
-            return Err(SubmitError::invalid("Price must be positive"));
-        }
-        normalize_or_validate_wire_price(
-            price.as_decimal(),
+        validate_order_price(
+            &self.instrument,
+            price,
             label,
             self.signer
                 .get_price_precision(self.instrument.id().symbol.as_str()),
-            false,
         )
-        .map_err(|error| SubmitError::invalid(error.to_string()))?;
-        Ok(price)
     }
+}
+
+/// Applies the instrument's price increment and Hyperliquid's wire price constraints.
+pub fn validate_order_price(
+    instrument: &dyn Instrument,
+    price: Price,
+    label: &str,
+    wire_precision: Option<u8>,
+) -> Result<Price, SubmitError> {
+    let price = instrument
+        .try_normalize_price(price)
+        .map_err(|error| SubmitError::invalid(error.to_string()))?;
+    if !price.is_positive() {
+        return Err(SubmitError::invalid("Price must be positive"));
+    }
+    normalize_or_validate_wire_price(price.as_decimal(), label, wire_precision, false)
+        .map_err(|error| SubmitError::invalid(error.to_string()))?;
+    Ok(price)
 }
 
 fn watch_execution_socket(

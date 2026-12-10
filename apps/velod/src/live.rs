@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod ack_writer;
-mod strategy_execution;
+pub(crate) mod strategy_execution;
 use strategy_execution::StrategyExecution;
 
 const RECOVERY_RETRY: Duration = Duration::from_secs(60);

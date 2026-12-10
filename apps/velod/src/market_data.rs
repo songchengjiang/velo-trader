@@ -8,6 +8,7 @@ use std::{
 use engine_dylib::hyperliquid::{
     HyperliquidBookFeed, HyperliquidEnvironment, OrderDenial, OrderGate, QuoteEvent, TestnetQuotes,
 };
+use nautilus_core::{UnixNanos, time::AtomicTime};
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     identifiers::InstrumentId,
@@ -36,6 +37,52 @@ pub struct MarketFeed {
 pub struct MarketPublisher {
     latest: watch::Sender<Option<Snapshot>>,
     strategy_events: Arc<StrategyMarketSource>,
+    replay_clock: Option<ReplayClock>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReplayClock(Arc<AtomicTime>);
+
+impl ReplayClock {
+    pub(crate) fn new(time: UnixNanos) -> Self {
+        Self(Arc::new(AtomicTime::new(false, time)))
+    }
+
+    pub(crate) fn advance_to(&mut self, time: UnixNanos) -> io::Result<()> {
+        // Only the playback loop advances this job's clock.
+        if time < self.0.get_time_ns() {
+            return Err(io::Error::other("replay clock cannot move backwards"));
+        }
+        self.0.set_time(time);
+        Ok(())
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0.get_time_ms()
+    }
+}
+
+impl MarketPublisher {
+    pub(crate) fn publish_book(&self, deltas: Arc<OrderBookDeltas>) {
+        self.strategy_events
+            .publish(StrategyMarketEvent::BookDeltas(deltas));
+    }
+
+    pub(crate) fn publish_quote(
+        &self,
+        instrument: &InstrumentAny,
+        quote: QuoteTick,
+        reports: Option<&Reports>,
+        execution_generation: Option<u64>,
+    ) -> bool {
+        let cached = publish_quote_cache(self, instrument, quote, reports);
+        if cached && let Some(generation) = execution_generation {
+            self.strategy_events.order_gate.open(generation);
+        }
+        self.strategy_events
+            .publish(StrategyMarketEvent::Quote(quote));
+        cached
+    }
 }
 
 #[derive(Clone)]
@@ -72,16 +119,18 @@ impl MarketQuotes {
         network: HyperliquidEnvironment,
         id: InstrumentId,
     ) -> Option<QuoteTick> {
-        self.default
-            .as_ref()
-            .and_then(|latest| {
-                latest
-                    .borrow()
-                    .as_ref()
-                    .and_then(Snapshot::fresh)
-                    .filter(|quote| quote.instrument_id == id)
-            })
+        self.fresh_default(id)
             .or_else(|| self.feeds.fresh(network, id))
+    }
+
+    pub(crate) fn fresh_default(&self, id: InstrumentId) -> Option<QuoteTick> {
+        self.default.as_ref().and_then(|latest| {
+            latest
+                .borrow()
+                .as_ref()
+                .and_then(Snapshot::fresh)
+                .filter(|quote| quote.instrument_id == id)
+        })
     }
 
     pub(crate) fn remember_rest(&self, network: HyperliquidEnvironment, quote: QuoteTick) {
@@ -103,7 +152,7 @@ impl MarketQuotes {
         {
             rest.insert(
                 key,
-                Snapshot {
+                RestQuote {
                     quote,
                     received: Instant::now(),
                 },
@@ -199,7 +248,12 @@ impl Drop for CandleSubscription {
 pub(crate) struct StrategyFeeds {
     book_feed: HyperliquidBookFeed,
     feeds: Mutex<HashMap<(HyperliquidEnvironment, InstrumentId), Weak<SharedStrategyFeed>>>,
-    rest: Mutex<HashMap<(HyperliquidEnvironment, InstrumentId), Snapshot>>,
+    rest: Mutex<HashMap<(HyperliquidEnvironment, InstrumentId), RestQuote>>,
+}
+
+struct RestQuote {
+    quote: QuoteTick,
+    received: Instant,
 }
 
 pub(crate) struct SharedStrategyFeed {
@@ -284,6 +338,17 @@ pub fn channel() -> (MarketPublisher, MarketFeed) {
 }
 
 pub fn configured_channel(book_feed: HyperliquidBookFeed) -> (MarketPublisher, MarketFeed) {
+    market_channel(book_feed, None)
+}
+
+pub(crate) fn replay_channel(replay_clock: ReplayClock) -> (MarketPublisher, MarketFeed) {
+    market_channel(HyperliquidBookFeed::default(), Some(replay_clock))
+}
+
+fn market_channel(
+    book_feed: HyperliquidBookFeed,
+    replay_clock: Option<ReplayClock>,
+) -> (MarketPublisher, MarketFeed) {
     let (send, latest) = watch::channel(None);
     let strategy_events = Arc::new(StrategyMarketSource {
         book_feed,
@@ -293,6 +358,7 @@ pub fn configured_channel(book_feed: HyperliquidBookFeed) -> (MarketPublisher, M
         MarketPublisher {
             latest: send,
             strategy_events: strategy_events.clone(),
+            replay_clock,
         },
         MarketFeed {
             latest,
@@ -303,7 +369,12 @@ pub fn configured_channel(book_feed: HyperliquidBookFeed) -> (MarketPublisher, M
 
 pub struct Snapshot {
     quote: QuoteTick,
-    received: Instant,
+    received: QuoteReceipt,
+}
+
+enum QuoteReceipt {
+    Live(Instant),
+    Replay { clock: ReplayClock, time_ms: u64 },
 }
 
 #[cfg(test)]
@@ -311,7 +382,7 @@ pub(crate) fn fixture_quote(quote: QuoteTick) -> MarketFeed {
     let (publisher, feed) = channel();
     publisher.latest.send_replace(Some(Snapshot {
         quote,
-        received: Instant::now(),
+        received: QuoteReceipt::Live(Instant::now()),
     }));
     publisher.strategy_events.order_gate.open(0);
     feed
@@ -323,14 +394,12 @@ pub(crate) fn publish_fixture(
     instrument: &Arc<InstrumentAny>,
     quote: QuoteTick,
 ) {
-    publisher
-        .strategy_events
-        .order_gate
-        .open(publisher.strategy_events.order_gate.state().generation);
-    publisher
-        .strategy_events
-        .publish(StrategyMarketEvent::Quote(quote));
-    publish_quote_cache(publisher, instrument, quote, None);
+    publisher.publish_quote(
+        instrument,
+        quote,
+        None,
+        Some(publisher.strategy_events.order_gate.state().generation),
+    );
 }
 
 #[cfg(test)]
@@ -349,7 +418,13 @@ pub(crate) fn publish_bar_fixture(publisher: &MarketPublisher, bar: Bar) {
 
 impl Snapshot {
     pub fn fresh(&self) -> Option<QuoteTick> {
-        (self.received.elapsed() < MAX_QUOTE_AGE).then_some(self.quote)
+        let age = match &self.received {
+            QuoteReceipt::Live(received) => received.elapsed(),
+            QuoteReceipt::Replay { clock, time_ms } => {
+                Duration::from_millis(clock.now_ms() - time_ms)
+            }
+        };
+        (age < MAX_QUOTE_AGE).then_some(self.quote)
     }
 }
 
@@ -465,10 +540,7 @@ async fn run_market(
                         event = feed.next_event() => match event {
                             Some(QuoteEvent::Quote(quote)) => {
                                 if feed.is_active() {
-                                    if publish_quote_cache(&quotes, &instrument, quote, reports.as_ref()) {
-                                        gate.open(generation);
-                                    }
-                                    quotes.strategy_events.publish(StrategyMarketEvent::Quote(quote));
+                                    quotes.publish_quote(&instrument, quote, reports.as_ref(), Some(generation));
                                 } else {
                                     invalidate(&quotes, format!("Hyperliquid {network} {instrument_id} WebSocket disconnected"), reports.as_ref());
                                 }
@@ -479,7 +551,7 @@ async fn run_market(
                                 }
                             }
                             Some(QuoteEvent::BookDeltas(deltas)) => {
-                                quotes.strategy_events.publish(StrategyMarketEvent::BookDeltas(Arc::new(deltas)));
+                                quotes.publish_book(Arc::new(deltas));
                             }
                             Some(QuoteEvent::Bar(bar)) => {
                                 if candle_interests.borrow().contains_key(&bar.bar_type) {
@@ -551,7 +623,7 @@ async fn reconcile_candles(
 
 fn publish_quote_cache(
     quotes: &MarketPublisher,
-    instrument: &Arc<InstrumentAny>,
+    instrument: &InstrumentAny,
     quote: QuoteTick,
     reports: Option<&Reports>,
 ) -> bool {
@@ -567,7 +639,13 @@ fn publish_quote_cache(
     {
         return false;
     }
-    let received = Instant::now();
+    let received = match &quotes.replay_clock {
+        Some(clock) => QuoteReceipt::Replay {
+            clock: clock.clone(),
+            time_ms: clock.now_ms(),
+        },
+        None => QuoteReceipt::Live(Instant::now()),
+    };
     let previous = quotes
         .latest
         .send_replace(Some(Snapshot { quote, received }));
@@ -606,6 +684,51 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn replay_quote_age_uses_source_time_and_is_unchanged_at_equal_milliseconds() {
+        let start = 1_704_069_164_193;
+        let timestamp = UnixNanos::from_millis(start);
+        let mut clock = ReplayClock::new(timestamp);
+        let (publisher, feed) = replay_channel(clock.clone());
+        let quotes =
+            MarketQuotes::with_strategy_source(Some(feed.latest), Some(&feed.strategy_events));
+        let instrument = InstrumentAny::CryptoPerpetual(crate::command::instrument().unwrap());
+        let fresh = || quotes.fresh(HyperliquidEnvironment::Mainnet, instrument.id());
+        let quote = |bid| {
+            QuoteTick::new(
+                instrument.id(),
+                Price::from(bid),
+                Price::from("42320"),
+                Quantity::from("1.000"),
+                Quantity::from("1.000"),
+                timestamp,
+                timestamp,
+            )
+        };
+
+        assert!(publisher.publish_quote(&instrument, quote("42317"), None, None));
+        clock.advance_to(timestamp).unwrap();
+        assert_eq!(fresh(), Some(quote("42317")));
+        assert!(publisher.publish_quote(&instrument, quote("42318"), None, None));
+        assert_eq!(fresh(), Some(quote("42318")));
+
+        let expires_at = start + u64::try_from(MAX_QUOTE_AGE.as_millis()).unwrap();
+        clock
+            .advance_to(UnixNanos::from_millis(expires_at - 1))
+            .unwrap();
+        assert_eq!(fresh(), Some(quote("42318")));
+        clock
+            .advance_to(UnixNanos::from_millis(expires_at))
+            .unwrap();
+        assert_eq!(fresh(), None);
+        clock
+            .advance_to(UnixNanos::from_millis(expires_at + 1))
+            .unwrap();
+        assert_eq!(fresh(), None);
+        assert!(clock.advance_to(timestamp).is_err());
+        assert_eq!(fresh(), None);
+    }
 
     #[test]
     fn selected_strategy_sources_inherit_the_book_feed_and_start_without_candles() {
