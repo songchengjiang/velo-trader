@@ -2,11 +2,12 @@ use nautilus_model::{
     data::QuoteTick,
     types::{Price, Quantity},
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 
 use crate::{
-    journal::{Journal, RiskLimits},
+    journal::{Journal, RiskLimits, receipt_path},
     live::{LiveExecution, tests::StrategyPerfVenue},
     market_data,
     reporting::Reporter,
@@ -20,23 +21,65 @@ const QUOTE_INTERVAL: Duration = Duration::from_millis(5);
 const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const SCRIPT: &str = include_str!("../../tests/fixtures/on_quote_trade_perf.ts");
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workload {
+    OpenClose,
+    LinkedLimits,
+    IndependentLimits,
+}
+
+impl Workload {
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenClose => "open_close",
+            Self::LinkedLimits => "linked_limits",
+            Self::IndependentLimits => "independent_limits",
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "loopback benchmark; build the standalone TS host first"]
 async fn on_quote_trade_performance() {
+    let host = benchmark_host();
+    for (ack_delay_ms, pending_limit) in [(0, 1), (0, 8), (20, 1), (20, 8)] {
+        run_profile(
+            &host,
+            ack_delay_ms,
+            pending_limit,
+            CYCLES,
+            false,
+            Workload::OpenClose,
+        )
+        .await;
+    }
+    // Keep this sample below the adapter's HTTP rate limit for the extra exposure queries.
+    run_profile(&host, 0, 1, EXPOSURE_CYCLES, true, Workload::OpenClose).await;
+}
+
+#[tokio::test]
+#[ignore = "loopback benchmark; build the standalone TS host first"]
+async fn on_quote_independent_trade_performance() {
+    let host = benchmark_host();
+    for workload in [
+        Workload::LinkedLimits,
+        Workload::IndependentLimits,
+        Workload::IndependentLimits,
+        Workload::LinkedLimits,
+    ] {
+        run_profile(&host, 20, 8, CYCLES, false, workload).await;
+    }
+}
+
+fn benchmark_host() -> PathBuf {
     let test_executable = env::current_exe().unwrap();
     let host_name = format!("ts-strategy-host{}", env::consts::EXE_SUFFIX);
-    let host = test_executable
+    test_executable
         .ancestors()
         .skip(1)
         .map(|directory| directory.join(&host_name))
         .find(|path| path.is_file())
-        .expect("build ts-strategy-host in the benchmark's Cargo target directory and profile");
-
-    for (ack_delay_ms, pending_limit) in [(0, 1), (0, 8), (20, 1), (20, 8)] {
-        run_profile(&host, ack_delay_ms, pending_limit, CYCLES, false).await;
-    }
-    // Keep this sample below the adapter's HTTP rate limit for the extra exposure queries.
-    run_profile(&host, 0, 1, EXPOSURE_CYCLES, true).await;
+        .expect("build ts-strategy-host in the benchmark's Cargo target directory and profile")
 }
 
 async fn run_profile(
@@ -45,17 +88,20 @@ async fn run_profile(
     pending_limit: usize,
     cycles: usize,
     exposure_limit: bool,
+    workload: Workload,
 ) {
-    let venue = StrategyPerfVenue::start(Duration::from_millis(ack_delay_ms)).await;
+    let delay = Duration::from_millis(ack_delay_ms);
+    let venue = if workload == Workload::OpenClose {
+        StrategyPerfVenue::start(delay).await
+    } else {
+        StrategyPerfVenue::start_limit(delay).await
+    };
     let (execution, events, markets) = venue.connect().await;
     let instrument = Arc::new(execution.instrument().clone());
     let instrument_id = instrument.id();
     let directory = tempfile::tempdir().unwrap();
-    let journal = Journal::open(
-        &directory.path().join("orders.sqlite3"),
-        execution.account_address(),
-    )
-    .unwrap();
+    let journal_path = directory.path().join("orders.sqlite3");
+    let journal = Journal::open(&journal_path, execution.account_address()).unwrap();
     if exposure_limit {
         journal
             .configure_risk_limits(RiskLimits {
@@ -91,7 +137,8 @@ async fn run_profile(
         .unwrap();
     let script = SCRIPT
         .replace("__PERF_CYCLES__", &cycles.to_string())
-        .replace("__PERF_PENDING_LIMIT__", &pending_limit.to_string());
+        .replace("__PERF_PENDING_LIMIT__", &pending_limit.to_string())
+        .replace("__PERF_WORKLOAD__", workload.name());
     source.write_all(script.as_bytes()).unwrap();
     source.flush().unwrap();
 
@@ -140,6 +187,7 @@ async fn run_profile(
 
     let profile = latency_probe::Profile::start();
     let mut emitted = 0_u64;
+    let started = Instant::now();
     let mut clock = tokio::time::interval(QUOTE_INTERVAL);
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let summary: Value = timeout(RUN_TIMEOUT, async {
@@ -181,6 +229,7 @@ async fn run_profile(
     })
     .await
     .expect("benchmark did not finish");
+    let wall_elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
     shutdown.send(()).unwrap();
     timeout(CONTROL_TIMEOUT, &mut supervisor)
@@ -190,30 +239,98 @@ async fn run_profile(
         .unwrap();
     live.flush_acknowledgments().await.unwrap();
     let stages = profile.finish();
+    let read_order_keys = |path: &Path, sql: &str| {
+        let connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut statement = connection.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let intents = read_order_keys(
+        &journal_path,
+        "SELECT account, lower(cloid) AS cloid FROM order_intents ORDER BY account, cloid",
+    );
+    let acknowledgments = read_order_keys(
+        &receipt_path(&journal_path),
+        "SELECT account, lower(cloid) AS cloid FROM order_acknowledgments ORDER BY account, cloid",
+    );
+    let committed_intents = intents.len();
+    let linked_acknowledgments = acknowledgments.len();
+    let intent_transactions = stages
+        .get("sqlite_intent_commit")
+        .map_or(0, |stage| stage.count);
+    let ack_transactions = stages
+        .get("sqlite_ack_batch_commit")
+        .map_or(0, |stage| stage.count);
+    let total_transactions = intent_transactions + ack_transactions;
+    let intents_per_transaction =
+        (intent_transactions > 0).then(|| committed_intents as f64 / intent_transactions as f64);
     let (opens, closes, has_position) = venue.counts();
+    let peak_unacknowledged = venue.peak_unacknowledged();
     println!(
         "on_quote_perf {}",
         json!({
+            "workload": workload.name(),
             "ackDelayMs": ack_delay_ms,
             "ackWaitMs": venue.ack_wait_ms(),
+            "peakUnacknowledged": peak_unacknowledged,
             "exposureLimit": exposure_limit,
             "pendingLimit": pending_limit,
             "quoteIntervalMs": QUOTE_INTERVAL.as_millis(),
             "quotesSent": emitted,
+            "wallElapsedMs": wall_elapsed_ms,
             "opens": opens,
             "closes": closes,
+            "persistence": {
+                "committedIntents": committed_intents,
+                "linkedAcknowledgments": linked_acknowledgments,
+                "intentTransactions": intent_transactions,
+                "ackTransactions": ack_transactions,
+                "totalTransactions": total_transactions,
+                "intentsPerTransaction": intents_per_transaction,
+            },
             "strategy": summary,
             "stages": stages,
         })
     );
-    assert_eq!(summary["done"], cycles * 2, "{summary}");
+    let expected_orders = cycles * 2;
+    assert_eq!(summary["done"], expected_orders, "{summary}");
     assert_eq!(summary["errors"], 0, "{summary}");
-    assert_eq!((opens, closes, has_position), (cycles, cycles, false));
-    assert_eq!(stages["adapter_to_mock_receive"].count, cycles * 2);
-    assert_eq!(stages["mock_receive_to_reply"].count, cycles * 2);
-    assert_eq!(stages["mock_reply_to_adapter_return"].count, cycles * 2);
-    assert_eq!(stages["sqlite_intent_commit"].count, cycles * 2);
-    assert!(stages["sqlite_ack_batch_commit"].count <= cycles * 2);
+    match workload {
+        Workload::OpenClose => {
+            assert_eq!((opens, closes, has_position), (cycles, cycles, false));
+        }
+        Workload::LinkedLimits => {
+            assert_eq!((opens, closes, has_position), (expected_orders, 0, false));
+            assert_eq!(peak_unacknowledged, 1);
+        }
+        Workload::IndependentLimits => {
+            assert_eq!((opens, closes, has_position), (expected_orders, 0, false));
+            assert!((2..=pending_limit).contains(&peak_unacknowledged));
+        }
+    }
+    assert_eq!(stages["adapter_to_mock_receive"].count, expected_orders);
+    assert_eq!(stages["mock_receive_to_reply"].count, expected_orders);
+    assert_eq!(
+        stages["mock_reply_to_adapter_return"].count,
+        expected_orders
+    );
+    assert_eq!(stages["risk_and_journal"].count, expected_orders);
+    assert_eq!(stages["risk_journal_admission"].count, expected_orders);
+    assert_eq!(stages["journal_admission_queue"].count, expected_orders);
+    assert_eq!(committed_intents, expected_orders);
+    assert_eq!(linked_acknowledgments, expected_orders);
+    assert!(
+        intents == acknowledgments,
+        "Durable acknowledgments do not match committed order intents"
+    );
+    assert!((1..=committed_intents).contains(&intent_transactions));
+    assert!((1..=linked_acknowledgments).contains(&ack_transactions));
     if exposure_limit {
         assert_eq!(stages["risk_exchange_snapshot"].count, cycles);
     }

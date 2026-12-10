@@ -18,8 +18,8 @@ pub use platform::{LocalClient, LocalConnection, LocalListener, connect};
 
 use crate::protocol::Environment;
 
-// An older daemon could ignore workdir and launch a different strategy with the same name.
-pub const FRAME_VERSION: (u16, u16) = (5, 0);
+// Older daemons could ignore an explicit strategy trade dependency.
+pub const FRAME_VERSION: (u16, u16) = (6, 0);
 pub const FRAME_HEADER_BYTES: usize = 8;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 

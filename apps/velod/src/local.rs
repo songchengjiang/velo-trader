@@ -2,7 +2,7 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 
 use engine_dylib::hyperliquid::{OrderGate, OrderGuard, TestnetMarketCatalog, request_quote_for};
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide, OrderStatus},
     identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
@@ -16,8 +16,9 @@ use velo_command::{
     dsl::{Action, ActionKind, CompiledCommand, RequiredCapability, Unit},
     ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
     protocol::{
-        CommandError, CommandResult, Environment, ExchangeResult, InstrumentInfo, InstrumentPage,
-        LimitResult, MarketEstimate, MarketProduct, PendingOrders, RecoveryStatus, Reply, Request,
+        AttachedProtectionState, CommandError, CommandResult, Environment, ExchangeResult,
+        InstrumentInfo, InstrumentPage, LimitResult, MarketEstimate, MarketProduct, PendingOrders,
+        RecoveryStatus, Reply, Request, ScaleOrderOutcome,
     },
     strategy::{StrategyQuery, StrategyTrade},
 };
@@ -71,6 +72,10 @@ impl StrategyQueries {
 
     pub(crate) fn market_feeds(&self) -> Arc<StrategyFeeds> {
         self.quotes.feeds()
+    }
+
+    pub(crate) fn is_replay(&self) -> bool {
+        self.environment == Environment::Replay
     }
 
     pub(crate) fn with_replay(mut self, binding: ReplayBinding) -> Self {
@@ -128,7 +133,9 @@ impl StrategyQueries {
         run_id: &str,
         trade: StrategyTrade,
     ) -> Result<Value, CommandError> {
-        self.trade_with_guard(bound, run_id, trade, None).await
+        self.trade_with_guard(bound, run_id, trade, None)
+            .await
+            .map(|(data, _)| data)
     }
 
     pub(crate) async fn trade_with_guard(
@@ -137,8 +144,9 @@ impl StrategyQueries {
         run_id: &str,
         trade: StrategyTrade,
         guard: Option<OrderGuard>,
-    ) -> Result<Value, CommandError> {
-        let simulated = matches!(self.environment, Environment::Paper | Environment::Replay);
+    ) -> Result<(Value, bool), CommandError> {
+        let paper = self.environment == Environment::Paper;
+        let simulated = paper || self.is_replay();
         if !simulated && self.execution.is_none() {
             return Err(crate::command::unconfigured_account(
                 self.environment,
@@ -175,6 +183,7 @@ impl StrategyQueries {
             self.replay_scope(Some(StrategyId::new(run_id))),
         )
         .await?;
+        let dependency_succeeded = paper || result.exchange.as_ref().is_some_and(confirmed_trade);
 
         #[derive(serde::Serialize)]
         struct TradeResult {
@@ -194,7 +203,7 @@ impl StrategyQueries {
             CommandError::new("strategy_trade_serialization_failed", error.to_string())
         })?;
         normalize_strategy_data(&mut data, None);
-        Ok(data)
+        Ok((data, dependency_succeeded))
     }
 
     pub(crate) async fn execute(
@@ -313,6 +322,40 @@ impl StrategyQueries {
         };
         normalize_strategy_data(&mut data, None);
         Ok(data)
+    }
+}
+
+fn confirmed_trade(exchange: &ExchangeResult) -> bool {
+    fn accepted(status: OrderStatus) -> bool {
+        !matches!(
+            status,
+            OrderStatus::Denied | OrderStatus::Rejected | OrderStatus::Voided
+        )
+    }
+
+    match exchange {
+        ExchangeResult::Order(order) => accepted(order.order_status),
+        ExchangeResult::CancelBatch(batch) => {
+            batch.rejected == 0 && batch.unknown == 0 && batch.not_sent == 0
+        }
+        ExchangeResult::Scale(scale) => scale.orders.iter().all(|leg| {
+            matches!(&leg.outcome, ScaleOrderOutcome::Accepted(order) if accepted(order.order_status))
+        }),
+        ExchangeResult::Protection(legs) => legs.iter().all(|leg| {
+            leg.error.is_none() && leg.order.as_ref().is_some_and(|order| accepted(order.order_status))
+        }),
+        ExchangeResult::ProtectedEntry(entry) => {
+            entry.entry_error.is_none()
+                && entry.entry.as_ref().is_some_and(|order| accepted(order.order_status))
+                && entry.legs.iter().all(|leg| {
+                    matches!(leg.state, AttachedProtectionState::WaitingForFill | AttachedProtectionState::Working | AttachedProtectionState::Finished)
+                        && leg.error.is_none()
+                })
+        }
+        ExchangeResult::CloseBatch(batch) => {
+            batch.omitted == 0 && batch.items.iter().all(|item| !item.outcome.is_incomplete())
+        }
+        _ => true,
     }
 }
 
@@ -1242,6 +1285,27 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn batch_receipt_requires_every_cancel_to_be_confirmed_for_dependencies() {
+        use velo_command::protocol::CancelBatchResult;
+
+        for (rejected, unknown, not_sent, succeeded) in [
+            (0, 0, 0, true),
+            (1, 0, 0, false),
+            (0, 1, 0, false),
+            (0, 0, 1, false),
+        ] {
+            let receipt = ExchangeResult::CancelBatch(CancelBatchResult {
+                canceled: 1,
+                rejected,
+                unknown,
+                not_sent,
+                items: Vec::new(),
+            });
+            assert_eq!(confirmed_trade(&receipt), succeeded);
+        }
+    }
 
     #[tokio::test]
     async fn paper_strategy_trades_use_the_bound_market_and_return_simulations() {

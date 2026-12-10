@@ -71,8 +71,8 @@ export default VeloStrategy({
         check(event.position_id === positionId && event.side === "LONG", "Wrong changed position");
         check(event.signed_qty === "0.003" && event.peak_quantity === "0.003", "Wrong net quantity");
         check(typeof event.ts_opened === "string", "Unsafe opening timestamp");
-        void ctx.trade.limit({ side: "SELL", amount: "0.003", price: "45000", reduce_only: true });
-        void ctx.trade.limit({ side: "BUY", amount: "0.001", price: "45000" });
+        const close = ctx.trade.limit({ side: "SELL", amount: "0.003", price: "45000", reduce_only: true });
+        void ctx.trade.limit({ side: "BUY", amount: "0.001", price: "45000", after: close });
         break;
       case "PositionClosed":
         check(event.position_id === positionId && event.side === "FLAT", "Wrong closed position");

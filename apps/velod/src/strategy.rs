@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     fs::{self, File},
     io::{self, Read, Write},
@@ -883,6 +883,7 @@ struct Host {
     instrument_id: InstrumentId,
     queries: StrategyQueries,
     last_trade_id: u32,
+    outstanding_trades: HashSet<u32>,
     pending_trades: VecDeque<QueuedTrade>,
     market_gate: Option<OrderGate>,
     execution_callbacks: bool,
@@ -892,12 +893,13 @@ type TradeIntent = Result<(StrategyTrade, Option<OrderGuard>), CommandError>;
 
 struct QueuedTrade {
     id: u32,
+    after: Option<u32>,
     trade: TradeIntent,
     #[cfg(test)]
     received_at: Option<std::time::Instant>,
 }
 
-type TradeTask = JoinHandle<(u32, StrategyTradeResult)>;
+type TradeTasks = FuturesUnordered<JoinHandle<(u32, StrategyTradeResult)>>;
 
 impl Host {
     fn start(
@@ -940,6 +942,7 @@ impl Host {
             instrument_id,
             queries,
             last_trade_id: 0,
+            outstanding_trades: HashSet::new(),
             pending_trades: VecDeque::new(),
             market_gate: None,
             execution_callbacks: false,
@@ -1018,20 +1021,25 @@ impl Host {
                     return Ok(logs);
                 }
                 StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                StrategyHostReply::Trade { id, trade } => {
+                StrategyHostReply::Trade { id, trade, after } => {
                     #[cfg(test)]
                     let received_at = latency_probe::now();
                     if !(accepts_trade
                         || accepts_cancel && matches!(&trade, StrategyTrade::Cancel { .. }))
                         || id <= self.last_trade_id
-                        || self.pending_trades.len() >= MAX_STRATEGY_TRADES
+                        || self.outstanding_trades.len() >= MAX_STRATEGY_TRADES
+                        || after.is_some_and(|predecessor| {
+                            !self.outstanding_trades.contains(&predecessor)
+                        })
                     {
                         return Err(io::Error::other("Invalid strategy trade request"));
                     }
                     self.last_trade_id = id;
+                    self.outstanding_trades.insert(id);
                     let gate = self.queries.trade_guard(&trade, self.market_gate.as_ref());
                     self.pending_trades.push_back(QueuedTrade {
                         id,
+                        after,
                         trade: gate.map(|gate| (trade, gate)),
                         #[cfg(test)]
                         received_at,
@@ -1074,7 +1082,10 @@ impl Host {
 
     async fn send_callback(&mut self, frame: StrategyHostRequest) -> io::Result<()> {
         match write_frame(&mut self.input, &frame).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.settle_trade(&frame);
+                Ok(())
+            }
             Err(failure @ FrameError::InvalidLength { .. }) => {
                 let next = match frame {
                     StrategyHostRequest::QueryResult { id, .. } => {
@@ -1103,17 +1114,15 @@ impl Host {
                 };
                 write_frame(&mut self.input, &next)
                     .await
-                    .map_err(io::Error::other)
+                    .map_err(io::Error::other)?;
+                self.settle_trade(&next);
+                Ok(())
             }
             Err(failure) => Err(io::Error::other(failure)),
         }
     }
 
-    async fn stop(
-        &mut self,
-        run_id: &str,
-        in_flight: Option<TradeTask>,
-    ) -> (Vec<String>, io::Result<()>) {
+    async fn stop(&mut self, run_id: &str, in_flight: TradeTasks) -> (Vec<String>, io::Result<()>) {
         let mut logs = Vec::new();
         let result = timeout(
             STOP_CLEANUP_TIMEOUT,
@@ -1149,7 +1158,7 @@ impl Host {
     async fn graceful_stop(
         &mut self,
         run_id: &str,
-        in_flight: Option<TradeTask>,
+        mut in_flight: TradeTasks,
         logs: &mut Vec<String>,
     ) -> io::Result<()> {
         self.invalidate_trades();
@@ -1167,8 +1176,8 @@ impl Host {
                     .await?,
             );
         }
-        if let Some(task) = in_flight {
-            let (id, result) = task.await.map_err(io::Error::other)?;
+        while let Some(task) = in_flight.next().await {
+            let (id, result) = task.map_err(io::Error::other)?;
             logs.extend(
                 self.callback(StrategyHostRequest::TradeResult { id, result })
                     .await?,
@@ -1176,8 +1185,16 @@ impl Host {
         }
         logs.extend(self.callback(StrategyHostRequest::Stop).await?);
         let mut failed_cancel = None;
-        while let Some(QueuedTrade { id, trade, .. }) = self.pending_trades.pop_front() {
-            let result = dispatch_trade(&self.queries, self.instrument_id, run_id, trade).await;
+        loop {
+            self.dispatch_ready(run_id, &in_flight);
+            let (id, result) = if let Some(index) = self.rejected_trade() {
+                let (id, error) = self.pop_rejected_trade(index);
+                (id, StrategyTradeResult::Error { error })
+            } else if let Some(task) = in_flight.next().await {
+                task.map_err(io::Error::other)?
+            } else {
+                break;
+            };
             if let StrategyTradeResult::Error { error } = &result {
                 failed_cancel.get_or_insert_with(|| error.message.clone());
             }
@@ -1218,18 +1235,85 @@ impl Host {
         }
     }
 
-    fn denied_trade(&self) -> Option<usize> {
+    fn rejected_trade(&self) -> Option<usize> {
         self.pending_trades
             .iter()
-            .position(|request| request.trade.as_ref().is_err_and(is_order_denial))
+            .position(|request| request.trade.is_err())
     }
 
-    fn pop_denied_trade(&mut self, index: usize) -> (u32, CommandError) {
+    fn pop_rejected_trade(&mut self, index: usize) -> (u32, CommandError) {
         let request = self
             .pending_trades
             .remove(index)
-            .expect("Found a denied trade");
-        (request.id, request.trade.err().expect("Trade was denied"))
+            .expect("Found a rejected trade");
+        (request.id, request.trade.err().expect("Trade was rejected"))
+    }
+
+    fn ready_trade(&self, in_flight: &TradeTasks) -> Option<usize> {
+        // Replay assigns order IDs and allocates book depth in submission order.
+        if self.queries.is_replay() && !in_flight.is_empty() {
+            return None;
+        }
+        self.pending_trades
+            .iter()
+            .position(|request| request.after.is_none() && request.trade.is_ok())
+    }
+
+    fn dispatch_ready(&mut self, run_id: &str, in_flight: &TradeTasks) {
+        while let Some(index) = self.ready_trade(in_flight) {
+            let queued = self
+                .pending_trades
+                .remove(index)
+                .expect("Found a ready trade");
+            #[cfg(test)]
+            if let Some(received_at) = queued.received_at {
+                latency_probe::record("strategy_queue", received_at.elapsed());
+            }
+            let QueuedTrade { id, trade, .. } = queued;
+            let queries = self.queries.clone();
+            let instrument_id = self.instrument_id;
+            let run_id = run_id.to_owned();
+            in_flight.push(tokio::spawn(async move {
+                #[cfg(test)]
+                let dispatch = match &trade {
+                    Ok((StrategyTrade::Market { .. }, _)) => Some("dispatch_open"),
+                    Ok((StrategyTrade::Close { .. }, _)) => Some("dispatch_close"),
+                    _ => None,
+                }
+                .and_then(|stage| latency_probe::now().map(|started| (stage, started)));
+                let result = dispatch_trade(&queries, instrument_id, &run_id, trade).await;
+                #[cfg(test)]
+                if let Some((stage, started)) = dispatch {
+                    latency_probe::record(stage, started.elapsed());
+                }
+                (id, result)
+            }));
+        }
+    }
+
+    fn settle_trade(&mut self, frame: &StrategyHostRequest) {
+        let StrategyHostRequest::TradeResult { id, result } = frame else {
+            return;
+        };
+        self.outstanding_trades.remove(id);
+        let succeeded = matches!(
+            result,
+            StrategyTradeResult::Ok {
+                dependency_succeeded: true,
+                ..
+            }
+        );
+        for request in &mut self.pending_trades {
+            if request.after == Some(*id) {
+                request.after = None;
+                if !succeeded && request.trade.is_ok() {
+                    request.trade = Err(error(
+                        "strategy_trade_dependency_failed",
+                        format!("Strategy trade request {id} did not complete successfully"),
+                    ));
+                }
+            }
+        }
     }
 
     async fn trade_result(
@@ -1288,7 +1372,10 @@ async fn dispatch_trade(
         Err(error) => Err(error),
     };
     match result {
-        Ok(data) => StrategyTradeResult::Ok { data },
+        Ok((data, dependency_succeeded)) => StrategyTradeResult::Ok {
+            data,
+            dependency_succeeded,
+        },
         Err(error) => StrategyTradeResult::Error { error },
     }
 }
@@ -1427,7 +1514,7 @@ async fn supervise(
         current.state = StrategyState::Running;
     });
 
-    let mut trade_task: Option<TradeTask> = None;
+    let mut in_flight = TradeTasks::new();
     let mut order_gates = host
         .queries
         .order_gates()
@@ -1438,7 +1525,7 @@ async fn supervise(
         .collect::<Vec<_>>();
     let reply = loop {
         let running = status.borrow().state == StrategyState::Running;
-        if trade_task.is_none()
+        if in_flight.is_empty()
             && host.pending_trades.is_empty()
             && execution.as_ref().is_none_or(mpsc::Receiver::is_empty)
         {
@@ -1446,7 +1533,8 @@ async fn supervise(
         }
         let replay = market.is_replay();
         host.invalidate_trades();
-        let denied = host.denied_trade();
+        let rejected = host.rejected_trade();
+        let ready = running && host.ready_trade(&in_flight).is_some();
         tokio::select! {
             biased;
             _ = &mut stopping => break None,
@@ -1479,14 +1567,17 @@ async fn supervise(
             exit = host.child.wait() => {
                 return Err(io::Error::other(format!("Strategy host exited unexpectedly ({})", exit?)));
             }
-            _ = std::future::ready(()), if denied.is_some() => {
-                let (id, error) = host.pop_denied_trade(denied.unwrap());
+            _ = std::future::ready(()), if rejected.is_some() => {
+                let (id, error) = host.pop_rejected_trade(rejected.unwrap());
                 let output = host.trade_result(&run_id, id, StrategyTradeResult::Error { error }, running).await?;
                 publish(status, &mut logs, output, |_| {});
             }
-            result = async { trade_task.as_mut().unwrap().await }, if trade_task.is_some() => {
+            _ = wait_order_state(&mut order_gates), if !host.pending_trades.is_empty() => {}
+            _ = std::future::ready(()), if ready => {
+                host.dispatch_ready(&run_id, &in_flight);
+            }
+            Some(result) = in_flight.next(), if !in_flight.is_empty() => {
                 let (id, result) = result.map_err(io::Error::other)?;
-                trade_task = None;
                 #[cfg(test)]
                 let receipt_started = latency_probe::now();
                 let output = host.trade_result(&run_id, id, result, running).await?;
@@ -1495,37 +1586,6 @@ async fn supervise(
                     latency_probe::record("receipt_callback", started.elapsed());
                 }
                 publish(status, &mut logs, output, |_| {});
-            }
-            _ = wait_order_state(&mut order_gates), if !host.pending_trades.is_empty() => {}
-            _ = std::future::ready(()), if trade_task.is_none() && !host.pending_trades.is_empty() => {
-                let queued = host.pending_trades.pop_front().unwrap();
-                #[cfg(test)]
-                if let Some(received_at) = queued.received_at {
-                    latency_probe::record("strategy_queue", received_at.elapsed());
-                }
-                let QueuedTrade { id, trade, .. } = queued;
-                let queries = host.queries.clone();
-                let run_id = run_id.clone();
-                trade_task = Some(tokio::spawn(async move {
-                    let trade = match trade {
-                        Ok(trade) if running => Ok(trade),
-                        Ok(_) => Err(error("strategy_paused", "Strategy paused before trade dispatch")),
-                        Err(error) => Err(error),
-                    };
-                    #[cfg(test)]
-                    let dispatch = match &trade {
-                        Ok((StrategyTrade::Market { .. }, _)) => Some("dispatch_open"),
-                        Ok((StrategyTrade::Close { .. }, _)) => Some("dispatch_close"),
-                        _ => None,
-                    }
-                    .and_then(|stage| latency_probe::now().map(|started| (stage, started)));
-                    let result = dispatch_trade(&queries, instrument_id, &run_id, trade).await;
-                    #[cfg(test)]
-                    if let Some((stage, started)) = dispatch {
-                        latency_probe::record(stage, started.elapsed());
-                    }
-                    (id, result)
-                }));
             }
             event = async { execution.as_mut().unwrap().recv().await }, if execution.is_some() => {
                 let event = event.ok_or_else(|| io::Error::other("Strategy execution event stream closed"))?;
@@ -1570,7 +1630,7 @@ async fn supervise(
             }
         }
     };
-    let (output, stopped) = host.stop(&run_id, trade_task).await;
+    let (output, stopped) = host.stop(&run_id, in_flight).await;
     publish(status, &mut logs, output, |_| {});
     stop_outcome(reply, stopped)
 }

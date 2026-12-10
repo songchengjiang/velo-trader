@@ -73,6 +73,8 @@ pub enum StrategyHostReply {
     Trade {
         id: u32,
         trade: StrategyTrade,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u32>,
     },
 }
 
@@ -245,8 +247,13 @@ impl StrategyTimeInForce {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum StrategyTradeResult {
-    Ok { data: serde_json::Value },
-    Error { error: CommandError },
+    Ok {
+        data: serde_json::Value,
+        dependency_succeeded: bool,
+    },
+    Error {
+        error: CommandError,
+    },
 }
 
 /// Queries available to a strategy. Account identity is bound by the daemon.

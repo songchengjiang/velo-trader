@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use nautilus_model::enums::OrderStatus;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use velo_command::dsl::{Action, compile};
 
@@ -45,6 +45,13 @@ pub(crate) struct RiskSnapshot {
     pub(crate) baseline: Decimal,
     pub(crate) active_cloids: Vec<String>,
     pub(crate) terminal_cloids: Vec<String>,
+}
+
+pub(super) struct RiskAdmission {
+    pub(super) instrument: String,
+    pub(super) intents: Vec<RiskOrderIntent>,
+    pub(super) snapshot: Option<RiskSnapshot>,
+    acknowledged_cloids: HashSet<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -217,81 +224,34 @@ impl Journal {
         intents: Vec<RiskOrderIntent>,
         snapshot: Option<RiskSnapshot>,
     ) -> Result<(), RiskAdmissionError> {
-        self.run(move |connection, account| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (paused, limits) = risk_settings(&transaction, account)?;
-            let openings = || intents.iter().filter(|intent| !intent.reduce_only);
-            let increases_exposure = openings().next().is_some();
-            if paused && increases_exposure {
-                return Ok(Err(RiskAdmissionError::Paused));
-            }
-            if instrument.is_empty() || intents.is_empty() {
-                return Err(JournalError::Invalid("risk admission"));
-            }
-            for intent in openings() {
-                validate_amount(intent.notional)?;
-                if let Err(error) = limits.check_order_notional(intent.notional) {
-                    return Ok(Err(error));
-                }
-            }
-            if let Some(limit) = limits.max_market_exposure.filter(|_| increases_exposure) {
-                let snapshot =
-                    snapshot.ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
-                if snapshot.baseline < Decimal::ZERO {
-                    return Err(JournalError::Invalid("risk exposure snapshot"));
-                }
-                let observed = snapshot.baseline;
-                let reserved = reserved_exposure(&transaction, account, &instrument, snapshot)?;
-                let proposed = openings().try_fold(Decimal::ZERO, |total, intent| {
-                    add_exposure(total, known_notional(intent.notional)?)
-                })?;
-                if add_exposure(add_exposure(observed, reserved)?, proposed)? > limit {
-                    return Ok(Err(RiskAdmissionError::MarketLimit {
-                        observed,
-                        reserved,
-                        proposed,
-                        limit,
-                    }));
-                }
-            }
-            insert_intents(
-                &transaction,
-                account,
-                intents.iter().map(|intent| {
-                    (
-                        intent.cloid.as_str(),
-                        intent.client_order_id.as_str(),
-                        intent.intent.as_str(),
-                    )
-                }),
-            )?;
-            {
-                let mut insert = transaction.prepare(
-                    "INSERT INTO account_risk_reservations
-                         (account, instrument, cloid, reduce_only, notional, order_type)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        let acknowledged_cloids = if snapshot.is_some() {
+            self.run_ack_read(|connection, account| {
+                let mut statement = connection.prepare(
+                    "SELECT intent.cloid FROM order_intents AS intent
+                     JOIN main.order_intents AS original USING (account, cloid)
+                     WHERE intent.account = ?1 AND original.venue_order_id IS NULL
+                     AND intent.venue_order_id IS NOT NULL
+                     AND (original.rejection IS NOT NULL OR NOT EXISTS (
+                         SELECT 1 FROM account_risk_reservations AS reservation
+                         WHERE reservation.account = intent.account AND reservation.cloid = intent.cloid
+                     ))",
                 )?;
-                for intent in intents {
-                    insert.execute(params![
-                        account,
-                        instrument,
-                        intent.cloid,
-                        intent.reduce_only,
-                        intent.notional.map(|amount| amount.to_string()),
-                        intent.order_type.as_ref(),
-                    ])?;
-                }
-            }
-            #[cfg(test)]
-            let started = latency_probe::now();
-            let commit = transaction.commit();
-            #[cfg(test)]
-            latency_probe::elapsed("sqlite_intent_commit", started);
-            commit?;
-            Ok(Ok(()))
-        })
-        .await?
+                Ok(statement
+                    .query_map([account], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .await?
+        } else {
+            HashSet::new()
+        };
+        self.writer
+            .admit(RiskAdmission {
+                instrument,
+                intents,
+                snapshot,
+                acknowledged_cloids,
+            })
+            .await
     }
 
     pub(crate) async fn admit_native_risk(
@@ -323,6 +283,132 @@ impl Journal {
         })
         .await?
     }
+}
+
+pub(super) fn commit_risk_batch(
+    connection: &mut Connection,
+    account: &str,
+    batch: Vec<RiskAdmission>,
+) -> Result<Vec<Result<(), RiskAdmissionError>>, JournalError> {
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let results = apply_risk_batch(&mut transaction, account, batch)?;
+    if results.iter().all(Result::is_err) {
+        transaction.rollback()?;
+        return Ok(results);
+    }
+    #[cfg(test)]
+    let started = latency_probe::now();
+    let commit = transaction.commit();
+    #[cfg(test)]
+    latency_probe::elapsed("sqlite_intent_commit", started);
+    commit?;
+    Ok(results)
+}
+
+fn apply_risk_batch(
+    transaction: &mut Transaction<'_>,
+    account: &str,
+    batch: Vec<RiskAdmission>,
+) -> Result<Vec<Result<(), RiskAdmissionError>>, JournalError> {
+    let mut results = Vec::with_capacity(batch.len());
+    for request in batch {
+        let savepoint = transaction.savepoint()?;
+        let result = apply_risk_admission(&savepoint, account, request);
+        if result.is_ok() {
+            savepoint.commit()?;
+        } else {
+            // Roll back partial writes from this request while retaining earlier reservations.
+            savepoint.finish()?;
+        }
+        results.push(result);
+    }
+    Ok(results)
+}
+
+fn apply_risk_admission(
+    connection: &Connection,
+    account: &str,
+    request: RiskAdmission,
+) -> Result<(), RiskAdmissionError> {
+    let RiskAdmission {
+        instrument,
+        intents,
+        snapshot,
+        acknowledged_cloids,
+    } = request;
+    let (paused, limits) = risk_settings(connection, account)?;
+    let openings = || intents.iter().filter(|intent| !intent.reduce_only);
+    let increases_exposure = openings().next().is_some();
+    if paused && increases_exposure {
+        return Err(RiskAdmissionError::Paused);
+    }
+    if instrument.is_empty() || intents.is_empty() {
+        return Err(JournalError::Invalid("risk admission").into());
+    }
+    for intent in openings() {
+        validate_amount(intent.notional)?;
+        limits.check_order_notional(intent.notional)?;
+    }
+    if let Some(limit) = limits.max_market_exposure.filter(|_| increases_exposure) {
+        let snapshot = snapshot.ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
+        if snapshot.baseline < Decimal::ZERO {
+            return Err(JournalError::Invalid("risk exposure snapshot").into());
+        }
+        let observed = snapshot.baseline;
+        let reserved = reserved_exposure(
+            connection,
+            account,
+            &instrument,
+            snapshot,
+            &acknowledged_cloids,
+        )?;
+        let proposed = openings().try_fold(Decimal::ZERO, |total, intent| {
+            add_exposure(total, known_notional(intent.notional)?)
+        })?;
+        if add_exposure(add_exposure(observed, reserved)?, proposed)? > limit {
+            return Err(RiskAdmissionError::MarketLimit {
+                observed,
+                reserved,
+                proposed,
+                limit,
+            });
+        }
+    }
+    insert_intents(
+        connection,
+        account,
+        intents.iter().map(|intent| {
+            (
+                intent.cloid.as_str(),
+                intent.client_order_id.as_str(),
+                intent.intent.as_str(),
+            )
+        }),
+    )
+    .map_err(JournalError::from)?;
+    let mut insert = connection
+        .prepare(
+            "INSERT INTO account_risk_reservations
+                 (account, instrument, cloid, reduce_only, notional, order_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(JournalError::from)?;
+    for intent in intents {
+        insert
+            .execute(params![
+                account,
+                instrument,
+                intent.cloid,
+                intent.reduce_only,
+                intent.notional.map(|amount| amount.to_string()),
+                intent.order_type.as_ref(),
+            ])
+            .map_err(JournalError::from)?;
+    }
+    Ok(())
 }
 
 fn risk_settings(
@@ -360,24 +446,26 @@ fn reserved_exposure(
     account: &str,
     instrument: &str,
     snapshot: RiskSnapshot,
+    acknowledged_cloids: &HashSet<String>,
 ) -> Result<Decimal, JournalError> {
-    require_valued_history(connection, account, instrument)?;
+    require_valued_history(connection, account, instrument, acknowledged_cloids)?;
     let covered: HashSet<_> = snapshot
         .active_cloids
         .into_iter()
         .chain(snapshot.terminal_cloids)
         .collect();
     let mut statement = connection.prepare(
-        "SELECT reservation.cloid, reservation.notional
+        "SELECT reservation.cloid, reservation.notional, intent.rejection IS NOT NULL
          FROM account_risk_reservations AS reservation JOIN order_intents AS intent USING (account, cloid)
          WHERE reservation.account = ?1 AND reservation.instrument = ?2
-         AND reservation.reduce_only = 0 AND intent.rejection IS NULL",
+         AND reservation.reduce_only = 0",
     )?;
     let mut rows = statement.query(params![account, instrument])?;
     let mut total = Decimal::ZERO;
     while let Some(row) = rows.next()? {
         let cloid: String = row.get(0)?;
-        if covered.contains(&cloid) {
+        let rejected: bool = row.get(2)?;
+        if covered.contains(&cloid) || (rejected && !acknowledged_cloids.contains(&cloid)) {
             continue;
         }
         total = add_exposure(total, known_notional(parse_amount(row.get(1)?)?)?)?;
@@ -389,24 +477,29 @@ fn require_valued_history(
     connection: &Connection,
     account: &str,
     instrument: &str,
+    acknowledged_cloids: &HashSet<String>,
 ) -> Result<(), JournalError> {
     // Old regular intents lack the market and exact order size. Only a venue ID or rejection
     // can resolve them. An old native intent has a market, and can be scoped to that market.
     let mut statement = connection.prepare(
-        "SELECT intent.intent FROM order_intents AS intent
+        "SELECT intent.intent, intent.cloid FROM order_intents AS intent
          WHERE intent.account = ?1 AND intent.venue_order_id IS NULL AND intent.rejection IS NULL
          AND NOT EXISTS (
             SELECT 1 FROM account_risk_reservations AS reservation
             WHERE reservation.account = intent.account AND reservation.cloid = intent.cloid
          )
          UNION ALL
-         SELECT intent FROM native_order_attempts
+         SELECT intent, NULL FROM native_order_attempts
          WHERE account = ?1 AND instrument = ?2 AND venue_order_id IS NULL AND rejection IS NULL
          AND risk_reduce_only IS NOT 1",
     )?;
     let mut rows = statement.query(params![account, instrument])?;
     while let Some(row) = rows.next()? {
         let intent: String = row.get(0)?;
+        let cloid: Option<String> = row.get(1)?;
+        if cloid.is_some_and(|cloid| acknowledged_cloids.contains(&cloid)) {
+            continue;
+        }
         if !compile(intent_expression(&intent)).is_ok_and(|command| {
             command.reduce_only
                 || matches!(
@@ -460,6 +553,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::journal::{OrderFact, OrderState};
 
     const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
     const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
@@ -581,6 +675,98 @@ mod tests {
             .unwrap();
         journal
             .admit_risk(ETH.into(), vec![order(3, 100)], Some(snapshot(0)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_batch_retains_prior_reservations_and_rolls_back_only_failed_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let journal = Journal::open(&path, "account").unwrap();
+        journal
+            .configure_risk_limits(market_limit(100))
+            .await
+            .unwrap();
+
+        let results = journal
+            .run(|connection, account| {
+                let batch = [
+                    vec![order(1, 40)],
+                    vec![order(2, 20), order(1, 20)],
+                    vec![order(3, 61)],
+                    vec![order(4, 60)],
+                ]
+                .into_iter()
+                .map(|intents| RiskAdmission {
+                    instrument: BTC.into(),
+                    intents,
+                    snapshot: Some(snapshot(0)),
+                    acknowledged_cloids: HashSet::new(),
+                })
+                .collect();
+                commit_risk_batch(connection, account, batch)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [
+                Ok(()),
+                Err(RiskAdmissionError::Unavailable(JournalError::Sqlite(_))),
+                Err(RiskAdmissionError::MarketLimit { reserved, .. }),
+                Ok(())
+            ] if *reserved == Decimal::from(40)
+        ));
+        drop(journal);
+
+        let journal = Journal::open(&path, "account").unwrap();
+        assert_eq!(
+            journal.pending().await.unwrap(),
+            [order(1, 40).cloid, order(4, 60).cloid]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_batch_commit_leaves_no_durable_intents() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), "account").unwrap();
+        let result = journal
+            .run(|connection, account| {
+                // A deferred foreign key rejects the transaction only at its outer commit.
+                connection.execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     CREATE TABLE allowed_reservations (cloid TEXT PRIMARY KEY);
+                     CREATE TABLE deferred_reservations (
+                         cloid TEXT REFERENCES allowed_reservations DEFERRABLE INITIALLY DEFERRED
+                     );
+                     CREATE TRIGGER fail_reservation_commit
+                     AFTER INSERT ON account_risk_reservations WHEN NEW.notional = '2'
+                     BEGIN INSERT INTO deferred_reservations VALUES (NEW.cloid); END;",
+                )?;
+                let batch = [order(1, 1), order(2, 2)]
+                    .into_iter()
+                    .map(|intent| RiskAdmission {
+                        instrument: BTC.into(),
+                        intents: vec![intent],
+                        snapshot: None,
+                        acknowledged_cloids: HashSet::new(),
+                    })
+                    .collect();
+                commit_risk_batch(connection, account, batch)
+            })
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(JournalError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+            ),
+            "{result:?}"
+        );
+        assert!(journal.pending().await.unwrap().is_empty());
+        journal
+            .admit_risk(BTC.into(), vec![order(1, 1)], None)
             .await
             .unwrap();
     }
@@ -742,6 +928,78 @@ mod tests {
             .admit_risk(BTC.into(), vec![order(2, 100)], Some(snapshot(0)))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_acknowledgment_allows_valued_opening_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), "account").unwrap();
+        let legacy = order(1, 40);
+        journal
+            .record_intent(&legacy.cloid, &legacy.client_order_id, &legacy.intent)
+            .await
+            .unwrap();
+        journal
+            .configure_risk_limits(market_limit(100))
+            .await
+            .unwrap();
+        assert!(
+            journal
+                .stage_ack(acknowledgment(legacy.client_order_id))
+                .await
+                .unwrap()
+        );
+        journal
+            .admit_risk(BTC.into(), vec![order(2, 60)], Some(snapshot(40)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn acknowledgment_after_rejection_keeps_the_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), "account").unwrap();
+        journal
+            .configure_risk_limits(market_limit(100))
+            .await
+            .unwrap();
+        journal
+            .admit_risk(BTC.into(), vec![order(1, 60)], Some(snapshot(0)))
+            .await
+            .unwrap();
+        let opening = order(1, 60);
+        assert!(
+            journal
+                .record_rejection(&opening.cloid, "venue_rejected")
+                .await
+                .unwrap()
+        );
+        assert!(
+            journal
+                .stage_ack(acknowledgment(opening.client_order_id))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            journal
+                .admit_risk(BTC.into(), vec![order(2, 50)], Some(snapshot(0)))
+                .await,
+            Err(RiskAdmissionError::MarketLimit { reserved, .. }) if reserved == Decimal::from(60)
+        ));
+    }
+
+    fn acknowledgment(client_order_id: String) -> OrderFact {
+        OrderFact {
+            venue_order_id: "321".into(),
+            client_order_id: Some(client_order_id),
+            instrument_id: Some(BTC.into()),
+            state: OrderState {
+                status: OrderStatus::Accepted,
+                venue_timestamp: None,
+                filled_qty: Some(Decimal::ZERO),
+            },
+            payload: "{}".into(),
+        }
     }
 
     fn order(id: u32, notional: u32) -> RiskOrderIntent {

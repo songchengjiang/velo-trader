@@ -69,7 +69,11 @@ fn op_strategy_query(
 }
 
 #[op2(fast)]
-fn op_strategy_trade(state: &OpState, #[string] trade: String) -> Result<u32, JsErrorBox> {
+fn op_strategy_trade(
+    state: &OpState,
+    #[string] trade: String,
+    after: u32,
+) -> Result<u32, JsErrorBox> {
     let trade = serde_json::from_str::<StrategyTrade>(&trade)
         .map_err(|error| JsErrorBox::type_error(format!("Invalid strategy trade: {error}")))?;
     let connection = state
@@ -77,7 +81,7 @@ fn op_strategy_trade(state: &OpState, #[string] trade: String) -> Result<u32, Js
         .ok_or_else(|| JsErrorBox::generic("Strategy trade connection is unavailable"))?;
     connection
         .borrow_mut()
-        .trade(trade)
+        .trade(trade, (after != 0).then_some(after))
         .map_err(|error| JsErrorBox::generic(error.to_string()))
 }
 
@@ -1074,6 +1078,7 @@ mod tests {
         );
         let accepted = StrategyTradeResult::Ok {
             data: serde_json::json!({ "status": "accepted" }),
+            dependency_succeeded: true,
         };
         let rejected = StrategyTradeResult::Error {
             error: CommandError::new("test_trade_rejected", "Test rejection"),
@@ -1101,10 +1106,101 @@ mod tests {
         );
         let canceled = StrategyTradeResult::Ok {
             data: serde_json::json!({ "status": "canceled" }),
+            dependency_succeeded: true,
         };
         assert_eq!(
             runtime.complete_trade(9, &canceled).await.unwrap(),
             ["cancel canceled", inactive]
+        );
+    }
+
+    #[tokio::test]
+    async fn trade_dependencies_require_original_promises_and_follow_their_receipts() {
+        let mock = r#"
+            const submitted = [];
+            Deno.core.ops.op_strategy_trade = (encoded, after) => {
+                const trade = JSON.parse(encoded);
+                if ("after" in trade) throw new Error("Dependency leaked into trade options");
+                submitted.push(`${trade.kind}:${after}`);
+                return submitted.length;
+            };
+            const prepare =
+        "#;
+        let strategy = r#"
+            let entry;
+            let exit;
+            let group;
+            prepare({ default: {
+                on_start(ctx) {
+                    const logError = (error) => ctx.log(error.code ?? error.message);
+                    entry = ctx.trade.market({ side: "BUY", amount: "0.01" });
+                    exit = ctx.trade.close({ after: entry });
+                    ctx.trade.cancelAll({ after: exit });
+                    group = ctx.trade.cancelAll();
+                    group.then((result) => ctx.log(`group receipt ${result.status}`));
+                    ctx.trade.cancelAll({ after: entry.then(() => undefined) }).catch(logError);
+                    ctx.trade.close({ after: Promise.resolve() }).catch(logError);
+                    const invalid = ctx.trade.close({ amount: NaN });
+                    ctx.trade.close({ after: invalid }).catch(logError);
+                    ctx.log(submitted.join(","));
+                },
+                on_quote(ctx) {
+                    ctx.trade.cancelAll({ after: entry });
+                    ctx.trade.close({ after: exit }).catch((error) => ctx.log(error.code));
+                    ctx.trade.close({ after: group }).catch((error) => ctx.log(error.code));
+                    ctx.log(submitted.join(","));
+                },
+            }}, 8)[0];
+        "#;
+        let mut runtime = JsRuntime::new(RuntimeOptions::default());
+        let invoke = runtime
+            .execute_script(
+                "velo:test-trade-dependencies",
+                [mock, BOOTSTRAP, strategy].concat(),
+            )
+            .unwrap();
+        let invoke = as_function(&mut runtime, invoke).unwrap();
+        let mut runtime = StrategyRuntime {
+            execution_callbacks: false,
+            invoke,
+            runtime,
+            native_declarations: BTreeMap::new(),
+        };
+
+        let invalid = "Strategy trade after must be a Promise returned directly by ctx.trade";
+        assert_eq!(
+            runtime.invoke("on_start", None).await.unwrap(),
+            [
+                "market:0,close:1,cancel_all:2,cancel_all:0",
+                invalid,
+                invalid,
+                "strategy_trade_dependency_failed"
+            ]
+        );
+        let accepted = StrategyTradeResult::Ok {
+            data: serde_json::json!({ "status": "accepted" }),
+            dependency_succeeded: true,
+        };
+        let rejected = StrategyTradeResult::Error {
+            error: CommandError::new("test_trade_rejected", "Test rejection"),
+        };
+        let partial = StrategyTradeResult::Ok {
+            data: serde_json::json!({ "status": "partial" }),
+            dependency_succeeded: false,
+        };
+        runtime.complete_trade(1, &accepted).await.unwrap();
+        runtime.complete_trade(2, &rejected).await.unwrap();
+        assert_eq!(
+            runtime.complete_trade(4, &partial).await.unwrap(),
+            ["group receipt partial"]
+        );
+        assert_eq!(
+            runtime.invoke("on_quote", None).await.unwrap(),
+            [
+                "market:0,close:1,cancel_all:2,cancel_all:0,cancel_all:0",
+                "strategy_trade_dependency_failed",
+                "strategy_trade_dependency_failed"
+            ]
         );
     }
 }
