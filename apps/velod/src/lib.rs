@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod intent_db;
 pub mod live_host;
 pub mod manual_desk;
