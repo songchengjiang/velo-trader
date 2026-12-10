@@ -103,22 +103,8 @@ impl StrategyExecution {
             report.order_status = OrderStatus::Canceled;
         }
 
-        let advanced = if ack {
-            journal.record_ack(&report).await?
-        } else {
-            journal.record_order_update(&report).await?
-        };
-        if self.runs.is_empty() {
-            return Ok(());
-        }
-        let Some(owner) = journal
-            .strategy_order_owner(
-                report.instrument_id,
-                report.client_order_id,
-                Some(report.venue_order_id),
-            )
-            .await?
-        else {
+        let (advanced, owner) = journal.record_order(&report, ack)?;
+        let Some(owner) = owner else {
             return Ok(());
         };
         let key = (owner.strategy_id, report.instrument_id);
@@ -146,7 +132,7 @@ impl StrategyExecution {
         report: FillReport,
         reconciliation: bool,
     ) -> Result<(), JournalError> {
-        let inserted = journal.record_fill(&report).await?;
+        let (inserted, owner) = journal.record_fill(&report)?;
         if self.runs.is_empty() {
             return Ok(());
         }
@@ -158,13 +144,6 @@ impl StrategyExecution {
         {
             return Ok(());
         }
-        let owner = journal
-            .strategy_order_owner(
-                report.instrument_id,
-                report.client_order_id,
-                Some(report.venue_order_id),
-            )
-            .await?;
         let Some(owner) = owner else {
             if inserted
                 && report.client_order_id.is_none()
@@ -195,7 +174,11 @@ impl StrategyExecution {
         Ok(())
     }
 
-    pub(super) async fn recovered_order(
+    pub(super) fn has_subscribers(&self) -> bool {
+        self.runs.values().any(|run| !run.events.is_closed())
+    }
+
+    pub(super) fn recovered_order(
         &mut self,
         journal: &Journal,
         instrument: &InstrumentAny,
@@ -207,9 +190,8 @@ impl StrategyExecution {
         }) {
             return Ok(());
         }
-        let Some(owner) = journal
-            .strategy_order_owner(instrument_id, None, Some(venue_order_id))
-            .await?
+        let Some(owner) =
+            journal.strategy_order_owner(instrument_id, None, Some(venue_order_id))?
         else {
             return Ok(());
         };
@@ -230,9 +212,8 @@ impl StrategyExecution {
         client_order_id: ClientOrderId,
         reason: &str,
     ) -> Result<(), JournalError> {
-        let Some(owner) = journal
-            .strategy_order_owner(instrument_id, Some(client_order_id), None)
-            .await?
+        let Some(owner) =
+            journal.strategy_order_owner(instrument_id, Some(client_order_id), None)?
         else {
             return Ok(());
         };

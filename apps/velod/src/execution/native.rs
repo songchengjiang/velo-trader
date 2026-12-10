@@ -129,10 +129,11 @@ async fn record_outcome(
                 format!("{} (request native-{attempt})", error.message),
             ));
         }
-        Err(error) => NativeOutcome::Rejected(error.code),
+        Err(_) => NativeOutcome::Rejected,
     };
     if let Err(error) = live.journal.record_native_outcome(attempt, outcome).await {
-        live.journal_error("native_order_outcome", error);
+        live.journal_error("native_order_identifier", error);
+        live.request_recovery();
     }
     response.map_err(command_error)
 }

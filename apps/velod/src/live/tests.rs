@@ -8,7 +8,8 @@ use std::{
 };
 
 use engine_dylib::hyperliquid::{
-    HyperliquidEnvironment, TestnetExecution, TestnetExecutionEvents, TestnetMarketCatalog,
+    DEFAULT_WS_ACTION_LIMIT, HyperliquidEnvironment, TestnetExecution, TestnetExecutionEvents,
+    TestnetMarketCatalog,
 };
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use nautilus_model::{
@@ -48,6 +49,8 @@ use crate::{
 mod acknowledgments;
 mod disconnection;
 mod execution_callbacks;
+mod protection_recovery;
+mod shared_action_budget;
 mod trade_concurrency;
 
 pub(crate) struct ReplayQueryFixture {
@@ -135,6 +138,8 @@ const INFO_ENV: &str = "VELO_RECOVERY_FIXTURE_INFO";
 const RISK_ENV: &str = "VELO_RECOVERY_FIXTURE_RISK";
 const QUOTE_ENV: &str = "VELO_RECOVERY_FIXTURE_QUOTE";
 const MARKET_WS_ENV: &str = "VELO_RECOVERY_FIXTURE_MARKET_WS";
+const ACTION_LIMIT_ENV: &str = "VELO_RECOVERY_FIXTURE_ACTION_LIMIT";
+const POST_TIMEOUT_ENV: &str = "VELO_RECOVERY_FIXTURE_POST_TIMEOUT_MS";
 const ORDER_ID: u64 = 59;
 const OPEN_ORDER_ID: u64 = 60;
 const REDUCE_ORDER_ID: u64 = 61;
@@ -455,7 +460,7 @@ async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(facts, (1, 1, 1));
+    assert_eq!(facts, (1, 0, 0));
 }
 
 #[tokio::test]
@@ -551,6 +556,15 @@ async fn close_all_reduces_only_perpetuals_in_the_requested_scope() {
     service.event("fixture_ready").await;
     wait_for_state(&endpoint, "ready").await;
 
+    let recovery_spot_requests = venue
+        .state
+        .lock()
+        .unwrap()
+        .close_batch
+        .as_ref()
+        .unwrap()
+        .spot_requests;
+    assert_eq!(recovery_spot_requests, 1);
     let btc = query_at(&endpoint, "close all for bTc", "close_batch", Some("ETH")).await;
     assert_close_batch_instruments(&btc, &[BTC_INSTRUMENT]);
     let eth = query_at(&endpoint, "close all", "close_batch", Some("ETH")).await;
@@ -575,8 +589,8 @@ async fn close_all_reduces_only_perpetuals_in_the_requested_scope() {
             .as_ref()
             .unwrap()
             .spot_requests,
-        0,
-        "perpetual closes must not depend on the spot wallet"
+        recovery_spot_requests,
+        "perpetual close commands must not perform extra spot balance reads"
     );
 
     let positions = query(&endpoint, "query positions", "positions").await;
@@ -880,10 +894,18 @@ async fn fixture_process() {
     };
     let ws = env::var(WS_ENV).unwrap().parse().unwrap();
     let info = env::var(INFO_ENV).unwrap().parse().unwrap();
+    let action_limit = env::var(ACTION_LIMIT_ENV).unwrap().parse().unwrap();
+    let post_timeout = Duration::from_millis(env::var(POST_TIMEOUT_ENV).unwrap().parse().unwrap());
     let (execution, events, markets) =
-        TestnetExecution::connect_recovery_fixture_for(network, ws, info)
-            .await
-            .unwrap();
+        TestnetExecution::connect_recovery_fixture_with_action_limit(
+            network,
+            ws,
+            info,
+            action_limit,
+            post_timeout,
+        )
+        .await
+        .unwrap();
     assert_eq!(execution.network(), network);
     let (market_lifetime, mut market_data) = if let Some(endpoint) = env::var_os(MARKET_WS_ENV) {
         let endpoint = endpoint.into_string().unwrap().parse().unwrap();
@@ -1043,11 +1065,35 @@ impl FixtureService {
         venue: &MockVenue,
         market: Option<SocketAddr>,
     ) -> Self {
+        Self::start_with_action_window(
+            environment,
+            journal,
+            namespace,
+            venue,
+            market,
+            DEFAULT_WS_ACTION_LIMIT,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn start_with_action_window(
+        environment: Environment,
+        journal: &Path,
+        namespace: &str,
+        venue: &MockVenue,
+        market: Option<SocketAddr>,
+        action_limit: u16,
+        post_timeout: Duration,
+    ) -> Self {
         let (risk, needs_quote, needs_host) = {
             let state = venue.state.lock().unwrap();
             let needs_host = state.strategy_preview.is_some()
                 || state.strategy_execution
-                || state.trade_concurrency.is_some();
+                || state.trade_concurrency.is_some()
+                || state
+                    .shared_action_budget
+                    .as_ref()
+                    .is_some_and(|fixture| fixture.load_host);
             (
                 state.risk.is_some(),
                 state.percentage_orders.is_some() || needs_host,
@@ -1080,7 +1126,7 @@ impl FixtureService {
             let daemon = directory.join(test_executable.file_name().unwrap());
             let staged_host = directory.join(host_name);
             for (source, destination) in [(&test_executable, &daemon), (&host, &staged_host)] {
-                if fs::hard_link(source, destination).is_err() {
+                if !destination.is_file() && fs::hard_link(source, destination).is_err() {
                     fs::copy(source, destination).unwrap();
                 }
             }
@@ -1118,6 +1164,8 @@ impl FixtureService {
             .env(ENVIRONMENT_ENV, environment.as_str())
             .env(WS_ENV, venue.websocket.to_string())
             .env(INFO_ENV, venue.info.to_string())
+            .env(ACTION_LIMIT_ENV, action_limit.to_string())
+            .env(POST_TIMEOUT_ENV, post_timeout.as_millis().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -1166,8 +1214,23 @@ struct VenueState {
     private_subscriptions: usize,
     hold_reconnect: bool,
     disconnect_scenario: bool,
+    recovery_open: Option<Vec<Value>>,
+    recovery_position: Option<Value>,
+    missing_balances: bool,
+    native_twap: Option<NativeTwapFixture>,
+    protection_recovery: Option<protection_recovery::VenueFixture>,
+    shared_action_budget: Option<shared_action_budget::VenueFixture>,
     withheld_post: Option<u64>,
 }
+
+struct NativeTwapFixture {
+    acknowledge: bool,
+    writes: usize,
+    history_id: Option<u64>,
+    status: &'static str,
+}
+
+const NATIVE_TWAP_ID: u64 = 9_007_199_254_741_033;
 
 #[derive(Default)]
 struct ReplayQueryResponses {
@@ -1550,6 +1613,14 @@ async fn serve_websocket(
                         None,
                         false,
                     )
+                } else if let Some(budget) = &mut state.shared_action_budget {
+                    (
+                        budget.post(action, request["id"].as_u64().unwrap()),
+                        Duration::ZERO,
+                        None,
+                        None,
+                        false,
+                    )
                 } else if let Some(concurrency) = &mut state.trade_concurrency {
                     let response = concurrency.reply(action, request["id"].as_u64().unwrap());
                     (response, Duration::ZERO, None, None, false)
@@ -1632,6 +1703,9 @@ fn record_perf_ack_wait(state: &Mutex<VenueState>, waited: Duration) {
 }
 
 fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
+    if state.protection_recovery.is_some() {
+        return protection_recovery::post(state, action);
+    }
     if action["type"] == "cancel" {
         assert_eq!(action["cancels"], json!([{"a": 0, "o": OPEN_ORDER_ID}]));
         let risk = state.risk.as_mut().unwrap();
@@ -1639,6 +1713,16 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
         risk.open_order = false;
         risk.cancellations.push(OPEN_ORDER_ID);
         return Some(json!({"type": "cancel", "data": {"statuses": ["success"]}}));
+    }
+    if action["type"] == "twapOrder"
+        && let Some(native) = &mut state.native_twap
+    {
+        native.writes += 1;
+        return native.acknowledge.then(|| {
+            json!({
+                "type": "twapOrder", "data": {"status": {"running": {"twapId": NATIVE_TWAP_ID}}}
+            })
+        });
     }
     assert_eq!(action["type"], "order");
     let orders = action["orders"].as_array().unwrap();
@@ -1659,6 +1743,7 @@ fn handle_action(state: &mut VenueState, action: &Value) -> Option<Value> {
             1 => return None,
             2 => json!({"resting": {"oid": PREVIEW_ORDER_ID + 1}}),
             3 => json!({"error": "fixture venue rejection"}),
+            4 | 5 => json!({"resting": {"oid": PREVIEW_ORDER_ID + state.writes.len() as u64}}),
             _ => panic!("unexpected fixture order: {action}"),
         };
         return Some(json!({"type": "order", "data": {"statuses": [status]}}));
@@ -1737,6 +1822,12 @@ fn fixture_fill(coin: &str, oid: u64, tid: u64, price: &str, size: &str) -> Valu
         "hash": "0x0000000000000000000000000000000000000000000000000000000000000000"})
 }
 
+fn fixture_clearinghouse(positions: Vec<Value>) -> Value {
+    json!({"assetPositions": positions, "withdrawable": "1000",
+        "crossMarginSummary": {"accountValue": "1000", "totalRawUsd": "1000",
+            "totalNtlPos": "0", "totalMarginUsed": "0"}})
+}
+
 fn fixture_position(coin: &str, price: &str, size: &str, value: &str, margin: &str) -> Value {
     json!({"type": "oneWay", "position": {
         "coin": coin, "szi": size, "entryPx": price, "positionValue": value,
@@ -1757,10 +1848,14 @@ fn risk_open_orders(risk: &RiskVenueState) -> Vec<Value> {
 async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
-        let request = read_request(stream).await;
-        let (mut stream, request) = request;
+        let Some((mut stream, request)) = read_request(stream).await else {
+            continue;
+        };
         let reply = {
             let mut state = state.lock().unwrap();
+            if let Some(fixture) = &mut state.protection_recovery {
+                fixture.requests.push(request.clone());
+            }
             match request["type"].as_str() {
                 Some("l2Book") if state.close_batch.is_some() || state.strategy_perf.is_some() => {
                     let coin = request["coin"].as_str().unwrap();
@@ -1774,7 +1869,12 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                         [{"px": ask, "sz": "1", "n": 1}],
                     ]})
                 }
-                Some("clearinghouseState") if state.replay_queries.is_some() => {
+                Some("clearinghouseState")
+                    if state
+                        .replay_queries
+                        .as_ref()
+                        .is_some_and(|replay| !replay.clearinghouse.is_null()) =>
+                {
                     state.replay_queries.as_ref().unwrap().clearinghouse.clone()
                 }
                 Some("spotClearinghouseState") if state.replay_queries.is_some() => {
@@ -1796,6 +1896,22 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                         || json!({"status": "unknownOid"}),
                         |order| json!({"status": "order", "order": order}),
                     ),
+                Some("clearinghouseState") if let Some(position) = &state.recovery_position => {
+                    fixture_clearinghouse(vec![position.clone()])
+                }
+                Some("frontendOpenOrders" | "openOrders")
+                    if let Some(orders) = &state.recovery_open =>
+                {
+                    json!(orders)
+                }
+                Some("spotClearinghouseState") if state.missing_balances => json!({}),
+                Some("twapHistory") if let Some(native) = &state.native_twap => {
+                    json!([{"twapId": native.history_id, "state": {
+                        "coin": "BTC", "user": request["user"], "side": "B", "sz": "0.004",
+                        "executedSz": "0.004", "executedNtl": "180", "minutes": 5,
+                        "reduceOnly": false, "randomize": false, "timestamp": 1700000000000_u64
+                    }, "status": {"status": native.status}, "time": 1700000001000_u64}])
+                }
                 Some("clearinghouseState") if state.strategy_perf.is_some() => {
                     let perf = state.strategy_perf.as_ref().unwrap();
                     let positions = if perf.position {
@@ -1803,7 +1919,7 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                     } else {
                         Vec::new()
                     };
-                    json!({"assetPositions": positions})
+                    fixture_clearinghouse(positions)
                 }
                 Some("frontendOpenOrders" | "twapHistory") if state.strategy_perf.is_some() => {
                     json!([])
@@ -1817,7 +1933,7 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                     if close.open[1] {
                         positions.push(fixture_position("ETH", "3000", "-0.010", "30", "10"));
                     }
-                    json!({"assetPositions": positions})
+                    fixture_clearinghouse(positions)
                 }
                 Some("spotClearinghouseState") if state.close_batch.is_some() => {
                     state.close_batch.as_mut().unwrap().spot_requests += 1;
@@ -1836,6 +1952,43 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                     .as_ref()
                     .unwrap()
                     .order_status(&request["oid"]),
+                Some("orderStatus") if state.strategy_execution && state.lookup_visible => {
+                    let by_client = state
+                        .writes
+                        .iter()
+                        .position(|cloid| request["oid"] == *cloid);
+                    let by_venue = request["oid"].as_u64().and_then(|oid| {
+                        (PREVIEW_ORDER_ID..=PREVIEW_ORDER_ID + 1)
+                            .contains(&oid)
+                            .then(|| (oid - PREVIEW_ORDER_ID) as usize)
+                    });
+                    match by_client.or(by_venue) {
+                        Some(index @ 0..=1) => {
+                            let cloid = state.writes[index].clone();
+                            let (status, size, remaining) = if index == 0 {
+                                ("canceled", "0.004", "0.001")
+                            } else {
+                                ("filled", "0.003", "0.000")
+                            };
+                            let mut order = fixture_order(
+                                "BTC",
+                                PREVIEW_ORDER_ID + index as u64,
+                                "45000",
+                                size,
+                            );
+                            order["cloid"] = json!(cloid);
+                            order["sz"] = json!(remaining);
+                            json!({"status": "order", "order": fixture_order_status(order, status)})
+                        }
+                        _ => json!({"status": "unknownOid"}),
+                    }
+                }
+                Some("orderStatus") if let Some(fixture) = &state.protection_recovery => {
+                    fixture.order_status(&request["oid"])
+                }
+                Some("orderStatus") if let Some(fixture) = &mut state.shared_action_budget => {
+                    fixture.order_status(&request["oid"])
+                }
                 Some("orderStatus") if request["oid"].is_u64() => {
                     let order = state.risk.as_ref().and_then(|risk| {
                         risk_open_orders(risk)
@@ -1891,6 +2044,10 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                 }
                 Some("allMids") if state.risk.is_some() => json!({"BTC": "45000"}),
                 Some("twapHistory") if state.risk.is_some() => json!([]),
+                Some("frontendOpenOrders" | "openOrders" | "twapHistory") => json!([]),
+                Some("spotClearinghouseState") => json!({"balances": []}),
+                Some("userAbstraction") => json!("disabled"),
+                Some("clearinghouseState") => fixture_clearinghouse(Vec::new()),
                 _ => panic!("unexpected fixture request: {request}"),
             }
         };
@@ -1903,10 +2060,12 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
     }
 }
 
-async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
+async fn read_request(stream: TcpStream) -> Option<(TcpStream, Value)> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
-    stream.read_line(&mut line).await.unwrap();
+    if stream.read_line(&mut line).await.unwrap() == 0 {
+        return None;
+    }
     assert_eq!(line, "POST /info HTTP/1.1\r\n");
     let mut length = 0;
     loop {
@@ -1921,5 +2080,5 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
     }
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await.unwrap();
-    (stream.into_inner(), serde_json::from_slice(&body).unwrap())
+    Some((stream.into_inner(), serde_json::from_slice(&body).unwrap()))
 }

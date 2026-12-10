@@ -34,9 +34,10 @@ use velo_command::{
     ipc::{FrameError, read_frame, write_frame},
     protocol::{CommandError, Environment},
     strategy::{
-        MAX_STRATEGY_TRADES, STRATEGY_STOP_TIMEOUT, StrategyExecutionEvent, StrategyHostReply,
-        StrategyHostRequest, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        STRATEGY_PENDING_TRADES_ENV, STRATEGY_STOP_TIMEOUT, StrategyExecutionEvent,
+        StrategyHostReply, StrategyHostRequest, StrategyIndicatorSubscriptions,
+        StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade,
+        StrategyTradeResult,
     },
     strategy_workspace::{
         default_strategy_directory, resolve_workdir, valid_strategy_name, workspace_subdirectory,
@@ -916,6 +917,10 @@ impl Host {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear()
+            .env(
+                STRATEGY_PENDING_TRADES_ENV,
+                queries.pending_trade_limit().to_string(),
+            )
             .kill_on_drop(true);
         if let Some(indicators) = &source.indicators {
             command.arg("--indicators").arg(indicators.path());
@@ -1027,7 +1032,7 @@ impl Host {
                     if !(accepts_trade
                         || accepts_cancel && matches!(&trade, StrategyTrade::Cancel { .. }))
                         || id <= self.last_trade_id
-                        || self.outstanding_trades.len() >= MAX_STRATEGY_TRADES
+                        || self.outstanding_trades.len() >= self.queries.pending_trade_limit()
                         || after.is_some_and(|predecessor| {
                             !self.outstanding_trades.contains(&predecessor)
                         })

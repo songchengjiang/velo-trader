@@ -126,7 +126,9 @@ pub struct StrategyIndicatorSubscriptions {
     pub timeframes: Vec<String>,
 }
 
-pub const MAX_STRATEGY_TRADES: usize = 8;
+pub const SIMULATED_PENDING_TRADES: usize = 8;
+pub const LIVE_PENDING_TRADES: usize = 128;
+pub const STRATEGY_PENDING_TRADES_ENV: &str = "VELO_STRATEGY_PENDING_TRADES";
 pub const STRATEGY_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The daemon binds every operation to the run's account and instrument.

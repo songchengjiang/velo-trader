@@ -31,10 +31,17 @@ impl LiveExecution {
     }
 
     pub(crate) async fn set_risk_paused(&self, paused: bool) -> Result<RiskStatus, CommandError> {
+        let _update = self.risk_pause_update.lock().await;
+        if paused {
+            self.opening_gate.close();
+        }
         self.journal
             .set_risk_paused(paused)
             .await
             .map_err(|error| self.risk_error(error))?;
+        if !paused {
+            self.opening_gate.open(self.opening_gate.state().generation);
+        }
         self.risk_status().await
     }
 
@@ -82,6 +89,11 @@ impl LiveExecution {
 
     async fn exposure_snapshot(&self, instrument: &str) -> Result<RiskSnapshot, CommandError> {
         timeout(EXPOSURE_TIMEOUT, async {
+            let retirement_epoch = self
+                .journal
+                .retirement_epoch()
+                .await
+                .map_err(|error| self.risk_error(error))?;
             let (orders, active_twap) = tokio::try_join!(
                 async {
                     self.execution
@@ -101,12 +113,22 @@ impl LiveExecution {
                     "An active opening TWAP has no fixed price",
                 ));
             }
-            let (open_notional, active_cloids) = value_open_orders(orders)?;
+            let mut known_cloids = Vec::new();
+            for order in &orders {
+                if let Some(cloid) = self
+                    .journal
+                    .observed_cloid(order)
+                    .map_err(|error| self.risk_error(error))?
+                {
+                    known_cloids.push(cloid);
+                }
+            }
+            let (open_notional, mut active_cloids) = value_open_orders(orders)?;
+            active_cloids.extend(known_cloids);
             self.reconcile_unseen(instrument, &active_cloids).await?;
             let terminal_cloids = self
                 .journal
-                .risk_terminal_cloids(instrument)
-                .await
+                .risk_terminal_cloids()
                 .map_err(|error| self.risk_error(error))?;
             // Check holdings after open orders and terminal evidence to avoid missing intervening fills.
             let position = self
@@ -121,6 +143,7 @@ impl LiveExecution {
                 baseline,
                 active_cloids,
                 terminal_cloids,
+                retirement_epoch,
             })
         })
         .await
@@ -148,7 +171,9 @@ impl LiveExecution {
         while let Some(lookup) = lookups.join_next().await {
             // An unavailable or not-found lookup leaves the full reservation in place.
             if let Ok((cloid, Ok(Ok(Some(status))))) = lookup
-                && let Err(error) = self.journal.record_recovery(&cloid, &status).await
+                && let Err(error) =
+                    self.journal
+                        .record_recovery(&cloid, self.execution.instrument().id(), &status)
             {
                 self.journal_error("reconcile_risk_order", error);
             }

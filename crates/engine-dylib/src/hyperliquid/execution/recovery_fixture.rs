@@ -26,6 +26,25 @@ impl TestnetExecution {
         http: SocketAddr,
     ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
     {
+        Self::connect_recovery_fixture_with_action_limit(
+            network,
+            websocket,
+            http,
+            DEFAULT_WS_ACTION_LIMIT,
+            Duration::from_secs(1),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn connect_recovery_fixture_with_action_limit(
+        network: HyperliquidEnvironment,
+        websocket: SocketAddr,
+        http: SocketAddr,
+        action_limit: u16,
+        post_timeout: Duration,
+    ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
+    {
         if !websocket.ip().is_loopback() || !http.ip().is_loopback() {
             return Err(io::Error::other("Recovery fixture endpoints must use loopback").into());
         }
@@ -52,8 +71,9 @@ impl TestnetExecution {
                 Default::default(),
                 None,
             ));
+        socket = socket.with_action_limit(action_limit.into(), connection_gate.clone())?;
         socket.cache_instruments(vec![instrument.clone(), eth.clone()]);
-        socket.set_post_timeout(Duration::from_secs(1));
+        socket.set_post_timeout(post_timeout);
         connect_execution_socket(&mut socket, network).await?;
         socket.subscribe_all_user_channels(&account_address).await?;
         let markets =

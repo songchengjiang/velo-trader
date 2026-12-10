@@ -40,7 +40,7 @@ use super::messages::{
 use crate::{
     common::{
         converters::hyperliquid_time_in_force_to_nautilus,
-        enums::{HyperliquidFillDirection, HyperliquidTimeInForce},
+        enums::{HyperliquidFillDirection, HyperliquidOrderStatus, HyperliquidTimeInForce},
         parse::{
             is_conditional_order_data, make_fill_trade_id, millis_to_nanos,
             parse_trigger_order_type,
@@ -142,7 +142,10 @@ pub fn parse_ws_order_book_deltas_with_sequence(
 
     // Treat every book payload as a snapshot: clear existing depth and rebuild it
     deltas.push(OrderBookDelta::clear(
-        instrument.id(), sequence, ts_event, ts_init,
+        instrument.id(),
+        sequence,
+        ts_event,
+        ts_init,
     ));
 
     for level in bids {
@@ -348,7 +351,10 @@ pub fn parse_ws_order_status_report(
         .order
         .tif
         .map_or(TimeInForce::Gtc, hyperliquid_time_in_force_to_nautilus);
-    let order_status = OrderStatus::from(order.status);
+    let order_status = match order.status {
+        HyperliquidOrderStatus::ScheduledCancel => OrderStatus::PendingCancel,
+        status => OrderStatus::from(status),
+    };
 
     // orig_sz is the original order quantity, sz is the remaining quantity
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;

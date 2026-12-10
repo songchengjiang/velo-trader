@@ -120,6 +120,13 @@ async fn run_profile(
         reporter.sender(),
         markets.clone(),
     );
+    timeout(CONTROL_TIMEOUT, async {
+        while live.order_guard(None).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("benchmark execution did not reconcile");
     let (publisher, market) = market_data::channel();
     let market_source = MarketSource::Live {
         events: market.strategy_events,
@@ -237,7 +244,6 @@ async fn run_profile(
         .expect("benchmark host did not exit")
         .unwrap()
         .unwrap();
-    live.flush_acknowledgments().await.unwrap();
     let stages = profile.finish();
     let read_order_keys = |path: &Path, sql: &str| {
         let connection =
@@ -255,19 +261,20 @@ async fn run_profile(
         &journal_path,
         "SELECT account, lower(cloid) AS cloid FROM order_intents ORDER BY account, cloid",
     );
-    let acknowledgments = read_order_keys(
-        &receipt_path(&journal_path),
-        "SELECT account, lower(cloid) AS cloid FROM order_acknowledgments ORDER BY account, cloid",
-    );
+    let reader =
+        Connection::open_with_flags(&journal_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let events: (u32, u32, u32) = reader
+        .query_row(
+            "SELECT (SELECT count(*) FROM order_events), (SELECT count(*) FROM fills),
+                (SELECT count(*) FROM order_intents WHERE venue_order_id IS NOT NULL)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
     let committed_intents = intents.len();
-    let linked_acknowledgments = acknowledgments.len();
     let intent_transactions = stages
         .get("sqlite_intent_commit")
         .map_or(0, |stage| stage.count);
-    let ack_transactions = stages
-        .get("sqlite_ack_batch_commit")
-        .map_or(0, |stage| stage.count);
-    let total_transactions = intent_transactions + ack_transactions;
     let intents_per_transaction =
         (intent_transactions > 0).then(|| committed_intents as f64 / intent_transactions as f64);
     let (opens, closes, has_position) = venue.counts();
@@ -288,10 +295,8 @@ async fn run_profile(
             "closes": closes,
             "persistence": {
                 "committedIntents": committed_intents,
-                "linkedAcknowledgments": linked_acknowledgments,
+                "executionEventRows": events,
                 "intentTransactions": intent_transactions,
-                "ackTransactions": ack_transactions,
-                "totalTransactions": total_transactions,
                 "intentsPerTransaction": intents_per_transaction,
             },
             "strategy": summary,
@@ -324,13 +329,9 @@ async fn run_profile(
     assert_eq!(stages["risk_journal_admission"].count, expected_orders);
     assert_eq!(stages["journal_admission_queue"].count, expected_orders);
     assert_eq!(committed_intents, expected_orders);
-    assert_eq!(linked_acknowledgments, expected_orders);
-    assert!(
-        intents == acknowledgments,
-        "Durable acknowledgments do not match committed order intents"
-    );
+    assert_eq!(events, (0, 0, 0));
+    assert!(!receipt_path(&journal_path).exists());
     assert!((1..=committed_intents).contains(&intent_transactions));
-    assert!((1..=linked_acknowledgments).contains(&ack_transactions));
     if exposure_limit {
         assert_eq!(stages["risk_exchange_snapshot"].count, cycles);
     }

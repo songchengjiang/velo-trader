@@ -96,11 +96,7 @@ async fn disconnected_orders_get_cli_and_strategy_receipts_without_replay() {
     venue.state.lock().unwrap().hold_reconnect = true;
     venue.private_frames.send(Message::Close(None)).unwrap();
     wait_connection(&endpoint, false).await;
-    let logs = wait_logs(&endpoint, &run, "queued:execution_disconnected").await;
-    assert!(
-        !logs.to_string().contains("in-flight:"),
-        "Queued receipt waited for upstream: {logs}"
-    );
+    wait_logs(&endpoint, &run, "queued:execution_disconnected").await;
     wait_logs(&endpoint, &run, "denied:2").await;
     let cli = env::current_exe()
         .unwrap()
@@ -137,7 +133,20 @@ async fn disconnected_orders_get_cli_and_strategy_receipts_without_replay() {
     market.quote(1_700_000_001_001, "45001.0");
     wait_logs(&endpoint, &run, "offline:execution_disconnected").await;
     wait_logs(&endpoint, &run, "denied:3").await;
-    wait_logs(&endpoint, &run, "in-flight:order_outcome_unknown").await;
+    let disconnected = wait_logs(&endpoint, &run, "in-flight:order_outcome_unknown").await;
+    let logs = disconnected.as_array().unwrap();
+    let queued = logs
+        .iter()
+        .position(|log| log == "queued:execution_disconnected")
+        .unwrap();
+    let in_flight = logs
+        .iter()
+        .position(|log| log == "in-flight:order_outcome_unknown")
+        .unwrap();
+    assert!(
+        queued < in_flight,
+        "Queued receipt waited for upstream: {logs:?}"
+    );
     venue.wait_lookup(&original).await;
     assert_eq!(venue.state.lock().unwrap().writes, [original.as_str()]);
 
@@ -233,7 +242,7 @@ async fn disconnected_orders_get_cli_and_strategy_receipts_without_replay() {
     .unwrap();
 }
 
-async fn wait_connection(endpoint: &Endpoint, connected: bool) {
+pub(super) async fn wait_connection(endpoint: &Endpoint, connected: bool) {
     timeout(WAIT, async {
         loop {
             let status = query(endpoint, "query status", "recovery_status").await;

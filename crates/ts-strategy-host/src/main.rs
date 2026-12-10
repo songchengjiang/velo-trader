@@ -4,7 +4,10 @@ mod runtime;
 
 use std::{error::Error, ffi::OsString, path::PathBuf, process::ExitCode};
 
-use velo_command::strategy::{StrategyHostReply, StrategyHostRequest};
+use velo_command::strategy::{
+    LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyHostReply,
+    StrategyHostRequest,
+};
 
 use connection::connect;
 use runtime::{MarketEvent, StrategyRuntime, read_source};
@@ -24,7 +27,16 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let (path, indicator_dir) = source_paths(std::env::args_os().skip(1))?;
-    let connection = connect();
+    let pending_trade_limit = match std::env::var(STRATEGY_PENDING_TRADES_ENV) {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=LIVE_PENDING_TRADES).contains(limit))
+            .ok_or("Invalid strategy pending trade limit")?,
+        Err(std::env::VarError::NotPresent) => SIMULATED_PENDING_TRADES,
+        Err(error) => return Err(error.into()),
+    };
+    let connection = connect(pending_trade_limit);
     let initialized = async {
         let source = read_source(&path)?;
         StrategyRuntime::new(&path, &source, Some(connection.clone()), indicator_dir).await

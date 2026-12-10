@@ -20,8 +20,9 @@ pub use account::{FundingPayment, PositionDetails};
 pub use amend::PreparedAmend;
 pub use cancel::BatchCancelResult;
 pub use execution::{
-    OrderIdentity, SubmitError, TestnetExecution, TestnetExecutionEvent, TestnetExecutionEvents,
-    TestnetOrder, market_order_price, validate_order_price,
+    DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT, OrderIdentity, SubmitError, TestnetExecution,
+    TestnetExecutionEvent, TestnetExecutionEvents, TestnetOrder, market_order_price,
+    validate_order_price,
 };
 pub use markets::{TestnetMarketCatalog, request_quote_for, request_testnet_quote};
 pub use nautilus_hyperliquid::{

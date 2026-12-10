@@ -1424,6 +1424,7 @@ mod tests {
                         baseline: 54.into(),
                         active_cloids: vec![],
                         terminal_cloids: vec![],
+                        retirement_epoch: 0,
                     }),
                 )
                 .await

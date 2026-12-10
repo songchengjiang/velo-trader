@@ -88,7 +88,7 @@ const CANDLE_COMPLETION_GRACE_MS: u64 = 2_000;
 pub enum HandlerCommand {
     /// Installs the WebSocket client and acknowledges initialization.
     SetClient {
-        client: WebSocketClient,
+        client: Arc<WebSocketClient>,
         initialized: tokio::sync::oneshot::Sender<()>,
     },
     /// Disconnect the WebSocket connection.
@@ -247,7 +247,7 @@ impl AllMidsDataTypeCache {
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
-    client: Option<WebSocketClient>,
+    client: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
     cmd_closed: bool,
@@ -710,7 +710,7 @@ impl FeedHandler {
                 }
 
                 _ = self.heartbeat.tick() => {
-                    if self.client.as_ref().is_some_and(WebSocketClient::is_active)
+                    if self.client.as_deref().is_some_and(WebSocketClient::is_active)
                         && let Err(e) = self.send_with_retry(
                             HEARTBEAT_MESSAGE.to_string(),
                         ).await

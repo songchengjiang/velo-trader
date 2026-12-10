@@ -1,4 +1,7 @@
-use std::{sync::Arc, thread};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+};
 
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
@@ -7,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::strategy::latency_probe;
 
 use super::{
-    JournalError,
+    JournalError, Observations,
     risk::{RiskAdmission, RiskAdmissionError, commit_risk_batch},
 };
 
@@ -38,11 +41,12 @@ impl Writer {
         name: &str,
         connection: Connection,
         account: Arc<str>,
+        memory: Arc<Mutex<Observations>>,
     ) -> Result<Self, JournalError> {
         let (queue, receiver) = mpsc::channel(WRITE_QUEUE_CAPACITY);
         thread::Builder::new()
             .name(name.into())
-            .spawn(move || write_loop(connection, &account, receiver))
+            .spawn(move || write_loop(connection, &account, &memory, receiver))
             .map_err(JournalError::WriterStart)?;
         Ok(Self { queue })
     }
@@ -76,7 +80,12 @@ impl Writer {
     }
 }
 
-fn write_loop(mut connection: Connection, account: &str, mut queue: mpsc::Receiver<Work>) {
+fn write_loop(
+    mut connection: Connection,
+    account: &str,
+    memory: &Mutex<Observations>,
+    mut queue: mpsc::Receiver<Work>,
+) {
     let mut next = None;
     while let Some(work) = next.take().or_else(|| queue.blocking_recv()) {
         match work {
@@ -95,13 +104,18 @@ fn write_loop(mut connection: Connection, account: &str, mut queue: mpsc::Receiv
                         Err(_) => break,
                     }
                 }
-                commit_admissions(&mut connection, account, batch);
+                commit_admissions(&mut connection, account, memory, batch);
             }
         }
     }
 }
 
-fn commit_admissions(connection: &mut Connection, account: &str, batch: Vec<Admission>) {
+fn commit_admissions(
+    connection: &mut Connection,
+    account: &str,
+    memory: &Mutex<Observations>,
+    batch: Vec<Admission>,
+) {
     let (requests, replies): (Vec<_>, Vec<_>) = batch
         .into_iter()
         .map(|order| {
@@ -110,9 +124,23 @@ fn commit_admissions(connection: &mut Connection, account: &str, batch: Vec<Admi
             (order.request, order.reply)
         })
         .unzip();
-    match commit_risk_batch(connection, account, requests) {
+    match commit_risk_batch(connection, account, &requests) {
         Ok(results) => {
-            for (reply, result) in replies.into_iter().zip(results) {
+            for ((reply, result), request) in replies.into_iter().zip(results).zip(requests) {
+                let result = result.and_then(|()| {
+                    let mut memory = memory.lock().map_err(|_| JournalError::Poisoned)?;
+                    for intent in request.intents {
+                        let owner = intent.owner();
+                        memory.track(
+                            intent.cloid,
+                            intent.client_order_id,
+                            Some(request.instrument.clone()),
+                            None,
+                            owner,
+                        )?;
+                    }
+                    Ok(())
+                });
                 let _ = reply.send(result);
             }
         }

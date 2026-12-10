@@ -5,7 +5,7 @@ use engine_dylib::hyperliquid::{
     TestnetExecution, TestnetExecutionEvent, TestnetExecutionEvents, TestnetMarketCatalog,
 };
 use nautilus_model::{
-    identifiers::{InstrumentId, StrategyId, VenueOrderId},
+    identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
 };
@@ -23,7 +23,7 @@ use crate::{
     reporting::{ExecutionStatus, Report, Reports},
 };
 
-mod ack_writer;
+mod reconciliation;
 pub(crate) mod strategy_execution;
 use strategy_execution::StrategyExecution;
 
@@ -49,7 +49,8 @@ pub struct LiveExecution {
     recovery: watch::Sender<()>,
     recovery_progress: watch::Sender<RecoveryProgress>,
     recovery_gate: OrderGate,
-    ack_flush_failed: Arc<Mutex<bool>>,
+    pub(crate) opening_gate: OrderGate,
+    pub(crate) risk_pause_update: Arc<Mutex<()>>,
     strategy_execution: Arc<Mutex<StrategyExecution>>,
     reports: Reports,
 }
@@ -68,6 +69,9 @@ impl LiveExecution {
             last_error: None,
             connection_generation: None,
         });
+        let opening_gate = OrderGate::new(OrderDenial::RiskPaused);
+        // Durable admission also checks the stored pause setting on every opening.
+        opening_gate.open(opening_gate.state().generation);
         let live = Arc::new(Self {
             execution,
             journal,
@@ -77,12 +81,12 @@ impl LiveExecution {
             recovery,
             recovery_progress,
             recovery_gate: OrderGate::new(OrderDenial::Recovering),
-            ack_flush_failed: Arc::default(),
+            opening_gate,
+            risk_pause_update: Arc::default(),
             strategy_execution: Arc::default(),
             reports,
         });
         tokio::spawn(Arc::clone(&live).consume_execution(events));
-        tokio::spawn(Arc::clone(&live).write_acknowledgments());
         tokio::spawn(Arc::clone(&live).recover(requests));
         live
     }
@@ -172,10 +176,7 @@ impl LiveExecution {
         error: &SubmitError,
     ) -> Result<(), JournalError> {
         let mut strategy_execution = self.strategy_execution.lock().await;
-        let changed = self
-            .journal
-            .record_rejection(&identity.cloid, error.code)
-            .await?;
+        let changed = self.journal.record_rejection(&identity.cloid).await?;
         if changed && error.is_confirmed_venue_rejection() {
             strategy_execution
                 .rejection(
@@ -214,7 +215,9 @@ impl LiveExecution {
         if !state.ready || !self.execution.execution_connected() {
             return Err(order_denial(OrderDenial::Disconnected));
         }
-        if self.recovery_progress.borrow().connection_generation != Some(state.generation) {
+        if !self.execution.private_execution_ready()
+            || self.recovery_progress.borrow().connection_generation != Some(state.generation)
+        {
             return Err(order_denial(OrderDenial::Recovering));
         }
         let guard = OrderGuard::acquire(self.order_gates().into_iter().chain(market.cloned()))
@@ -227,7 +230,20 @@ impl LiveExecution {
 
     pub(crate) fn guarded(&self, guard: OrderGuard) -> Self {
         let mut scoped = self.clone();
-        scoped.execution = scoped.execution.with_order_guard(guard);
+        scoped.execution = scoped
+            .execution
+            .with_order_guard(guard)
+            .with_opening_guard(OrderGuard::acquire([self.opening_gate.clone()]));
+        scoped
+    }
+
+    pub(crate) fn cancel_guard(&self) -> Result<OrderGuard, CommandError> {
+        OrderGuard::acquire([self.execution.connection_gate()]).map_err(order_denial)
+    }
+
+    pub(crate) fn guarded_cancel(&self, guard: OrderGuard) -> Self {
+        let mut scoped = self.clone();
+        scoped.execution = scoped.execution.with_action_guard(guard);
         scoped
     }
 
@@ -259,7 +275,7 @@ impl LiveExecution {
         let state = if !connected
             || (progress.state == RecoveryState::Ready
                 && (!self.recovery_gate.state().ready
-                    || pending_count > 0
+                    || !self.execution.private_execution_ready()
                     || progress.connection_generation != Some(current_generation)))
         {
             RecoveryState::WaitingForReconciliation
@@ -300,9 +316,22 @@ impl LiveExecution {
                 progress.state = RecoveryState::Initializing;
             });
             let reconciled = self.reconcile().await;
-            let complete = reconciled.as_ref().is_ok_and(|complete| *complete)
+            let reconciled = match reconciled {
+                Ok(()) if connection.ready => timeout(REQUEST_TIMEOUT, async {
+                    while connection_gate.state().generation == connection.generation
+                        && !self.execution.private_execution_ready()
+                    {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| "Private execution subscriptions were not confirmed".into()),
+                result => result,
+            };
+            let complete = reconciled.is_ok()
                 && connection.ready
                 && connection_gate.state().ready
+                && self.execution.private_execution_ready()
                 && connection_gate.state().generation == connection.generation
                 && self.recovery_gate.state().generation == gate_generation;
             let last_error = reconciled
@@ -319,8 +348,20 @@ impl LiveExecution {
             });
             if complete {
                 self.recovery_gate.open(gate_generation);
-                if requests.changed().await.is_err() {
-                    break;
+                loop {
+                    tokio::select! {
+                        _ = sleep(RECOVERY_RETRY) => {
+                            if let Err(reason) = self.checkpoint().await {
+                                self.recovery_error(reason);
+                            }
+                        },
+                        result = requests.changed() => {
+                            if result.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                    }
                 }
             } else {
                 tokio::select! {
@@ -329,92 +370,6 @@ impl LiveExecution {
                 }
             }
         }
-    }
-
-    async fn reconcile(&self) -> Result<bool, String> {
-        let flush_error = |error| format!("Could not persist order acknowledgments: {error}");
-        self.flush_acknowledgments().await.map_err(flush_error)?;
-        let (orders, fills) = tokio::join!(self.recover_orders(), self.recover_fills());
-        let orders = orders?;
-        fills?;
-        let (_, native) = self
-            .journal
-            .unconfirmed_counts()
-            .await
-            .map_err(|error| format!("Could not read unconfirmed order counts: {error}"))?;
-        self.flush_acknowledgments().await.map_err(flush_error)?;
-        Ok(orders && native == 0)
-    }
-
-    async fn recover_orders(&self) -> Result<bool, String> {
-        let pending = match self.journal.pending().await {
-            Ok(pending) => pending,
-            Err(error) => {
-                self.journal_error("read_pending", error);
-                return Err("Could not read unresolved orders from the order journal".into());
-            }
-        };
-        let mut complete = true;
-        let mut first_error = None;
-        for cloid in pending {
-            match timeout(
-                REQUEST_TIMEOUT,
-                self.execution.order_status_for_recovery(&cloid),
-            )
-            .await
-            {
-                Ok(Ok(Some(status))) => match self.journal.record_recovery(&cloid, &status).await {
-                    Ok(advanced) => {
-                        let order = &status["order"];
-                        if let Some(oid) = order["oid"].as_u64()
-                            && let Some(coin) = order["coin"].as_str()
-                            && let Some(instrument) = self
-                                .instruments()
-                                .iter()
-                                .find(|item| item.raw_symbol().as_str() == coin)
-                        {
-                            let result = self
-                                .strategy_execution
-                                .lock()
-                                .await
-                                .recovered_order(
-                                    &self.journal,
-                                    instrument,
-                                    VenueOrderId::new(oid.to_string()),
-                                )
-                                .await;
-                            if let Err(error) = result {
-                                self.journal_error("reconcile_strategy_fill", error);
-                            }
-                        }
-                        if advanced {
-                            self.status(ExecutionStatus::OrderRecovered { cloid, status });
-                        }
-                    }
-                    Err(error) => {
-                        first_error.get_or_insert_with(|| {
-                            format!("Could not record recovered order {cloid}: {error}")
-                        });
-                        self.journal_error("reconcile_order", error);
-                    }
-                },
-                Ok(Ok(None)) => {
-                    self.status(ExecutionStatus::OrderRecoveryPending { cloid });
-                    complete = false;
-                }
-                Ok(Err(error)) => {
-                    let reason = format!("Order {cloid}: {error}");
-                    self.recovery_error(reason.clone());
-                    first_error.get_or_insert(reason);
-                }
-                Err(_) => {
-                    let reason = format!("Order {cloid}: status request timed out");
-                    self.recovery_error(reason.clone());
-                    first_error.get_or_insert(reason);
-                }
-            }
-        }
-        first_error.map_or(Ok(complete), Err)
     }
 
     async fn recover_fills(&self) -> Result<(), String> {
@@ -469,6 +424,11 @@ pub(crate) fn order_denial(denial: OrderDenial) -> CommandError {
 pub(crate) fn is_order_denial(error: &CommandError) -> bool {
     matches!(
         error.code.as_str(),
-        "execution_disconnected" | "execution_recovering" | "strategy_market_disconnected"
+        "execution_disconnected"
+            | "execution_recovering"
+            | "strategy_market_disconnected"
+            | "risk_paused"
+            | "execution_queue_full"
+            | "execution_queue_timeout"
     )
 }
