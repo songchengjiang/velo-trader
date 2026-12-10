@@ -8,7 +8,8 @@ use std::{
 };
 
 use engine_dylib::hyperliquid::{
-    HyperliquidEnvironment, TestnetExecution, TestnetExecutionEvents, TestnetMarketCatalog,
+    DEFAULT_WS_ACTION_LIMIT, HyperliquidEnvironment, TestnetExecution, TestnetExecutionEvents,
+    TestnetMarketCatalog,
 };
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use nautilus_model::{
@@ -49,6 +50,7 @@ mod acknowledgments;
 mod disconnection;
 mod execution_callbacks;
 mod protection_recovery;
+mod shared_action_budget;
 mod trade_concurrency;
 
 pub(crate) struct ReplayQueryFixture {
@@ -136,6 +138,8 @@ const INFO_ENV: &str = "VELO_RECOVERY_FIXTURE_INFO";
 const RISK_ENV: &str = "VELO_RECOVERY_FIXTURE_RISK";
 const QUOTE_ENV: &str = "VELO_RECOVERY_FIXTURE_QUOTE";
 const MARKET_WS_ENV: &str = "VELO_RECOVERY_FIXTURE_MARKET_WS";
+const ACTION_LIMIT_ENV: &str = "VELO_RECOVERY_FIXTURE_ACTION_LIMIT";
+const POST_TIMEOUT_ENV: &str = "VELO_RECOVERY_FIXTURE_POST_TIMEOUT_MS";
 const ORDER_ID: u64 = 59;
 const OPEN_ORDER_ID: u64 = 60;
 const REDUCE_ORDER_ID: u64 = 61;
@@ -890,10 +894,18 @@ async fn fixture_process() {
     };
     let ws = env::var(WS_ENV).unwrap().parse().unwrap();
     let info = env::var(INFO_ENV).unwrap().parse().unwrap();
+    let action_limit = env::var(ACTION_LIMIT_ENV).unwrap().parse().unwrap();
+    let post_timeout = Duration::from_millis(env::var(POST_TIMEOUT_ENV).unwrap().parse().unwrap());
     let (execution, events, markets) =
-        TestnetExecution::connect_recovery_fixture_for(network, ws, info)
-            .await
-            .unwrap();
+        TestnetExecution::connect_recovery_fixture_with_action_limit(
+            network,
+            ws,
+            info,
+            action_limit,
+            post_timeout,
+        )
+        .await
+        .unwrap();
     assert_eq!(execution.network(), network);
     let (market_lifetime, mut market_data) = if let Some(endpoint) = env::var_os(MARKET_WS_ENV) {
         let endpoint = endpoint.into_string().unwrap().parse().unwrap();
@@ -1053,11 +1065,35 @@ impl FixtureService {
         venue: &MockVenue,
         market: Option<SocketAddr>,
     ) -> Self {
+        Self::start_with_action_window(
+            environment,
+            journal,
+            namespace,
+            venue,
+            market,
+            DEFAULT_WS_ACTION_LIMIT,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn start_with_action_window(
+        environment: Environment,
+        journal: &Path,
+        namespace: &str,
+        venue: &MockVenue,
+        market: Option<SocketAddr>,
+        action_limit: u16,
+        post_timeout: Duration,
+    ) -> Self {
         let (risk, needs_quote, needs_host) = {
             let state = venue.state.lock().unwrap();
             let needs_host = state.strategy_preview.is_some()
                 || state.strategy_execution
-                || state.trade_concurrency.is_some();
+                || state.trade_concurrency.is_some()
+                || state
+                    .shared_action_budget
+                    .as_ref()
+                    .is_some_and(|fixture| fixture.load_host);
             (
                 state.risk.is_some(),
                 state.percentage_orders.is_some() || needs_host,
@@ -1128,6 +1164,8 @@ impl FixtureService {
             .env(ENVIRONMENT_ENV, environment.as_str())
             .env(WS_ENV, venue.websocket.to_string())
             .env(INFO_ENV, venue.info.to_string())
+            .env(ACTION_LIMIT_ENV, action_limit.to_string())
+            .env(POST_TIMEOUT_ENV, post_timeout.as_millis().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -1181,6 +1219,7 @@ struct VenueState {
     missing_balances: bool,
     native_twap: Option<NativeTwapFixture>,
     protection_recovery: Option<protection_recovery::VenueFixture>,
+    shared_action_budget: Option<shared_action_budget::VenueFixture>,
     withheld_post: Option<u64>,
 }
 
@@ -1574,6 +1613,14 @@ async fn serve_websocket(
                         None,
                         false,
                     )
+                } else if let Some(budget) = &mut state.shared_action_budget {
+                    (
+                        budget.post(action, request["id"].as_u64().unwrap()),
+                        Duration::ZERO,
+                        None,
+                        None,
+                        false,
+                    )
                 } else if let Some(concurrency) = &mut state.trade_concurrency {
                     let response = concurrency.reply(action, request["id"].as_u64().unwrap());
                     (response, Duration::ZERO, None, None, false)
@@ -1937,6 +1984,9 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                     }
                 }
                 Some("orderStatus") if let Some(fixture) = &state.protection_recovery => {
+                    fixture.order_status(&request["oid"])
+                }
+                Some("orderStatus") if let Some(fixture) = &mut state.shared_action_budget => {
                     fixture.order_status(&request["oid"])
                 }
                 Some("orderStatus") if request["oid"].is_u64() => {

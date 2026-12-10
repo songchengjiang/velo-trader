@@ -99,6 +99,8 @@ pub fn market_order_price(
 }
 
 const POST_TIMEOUT: Duration = Duration::from_secs(8);
+pub const DEFAULT_WS_ACTION_LIMIT: u16 = 24;
+pub const MAX_WS_ACTION_LIMIT: u16 = nautilus_hyperliquid::common::consts::INFLIGHT_MAX as u16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -254,6 +256,22 @@ impl TestnetExecution {
         configured_address: String,
     ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
     {
+        Self::connect_with_action_limit(
+            network,
+            private_key,
+            configured_address,
+            DEFAULT_WS_ACTION_LIMIT,
+        )
+        .await
+    }
+
+    pub async fn connect_with_action_limit(
+        network: HyperliquidEnvironment,
+        private_key: String,
+        configured_address: String,
+        action_limit: u16,
+    ) -> Result<(Self, TestnetExecutionEvents, TestnetMarketCatalog), Box<dyn Error + Send + Sync>>
+    {
         let signer = execution_signer(network, &private_key, Some(configured_address))?;
         drop(private_key);
         let account_address = signer.get_account_address()?;
@@ -285,6 +303,7 @@ impl TestnetExecution {
                 Default::default(),
                 None,
             ));
+        socket = socket.with_action_limit(action_limit.into(), connection_gate.clone())?;
         socket.cache_instruments(markets.instruments().to_vec());
         socket.set_post_timeout(POST_TIMEOUT);
         connect_execution_socket(&mut socket, network).await?;
@@ -345,6 +364,16 @@ impl TestnetExecution {
     pub fn with_order_guard(mut self, guard: OrderGuard) -> Self {
         self.socket = self.socket.with_order_guard(guard.clone());
         self.order_guard = Some(guard);
+        self
+    }
+
+    pub fn with_opening_guard(mut self, guard: Result<OrderGuard, OrderDenial>) -> Self {
+        self.socket = self.socket.with_opening_guard(guard);
+        self
+    }
+
+    pub fn with_action_guard(mut self, guard: OrderGuard) -> Self {
+        self.socket = self.socket.with_action_guard(guard);
         self
     }
 

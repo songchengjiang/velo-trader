@@ -50,6 +50,7 @@ struct Waiter {
     cancellation_token: CancellationToken,
     // When this is dropped, the permit is released, shrinking inflight
     _permit: OwnedSemaphorePermit,
+    action_permit: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Debug)]
@@ -107,14 +108,26 @@ impl PostRouter {
         id: u64,
         cancellation_token: &CancellationToken,
     ) -> Result<oneshot::Receiver<PostResponse>> {
-        // Acquire and retain a permit per inflight call
-        let permit = self
-            .inflight
+        let permit = self.reserve_slot().await?;
+        self.register_reserved(id, cancellation_token, permit, None)
+            .await
+    }
+
+    pub(super) async fn reserve_slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.inflight
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| Error::transport("post router semaphore closed"))?;
+            .map_err(|_| Error::transport("post router semaphore closed"))
+    }
 
+    pub(super) async fn register_reserved(
+        &self,
+        id: u64,
+        cancellation_token: &CancellationToken,
+        permit: OwnedSemaphorePermit,
+        action_permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<oneshot::Receiver<PostResponse>> {
         let (tx, rx) = oneshot::channel::<PostResponse>();
         let mut map = self.inner.lock().await;
         if map.contains_key(&id) {
@@ -126,6 +139,7 @@ impl PostRouter {
                 tx,
                 cancellation_token: cancellation_token.clone(),
                 _permit: permit,
+                action_permit,
             },
         );
         Ok(rx)
@@ -142,7 +156,11 @@ impl PostRouter {
         if let Some(waiter) = waiter {
             waiter.cancellation_token.cancel();
             if waiter.tx.send(resp).is_err() {
-                log::warn!("Post waiter dropped before delivery: id={id}");
+                if waiter.action_permit.is_some() {
+                    log::debug!("Action response retired after caller stopped waiting: id={id}");
+                } else {
+                    log::warn!("Post waiter dropped before delivery: id={id}");
+                }
             }
             // waiter drops here → permit released
         } else {

@@ -28,7 +28,7 @@ use serde_json::Value;
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        MAX_STRATEGY_TRADES, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
+        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
         StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyTrade,
         StrategyTradeResult,
     },
@@ -152,6 +152,11 @@ impl StrategyRuntime {
             ..Default::default()
         })
         .map_err(|error| error.to_string())?;
+        let pending_trade_limit = connection
+            .as_ref()
+            .map_or(SIMULATED_PENDING_TRADES, |pipes| {
+                pipes.borrow().pending_trade_limit
+            });
         if let Some(connection) = connection {
             runtime.op_state().borrow_mut().put(connection);
         }
@@ -181,7 +186,7 @@ impl StrategyRuntime {
         let args = {
             deno_core::scope!(scope, &mut runtime);
             let namespace = v8::Local::new(scope, namespace);
-            let trade_limit = v8::Integer::new_from_unsigned(scope, MAX_STRATEGY_TRADES as u32);
+            let trade_limit = v8::Integer::new_from_unsigned(scope, pending_trade_limit as u32);
             [
                 v8::Global::new(scope, v8::Local::<v8::Value>::from(namespace)),
                 v8::Global::new(scope, v8::Local::<v8::Value>::from(trade_limit)),

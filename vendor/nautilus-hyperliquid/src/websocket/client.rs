@@ -67,7 +67,7 @@ use ustr::Ustr;
 use crate::{
     book::sync::BookSyncTracker,
     common::{
-        consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, ws_url},
+        consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, INFLIGHT_MAX, ws_url},
         enums::{HyperliquidBarInterval, HyperliquidEnvironment},
         parse::{
             bar_type_to_interval, derive_market_order_limit_price, determine_order_list_grouping,
@@ -92,6 +92,7 @@ use crate::{
         rate_limits::exec_action_weight,
     },
     websocket::{
+        action_writer::ActionWriter,
         book::{
             BookStreamOptions, BookStreamRegistration, BookStreamRegistry, BookStreamRelease,
             BookStreamUse, PendingBookWrite,
@@ -102,7 +103,7 @@ use crate::{
         messages::{
             NautilusWsMessage, PostRequest, PostResponse, PostResponsePayload, SubscriptionRequest,
         },
-        order_guard::{GuardedPost, OrderGuard},
+        order_guard::{GuardedPost, OrderDenial, OrderGate, OrderGuard},
         post::{PostIds, PostRouter},
         rate_limits::{WebSocketRateLimits, shared_websocket_limits},
         trades::{TradeStreamRegistry, TradeStreamUse},
@@ -139,6 +140,9 @@ pub struct HyperliquidWebSocketClient {
     connection_mode: Arc<ArcSwap<AtomicU8>>,
     connection_epoch: Arc<ArcSwap<AtomicU64>>,
     order_guard: Option<OrderGuard>,
+    action_guard: Option<OrderGuard>,
+    opening_guard: Option<Result<OrderGuard, OrderDenial>>,
+    action_writer: Option<Arc<ActionWriter>>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>,
@@ -177,6 +181,9 @@ impl Clone for HyperliquidWebSocketClient {
             connection_mode: Arc::clone(&self.connection_mode),
             connection_epoch: Arc::clone(&self.connection_epoch),
             order_guard: self.order_guard.clone(),
+            action_guard: self.action_guard.clone(),
+            opening_guard: self.opening_guard.clone(),
+            action_writer: self.action_writer.clone(),
             signal: Arc::clone(&self.signal),
             cmd_tx: Arc::clone(&self.cmd_tx),
             out_rx: None,
@@ -256,6 +263,9 @@ impl HyperliquidWebSocketClient {
             connection_mode,
             connection_epoch: Arc::new(ArcSwap::from_pointee(AtomicU64::new(0))),
             order_guard: None,
+            action_guard: None,
+            opening_guard: None,
+            action_writer: None,
             signal: Arc::new(AtomicBool::new(false)),
             auth_tracker: AuthTracker::new(),
             subscriptions: SubscriptionState::new(':'),
@@ -298,6 +308,34 @@ impl HyperliquidWebSocketClient {
     /// Applies a Velo order lease to new and replacement actions on this clone.
     pub fn with_order_guard(mut self, guard: OrderGuard) -> Self {
         self.order_guard = Some(guard);
+        self
+    }
+
+    /// Sets the action window shared by all clones of this execution socket.
+    /// Configure this on the original client before connecting or cloning it.
+    pub fn with_action_limit(
+        mut self,
+        limit: usize,
+        connection: OrderGate,
+    ) -> HyperliquidResult<Self> {
+        if !(1..=INFLIGHT_MAX).contains(&limit) {
+            return Err(HyperliquidError::BadRequest(format!(
+                "The WebSocket action limit must be in 1..={INFLIGHT_MAX}"
+            )));
+        }
+        self.action_writer = Some(Arc::new(ActionWriter::new(limit, connection)));
+        Ok(self)
+    }
+
+    /// Applies a lease to opening actions while keeping reduces and cancels available.
+    pub fn with_opening_guard(mut self, guard: Result<OrderGuard, OrderDenial>) -> Self {
+        self.opening_guard = Some(guard);
+        self
+    }
+
+    /// Carries a connection lease from the preparation of a cancellation.
+    pub fn with_action_guard(mut self, guard: OrderGuard) -> Self {
+        self.action_guard = Some(guard);
         self
     }
 
@@ -382,7 +420,7 @@ impl HyperliquidWebSocketClient {
             .connect()
             .await;
         let client = match client_result {
-            Ok(client) => client,
+            Ok(client) => Arc::new(client),
             Err(e) => {
                 self.connection_permit.lock().take();
                 return Err(e.into());
@@ -405,7 +443,7 @@ impl HyperliquidWebSocketClient {
         let (initialized_tx, initialized_rx) = tokio::sync::oneshot::channel();
 
         if let Err(e) = cmd_tx.send(HandlerCommand::SetClient {
-            client,
+            client: client.clone(),
             initialized: initialized_tx,
         }) {
             self.release_limit_reservations();
@@ -460,6 +498,8 @@ impl HyperliquidWebSocketClient {
         let rate_limits = Arc::clone(&self.rate_limits);
         let client_id = self.client_id;
         let connection_permit = Arc::clone(&self.connection_permit);
+        let action_writer = self.action_writer.clone();
+        let action_queue = action_writer.as_ref().map(|writer| writer.open_queue());
 
         if let Err(e) = self.task_handle.spawn(async move {
             let mut handler = FeedHandler::new(
@@ -470,7 +510,7 @@ impl HyperliquidWebSocketClient {
                 account_id,
                 subscriptions.clone(),
                 cloid_cache,
-                post_router,
+                post_router.clone(),
                 Arc::clone(&rate_limits),
                 client_id,
             );
@@ -523,46 +563,65 @@ impl HyperliquidWebSocketClient {
                 }
             };
 
-            loop {
-                match handler.next().await {
-                    Some(NautilusWsMessage::Reconnected) => {
-                        log::info!("WebSocket reconnected");
-                        let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
-                        rate_limits.release_subscriptions(
-                            client_id,
-                            pending_unsubscribe.iter().map(String::as_str),
-                        );
-                        subscriptions.reset_after_reconnect();
-                        resubscribe_all();
+            let receive = async {
+                loop {
+                    match handler.next().await {
+                        Some(NautilusWsMessage::Reconnected) => {
+                            log::info!("WebSocket reconnected");
+                            let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
+                            rate_limits.release_subscriptions(
+                                client_id,
+                                pending_unsubscribe.iter().map(String::as_str),
+                            );
+                            subscriptions.reset_after_reconnect();
+                            resubscribe_all();
 
-                        if handler.send(NautilusWsMessage::Reconnected).is_err() {
-                            if handler.is_stopped() {
-                                log::debug!("Failed to send reconnect event (receiver dropped)");
-                            } else {
-                                log::error!("Failed to send reconnect event (receiver dropped)");
+                            if handler.send(NautilusWsMessage::Reconnected).is_err() {
+                                if handler.is_stopped() {
+                                    log::debug!(
+                                        "Failed to send reconnect event (receiver dropped)"
+                                    );
+                                } else {
+                                    log::error!(
+                                        "Failed to send reconnect event (receiver dropped)"
+                                    );
+                                }
+                                break;
                             }
-                            break;
                         }
-                    }
-                    Some(msg) => {
-                        if handler.send(msg).is_err() {
-                            if handler.is_stopped() {
-                                log::debug!("Failed to send message (receiver dropped)");
-                            } else {
-                                log::error!("Failed to send message (receiver dropped)");
+                        Some(msg) => {
+                            if handler.send(msg).is_err() {
+                                if handler.is_stopped() {
+                                    log::debug!("Failed to send message (receiver dropped)");
+                                } else {
+                                    log::error!("Failed to send message (receiver dropped)");
+                                }
+                                break;
                             }
+                        }
+                        None => {
+                            if handler.is_stopped() {
+                                log::debug!("Stop signal received, ending message processing");
+                                break;
+                            }
+                            log::warn!("WebSocket stream ended unexpectedly");
                             break;
                         }
-                    }
-                    None => {
-                        if handler.is_stopped() {
-                            log::debug!("Stop signal received, ending message processing");
-                            break;
-                        }
-                        log::warn!("WebSocket stream ended unexpectedly");
-                        break;
                     }
                 }
+            };
+            let write_actions = async {
+                match action_writer.as_ref().zip(action_queue) {
+                    Some((writer, queue)) => {
+                        writer.run(queue, &client, &rate_limits, &post_router).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            // ACK reception keeps polling while the action writer waits for quota or I/O.
+            tokio::select! {
+                () = receive => {},
+                () = write_actions => {},
             }
             rate_limits.release_client(client_id);
             connection_permit.lock().take();
@@ -656,6 +715,10 @@ impl HyperliquidWebSocketClient {
 
     async fn disconnect_locked(&self) -> anyhow::Result<()> {
         log::debug!("Disconnecting Hyperliquid WebSocket");
+
+        if let Some(writer) = &self.action_writer {
+            writer.close_queue();
+        }
 
         if let Some(control) = &self.socket_control {
             control.deregister();
@@ -760,7 +823,23 @@ impl HyperliquidWebSocketClient {
             | HyperliquidExchangeAction::BatchModify { .. }
             | HyperliquidExchangeAction::TwapPlace { .. }
             | HyperliquidExchangeAction::TrailingStop { .. } => self.order_guard.as_ref(),
-            _ => None,
+            _ => self.action_guard.as_ref(),
+        };
+        let mut combined_guard;
+        let guard = if let Some(opening) = self
+            .opening_guard
+            .as_ref()
+            .filter(|_| opens_exposure(action))
+        {
+            combined_guard = opening.clone().map_err(|denial| {
+                PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
+            })?;
+            if let Some(guard) = guard {
+                combined_guard.extend(guard);
+            }
+            Some(&combined_guard)
+        } else {
+            guard
         };
         let response = self
             .send_post_request_checked(PostRequest::Action { payload }, timeout, guard)
@@ -1347,10 +1426,16 @@ impl HyperliquidWebSocketClient {
         timeout: Duration,
         guard: Option<&OrderGuard>,
     ) -> Result<PostResponse, PostRequestError> {
-        use super::order_guard::OrderDenial;
         let not_sent =
             |denial| PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial));
         let epoch = self.connection_epoch.load().load(Ordering::Acquire);
+        if let Some(writer) = &self.action_writer
+            && matches!(request, PostRequest::Action { .. })
+        {
+            return writer
+                .submit(self.post_ids.next(), request, epoch, timeout, guard)
+                .await;
+        }
         if let Some(guard) = guard {
             guard.check().map_err(not_sent)?;
             if !self.is_active() {
@@ -2779,6 +2864,21 @@ impl Drop for HyperliquidWebSocketClient {
                 control.deregister();
             }
         }
+    }
+}
+
+fn opens_exposure(action: &HyperliquidExchangeAction) -> bool {
+    match action {
+        HyperliquidExchangeAction::Order { orders, .. } => {
+            orders.iter().any(|order| !order.reduce_only)
+        }
+        HyperliquidExchangeAction::Modify { modify } => !modify.order.reduce_only,
+        HyperliquidExchangeAction::BatchModify { modifies } => {
+            modifies.iter().any(|modify| !modify.order.reduce_only)
+        }
+        HyperliquidExchangeAction::TwapPlace { twap } => !twap.reduce_only,
+        HyperliquidExchangeAction::TrailingStop { reduce_only, .. } => !reduce_only,
+        _ => false,
     }
 }
 

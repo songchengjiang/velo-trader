@@ -49,6 +49,8 @@ pub struct LiveExecution {
     recovery: watch::Sender<()>,
     recovery_progress: watch::Sender<RecoveryProgress>,
     recovery_gate: OrderGate,
+    pub(crate) opening_gate: OrderGate,
+    pub(crate) risk_pause_update: Arc<Mutex<()>>,
     strategy_execution: Arc<Mutex<StrategyExecution>>,
     reports: Reports,
 }
@@ -67,6 +69,9 @@ impl LiveExecution {
             last_error: None,
             connection_generation: None,
         });
+        let opening_gate = OrderGate::new(OrderDenial::RiskPaused);
+        // Durable admission also checks the stored pause setting on every opening.
+        opening_gate.open(opening_gate.state().generation);
         let live = Arc::new(Self {
             execution,
             journal,
@@ -76,6 +81,8 @@ impl LiveExecution {
             recovery,
             recovery_progress,
             recovery_gate: OrderGate::new(OrderDenial::Recovering),
+            opening_gate,
+            risk_pause_update: Arc::default(),
             strategy_execution: Arc::default(),
             reports,
         });
@@ -223,7 +230,20 @@ impl LiveExecution {
 
     pub(crate) fn guarded(&self, guard: OrderGuard) -> Self {
         let mut scoped = self.clone();
-        scoped.execution = scoped.execution.with_order_guard(guard);
+        scoped.execution = scoped
+            .execution
+            .with_order_guard(guard)
+            .with_opening_guard(OrderGuard::acquire([self.opening_gate.clone()]));
+        scoped
+    }
+
+    pub(crate) fn cancel_guard(&self) -> Result<OrderGuard, CommandError> {
+        OrderGuard::acquire([self.execution.connection_gate()]).map_err(order_denial)
+    }
+
+    pub(crate) fn guarded_cancel(&self, guard: OrderGuard) -> Self {
+        let mut scoped = self.clone();
+        scoped.execution = scoped.execution.with_action_guard(guard);
         scoped
     }
 
@@ -404,6 +424,11 @@ pub(crate) fn order_denial(denial: OrderDenial) -> CommandError {
 pub(crate) fn is_order_denial(error: &CommandError) -> bool {
     matches!(
         error.code.as_str(),
-        "execution_disconnected" | "execution_recovering" | "strategy_market_disconnected"
+        "execution_disconnected"
+            | "execution_recovering"
+            | "strategy_market_disconnected"
+            | "risk_paused"
+            | "execution_queue_full"
+            | "execution_queue_timeout"
     )
 }

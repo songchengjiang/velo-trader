@@ -14,7 +14,8 @@ use std::{io, path::Path, process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use engine_dylib::hyperliquid::{
-    HyperliquidBookFeed, HyperliquidEnvironment, TestnetExecution, TestnetMarketCatalog,
+    DEFAULT_WS_ACTION_LIMIT, HyperliquidBookFeed, HyperliquidEnvironment, MAX_WS_ACTION_LIMIT,
+    TestnetExecution, TestnetMarketCatalog,
 };
 use nautilus_model::instruments::InstrumentAny;
 use rust_decimal::Decimal;
@@ -40,6 +41,10 @@ struct Args {
     /// Enable exchange execution in testnet/mainnet or job submission in replay.
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
+
+    /// Shared in-flight WebSocket action POSTs for live or testnet execution (default 24).
+    #[arg(long, requires = "execute", value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_WS_ACTION_LIMIT)))]
+    ws_action_inflight: Option<u16>,
 
     /// Hyperliquid L2 feed (l2Book snapshots or compact l2).
     #[arg(long, default_value = "l2Book")]
@@ -77,6 +82,8 @@ enum RunError {
     ExecutionEnvironment,
     #[error("--clear-risk-limits requires a live account with persisted limits")]
     ReplayClearRiskLimits,
+    #[error("--ws-action-inflight requires live or testnet execution")]
+    WsActionEnvironment,
     #[error("could not start Hyperliquid {0} execution: {1}")]
     Execution(
         HyperliquidEnvironment,
@@ -100,9 +107,9 @@ impl RunError {
     const fn code(&self) -> &'static str {
         match self {
             Self::Replay(_) => "replay_failed",
-            Self::ExecutionEnvironment | Self::ReplayClearRiskLimits => {
-                "invalid_execution_environment"
-            }
+            Self::ExecutionEnvironment
+            | Self::ReplayClearRiskLimits
+            | Self::WsActionEnvironment => "invalid_execution_environment",
             Self::Execution(HyperliquidEnvironment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(HyperliquidEnvironment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Journal(HyperliquidEnvironment::Testnet, _) => "testnet_journal_init_failed",
@@ -150,6 +157,9 @@ fn run(args: Args) -> Result<(), RunError> {
         max_market_exposure: args.max_market_exposure,
     };
     let network = hyperliquid_network(args.environment);
+    if args.ws_action_inflight.is_some() && network.is_none() {
+        return Err(RunError::WsActionEnvironment);
+    }
     let credentials = if args.execute && args.environment != Environment::Replay {
         let network = network.ok_or(RunError::ExecutionEnvironment)?;
         let credentials = credentials::load(network)
@@ -188,7 +198,12 @@ fn run(args: Args) -> Result<(), RunError> {
                 .map_err(RunError::Ipc);
         }
         let (execution, markets) = if let Some((network, credentials)) = credentials {
-            let connect = TestnetExecution::connect_for(network, credentials.private_key, credentials.account_address);
+            let connect = TestnetExecution::connect_with_action_limit(
+                network,
+                credentials.private_key,
+                credentials.account_address,
+                args.ws_action_inflight.unwrap_or(DEFAULT_WS_ACTION_LIMIT),
+            );
             let (execution, events, catalog) = tokio::select! {
                 result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
                 result = connect => result.map_err(|error| RunError::Execution(network, error))?,

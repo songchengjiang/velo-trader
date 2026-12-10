@@ -12,11 +12,12 @@ use velo_command::{
 
 pub(crate) type Connection = Rc<RefCell<Pipes>>;
 
-pub(crate) fn connect() -> Connection {
+pub(crate) fn connect(pending_trade_limit: usize) -> Connection {
     Rc::new(RefCell::new(Pipes {
         input: io::stdin(),
         output: io::stdout(),
         next_id: 1,
+        pending_trade_limit,
     }))
 }
 
@@ -24,6 +25,7 @@ pub(crate) struct Pipes {
     input: Stdin,
     output: Stdout,
     next_id: u32,
+    pub(crate) pending_trade_limit: usize,
 }
 
 impl Pipes {

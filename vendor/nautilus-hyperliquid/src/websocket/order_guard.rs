@@ -11,6 +11,14 @@ pub enum OrderDenial {
     Recovering,
     #[error("The strategy market stream is unavailable. The order was not sent.")]
     MarketDisconnected,
+    #[error("Opening orders are paused for this account. The order was not sent.")]
+    RiskPaused,
+    #[error("The Hyperliquid WebSocket action queue is full. The action was not sent.")]
+    PostQueueFull,
+    #[error(
+        "The Hyperliquid WebSocket action deadline expired before dispatch. The action was not sent."
+    )]
+    PostQueueTimeout,
 }
 
 impl OrderDenial {
@@ -19,6 +27,9 @@ impl OrderDenial {
             Self::Disconnected => "execution_disconnected",
             Self::Recovering => "execution_recovering",
             Self::MarketDisconnected => "strategy_market_disconnected",
+            Self::RiskPaused => "risk_paused",
+            Self::PostQueueFull => "execution_queue_full",
+            Self::PostQueueTimeout => "execution_queue_timeout",
         }
     }
 }
@@ -77,6 +88,10 @@ impl OrderGate {
 pub struct OrderGuard(Vec<(OrderGate, u64)>);
 
 impl OrderGuard {
+    pub(super) fn extend(&mut self, other: &Self) {
+        self.0.extend(other.0.iter().cloned());
+    }
+
     pub fn acquire(gates: impl IntoIterator<Item = OrderGate>) -> Result<Self, OrderDenial> {
         let guard = Self(
             gates

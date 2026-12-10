@@ -31,10 +31,17 @@ impl LiveExecution {
     }
 
     pub(crate) async fn set_risk_paused(&self, paused: bool) -> Result<RiskStatus, CommandError> {
+        let _update = self.risk_pause_update.lock().await;
+        if paused {
+            self.opening_gate.close();
+        }
         self.journal
             .set_risk_paused(paused)
             .await
             .map_err(|error| self.risk_error(error))?;
+        if !paused {
+            self.opening_gate.open(self.opening_gate.state().generation);
+        }
         self.risk_status().await
     }
 

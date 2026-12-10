@@ -472,6 +472,10 @@ cargo run --locked -p velod -- --environment mainnet --execute
 
 启动时会在主网核对钱包授权。等 `velod` 输出 `mainnet_execution_ready` 后，CLI 可直接运行 `query balance`、`query positions`、`query orders` 等账户查询。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态存入 `.velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
 
+主网和测试网的每个 `velod` 执行通道默认最多有 24 个 WS 交易 POST 等待回执，可在启动时用 `--ws-action-inflight <1–100>` 调整。CLI 和所有策略实例共享窗口。一个批量下单、改单或撤单的 WS POST 占一个名额，原生 TWAP、追踪止损及保证金操作的 WS POST 也计入。场所的 100 笔路由上限与消息限速继续独立生效。每个线上 TS 实例最多缓冲 128 个待处理交易，等待 `after` 的交易在依赖成功后才可申请 WS 名额。执行通道待发队列满或等待超时会明确返回未发送。断线时旧连接的待发请求会被拒绝，已发但回执不明的订单按原标识对账。
+
+已发送或写出结果不确定的 POST 在调用方回执超时后继续占用原名额，直到收到对应的场所回执或原连接代次结束。窗口里若全是这类请求，后续请求继续等待各自的发送截止时间。
+
 ## Windows 引擎替换验收
 
 `velod.exe` 在启动时加载 `engine_dylib.dll` 和锁定工具链的 Rust 标准库 DLL。`cargo run` 会配置开发环境的库搜索路径。直接启动构建产物时，将其所需的 DLL 放在同一目录。

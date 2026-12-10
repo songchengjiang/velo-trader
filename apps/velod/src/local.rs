@@ -78,6 +78,14 @@ impl StrategyQueries {
         self.environment == Environment::Replay
     }
 
+    pub(crate) fn pending_trade_limit(&self) -> usize {
+        use velo_command::strategy::{LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES};
+        match self.environment {
+            Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
+            Environment::Paper | Environment::Replay => SIMULATED_PENDING_TRADES,
+        }
+    }
+
     pub(crate) fn with_replay(mut self, binding: ReplayBinding) -> Self {
         self.quotes = binding.quotes.clone();
         self.replay = Some(binding);
@@ -116,13 +124,17 @@ impl StrategyQueries {
         trade: &StrategyTrade,
         market: Option<&OrderGate>,
     ) -> Result<Option<OrderGuard>, CommandError> {
-        match self
+        let Some(live) = self
             .execution
             .as_ref()
-            .filter(|_| self.environment != Environment::Paper && trade.creates_order())
-        {
-            Some(live) => live.order_guard(market).map(Some),
-            None => Ok(None),
+            .filter(|_| self.environment != Environment::Paper)
+        else {
+            return Ok(None);
+        };
+        if trade.creates_order() {
+            live.order_guard(market).map(Some)
+        } else {
+            live.cancel_guard().map(Some)
         }
     }
 
@@ -914,6 +926,19 @@ async fn dispatch_compiled(
                 None => live.order_guard(None)?,
             };
             guarded = live.guarded(guard);
+            Some(&guarded)
+        }
+        Some(live)
+            if matches!(
+                result.command.action,
+                Action::Cancel { .. } | Action::CancelAll | Action::CancelTwap { .. }
+            ) =>
+        {
+            let guard = match guard {
+                Some(guard) => guard,
+                None => live.cancel_guard()?,
+            };
+            guarded = live.guarded_cancel(guard);
             Some(&guarded)
         }
         execution => execution,

@@ -189,6 +189,7 @@ fn snapshot_targets(
 enum CancelReply {
     Statuses(Vec<Value>),
     Rejected(String),
+    NotSent(super::OrderDenial),
     Unknown,
 }
 
@@ -208,6 +209,7 @@ impl From<Result<HyperliquidExchangeResponse, ExchangeError>> for CancelReply {
                 }
             }
             Err(ExchangeError::Auth(_)) => Self::Rejected("Authorization failed".into()),
+            Err(ExchangeError::OrderNotSent(denial)) => Self::NotSent(denial),
             // Nautilus also uses BadRequest for an undecodable post status, so
             // only classify explicit venue error envelopes and explicit limits here.
             Err(ExchangeError::BadRequest(message)) if message.starts_with("API error: ") => {
@@ -226,6 +228,12 @@ impl CancelReply {
         let status = match self {
             Self::Statuses(statuses) if statuses.len() == count => statuses.get(index),
             Self::Rejected(reason) => return Err(rejected(order_id, reason)),
+            Self::NotSent(denial) => {
+                return Err(SubmitError::new(
+                    "cancel_not_sent",
+                    format!("Cancel {order_id}: {denial}"),
+                ));
+            }
             _ => return Err(unknown(order_id)),
         };
         let status = status.cloned().and_then(|status| {

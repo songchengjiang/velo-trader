@@ -142,7 +142,10 @@ pub fn parse_ws_order_book_deltas_with_sequence(
 
     // Treat every book payload as a snapshot: clear existing depth and rebuild it
     deltas.push(OrderBookDelta::clear(
-        instrument.id(), sequence, ts_event, ts_init,
+        instrument.id(),
+        sequence,
+        ts_event,
+        ts_init,
     ));
 
     for level in bids {
