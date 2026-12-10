@@ -279,6 +279,19 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         ],
     },
     CommandHelp {
+        name: ActionKind::Backtest.as_str(),
+        syntax: "backtest|bt input \"<Parquet path>\" [from|--from] <unix-ms> [to|--to] <unix-ms> [latency <ms>] | backtest account [balance] [USDC] <amount> | backtest <start|stop> | backtest status [--watch]",
+        description: "Configure and run a full-speed deterministic Nautilus BacktestEngine run against historical L2 Parquet data. Pre-mount TS strategies with strat start before running backtest start for zero missed frames.",
+        examples: &[
+            r#"backtest input "C:\Market Data\btc.parquet" from 1704067200000 to 1704153600000"#,
+            "backtest account 10000.00",
+            "backtest start",
+            "backtest stop",
+            "backtest status",
+            "backtest status --watch",
+        ],
+    },
+    CommandHelp {
         name: ActionKind::Handover.as_str(),
         syntax: "handover <instrument> to <strategy>",
         description: "Hand over an instrument to another strategy.",

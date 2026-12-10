@@ -7,6 +7,9 @@ rust-version.workspace = true
 [dependencies]
 arrow-array = "60.2"
 arrow-schema = "60.2"
+nautilus-core.workspace = true
+nautilus-hyperliquid.workspace = true
+nautilus-model.workspace = true
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 rust_decimal.workspace = true
 thiserror.workspace = true

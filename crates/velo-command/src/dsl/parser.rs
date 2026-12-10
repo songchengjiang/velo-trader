@@ -8,9 +8,9 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::{
-    Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
-    MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, ReplayCommand, ReplayInput,
-    RequiredCapability, StrategyCommand, StrategyParameter, UnaryOp, Unit,
+    Action, ActionKind, BUILTIN_ACTIONS, BacktestCommand, BacktestInput, CompiledCommand, DslError,
+    Expr, Expression, MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, ReplayCommand,
+    ReplayInput, RequiredCapability, StrategyCommand, StrategyParameter, UnaryOp, Unit,
     expr::require,
     lex::{Kind, Token, lex},
 };
@@ -45,10 +45,14 @@ impl<'a> Parser<'a> {
         let mut action = if let Some(side) = order_side(token) {
             self.market(side)?
         } else {
-            let kind = BUILTIN_ACTIONS
-                .iter()
-                .copied()
-                .find(|kind| token.is(kind.as_str()));
+            let kind = if token.is("bt") {
+                Some(ActionKind::Backtest)
+            } else {
+                BUILTIN_ACTIONS
+                    .iter()
+                    .copied()
+                    .find(|kind| token.is(kind.as_str()))
+            };
             self.action(kind.ok_or_else(|| {
                 DslError::new(
                     "unknown_action",
@@ -256,6 +260,9 @@ impl<'a> Parser<'a> {
             },
             ActionKind::Replay => Action::Replay {
                 command: self.replay()?,
+            },
+            ActionKind::Backtest => Action::Backtest {
+                command: self.backtest()?,
             },
             ActionKind::Handover => {
                 let instrument = self.identifier("an instrument")?.to_owned();
@@ -569,6 +576,66 @@ impl<'a> Parser<'a> {
             self.expect("balance")?;
             self.accept("USDC");
             ReplayCommand::Account {
+                balance_usdc: self.replay_decimal("a nonnegative USDC balance", true)?,
+            }
+        } else {
+            return Err(unexpected(operation));
+        };
+        self.expect_end()?;
+        Ok(command)
+    }
+
+    fn backtest(&mut self) -> Result<BacktestCommand, DslError> {
+        let operation = self.next("input, account, start, stop, or status")?;
+        let command = if operation.is("input") {
+            let path = self.next("a quoted Parquet path")?;
+            if path.kind != Kind::Quoted || path.text.is_empty() {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    path.start,
+                    "Expected a nonempty quoted Parquet path",
+                ));
+            }
+            if !self.accept("--from") {
+                self.expect("from")?;
+            }
+            let from = self.replay_time()?;
+            if !self.accept("--to") {
+                self.expect("to")?;
+            }
+            let to = self.replay_time()?;
+            if from > to {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    operation.start,
+                    "Backtest from must be at or before to",
+                ));
+            }
+            let latency_ms = if self.accept("latency") || self.accept("--latency") {
+                self.replay_time()?
+            } else {
+                0
+            };
+            BacktestCommand::Input {
+                spec: BacktestInput {
+                    path: path.text.into(),
+                    from,
+                    to,
+                    latency_ms,
+                },
+            }
+        } else if operation.is("status") {
+            BacktestCommand::Status {
+                watch: self.accept("--watch"),
+            }
+        } else if operation.is("start") {
+            BacktestCommand::Start
+        } else if operation.is("stop") {
+            BacktestCommand::Stop
+        } else if operation.is("account") {
+            self.accept("balance");
+            self.accept("USDC");
+            BacktestCommand::Account {
                 balance_usdc: self.replay_decimal("a nonnegative USDC balance", true)?,
             }
         } else {

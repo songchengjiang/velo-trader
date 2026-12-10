@@ -82,7 +82,9 @@ impl StrategyQueries {
         use velo_command::strategy::{LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES};
         match self.environment {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
-            Environment::Paper | Environment::Replay => SIMULATED_PENDING_TRADES,
+            Environment::Paper | Environment::Replay | Environment::Backtest => {
+                SIMULATED_PENDING_TRADES
+            }
         }
     }
 

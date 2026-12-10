@@ -196,7 +196,7 @@ impl StrategyManager {
         Self {
             markets: match environment {
                 Environment::Paper => Some(StrategyMarkets::Paper),
-                Environment::Replay => None,
+                Environment::Replay | Environment::Backtest => None,
                 Environment::Testnet | Environment::Mainnet => {
                     strategy_events.zip(catalog).map(|(btc_events, catalog)| {
                         StrategyMarkets::Live {

@@ -229,6 +229,126 @@ impl LiveNodeHost {
         Ok(Self { node, ctx })
     }
 
+    /// Builds a `--environment paper` [`LiveNode`] powered by real venue market data (or offline
+    /// deterministic fixture data when `offline == true`) paired with Nautilus's native
+    /// `LiveNodeBuilder::add_simulated_exec_client` (Architecture Decision D5).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if venue lookup, client registration, or `LiveNodeBuilder::build()` fails.
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_paper(
+        registry: &VenueRegistry,
+        trader_id: TraderId,
+        venue: Venue,
+        initial_balance: nautilus_model::types::Money,
+        offline: bool,
+        live_data_options: Option<VenueLiveOptions>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+    ) -> anyhow::Result<Self> {
+        let account_id = AccountId::from(format!("{venue}-PAPER-001").as_str());
+        let risk_gate = RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure);
+
+        let mut node_config = LiveNodeConfig {
+            environment: NautilusEnvironment::Live,
+            trader_id,
+            load_state: false,
+            save_state: false,
+            exec_engine: LiveExecutionEngineConfig {
+                load_cache: false,
+                reconciliation: false,
+                ..LiveExecutionEngineConfig::default()
+            },
+            ..LiveNodeConfig::default()
+        };
+        node_config.timeout_connection = Duration::from_secs(15);
+        node_config.timeout_reconciliation = Duration::from_secs(5);
+        node_config.timeout_disconnection = Duration::from_secs(5);
+        node_config.delay_post_stop = Duration::from_millis(100);
+
+        let mut builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloPaperNode");
+        let plugin = registry.get(&venue)?;
+        let sim_venue = plugin.build_simulated_venue(&velo_venues::SimulatedVenueOptions {
+            starting_balances: vec![initial_balance],
+            default_leverage: Decimal::ONE,
+            book_type: nautilus_model::enums::BookType::L1_MBP,
+        })?;
+
+        let mut extensions = HashMap::new();
+        let mut market_gate = None;
+
+        if offline {
+            builder = builder.add_data_client(
+                Some(venue.as_str().to_owned()),
+                Box::new(crate::paper_sim::FixtureDataClientFactory),
+                Box::new(crate::paper_sim::FixtureDataClientConfig {
+                    venue,
+                    tick_interval: Duration::from_millis(100),
+                }),
+            )?;
+        } else {
+            let mut opts = live_data_options.unwrap_or_default();
+            opts.environment = VenueEnvironment::Paper;
+            opts.connect_execution = false;
+            opts.account_id = Some(account_id);
+            let reg = plugin.register_live_clients(builder, None, &opts)?;
+            builder = reg.builder;
+            extensions.insert(venue, reg.extension);
+            market_gate = reg.market_gate;
+        }
+
+        // Architecture Decision D5: Nautilus native simulated execution client on LiveNode!
+        builder = builder.add_simulated_exec_client(
+            Some(venue.as_str().to_owned()),
+            Box::new(crate::paper_sim::VeloPaperExecClientFactory),
+            Box::new(crate::paper_sim::VeloPaperExecConfig {
+                account_id,
+                sim_venue,
+            }),
+        )?;
+
+        let mut node = builder.build()?;
+
+        let manual_waiters = ManualDeskWaiters::new();
+        let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
+        node.add_strategy(manual_desk)?;
+
+        let node_handle = node.handle();
+        let kernel = node.kernel();
+        let trader = kernel.trader.clone();
+        let controller = Rc::new(RefCell::new(Controller::new(trader.clone(), None)));
+        let cache = kernel.cache();
+        let portfolio = kernel.portfolio.clone();
+        let risk_engine = kernel.risk_engine.clone();
+        let exec_engine = kernel.exec_engine.clone();
+        let data_engine = kernel.data_engine.clone();
+
+        let ctx = LiveNodeContext {
+            trader_id,
+            primary_venue: venue,
+            account_id,
+            node_handle,
+            controller,
+            trader,
+            cache,
+            portfolio,
+            risk_engine,
+            exec_engine,
+            data_engine,
+            manual_waiters,
+            risk_gate,
+            intent_db: None,
+            extensions,
+            connection_gate: None,
+            recovery_gate: None,
+            opening_gate: None,
+            market_gate,
+        };
+
+        Ok(Self { node, ctx })
+    }
+
     /// Runs `LiveNode` in `NodeRunMode::Hosted` on the current `LocalSet` alongside an
     /// arbitrary host task (e.g. IPC server + graceful shutdown coordinator).
     ///

@@ -1,8 +1,10 @@
+pub mod backtest_host;
 pub mod bridge;
 pub mod intent_db;
 pub mod live_host;
 pub mod manual_desk;
 pub mod order_planner;
+pub mod paper_sim;
 pub mod risk_gate;
 
 use engine_dylib::OfflineKernel;

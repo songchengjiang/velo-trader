@@ -125,7 +125,7 @@ impl RunError {
 
 fn hyperliquid_network(environment: Environment) -> Option<HyperliquidEnvironment> {
     match environment {
-        Environment::Paper | Environment::Replay => None,
+        Environment::Paper | Environment::Replay | Environment::Backtest => None,
         Environment::Testnet => Some(HyperliquidEnvironment::Testnet),
         Environment::Mainnet => Some(HyperliquidEnvironment::Mainnet),
     }

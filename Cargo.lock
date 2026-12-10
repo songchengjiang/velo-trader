@@ -3804,6 +3804,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-backtest"
+version = "0.69.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd064eb00051180385a3f86187ffc78ae896724cb99ffae6d475b66c2067343f"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bon",
+ "indexmap 2.14.2",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-analysis",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-data",
+ "nautilus-execution",
+ "nautilus-model",
+ "nautilus-portfolio",
+ "nautilus-risk",
+ "nautilus-system",
+ "nautilus-trading",
+ "parking_lot 0.13.0",
+ "ruint",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "ustr",
+]
+
+[[package]]
 name = "nautilus-common"
 version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7062,6 +7094,9 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "nautilus-core",
+ "nautilus-hyperliquid",
+ "nautilus-model",
  "parquet",
  "rust_decimal",
  "tempfile",
@@ -7095,15 +7130,28 @@ dependencies = [
 name = "velod"
 version = "0.1.0"
 dependencies = [
+ "ahash",
+ "anyhow",
  "arrow-array",
  "arrow-schema",
+ "async-trait",
+ "bytes",
  "clap",
  "engine-dylib",
+ "futures",
  "futures-util",
+ "nautilus-analysis",
+ "nautilus-backtest",
  "nautilus-common",
  "nautilus-core",
+ "nautilus-data",
+ "nautilus-execution",
+ "nautilus-live",
  "nautilus-model",
  "nautilus-portfolio",
+ "nautilus-risk",
+ "nautilus-system",
+ "nautilus-trading",
  "parquet",
  "rusqlite",
  "rust_decimal",
@@ -7114,8 +7162,10 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "ustr",
  "velo-command",
  "velo-replay",
+ "velo-venues",
 ]
 
 [[package]]
