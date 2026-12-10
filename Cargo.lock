@@ -2385,26 +2385,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
-name = "engine-dylib"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "nautilus-common",
- "nautilus-core",
- "nautilus-data",
- "nautilus-hyperliquid",
- "nautilus-model",
- "nautilus-system",
- "nautilus-trading",
- "rmp-serde",
- "rust_decimal",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
 name = "enum-ordinalize"
 version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
