@@ -41,7 +41,7 @@ use super::LiveExecution;
 use crate::{
     journal::{Journal, RiskLimits},
     local::StrategyQueries,
-    reporting::Reporter,
+    reporting::{Reporter, Reports},
     strategy::latency_probe,
 };
 
@@ -49,6 +49,81 @@ mod acknowledgments;
 mod disconnection;
 mod execution_callbacks;
 mod trade_concurrency;
+
+pub(crate) struct ReplayQueryFixture {
+    pub(crate) queries: StrategyQueries,
+    venue: MockVenue,
+    _journal_directory: TempDir,
+}
+
+impl ReplayQueryFixture {
+    pub(crate) async fn start(reports: Reports) -> Self {
+        let venue = MockVenue::with_state(VenueState {
+            replay_queries: Some(ReplayQueryResponses::default()),
+            ..VenueState::default()
+        })
+        .await;
+        let (execution, events, markets) =
+            TestnetExecution::connect_recovery_fixture(venue.websocket, venue.info)
+                .await
+                .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("query.sqlite3"), "fixture").unwrap();
+        let markets = Arc::new(markets);
+        let execution = LiveExecution::start(execution, events, journal, reports, markets.clone());
+        let queries =
+            StrategyQueries::new(Environment::Testnet, None, Some(execution), Some(markets));
+        Self {
+            queries,
+            venue,
+            _journal_directory: directory,
+        }
+    }
+
+    pub(crate) fn set_account(
+        &self,
+        equity: &str,
+        margin: &str,
+        position: Option<(&str, &str, &str)>,
+    ) {
+        let position = position.map(|(entry, size, pnl)| {
+            let mut position = fixture_position("BTC", entry, size, margin, margin);
+            position["position"]["unrealizedPnl"] = json!(pnl);
+            position["position"]["leverage"]["value"] = json!(1);
+            position
+        });
+        let free = equity.parse::<Decimal>().unwrap() - margin.parse::<Decimal>().unwrap();
+        let mut state = self.venue.state.lock().unwrap();
+        state.replay_queries.as_mut().unwrap().clearinghouse = json!({
+            "assetPositions": position.into_iter().collect::<Vec<_>>(),
+            "withdrawable": free.to_string(),
+            "crossMarginSummary": {"accountValue": equity, "totalRawUsd": equity,
+                "totalNtlPos": margin, "totalMarginUsed": margin}
+        });
+    }
+
+    pub(crate) fn set_canceled_order(
+        &self,
+        oid: u64,
+        cloid: &str,
+        accepted_ms: u64,
+        canceled_ms: u64,
+    ) {
+        let mut order = fixture_order("BTC", oid, "90", "0.010");
+        order["cloid"] = json!(cloid);
+        order["timestamp"] = json!(accepted_ms);
+        let mut status = fixture_order_status(order, "canceled");
+        status["statusTimestamp"] = json!(canceled_ms);
+        self.venue
+            .state
+            .lock()
+            .unwrap()
+            .replay_queries
+            .as_mut()
+            .unwrap()
+            .order = Some(status);
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
@@ -348,8 +423,8 @@ async fn venue_accepts_then_lost_ack_is_reconciled_after_process_restart() {
     let verified = command(&endpoint, &format!("query order {cloid}"), Some("BTC")).await;
     assert_eq!(verified["event"], "command_result", "{verified}");
     let verified = &verified["result"]["exchange"]["data"];
-    assert_eq!(verified["order"]["oid"], ORDER_ID);
-    assert_eq!(verified["status"], "filled");
+    assert_eq!(verified["venue_order_id"], ORDER_ID.to_string());
+    assert_eq!(verified["order_status"], "FILLED");
 
     drop(second.child.stdin.take());
     assert!(
@@ -749,8 +824,8 @@ async fn assert_account_queries(endpoint: &Endpoint) {
 
     let expression = format!("query order {ETH_OPEN_ORDER_ID}");
     let order = query(endpoint, &expression, "order_status").await;
-    assert_eq!(order["order"]["oid"], ETH_OPEN_ORDER_ID);
-    assert_eq!(order["order"]["coin"], "ETH");
+    assert_eq!(order["venue_order_id"], ETH_OPEN_ORDER_ID.to_string());
+    assert_eq!(order["instrument_id"], ETH_INSTRUMENT);
     let outside = command(endpoint, &expression, Some("BTC")).await;
     assert_eq!(outside["event"], "command_error", "{outside}");
     assert!(
@@ -766,7 +841,7 @@ async fn assert_account_queries(endpoint: &Endpoint) {
         Some("BTC"),
     )
     .await;
-    assert_eq!(explicit["order"]["oid"], ETH_OPEN_ORDER_ID);
+    assert_eq!(explicit["venue_order_id"], ETH_OPEN_ORDER_ID.to_string());
 
     let rejected = command(endpoint, ORDER, None).await;
     assert_eq!(rejected["event"], "command_error", "{rejected}");
@@ -1086,11 +1161,18 @@ struct VenueState {
     strategy_preview: Option<StrategyPreviewVenueState>,
     order_acknowledgment: Option<Arc<PostGate>>,
     strategy_execution: bool,
+    replay_queries: Option<ReplayQueryResponses>,
     trade_concurrency: Option<trade_concurrency::ConcurrentTradeVenue>,
     private_subscriptions: usize,
     hold_reconnect: bool,
     disconnect_scenario: bool,
     withheld_post: Option<u64>,
+}
+
+#[derive(Default)]
+struct ReplayQueryResponses {
+    clearinghouse: Value,
+    order: Option<Value>,
 }
 
 #[derive(Default)]
@@ -1692,6 +1774,28 @@ async fn serve_info(listener: TcpListener, state: Arc<Mutex<VenueState>>) {
                         [{"px": ask, "sz": "1", "n": 1}],
                     ]})
                 }
+                Some("clearinghouseState") if state.replay_queries.is_some() => {
+                    state.replay_queries.as_ref().unwrap().clearinghouse.clone()
+                }
+                Some("spotClearinghouseState") if state.replay_queries.is_some() => {
+                    json!({"balances": []})
+                }
+                Some("userAbstraction") if state.replay_queries.is_some() => json!("disabled"),
+                Some("activeAssetData") if state.replay_queries.is_some() => json!({
+                    "user": request["user"], "coin": "BTC", "leverage": {"type": "cross", "value": 1},
+                    "maxTradeSzs": ["10", "10"], "availableToTrade": ["0", "0"], "markPx": "99.5",
+                }),
+                Some("orderStatus") if let Some(replay) = &state.replay_queries => replay
+                    .order
+                    .as_ref()
+                    .filter(|order| {
+                        request["oid"] == order["order"]["oid"]
+                            || request["oid"] == order["order"]["cloid"]
+                    })
+                    .map_or_else(
+                        || json!({"status": "unknownOid"}),
+                        |order| json!({"status": "order", "order": order}),
+                    ),
                 Some("clearinghouseState") if state.strategy_perf.is_some() => {
                     let perf = state.strategy_perf.as_ref().unwrap();
                     let positions = if perf.position {

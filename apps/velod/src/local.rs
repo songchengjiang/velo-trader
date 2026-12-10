@@ -297,11 +297,7 @@ impl StrategyQueries {
         let serialization_error = |error: serde_json::Error| {
             CommandError::new("strategy_query_serialization_failed", error.to_string())
         };
-        let mut data = if let (Some(binding), Some(ExchangeResult::ReplayBalance(_))) =
-            (&self.replay, &result.exchange)
-        {
-            serde_json::to_value(binding.execution.account_state()?).map_err(serialization_error)?
-        } else if let Some(exchange) = result.exchange {
+        let mut data = if let Some(exchange) = result.exchange {
             serde_json::to_value(exchange)
                 .map_err(serialization_error)?
                 .as_object_mut()
@@ -993,6 +989,19 @@ async fn dispatch_compiled(
         {
             return close_all(result, execution, &request.expression, None, quotes).await;
         }
+    }
+    if let Some(scope) = &replay
+        && (matches!(&result.command.action, Action::Halt | Action::Resume)
+            || matches!(&result.command.action, Action::Query { target, .. } if target == "risk"))
+    {
+        let simulation = scope.execution.ok_or_else(|| {
+            CommandError::new(
+                "replay_not_started",
+                "Start a replay job before querying or changing its risk state",
+            )
+        })?;
+        result.exchange = Some(simulation.dispatch(&result.command, scope.owner)?);
+        return Ok(result);
     }
     let offline;
     let catalog = match markets {

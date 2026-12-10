@@ -9,7 +9,7 @@ use velo_command::protocol::{CommandError, RiskStatus};
 #[cfg(test)]
 use crate::strategy::latency_probe;
 use crate::{
-    journal::{JournalError, RiskAdmissionError, RiskOrderIntent, RiskSnapshot},
+    journal::{JournalError, RiskAdmissionError, RiskLimits, RiskOrderIntent, RiskSnapshot},
     live::LiveExecution,
 };
 
@@ -50,9 +50,8 @@ impl LiveExecution {
             #[cfg(test)]
             latency_probe::elapsed("risk_settings", settings_started);
             let (paused, limits) = settings.map_err(|error| self.risk_error(error))?;
-            if paused {
-                return Err(self.admission_error(RiskAdmissionError::Paused));
-            }
+            RiskLimits::check_openings(paused, true)
+                .map_err(|error| self.admission_error(error))?;
             if limits.max_market_exposure.is_some() {
                 for intent in intents.iter().filter(|intent| !intent.reduce_only) {
                     limits
@@ -183,27 +182,8 @@ impl LiveExecution {
 
     pub(crate) fn admission_error(&self, error: RiskAdmissionError) -> CommandError {
         match error {
-            RiskAdmissionError::Paused => CommandError::new(
-                "risk_paused",
-                "Opening orders are paused for this account. Use 'resume' to resume opening.",
-            ),
-            RiskAdmissionError::PriceUnbounded => unbounded(),
-            RiskAdmissionError::OrderLimit { notional, limit } => CommandError::new(
-                "risk_order_limit",
-                format!("Order notional {notional} exceeds the per-order limit {limit}"),
-            ),
-            RiskAdmissionError::MarketLimit {
-                observed,
-                reserved,
-                proposed,
-                limit,
-            } => CommandError::new(
-                "risk_market_limit",
-                format!(
-                    "Market exposure exceeds {limit} (venue {observed}, reserved {reserved}, new {proposed})"
-                ),
-            ),
             RiskAdmissionError::Unavailable(error) => self.risk_error(error),
+            error => admission_error(error),
         }
     }
 
@@ -214,11 +194,37 @@ impl LiveExecution {
     }
 }
 
-fn value_open_orders(
-    orders: Vec<OrderStatusReport>,
+pub(crate) fn admission_error(error: RiskAdmissionError) -> CommandError {
+    match error {
+        RiskAdmissionError::Paused => CommandError::new(
+            "risk_paused",
+            "Opening orders are paused for this account. Use 'resume' to resume opening.",
+        ),
+        RiskAdmissionError::PriceUnbounded => unbounded(),
+        RiskAdmissionError::OrderLimit { notional, limit } => CommandError::new(
+            "risk_order_limit",
+            format!("Order notional {notional} exceeds the per-order limit {limit}"),
+        ),
+        RiskAdmissionError::MarketLimit {
+            observed,
+            reserved,
+            proposed,
+            limit,
+        } => CommandError::new(
+            "risk_market_limit",
+            format!(
+                "Market exposure exceeds {limit} (venue {observed}, reserved {reserved}, new {proposed})"
+            ),
+        ),
+        RiskAdmissionError::Unavailable(error) => risk_unavailable(error.to_string()),
+    }
+}
+
+pub(crate) fn value_open_orders(
+    orders: impl IntoIterator<Item = OrderStatusReport>,
 ) -> Result<(Decimal, Vec<String>), CommandError> {
     let mut open_notional = Decimal::ZERO;
-    let mut active_cloids = Vec::with_capacity(orders.len());
+    let mut active_cloids = Vec::new();
     for order in orders.into_iter().filter(|order| !order.reduce_only) {
         if matches!(
             order.order_type,

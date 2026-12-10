@@ -19,7 +19,8 @@ pub use platform::{LocalClient, LocalConnection, LocalListener, connect};
 use crate::protocol::Environment;
 
 // Older daemons could ignore an explicit strategy trade dependency.
-pub const FRAME_VERSION: (u16, u16) = (6, 0);
+// Replay balances, starting funds, and single-order queries now use Nautilus models.
+pub const FRAME_VERSION: (u16, u16) = (7, 0);
 pub const FRAME_HEADER_BYTES: usize = 8;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 

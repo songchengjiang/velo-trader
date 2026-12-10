@@ -65,7 +65,7 @@ cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 
 两个入口默认选用离线的 `paper`。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
-CLI 与 `velod` 使用 IPC v6。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
+CLI 与 `velod` 使用 IPC v7。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
 
 ## 回放 BTC 永续 L2 行情
 
@@ -100,11 +100,11 @@ velo> query quote
 
 `replay account balance <金额>` 可选，用精确小数设定模拟账户的初始 USDC 额度，省略时模拟从零余额开始。每次 `replay start` 应用当前额度并从空仓开始，暂停和继续沿用当前作业的账户与委托。`replay status` 同时显示配置额度和作业实际应用的初始额度。
 
-回放支持普通 `buy`、`sell`、GTC 和 IOC 限价单、`cancel` 与 `cancel all`。通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 检查回报、成交、仓位与权益。订单及成交列表每次返回最近 40 条符合条件的记录。已有回放行情时也可在暂停期间受理委托，成交等待继续后的下一条合格行情。TS 策略可用 `strat start <策略名> for BTC` 在活动回放中启动，使用 `ctx.trade` 走同一模拟执行入口。`strat status` 可查看运行和已完成回放策略的近期回调日志。策略可订阅回放报价和盘口；K 线和公开成交订阅以及带止损止盈、FOK、TWAP、杠杆调整等其他执行命令会返回明确错误。
+回放支持普通 `buy`、`sell`、GTC 和 IOC 限价单、`cancel` 与 `cancel all`。市场单用在线相同的 Hyperliquid 价格边界和显式数量换算。通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 检查回报、成交、仓位与权益。`query balance` 在 CLI 和 TS 都返回标准 Nautilus 账户状态。CLI 和服务使用同一版 IPC 协议。订单及成交列表每次返回最近 40 条符合条件的记录。已有回放行情时也可在暂停期间受理委托，成交等待继续后的下一条合格行情。TS 策略可用 `strat start <策略名> for BTC` 在活动回放中启动，使用 `ctx.trade` 走同一模拟执行入口。`strat status` 可查看运行和已完成回放策略的近期回调日志。策略可订阅回放报价和盘口；K 线和公开成交订阅以及带止损止盈、FOK、TWAP、杠杆调整等其他执行命令会返回明确错误。
 
 每个作业按委托受理先后分配同一快照的可见深度，买单从最低卖价开始，卖单从最高买价开始，限价约束每档成交。委托须等待提交帧之后的源文件行，即使相邻两帧的交易所毫秒相同。已经挂起的限价单需要后续可见对手价严格越过限价才能主动成交，盘口触价或同侧挂量减少不构成被动成交，post-only 单仅保留为挂单或被拒绝。IOC 余量立即取消，未成交的 GTC 余量在窗口结束或 `replay stop` 时取消。期末持仓按最后报价中间价估值。
 
-模拟场所使用 BTC 线性永续的加权平均成本。手续费为成交名义金额的 5 bps，按 USDC 精度逐笔舍入。模拟账户以 1 倍名义敞口占用权益，受理和实际成交都受权益检查，已挂委托不预留保证金。现金等于初始额度加已实现盈亏再减手续费，权益再计入按中间价计算的未实现盈亏。该模型省略资金费、清算、被动排队、滑点冲击和跨快照深度持续性。
+模拟场所使用 Nautilus 计算 BTC 线性永续仓位、实现盈亏和费用。历史数据缺少费率档位，每笔模拟成交按 5 bps 主动费和 USDC 精度入账。模拟账户按 1 倍名义敞口占用权益，在受理和成交时检查权益。已挂委托计入 Velo 名义敞口限额，模拟场所的抵押模型只为仓位保留资金。`velod` 的 `--max-order-notional` 和 `--max-market-exposure` 同样适用于每个回放作业，可用 `halt`、`resume` 与 `query risk` 控制作业的开仓风控。期末 `replay_finished` 报告包含账户快照、扣费后已实现盈亏、未实现盈亏和费用。回放的合约精度、估值与抵押模型基于录制和模拟假设。在线的成交、费用、标记价及账户余额来自 Hyperliquid。模型省略资金费、清算、被动排队、滑点冲击和跨快照深度持续性。
 
 回放在处理每帧前将虚拟时钟推进到源毫秒。报价缓存按该时钟计算 30 秒有效期，同毫秒的两帧之间经过 0 毫秒。`velod` 的 `replay_frame` 行情诊断中，`source_sequence` 是从 1 开始的 Parquet 行号，`quote_fresh_before_publish` 和 `quote_fresh_after_publish` 记录发布前后的缓存查询结果。
 

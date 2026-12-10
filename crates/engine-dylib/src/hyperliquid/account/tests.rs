@@ -249,6 +249,53 @@ async fn open_reports_and_history_preserve_trailing_stop_market_type() {
 }
 
 #[tokio::test]
+async fn order_lookup_retains_known_limit_terms_without_inventing_missing_fields() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}/info", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut filled = history_row("BTC", 40, 700, "filled");
+        filled["order"]["sz"] = json!("0");
+        let mut unavailable = history_row("BTC", 41, 700, "filled");
+        unavailable["order"].as_object_mut().unwrap().remove("tif");
+        for (oid, order) in [
+            (40, filled),
+            (41, unavailable.clone()),
+            (41, unavailable),
+            (42, history_row("BTC", 42, 700, "marginCanceled")),
+            (43, history_row("BTC", 43, 700, "open")),
+        ] {
+            serve_info(
+                &listener,
+                json!({"type": "orderStatus", "user": USER, "oid": oid}),
+                json!({"status": "order", "order": order}),
+            )
+            .await;
+        }
+    });
+    let (execution, _socket) = mock_account_execution(http_url).await;
+    let filled = execution.order_status_report("40").await.unwrap().unwrap();
+    assert_eq!(filled.order_status, OrderStatus::Filled);
+    assert_eq!(filled.price, Some(Price::from("45000")));
+    assert_eq!(filled.avg_px, None);
+    let missing = execution.order_status_report("41").await.unwrap_err();
+    assert!(missing.to_string().contains("tif"));
+    let raw = execution
+        .order_status_for_recovery("41")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw["status"], "filled");
+    assert_eq!(raw["statusTimestamp"], 700);
+    let canceled = execution.order_status_report("42").await.unwrap().unwrap();
+    assert_eq!(canceled.order_status, OrderStatus::Canceled);
+    assert_eq!(canceled.cancel_reason.as_deref(), Some("marginCanceled"));
+    let partial = execution.order_status_report("43").await.unwrap().unwrap();
+    assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+    assert_eq!(partial.filled_qty, Quantity::from("0.001"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn selected_lookup_and_account_recovery_use_different_market_scopes() {
     const CLOID: &str = "0x0000000000000000000000000000002a";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

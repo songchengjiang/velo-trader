@@ -105,7 +105,7 @@ impl<'a> AccountQuery<'a> {
                     .await
                     .map(ExchangeResult::Orders),
                 Self::Order(id) => execution
-                    .order_status_for_recovery(id)
+                    .account_order_status_report(id, live.instruments())
                     .await
                     .map(ExchangeResult::OrderStatus),
                 Self::History => execution
@@ -646,7 +646,7 @@ async fn query(
                     ExchangeResult::MarginSettings(account_operations::settings(leverage, cross))
                 }),
             _ => execution
-                .order_status(order_id.unwrap_or_default())
+                .order_status_report(order_id.unwrap_or_default())
                 .await
                 .map(ExchangeResult::OrderStatus),
         }

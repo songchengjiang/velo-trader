@@ -18,8 +18,10 @@ rust-version = "1.100.1"
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
 engine-dylib = { path = "crates/engine-dylib" }
+nautilus-common = { version = "=0.69.0", default-features = false }
 nautilus-core = { version = "=0.69.0", default-features = false }
 nautilus-model = { version = "=0.69.0", default-features = false, features = ["high-precision"] }
+nautilus-portfolio = { version = "=0.69.0", default-features = false }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

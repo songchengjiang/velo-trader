@@ -10,7 +10,6 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
@@ -119,7 +118,6 @@ pub enum ExchangeResult {
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
     ReplayStatus(ReplayStatus),
-    ReplayBalance(ReplayBalance),
     Order(OrderStatusReport),
     Scale(ScaleResult),
     ProtectedEntry(ProtectedEntryResult),
@@ -142,7 +140,7 @@ pub enum ExchangeResult {
     MarginSettingsChange(MarginSettingsChange),
     MarginAdjustment(MarginAdjustment),
     Account(AccountState),
-    OrderStatus(Option<Value>),
+    OrderStatus(Option<OrderStatusReport>),
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -183,23 +181,8 @@ pub struct ReplayStatus {
     pub frames: u64,
     pub time_ms: Option<u64>,
     pub error: Option<String>,
-    pub configured_account: ReplayAccount,
-    pub job_account: Option<ReplayAccount>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReplayAccount {
-    pub balance_usdc: Option<Decimal>,
-}
-
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReplayBalance {
-    pub initial_usdc: Decimal,
-    pub cash_usdc: Decimal,
-    pub realized_pnl_usdc: Decimal,
-    pub unrealized_pnl_usdc: Decimal,
-    pub fees_usdc: Decimal,
-    pub equity_usdc: Decimal,
+    pub configured_initial_balance: Option<Money>,
+    pub job_initial_balance: Option<Money>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

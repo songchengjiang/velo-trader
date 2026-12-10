@@ -6786,11 +6786,16 @@ dependencies = [
 name = "velod"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "clap",
  "engine-dylib",
  "futures-util",
+ "nautilus-common",
  "nautilus-core",
  "nautilus-model",
+ "nautilus-portfolio",
+ "parquet",
  "rusqlite",
  "rust_decimal",
  "serde",

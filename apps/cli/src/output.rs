@@ -4,14 +4,13 @@ use std::{
 };
 
 use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Money};
-use serde_json::Value;
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
         AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
         CloseBatchResult, CommandResult, ExchangeResult, InstrumentInfo, MarketProduct,
-        ProtectedEntryResult, ProtectionKind, RecoveryState, ReplayAccount, ReplayStatus,
-        ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        ProtectedEntryResult, ProtectionKind, RecoveryState, ReplayStatus, ScaleOrderOutcome,
+        ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -92,26 +91,22 @@ pub(crate) fn write_replay_status(
         status.state.as_str(),
         status.frames
     )?;
-    write_replay_account(output, "Configured account", &status.configured_account, "")?;
-    if let Some(account) = &status.job_account {
-        write_replay_account(output, "Job account", account, " | Initial position flat")?;
+    let configured = status.configured_initial_balance.map_or_else(
+        || "unset".to_owned(),
+        |balance| balance.as_decimal().to_string(),
+    );
+    writeln!(output, "  Configured account | Balance (USDC) {configured}")?;
+    if let Some(balance) = status.job_initial_balance {
+        writeln!(
+            output,
+            "  Job account | Balance (USDC) {} | Initial position flat",
+            balance.as_decimal()
+        )?;
     }
     if let Some(error) = &status.error {
         writeln!(output, "  Error  {error}")?;
     }
     Ok(())
-}
-
-fn write_replay_account(
-    output: &mut impl Write,
-    label: &str,
-    account: &ReplayAccount,
-    position: &str,
-) -> io::Result<()> {
-    let balance = account
-        .balance_usdc
-        .map_or_else(|| "unset".to_owned(), |amount| amount.to_string());
-    writeln!(output, "  {label} | Balance (USDC) {balance}{position}")
 }
 
 fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Result<()> {
@@ -204,29 +199,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         }
         ExchangeResult::StrategyRuns(runs) => write_strategy_runs(output, runs),
         ExchangeResult::ReplayStatus(status) => write_replay_status(output, status),
-        ExchangeResult::ReplayBalance(balance) => table(
-            output,
-            "Replay Account (USDC)",
-            [
-                "Initial",
-                "Cash",
-                "Realized PnL",
-                "Unrealized PnL",
-                "Fees",
-                "Equity",
-            ],
-            [[
-                balance.initial_usdc,
-                balance.cash_usdc,
-                balance.realized_pnl_usdc,
-                balance.unrealized_pnl_usdc,
-                balance.fees_usdc,
-                balance.equity_usdc,
-            ]
-            .map(|amount| amount.to_string())],
-            "",
-        ),
-        ExchangeResult::Order(report) => write_order(output, report),
+        ExchangeResult::Order(report) => write_order(output, "Order Receipt", report),
         ExchangeResult::Scale(result) => write_scale(output, result),
         ExchangeResult::ProtectedEntry(result) => write_protected_entry(output, result),
         ExchangeResult::Amend(receipt) => table(
@@ -488,7 +461,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             "",
         ),
         ExchangeResult::Account(account) => write_account(output, account),
-        ExchangeResult::OrderStatus(Some(status)) => write_order_status(output, status),
+        ExchangeResult::OrderStatus(Some(status)) => write_order(output, "Order Status", status),
         ExchangeResult::OrderStatus(None) => writeln!(output, "  Order Status\n  Order not found"),
     }
 }
@@ -911,10 +884,10 @@ fn write_twap_history(output: &mut impl Write, history: &[TwapHistoryRow]) -> io
     )
 }
 
-fn write_order(output: &mut impl Write, order: &OrderStatusReport) -> io::Result<()> {
+fn write_order(output: &mut impl Write, title: &str, order: &OrderStatusReport) -> io::Result<()> {
     table(
         output,
-        "Order Receipt",
+        title,
         ["Field", "Value"],
         [
             field("Order ID", order.venue_order_id),
@@ -925,6 +898,10 @@ fn write_order(output: &mut impl Write, order: &OrderStatusReport) -> io::Result
             field("Status", order.order_status),
             field("Quantity", order.quantity),
             field("Filled Quantity", order.filled_qty),
+            field(
+                "Remaining Quantity",
+                order.quantity - order.filled_qty.min(order.quantity),
+            ),
             field("Average Fill Price", optional(order.avg_px)),
             field("Limit Price", optional(order.price)),
             field("Trigger Price", optional(order.trigger_price)),
@@ -976,36 +953,6 @@ fn write_account(output: &mut impl Write, account: &AccountState) -> io::Result<
     )
 }
 
-fn write_order_status(output: &mut impl Write, status: &Value) -> io::Result<()> {
-    let order = &status["order"];
-    let side = match order["side"].as_str() {
-        Some("B") => "BUY".into(),
-        Some("A") => "SELL".into(),
-        _ => scalar(&order["side"]),
-    };
-    table(
-        output,
-        "Order Status",
-        ["Field", "Value"],
-        [
-            field("Order ID", scalar(&order["oid"])),
-            field("CLOID", scalar(&order["cloid"])),
-            field("Coin", scalar(&order["coin"])),
-            field("Side", side),
-            field("Type", scalar(&order["orderType"])),
-            field("Status", scalar(&status["status"])),
-            field("Original Quantity", scalar(&order["origSz"])),
-            field("Remaining Quantity", scalar(&order["sz"])),
-            field("Limit Price", scalar(&order["limitPx"])),
-            field("Trigger Price", scalar(&order["triggerPx"])),
-            field("Time in Force", scalar(&order["tif"])),
-            field("Reduce Only", scalar(&order["reduceOnly"])),
-            field("Updated (ms)", scalar(&status["statusTimestamp"])),
-        ],
-        "",
-    )
-}
-
 fn field(name: &str, value: impl Display) -> [String; 2] {
     [name.into(), value.to_string()]
 }
@@ -1020,14 +967,6 @@ fn amount(value: Money) -> String {
         .split_once(' ')
         .map_or(displayed.as_str(), |(amount, _)| amount)
         .into()
-}
-
-fn scalar(value: &Value) -> String {
-    match value {
-        Value::String(value) => value.clone(),
-        Value::Number(_) | Value::Bool(_) => value.to_string(),
-        _ => "-".into(),
-    }
 }
 
 fn table<const N: usize>(
@@ -1090,7 +1029,6 @@ mod tests {
         reports::FillReport,
         types::{AccountBalance, MarginBalance, Price, Quantity},
     };
-    use serde_json::json;
     use velo_command::protocol::{
         AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CloseBatchItem,
         CommandError, InstrumentPage, PendingOrder, PendingOrders, ProtectionLegResult,
@@ -1879,20 +1817,30 @@ mod tests {
     }
 
     #[test]
-    fn order_lookup_keeps_venue_status_and_remaining_quantity() {
-        let status = json!({
-            "status": "canceled",
-            "statusTimestamp": 123,
-            "order": { "coin": "BTC", "side": "A", "oid": 9007199254740993_u64,
-                        "origSz": "0.01000", "sz": "0.00600", "reduceOnly": true }
-        });
+    fn order_lookup_preserves_venue_id_and_remaining_quantity() {
+        let status = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            None,
+            VenueOrderId::new("9007199254740993"),
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Canceled,
+            Quantity::from("0.01000"),
+            Quantity::from("0.00400"),
+            123.into(),
+            124.into(),
+            124.into(),
+            None,
+        );
         let mut output = Vec::new();
         write_exchange(&mut output, &ExchangeResult::OrderStatus(Some(status))).unwrap();
         let rendered = String::from_utf8(output).unwrap();
         assert!(has_row(&rendered, &["Order ID", "9007199254740993"]));
         assert!(has_row(&rendered, &["Side", "SELL"]));
-        assert!(has_row(&rendered, &["Status", "canceled"]));
-        assert!(has_row(&rendered, &["Original Quantity", "0.01000"]));
+        assert!(has_row(&rendered, &["Status", "CANCELED"]));
+        assert!(has_row(&rendered, &["Quantity", "0.01000"]));
         assert!(has_row(&rendered, &["Remaining Quantity", "0.00600"]));
     }
 

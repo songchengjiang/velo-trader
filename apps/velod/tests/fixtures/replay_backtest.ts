@@ -12,6 +12,10 @@ export default VeloStrategy({
   },
   on_order_event(ctx, event) {
     if (event.type === "OrderFilled") {
+      const order = ctx.query.order(event.venue_order_id);
+      if (order?.order_status !== "FILLED" || order.venue_order_id !== event.venue_order_id) {
+        throw new Error("Replay order lookup did not return a standard filled order report");
+      }
       ctx.log(`Replay OrderFilled ${event.order_side} ${event.last_qty} ${event.last_px}`);
     } else {
       ctx.log(`Replay ${event.type}`);

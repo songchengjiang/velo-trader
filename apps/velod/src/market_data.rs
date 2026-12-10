@@ -1,16 +1,14 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use engine_dylib::hyperliquid::{
     HyperliquidBookFeed, HyperliquidEnvironment, OrderDenial, OrderGate, QuoteEvent, TestnetQuotes,
 };
+use nautilus_core::{UnixNanos, time::AtomicTime};
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     identifiers::InstrumentId,
@@ -43,23 +41,24 @@ pub struct MarketPublisher {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReplayClock(Arc<AtomicU64>);
+pub(crate) struct ReplayClock(Arc<AtomicTime>);
 
 impl ReplayClock {
-    pub(crate) fn new(time_ms: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(time_ms)))
+    pub(crate) fn new(time: UnixNanos) -> Self {
+        Self(Arc::new(AtomicTime::new(false, time)))
     }
 
-    pub(crate) fn advance_to(&self, time_ms: u64) -> io::Result<()> {
-        let previous = self.0.fetch_max(time_ms, Ordering::Relaxed);
-        if time_ms < previous {
+    pub(crate) fn advance_to(&mut self, time: UnixNanos) -> io::Result<()> {
+        // Only the playback loop advances this job's clock.
+        if time < self.0.get_time_ns() {
             return Err(io::Error::other("replay clock cannot move backwards"));
         }
+        self.0.set_time(time);
         Ok(())
     }
 
     fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.get_time_ms()
     }
 }
 
@@ -689,14 +688,14 @@ mod tests {
     #[test]
     fn replay_quote_age_uses_source_time_and_is_unchanged_at_equal_milliseconds() {
         let start = 1_704_069_164_193;
-        let clock = ReplayClock::new(start);
+        let timestamp = UnixNanos::from_millis(start);
+        let mut clock = ReplayClock::new(timestamp);
         let (publisher, feed) = replay_channel(clock.clone());
         let quotes =
             MarketQuotes::with_strategy_source(Some(feed.latest), Some(&feed.strategy_events));
         let instrument = InstrumentAny::CryptoPerpetual(crate::command::instrument().unwrap());
         let fresh = || quotes.fresh(HyperliquidEnvironment::Mainnet, instrument.id());
         let quote = |bid| {
-            let timestamp = (start * 1_000_000).into();
             QuoteTick::new(
                 instrument.id(),
                 Price::from(bid),
@@ -709,17 +708,25 @@ mod tests {
         };
 
         assert!(publisher.publish_quote(&instrument, quote("42317"), None, None));
-        clock.advance_to(start).unwrap();
+        clock.advance_to(timestamp).unwrap();
         assert_eq!(fresh(), Some(quote("42317")));
         assert!(publisher.publish_quote(&instrument, quote("42318"), None, None));
         assert_eq!(fresh(), Some(quote("42318")));
 
         let expires_at = start + u64::try_from(MAX_QUOTE_AGE.as_millis()).unwrap();
-        clock.advance_to(expires_at - 1).unwrap();
+        clock
+            .advance_to(UnixNanos::from_millis(expires_at - 1))
+            .unwrap();
         assert_eq!(fresh(), Some(quote("42318")));
-        clock.advance_to(expires_at).unwrap();
+        clock
+            .advance_to(UnixNanos::from_millis(expires_at))
+            .unwrap();
         assert_eq!(fresh(), None);
-        clock.advance_to(expires_at + 1).unwrap();
+        clock
+            .advance_to(UnixNanos::from_millis(expires_at + 1))
+            .unwrap();
+        assert_eq!(fresh(), None);
+        assert!(clock.advance_to(timestamp).is_err());
         assert_eq!(fresh(), None);
     }
 

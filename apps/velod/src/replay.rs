@@ -11,6 +11,7 @@ use engine_dylib::hyperliquid::{
     parse_ws_quote_tick,
 };
 use futures_util::FutureExt;
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{OrderBookDeltas, QuoteTick},
     enums::OrderSide,
@@ -27,12 +28,13 @@ use tokio::{
 };
 use velo_command::{
     dsl::{ReplayCommand, ReplayInput},
-    protocol::{CommandError, ReplayAccount, ReplayState, ReplayStatus},
+    protocol::{CommandError, ReplayState, ReplayStatus},
     strategy::StrategyMarketCallbacks,
 };
 use velo_replay::{Frame, Level, ReplayReader};
 
 use crate::{
+    journal::RiskLimits,
     market_data::{
         MarketFeed, MarketPublisher, MarketQuotes, ReplayClock, StrategyMarketEvent, replay_channel,
     },
@@ -40,7 +42,6 @@ use crate::{
     strategy::{MarketSource, market_transport::MarketTransport},
 };
 
-const NANOS_PER_MILLI: u64 = 1_000_000;
 const CALLBACK_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) mod callbacks;
@@ -52,6 +53,7 @@ type ReplayError = Box<dyn Error + Send + Sync>;
 
 pub(crate) struct ReplayJobs {
     enabled: bool,
+    risk_limits: RiskLimits,
     instrument: Arc<InstrumentAny>,
     state: Mutex<JobsState>,
     reports: Reports,
@@ -60,7 +62,7 @@ pub(crate) struct ReplayJobs {
 #[derive(Default)]
 struct JobsState {
     input: Option<ReplayInput>,
-    account: ReplayAccount,
+    initial_balance: Option<Money>,
     current: Option<Job>,
     last_id: u64,
     closing: bool,
@@ -79,7 +81,7 @@ impl JobsState {
             },
             |job| job.status.borrow().clone(),
         );
-        status.configured_account = self.account.clone();
+        status.configured_initial_balance = self.initial_balance;
         status
     }
 
@@ -142,9 +144,14 @@ impl Drop for Job {
 }
 
 impl ReplayJobs {
-    pub(crate) fn new(enabled: bool, reports: Reports) -> Result<Self, ReplayError> {
+    pub(crate) fn new(
+        enabled: bool,
+        reports: Reports,
+        risk_limits: RiskLimits,
+    ) -> Result<Self, ReplayError> {
         Ok(Self {
             enabled,
+            risk_limits,
             instrument: Arc::new(instrument()?),
             state: Mutex::default(),
             reports,
@@ -234,13 +241,17 @@ impl ReplayJobs {
     fn configure_account(&self, usdc: Decimal) -> Result<ReplayStatus, CommandError> {
         let mut state = self.state.lock().expect("replay jobs poisoned");
         state.require_inactive()?;
-        if usdc < Decimal::ZERO || Money::from_decimal_exact(usdc, Currency::USDC()).is_err() {
-            return Err(CommandError::new(
-                "invalid_replay_account",
-                "Balance must be a nonnegative amount representable in USDC",
-            ));
-        }
-        state.account.balance_usdc = Some(usdc);
+        state.initial_balance = Some(
+            Money::from_decimal_exact(usdc, Currency::USDC())
+                .ok()
+                .filter(|balance| !balance.is_negative())
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "invalid_replay_account",
+                        "Balance must be a nonnegative amount representable in USDC",
+                    )
+                })?,
+        );
         Ok(state.status())
     }
 
@@ -253,18 +264,21 @@ impl ReplayJobs {
                 "Configure a Parquet input with replay input first",
             )
         })?;
+        let clock = ReplayClock::new(source_timestamp(spec.from).map_err(invalid_replay_input)?);
         state.last_id += 1;
         let job_id = state.last_id;
+        let initial = state
+            .initial_balance
+            .unwrap_or_else(|| Money::zero(Currency::USDC()));
         let accepted = ReplayStatus {
             job_id: Some(job_id),
             state: ReplayState::Running,
-            configured_account: state.account.clone(),
-            job_account: Some(state.account.clone()),
+            configured_initial_balance: state.initial_balance,
+            job_initial_balance: Some(initial),
             ..ReplayStatus::default()
         };
         let (progress, status) = watch::channel(accepted.clone());
         let (controls, requests) = mpsc::channel(32);
-        let clock = ReplayClock::new(spec.from);
         let (publisher, feed) = replay_channel(clock.clone());
         let quotes = MarketQuotes::with_strategy_source(
             Some(feed.latest.clone()),
@@ -276,7 +290,8 @@ impl ReplayJobs {
             execution: Arc::new(SimVenue::new(
                 job_id,
                 Arc::clone(&self.instrument),
-                state.account.balance_usdc,
+                initial,
+                self.risk_limits,
                 self.reports.clone(),
             )),
             callbacks: Arc::new(ReplayCallbacks::default()),
@@ -317,9 +332,13 @@ impl ReplayJobs {
                 status.error = error;
             });
             let final_status = progress.borrow().clone();
-            reports.send(Report::Replay(
-                json!({"event": "replay_finished", "status": final_status}),
-            ));
+            let summary = run_binding.execution.summary();
+            reports.send(Report::Replay(json!({
+                "event": "replay_finished",
+                "status": final_status,
+                "summary": summary.as_ref().ok(),
+                "summary_error": summary.err().map(|error| error.message),
+            })));
             if let Some(reply) = stopped {
                 let _ = reply.send(Ok(final_status));
             }
@@ -389,6 +408,7 @@ fn instrument() -> Result<InstrumentAny, ReplayError> {
             .size_precision(5)
             .price_increment(Price::from("0.1"))
             .size_increment(Quantity::from("0.00001"))
+            .margin_init(Decimal::ONE)
             .ts_event(0.into())
             .ts_init(0.into())
             .build()?,
@@ -413,6 +433,13 @@ fn convert_level(level: &Level, instrument: &InstrumentAny) -> io::Result<WsLeve
     })
 }
 
+fn source_timestamp(time_ms: u64) -> io::Result<UnixNanos> {
+    i64::try_from(time_ms)
+        .ok()
+        .and_then(UnixNanos::from_millis_checked)
+        .ok_or_else(|| io::Error::other("time exceeds the native nanosecond range"))
+}
+
 fn market_data(
     frame: &Frame,
     instrument: &InstrumentAny,
@@ -431,10 +458,7 @@ fn market_data(
     }
     let coin = instrument.raw_symbol().inner();
     let time = frame.time_ms;
-    let ts = time
-        .checked_mul(NANOS_PER_MILLI)
-        .ok_or_else(|| io::Error::other("time exceeds the native nanosecond range"))?
-        .into();
+    let ts = source_timestamp(time)?;
     let bbo = WsBboData {
         coin,
         time,
@@ -531,7 +555,7 @@ impl Playback {
 async fn run_job(
     job_id: u64,
     spec: ReplayInput,
-    clock: ReplayClock,
+    mut clock: ReplayClock,
     publisher: MarketPublisher,
     feed: MarketFeed,
     binding: &ReplayBinding,
@@ -585,7 +609,7 @@ async fn run_job(
     reports.send(Report::Replay(json!({
         "event": "replay_started", "job_id": job_id, "instrument_id": instrument.id(),
         "from_ms": from, "to_ms": to, "speed": speed,
-        "account": progress.borrow().job_account,
+        "initial_balance": progress.borrow().job_initial_balance,
         "orders_authorized": feed.strategy_events.order_gate.state().ready,
     })));
 
@@ -606,12 +630,12 @@ async fn run_job(
             NextFrame::End => break None,
             NextFrame::Stop(reply) => break Some(reply),
         };
-        clock.advance_to(frame.time_ms)?;
-        let quote_fresh_before_publish = current_quote().is_some();
         let (book, quote) = market_data(&frame, instrument)
             .map_err(|error| io::Error::other(format!("replay row {}: {error}", frame.sequence)))?;
+        clock.advance_to(quote.ts_event)?;
+        let quote_fresh_before_publish = current_quote().is_some();
         let book = Arc::new(book);
-        binding.execution.frame(&frame, quote)?;
+        binding.execution.frame(&book, quote)?;
 
         // Allow one complete frame in flight. The live queues keep their existing policy.
         publisher.publish_book(Arc::clone(&book));
@@ -654,7 +678,7 @@ async fn run_job(
         .map_err(|_| io::Error::other("Replay strategy did not finish the frame callback"))?;
 
         consumed += 1;
-        let time_ms = observed_book.ts_event.as_u64() / NANOS_PER_MILLI;
+        let time_ms = observed_book.ts_event.as_millis();
         progress.send_modify(|status| {
             status.frames = consumed;
             status.time_ms = Some(time_ms);
@@ -700,7 +724,7 @@ mod tests {
             to: 1,
             speed: Decimal::ONE,
         };
-        let disabled = ReplayJobs::new(false, reporter.sender()).unwrap();
+        let disabled = ReplayJobs::new(false, reporter.sender(), RiskLimits::default()).unwrap();
         assert_eq!(disabled.status().state, ReplayState::Idle);
         assert_eq!(
             disabled
@@ -710,7 +734,7 @@ mod tests {
                 .code,
             "replay_execution_required"
         );
-        let jobs = ReplayJobs::new(true, reporter.sender()).unwrap();
+        let jobs = ReplayJobs::new(true, reporter.sender(), RiskLimits::default()).unwrap();
         assert_eq!(jobs.status().state, ReplayState::Idle);
         assert_eq!(jobs.start().unwrap_err().code, "replay_not_configured");
         assert_eq!(
@@ -740,11 +764,122 @@ mod tests {
         assert_eq!(next.time_ms, None);
         assert_eq!(next.error, None);
         assert_eq!(
-            next.job_account.unwrap().balance_usdc,
-            Some(Decimal::new(100_025, 2))
+            next.job_initial_balance.unwrap().as_decimal(),
+            Decimal::new(100_025, 2)
         );
         jobs.shutdown();
         assert_eq!(jobs.start().unwrap_err().code, "replay_shutting_down");
+    }
+
+    #[tokio::test]
+    async fn historical_snapshot_matches_live_parser_transport_and_order_sizing() {
+        use crate::{
+            execution::{explicit_order_quantity, prepare_order_with},
+            market_data::channel,
+        };
+        use engine_dylib::hyperliquid::{DEFAULT_MARKET_SLIPPAGE_BPS, market_order_price};
+        use velo_command::dsl::compile;
+
+        let instrument = Arc::new(instrument().unwrap());
+        let frame = Frame {
+            sequence: 11,
+            time_ms: 1_704_083_259_443,
+            levels: [
+                vec![Level {
+                    px: Decimal::from(42_300),
+                    sz: Decimal::new(2, 3),
+                    n: 1,
+                }],
+                vec![Level {
+                    px: Decimal::from(42_310),
+                    sz: Decimal::new(3, 3),
+                    n: 2,
+                }],
+            ],
+        };
+        let (replay_book, replay_quote) = market_data(&frame, &instrument).unwrap();
+        let bid = json!({"px": "42300.0", "sz": "0.00200", "n": 1});
+        let ask = json!({"px": "42310.0", "sz": "0.00300", "n": 2});
+        let bbo: WsBboData = serde_json::from_value(json!({
+            "coin": "BTC", "time": frame.time_ms, "bbo": [bid, ask],
+        }))
+        .unwrap();
+        let book: WsBookData = serde_json::from_value(json!({
+            "coin": "BTC", "time": frame.time_ms, "levels": [[bid], [ask]],
+        }))
+        .unwrap();
+        let live_book = parse_ws_order_book_deltas_with_sequence(
+            &book,
+            &instrument,
+            replay_quote.ts_init,
+            frame.sequence,
+        )
+        .unwrap();
+        let live_quote = parse_ws_quote_tick(&bbo, &instrument, replay_quote.ts_init).unwrap();
+        let (live_publisher, live_feed) = channel();
+        let (replay_publisher, replay_feed) =
+            replay_channel(ReplayClock::new(replay_quote.ts_event));
+        let mut sequences = Vec::new();
+        for (publisher, source, (book, quote)) in [
+            (
+                live_publisher,
+                MarketSource::Live {
+                    events: Arc::clone(&live_feed.strategy_events),
+                    instrument: Arc::clone(&instrument),
+                },
+                (live_book, live_quote),
+            ),
+            (
+                replay_publisher,
+                MarketSource::Replay {
+                    events: Arc::clone(&replay_feed.strategy_events),
+                    instrument: Arc::clone(&instrument),
+                },
+                (replay_book, replay_quote),
+            ),
+        ] {
+            let mut transport =
+                MarketTransport::create(instrument.id(), source, None, &mut Default::default())
+                    .unwrap()
+                    .activate(
+                        StrategyMarketCallbacks {
+                            quote: true,
+                            book_deltas: true,
+                            ..Default::default()
+                        },
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+            publisher.publish_book(Arc::new(book));
+            assert!(publisher.publish_quote(&instrument, quote, None, Some(0)));
+            let StrategyMarketEvent::BookDeltas(book) = transport.next().await.unwrap() else {
+                panic!("Expected native book");
+            };
+            let StrategyMarketEvent::Quote(quote) = transport.next().await.unwrap() else {
+                panic!("Expected native quote");
+            };
+            let command = compile("buy 500$").unwrap();
+            let order = prepare_order_with(
+                &command,
+                instrument.as_ref(),
+                |side, slippage| {
+                    market_order_price(
+                        instrument.as_ref(),
+                        &quote,
+                        side,
+                        slippage,
+                        DEFAULT_MARKET_SLIPPAGE_BPS,
+                    )
+                    .map_err(crate::command::invalid)
+                },
+                |order, amount| explicit_order_quantity(instrument.as_ref(), order, amount),
+            )
+            .unwrap();
+            sequences.push((book.deltas.clone(), quote, order.quantity, order.price));
+        }
+        assert_eq!(sequences[0], sequences[1]);
+        assert_eq!(sequences[0].2, Quantity::from("0.01175"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -806,7 +941,7 @@ mod tests {
         let next_ms = 1_704_069_298_426;
         let instrument = instrument().unwrap();
         let quote = |time_ms: u64, bid: &str| {
-            let timestamp = (time_ms * NANOS_PER_MILLI).into();
+            let timestamp = UnixNanos::from_millis(time_ms);
             QuoteTick::new(
                 instrument.id(),
                 Price::from(bid),
@@ -819,7 +954,7 @@ mod tests {
         };
 
         for speed in [4.0, 100.0] {
-            let clock = ReplayClock::new(first_ms);
+            let mut clock = ReplayClock::new(UnixNanos::from_millis(first_ms));
             let (publisher, feed) = replay_channel(clock.clone());
             let quotes =
                 MarketQuotes::with_strategy_source(Some(feed.latest), Some(&feed.strategy_events));
@@ -830,7 +965,7 @@ mod tests {
 
             sleep_until(Instant::now() + delay(next_ms - first_ms, speed).unwrap()).await;
             assert_eq!(fresh(), Some(first));
-            clock.advance_to(next_ms).unwrap();
+            clock.advance_to(next.ts_event).unwrap();
             assert_eq!(fresh(), None, "before the next quote at {speed}x");
             assert!(publisher.publish_quote(&instrument, next, None, None));
             assert_eq!(fresh(), Some(next), "after the next quote at {speed}x");
