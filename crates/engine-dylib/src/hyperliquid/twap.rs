@@ -102,6 +102,22 @@ impl TestnetExecution {
         self.request_twap_history(Some(RECENT_TWAP_LIMIT)).await
     }
 
+    /// Resolves a persisted TWAP ID to a live or terminal state in the selected market.
+    pub async fn twap_terminal_for_recovery(&self, id: u64) -> Result<Option<bool>, SubmitError> {
+        Ok(self
+            .request_twap_history(None)
+            .await?
+            .into_iter()
+            .find(|entry| entry.twap_id == Some(id))
+            .and_then(|entry| match entry.status {
+                HyperliquidTwapStatus::Activated => Some(false),
+                HyperliquidTwapStatus::Finished
+                | HyperliquidTwapStatus::Terminated
+                | HyperliquidTwapStatus::Error => Some(true),
+                HyperliquidTwapStatus::Unknown => None,
+            }))
+    }
+
     /// Detects venue-managed opening TWAPs whose future slices have no fixed order price.
     pub async fn has_pending_open_twap(&self) -> Result<bool, SubmitError> {
         let mut seen = HashSet::new();

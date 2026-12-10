@@ -7,6 +7,7 @@ use std::{
 
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime, uuid::UUID4};
 use nautilus_hyperliquid::{
+    common::enums::HyperliquidAccountAbstraction,
     common::parse::{
         parse_account_balances_and_margins, parse_trigger_order_type,
         parse_trigger_order_type_label,
@@ -79,6 +80,20 @@ impl TestnetExecution {
             }
         }
         Ok(rows)
+    }
+
+    /// Checks whether a specific reduce-only bracket leg is waiting under a resting parent.
+    pub async fn has_pending_protection(&self, cloid: &str) -> Result<bool, QueryError> {
+        let rows = self.selected_open_order_rows().await?;
+        Ok(rows
+            .iter()
+            .filter_map(|parent| parent["children"].as_array())
+            .flatten()
+            .any(|child| {
+                child["cloid"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(cloid))
+            }))
     }
 
     pub(super) fn open_order_report(
@@ -289,6 +304,65 @@ impl TestnetExecution {
             .signer
             .request_account_state(self.account_address())
             .await?)
+    }
+
+    /// Reads the default wallet and builder DEX collateral, requiring complete balance responses.
+    pub async fn recovery_balances(
+        &self,
+        markets: &[InstrumentAny],
+    ) -> Result<Vec<AccountState>, QueryError> {
+        let user = self.account_address();
+        let (perp, spot, mode) = tokio::try_join!(
+            self.signer.info_clearinghouse_state(user),
+            self.signer.info_spot_clearinghouse_state(user),
+            self.signer.info_user_abstraction(user),
+        )?;
+        if mode == HyperliquidAccountAbstraction::Unknown {
+            return Err(
+                io::Error::other("Hyperliquid returned an unknown account abstraction").into(),
+            );
+        }
+        if !spot["balances"].is_array() {
+            return Err(
+                io::Error::other("Hyperliquid spot clearinghouse is missing balances").into(),
+            );
+        }
+        let perp: ClearinghouseState = serde_json::from_value(perp)?;
+        if !mode.uses_spot_collateral() && perp.cross_margin_summary.is_none() {
+            return Err(io::Error::other(
+                "Hyperliquid clearinghouse is missing its margin summary",
+            )
+            .into());
+        }
+        let spot = serde_json::from_value(spot)?;
+        let (balances, margins) =
+            nautilus_hyperliquid::common::parse::parse_combined_account_balances_and_margins(
+                &perp, &spot, mode,
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut snapshots = vec![self.account_snapshot(AccountType::Margin, balances, margins)];
+        let mut dexes = HashSet::new();
+        if !mode.uses_spot_collateral() {
+            for market in markets {
+                let execution = self.for_instrument(market);
+                if let Some(dex) = execution.dex()
+                    && dexes.insert(dex.to_owned())
+                {
+                    let state: ClearinghouseState =
+                        serde_json::from_value(execution.perp_clearinghouse_state().await?)?;
+                    if state.cross_margin_summary.is_none() {
+                        return Err(io::Error::other(format!(
+                            "Hyperliquid DEX {dex} is missing its margin summary"
+                        ))
+                        .into());
+                    }
+                    let (balances, margins) =
+                        perp_dex_balances(&state, execution.collateral_currency())?;
+                    snapshots.push(self.account_snapshot(AccountType::Margin, balances, margins));
+                }
+            }
+        }
+        Ok(snapshots)
     }
 
     /// Returns the account's cash balances or selected perpetual DEX margin state.

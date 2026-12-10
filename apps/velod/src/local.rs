@@ -736,13 +736,7 @@ pub async fn run(
         .acquire_many(MAX_CONNECTIONS as u32)
         .await
         .map_err(io::Error::other)?;
-    let flushed = match &commands.execution {
-        Some(execution) => execution.flush_acknowledgments().await.map_err(|error| {
-            io::Error::other(format!("Could not flush order acknowledgments: {error}"))
-        }),
-        None => Ok(()),
-    };
-    result.and(flushed)
+    result
 }
 
 async fn serve(

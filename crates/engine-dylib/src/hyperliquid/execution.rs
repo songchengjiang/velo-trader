@@ -334,6 +334,10 @@ impl TestnetExecution {
         self.socket.is_active()
     }
 
+    pub fn private_execution_ready(&self) -> bool {
+        self.execution_connected() && self.socket.subscription_count() >= 2
+    }
+
     pub fn connection_gate(&self) -> OrderGate {
         self.connection_gate.clone()
     }

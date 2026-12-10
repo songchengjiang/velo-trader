@@ -1,11 +1,11 @@
 use std::{collections::HashSet, sync::Arc};
 
-use nautilus_model::enums::OrderStatus;
+use nautilus_model::identifiers::{ClientOrderId, StrategyId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use velo_command::dsl::{Action, compile};
 
-use super::{Journal, JournalError, insert_intents, intent_expression};
+use super::{Journal, JournalError, StrategyOrderOwner, insert_intents, intent_expression};
 #[cfg(test)]
 use crate::strategy::latency_probe;
 
@@ -74,13 +74,13 @@ pub(crate) struct RiskSnapshot {
     pub(crate) baseline: Decimal,
     pub(crate) active_cloids: Vec<String>,
     pub(crate) terminal_cloids: Vec<String>,
+    pub(crate) retirement_epoch: i64,
 }
 
 pub(super) struct RiskAdmission {
     pub(super) instrument: String,
     pub(super) intents: Vec<RiskOrderIntent>,
     pub(super) snapshot: Option<RiskSnapshot>,
-    acknowledged_cloids: HashSet<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,7 +128,7 @@ pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
 
 impl Journal {
     pub(crate) async fn risk_settings(&self) -> Result<(bool, RiskLimits), JournalError> {
-        self.run_ack_read(risk_settings).await
+        self.read(risk_settings).await
     }
 
     pub(crate) async fn configure_risk_limits(
@@ -178,28 +178,23 @@ impl Journal {
         .await
     }
 
-    pub(crate) async fn risk_terminal_cloids(
+    pub(crate) fn risk_terminal_cloids(&self) -> Result<Vec<String>, JournalError> {
+        self.with_memory(|memory| Ok(memory.verified_terminal_cloids()))
+    }
+
+    pub(crate) fn observed_cloid(
         &self,
-        instrument: &str,
-    ) -> Result<Vec<String>, JournalError> {
-        let instrument = instrument.to_owned();
-        self.run_ack_read(move |connection, account| {
-            // Only venue lookups provide the authoritative timestamp used for release.
-            let mut statement = connection.prepare(
-                "SELECT reservation.cloid FROM account_risk_reservations AS reservation
-                 JOIN order_intents AS intent USING (account, cloid)
-                 WHERE reservation.account = ?1 AND reservation.instrument = ?2 AND reservation.reduce_only = 0 AND (
-                    SELECT event.terminal AND event.venue_timestamp_ns IS NOT NULL AND event.status != ?3
-                    FROM order_events AS event
-                    WHERE event.account = intent.account AND event.venue_order_id = intent.venue_order_id
-                    ORDER BY event.sequence DESC LIMIT 1
-                 ) = 1 ORDER BY reservation.cloid",
-            )?;
-            Ok(statement
-                .query_map(params![account, instrument, OrderStatus::Triggered.as_ref()], |row| row.get(0))?
-                .collect::<Result<_, _>>()?)
+        report: &nautilus_model::reports::OrderStatusReport,
+    ) -> Result<Option<String>, JournalError> {
+        self.with_memory(|memory| {
+            Ok(memory
+                .identify(
+                    Some(&report.instrument_id.to_string()),
+                    report.client_order_id.as_ref().map(ClientOrderId::as_str),
+                    Some(report.venue_order_id.as_str()),
+                )?
+                .map(str::to_owned))
         })
-        .await
     }
 
     pub(crate) async fn risk_unobserved_cloids(
@@ -208,29 +203,28 @@ impl Journal {
         active_cloids: &[String],
     ) -> Result<Vec<String>, JournalError> {
         let instrument = instrument.to_owned();
-        let active_cloids: HashSet<_> = active_cloids.iter().cloned().collect();
+        let covered: HashSet<_> = active_cloids
+            .iter()
+            .cloned()
+            .chain(self.risk_terminal_cloids()?)
+            .collect();
         let cursors = Arc::clone(&self.risk_recovery_cursors);
-        self.run_ack_read(move |connection, account| {
+        self.read(move |connection, account| {
             let mut cursors = cursors.lock().map_err(|_| JournalError::Poisoned)?;
             let previous = cursors.get(&instrument).copied().unwrap_or_default();
             // Rotate past missing CLOIDs so they cannot starve newer reservations.
             let mut statement = connection.prepare(
                 "SELECT reservation.rowid, reservation.cloid
-                 FROM account_risk_reservations AS reservation JOIN order_intents AS intent USING (account, cloid)
-                 WHERE reservation.account = ?1 AND reservation.instrument = ?2
-                 AND reservation.reduce_only = 0 AND intent.rejection IS NULL AND COALESCE((
-                    SELECT event.terminal AND event.venue_timestamp_ns IS NOT NULL AND event.status != ?3
-                    FROM order_events AS event
-                    WHERE event.account = intent.account AND event.venue_order_id = intent.venue_order_id
-                    ORDER BY event.sequence DESC LIMIT 1
-                 ), 0) = 0 ORDER BY reservation.rowid <= ?4, reservation.rowid",
+                 FROM order_intents AS intent JOIN account_risk_reservations AS reservation USING (account, cloid)
+                 WHERE intent.account = ?1 AND intent.retired_at = 0 AND reservation.instrument = ?2
+                 AND reservation.reduce_only = 0 ORDER BY reservation.rowid <= ?3, reservation.rowid",
             )?;
-            let mut rows = statement.query(params![account, instrument, OrderStatus::Triggered.as_ref(), previous])?;
+            let mut rows = statement.query(params![account, instrument, previous])?;
             let mut cloids = Vec::new();
             let mut last = previous;
             while let Some(row) = rows.next()? {
                 let cloid = row.get::<_, String>(1)?;
-                if active_cloids.contains(&cloid) {
+                if covered.contains(&cloid) {
                     continue;
                 }
                 cloids.push(cloid);
@@ -253,32 +247,11 @@ impl Journal {
         intents: Vec<RiskOrderIntent>,
         snapshot: Option<RiskSnapshot>,
     ) -> Result<(), RiskAdmissionError> {
-        let acknowledged_cloids = if snapshot.is_some() {
-            self.run_ack_read(|connection, account| {
-                let mut statement = connection.prepare(
-                    "SELECT intent.cloid FROM order_intents AS intent
-                     JOIN main.order_intents AS original USING (account, cloid)
-                     WHERE intent.account = ?1 AND original.venue_order_id IS NULL
-                     AND intent.venue_order_id IS NOT NULL
-                     AND (original.rejection IS NOT NULL OR NOT EXISTS (
-                         SELECT 1 FROM account_risk_reservations AS reservation
-                         WHERE reservation.account = intent.account AND reservation.cloid = intent.cloid
-                     ))",
-                )?;
-                Ok(statement
-                    .query_map([account], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?)
-            })
-            .await?
-        } else {
-            HashSet::new()
-        };
         self.writer
             .admit(RiskAdmission {
                 instrument,
                 intents,
                 snapshot,
-                acknowledged_cloids,
             })
             .await
     }
@@ -317,7 +290,7 @@ impl Journal {
 pub(super) fn commit_risk_batch(
     connection: &mut Connection,
     account: &str,
-    batch: Vec<RiskAdmission>,
+    batch: &[RiskAdmission],
 ) -> Result<Vec<Result<(), RiskAdmissionError>>, JournalError> {
     if batch.is_empty() {
         return Ok(Vec::new());
@@ -340,7 +313,7 @@ pub(super) fn commit_risk_batch(
 fn apply_risk_batch(
     transaction: &mut Transaction<'_>,
     account: &str,
-    batch: Vec<RiskAdmission>,
+    batch: &[RiskAdmission],
 ) -> Result<Vec<Result<(), RiskAdmissionError>>, JournalError> {
     let mut results = Vec::with_capacity(batch.len());
     for request in batch {
@@ -360,13 +333,12 @@ fn apply_risk_batch(
 fn apply_risk_admission(
     connection: &Connection,
     account: &str,
-    request: RiskAdmission,
+    request: &RiskAdmission,
 ) -> Result<(), RiskAdmissionError> {
     let RiskAdmission {
         instrument,
         intents,
         snapshot,
-        acknowledged_cloids,
     } = request;
     let (paused, limits) = risk_settings(connection, account)?;
     let openings = || intents.iter().filter(|intent| !intent.reduce_only);
@@ -380,18 +352,14 @@ fn apply_risk_admission(
         limits.check_order_notional(intent.notional)?;
     }
     if limits.max_market_exposure.is_some() && increases_exposure {
-        let snapshot = snapshot.ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
+        let snapshot = snapshot
+            .as_ref()
+            .ok_or(JournalError::Invalid("missing risk exposure snapshot"))?;
         if snapshot.baseline < Decimal::ZERO {
             return Err(JournalError::Invalid("risk exposure snapshot").into());
         }
         let observed = snapshot.baseline;
-        let reserved = reserved_exposure(
-            connection,
-            account,
-            &instrument,
-            snapshot,
-            &acknowledged_cloids,
-        )?;
+        let reserved = reserved_exposure(connection, account, instrument, snapshot)?;
         let proposed = openings().try_fold(Decimal::ZERO, |total, intent| {
             add_exposure(total, known_notional(intent.notional)?)
         })?;
@@ -465,74 +433,65 @@ fn reserved_exposure(
     connection: &Connection,
     account: &str,
     instrument: &str,
-    snapshot: RiskSnapshot,
-    acknowledged_cloids: &HashSet<String>,
+    snapshot: &RiskSnapshot,
 ) -> Result<Decimal, JournalError> {
-    require_valued_history(connection, account, instrument, acknowledged_cloids)?;
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_order_attempts WHERE account = ?1 AND instrument = ?2
+         AND retired = 0 AND risk_reduce_only IS NOT 1)",
+        params![account, instrument],
+        |row| row.get(0),
+    )? {
+        return Err(JournalError::Invalid(
+            "an opening native order requires account reconciliation",
+        ));
+    }
     let covered: HashSet<_> = snapshot
         .active_cloids
-        .into_iter()
-        .chain(snapshot.terminal_cloids)
+        .iter()
+        .chain(&snapshot.terminal_cloids)
         .collect();
     let mut statement = connection.prepare(
-        "SELECT reservation.cloid, reservation.notional, intent.rejection IS NOT NULL
-         FROM account_risk_reservations AS reservation JOIN order_intents AS intent USING (account, cloid)
-         WHERE reservation.account = ?1 AND reservation.instrument = ?2
-         AND reservation.reduce_only = 0",
+        "SELECT i.cloid, r.notional, CASE WHEN r.cloid IS NULL THEN i.intent END
+         FROM order_intents i LEFT JOIN account_risk_reservations r USING (account, cloid)
+         WHERE i.account = ?1 AND (i.retired_at = 0 OR i.retired_at > ?3)
+         AND ((r.instrument = ?2 AND r.reduce_only = 0) OR r.cloid IS NULL)",
     )?;
-    let mut rows = statement.query(params![account, instrument])?;
+    let mut rows = statement.query(params![account, instrument, snapshot.retirement_epoch])?;
     let mut total = Decimal::ZERO;
     while let Some(row) = rows.next()? {
         let cloid: String = row.get(0)?;
-        let rejected: bool = row.get(2)?;
-        if covered.contains(&cloid) || (rejected && !acknowledged_cloids.contains(&cloid)) {
+        if covered.contains(&cloid) {
             continue;
+        }
+        if let Some(legacy) = row.get::<_, Option<String>>(2)? {
+            if compile(intent_expression(&legacy)).is_ok_and(|command| {
+                command.reduce_only
+                    || matches!(
+                        command.action,
+                        Action::Close { .. } | Action::CloseAll | Action::Protect { .. }
+                    )
+            }) {
+                continue;
+            }
+            return Err(JournalError::Invalid(
+                "unvalued legacy opening order pending reconciliation",
+            ));
         }
         total = add_exposure(total, known_notional(parse_amount(row.get(1)?)?)?)?;
     }
     Ok(total)
 }
 
-fn require_valued_history(
-    connection: &Connection,
-    account: &str,
-    instrument: &str,
-    acknowledged_cloids: &HashSet<String>,
-) -> Result<(), JournalError> {
-    // Old regular intents lack the market and exact order size. Only a venue ID or rejection
-    // can resolve them. An old native intent has a market, and can be scoped to that market.
-    let mut statement = connection.prepare(
-        "SELECT intent.intent, intent.cloid FROM order_intents AS intent
-         WHERE intent.account = ?1 AND intent.venue_order_id IS NULL AND intent.rejection IS NULL
-         AND NOT EXISTS (
-            SELECT 1 FROM account_risk_reservations AS reservation
-            WHERE reservation.account = intent.account AND reservation.cloid = intent.cloid
-         )
-         UNION ALL
-         SELECT intent, NULL FROM native_order_attempts
-         WHERE account = ?1 AND instrument = ?2 AND venue_order_id IS NULL AND rejection IS NULL
-         AND risk_reduce_only IS NOT 1",
-    )?;
-    let mut rows = statement.query(params![account, instrument])?;
-    while let Some(row) = rows.next()? {
-        let intent: String = row.get(0)?;
-        let cloid: Option<String> = row.get(1)?;
-        if cloid.is_some_and(|cloid| acknowledged_cloids.contains(&cloid)) {
-            continue;
-        }
-        if !compile(intent_expression(&intent)).is_ok_and(|command| {
-            command.reduce_only
-                || matches!(
-                    command.action,
-                    Action::Close { .. } | Action::CloseAll | Action::Protect { .. }
-                )
-        }) {
-            return Err(JournalError::Invalid(
-                "unvalued legacy opening order pending reconciliation",
-            ));
-        }
+impl RiskOrderIntent {
+    pub(super) fn owner(&self) -> Option<StrategyOrderOwner> {
+        let (strategy_id, _) = self.intent.strip_prefix("strategy ")?.split_once(": ")?;
+        Some(StrategyOrderOwner {
+            strategy_id: StrategyId::new_checked(strategy_id).ok()?,
+            client_order_id: ClientOrderId::new_checked(&self.client_order_id).ok()?,
+            order_type: self.order_type,
+            reduce_only: self.reduce_only,
+        })
     }
-    Ok(())
 }
 
 fn parse_amount(value: Option<String>) -> Result<Option<Decimal>, JournalError> {
@@ -565,7 +524,7 @@ fn add_exposure(left: Decimal, right: Decimal) -> Result<Decimal, JournalError> 
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{OrderSide, OrderType, TimeInForce},
+        enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
         identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
         reports::OrderStatusReport,
         types::Quantity,
@@ -573,7 +532,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::journal::{OrderFact, OrderState};
 
     const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
     const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
@@ -700,6 +658,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_cannot_remove_exposure_from_a_stale_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("journal.sqlite3"), "account").unwrap();
+        journal
+            .configure_risk_limits(market_limit(100))
+            .await
+            .unwrap();
+        journal
+            .admit_risk(BTC.into(), vec![order(1, 60)], Some(snapshot(0)))
+            .await
+            .unwrap();
+        let mut stale = snapshot(0);
+        stale.retirement_epoch = journal.retirement_epoch().await.unwrap();
+        journal
+            .retire(vec![order(1, 60).cloid], vec![])
+            .await
+            .unwrap();
+        assert!(matches!(
+            journal.admit_risk(BTC.into(), vec![order(2, 50)], Some(stale)).await,
+            Err(RiskAdmissionError::MarketLimit { reserved, .. }) if reserved == 60.into()
+        ));
+        let mut current = snapshot(50);
+        current.retirement_epoch = journal.retirement_epoch().await.unwrap();
+        journal
+            .admit_risk(BTC.into(), vec![order(2, 50)], Some(current))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn admission_batch_retains_prior_reservations_and_rolls_back_only_failed_requests() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("journal.sqlite3");
@@ -711,7 +699,7 @@ mod tests {
 
         let results = journal
             .run(|connection, account| {
-                let batch = [
+                let batch: Vec<_> = [
                     vec![order(1, 40)],
                     vec![order(2, 20), order(1, 20)],
                     vec![order(3, 61)],
@@ -722,10 +710,9 @@ mod tests {
                     instrument: BTC.into(),
                     intents,
                     snapshot: Some(snapshot(0)),
-                    acknowledged_cloids: HashSet::new(),
                 })
                 .collect();
-                commit_risk_batch(connection, account, batch)
+                commit_risk_batch(connection, account, &batch)
             })
             .await
             .unwrap();
@@ -764,16 +751,15 @@ mod tests {
                      AFTER INSERT ON account_risk_reservations WHEN NEW.notional = '2'
                      BEGIN INSERT INTO deferred_reservations VALUES (NEW.cloid); END;",
                 )?;
-                let batch = [order(1, 1), order(2, 2)]
+                let batch: Vec<_> = [order(1, 1), order(2, 2)]
                     .into_iter()
                     .map(|intent| RiskAdmission {
                         instrument: BTC.into(),
                         intents: vec![intent],
                         snapshot: None,
-                        acknowledged_cloids: HashSet::new(),
                     })
                     .collect();
-                commit_risk_batch(connection, account, batch)
+                commit_risk_batch(connection, account, &batch)
             })
             .await;
         assert!(
@@ -858,8 +844,8 @@ mod tests {
             3_000_000.into(),
             None,
         );
-        journal.record_ack(&ack).await.unwrap();
-        assert!(journal.risk_terminal_cloids(BTC).await.unwrap().is_empty());
+        journal.record_order(&ack, true).unwrap();
+        assert!(journal.risk_terminal_cloids().unwrap().is_empty());
         assert_eq!(
             journal.risk_unobserved_cloids(BTC, &[]).await.unwrap(),
             [cloid.clone()]
@@ -886,18 +872,19 @@ mod tests {
             .admit_risk(BTC.into(), vec![second], Some(visible))
             .await
             .unwrap();
-        journal
-            .record_rejection(&second_cloid, "venue_rejected")
-            .await
-            .unwrap();
+        journal.record_rejection(&second_cloid).await.unwrap();
 
         let recovery = json!({
             "order": {"oid": 123, "cloid": cloid, "origSz": "0.001", "sz": "0.000"},
             "status": "filled",
             "statusTimestamp": 4,
         });
-        assert!(journal.record_recovery(&cloid, &recovery).await.unwrap());
-        let terminal_cloids = journal.risk_terminal_cloids(BTC).await.unwrap();
+        assert!(
+            journal
+                .record_recovery(&cloid, InstrumentId::from(BTC), &recovery)
+                .unwrap()
+        );
+        let terminal_cloids = journal.risk_terminal_cloids().unwrap();
         assert_eq!(terminal_cloids, [cloid]);
         let mut fresh = snapshot(35);
         fresh.terminal_cloids = terminal_cloids;
@@ -931,19 +918,13 @@ mod tests {
                 "unvalued legacy opening order pending reconciliation"
             )))
         ));
-        journal
-            .record_rejection("legacy", "venue_rejected")
-            .await
-            .unwrap();
+        journal.record_rejection("legacy").await.unwrap();
         journal
             .admit_risk(BTC.into(), vec![order(1, 100)], Some(snapshot(0)))
             .await
             .unwrap();
         let cloid = order(1, 100).cloid;
-        journal
-            .record_rejection(&cloid, "venue_rejected")
-            .await
-            .unwrap();
+        journal.record_rejection(&cloid).await.unwrap();
         journal
             .admit_risk(BTC.into(), vec![order(2, 100)], Some(snapshot(0)))
             .await
@@ -965,18 +946,20 @@ mod tests {
             .unwrap();
         assert!(
             journal
-                .stage_ack(acknowledgment(legacy.client_order_id))
-                .await
+                .record_order(&acknowledgment(legacy.client_order_id), true)
                 .unwrap()
+                .0
         );
+        let mut observed = snapshot(40);
+        observed.active_cloids.push(legacy.cloid);
         journal
-            .admit_risk(BTC.into(), vec![order(2, 60)], Some(snapshot(40)))
+            .admit_risk(BTC.into(), vec![order(2, 60)], Some(observed))
             .await
             .unwrap();
     }
 
     #[tokio::test]
-    async fn acknowledgment_after_rejection_keeps_the_reservation() {
+    async fn a_late_rejection_does_not_remove_an_acknowledged_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let journal = Journal::open(&directory.path().join("journal.sqlite3"), "account").unwrap();
         journal
@@ -990,16 +973,11 @@ mod tests {
         let opening = order(1, 60);
         assert!(
             journal
-                .record_rejection(&opening.cloid, "venue_rejected")
-                .await
+                .record_order(&acknowledgment(opening.client_order_id), true)
                 .unwrap()
+                .0
         );
-        assert!(
-            journal
-                .stage_ack(acknowledgment(opening.client_order_id))
-                .await
-                .unwrap()
-        );
+        assert!(!journal.record_rejection(&opening.cloid).await.unwrap());
         assert!(matches!(
             journal
                 .admit_risk(BTC.into(), vec![order(2, 50)], Some(snapshot(0)))
@@ -1008,18 +986,23 @@ mod tests {
         ));
     }
 
-    fn acknowledgment(client_order_id: String) -> OrderFact {
-        OrderFact {
-            venue_order_id: "321".into(),
-            client_order_id: Some(client_order_id),
-            instrument_id: Some(BTC.into()),
-            state: OrderState {
-                status: OrderStatus::Accepted,
-                venue_timestamp: None,
-                filled_qty: Some(Decimal::ZERO),
-            },
-            payload: "{}".into(),
-        }
+    fn acknowledgment(client_order_id: String) -> OrderStatusReport {
+        OrderStatusReport::new(
+            AccountId::new_checked("HYPERLIQUID-001").unwrap(),
+            InstrumentId::from(BTC),
+            Some(ClientOrderId::new(client_order_id)),
+            VenueOrderId::new("321"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.001"),
+            Quantity::from("0.000"),
+            1_000_000.into(),
+            2_000_000.into(),
+            3_000_000.into(),
+            None,
+        )
     }
 
     fn order(id: u32, notional: u32) -> RiskOrderIntent {
@@ -1045,6 +1028,7 @@ mod tests {
             baseline: baseline.into(),
             active_cloids: Vec::new(),
             terminal_cloids: Vec::new(),
+            retirement_epoch: 0,
         }
     }
 }

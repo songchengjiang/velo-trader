@@ -28,12 +28,8 @@ async fn private_websocket_events_reach_only_the_owning_typescript_strategy() {
     .unwrap();
     let namespace = format!("execution-callbacks-{}", std::process::id());
     let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
-    let mut service = FixtureService::start(
-        Environment::Testnet,
-        &workdir.path().join("orders.sqlite3"),
-        &namespace,
-        &venue,
-    );
+    let journal = workdir.path().join("orders.sqlite3");
+    let mut service = FixtureService::start(Environment::Testnet, &journal, &namespace, &venue);
     service.event("fixture_ready").await;
     wait_for_state(&endpoint, "ready").await;
     let observer_id = start(&endpoint, workdir.path(), "observer").await;
@@ -148,14 +144,79 @@ async fn private_websocket_events_reach_only_the_owning_typescript_strategy() {
     .await;
     assert_eq!(observer[0]["state"], "running", "{observer}");
     assert_eq!(observer[0]["recent_logs"], json!([]));
-    drop(service.child.stdin.take());
-    timeout(WAIT, async {
-        // Polling IPC can fill the child's report pipe. Drain it before libtest exits.
-        while service.lines.next_line().await.unwrap().is_some() {}
-        assert!(service.child.wait().await.unwrap().success());
-    })
-    .await
+    acknowledgments::assert_execution_tables_empty(
+        &rusqlite::Connection::open(&journal).unwrap(),
+        3,
+    );
+    assert!(!crate::journal::receipt_path(&journal).exists());
+
+    fs::write(
+        strategies.join("fresh.ts"),
+        r#"
+        export default {
+          on_start(ctx) { void ctx.trade.limit({ side: "BUY", amount: "0.001", price: "45000" }); },
+          on_order_event(ctx, event) { ctx.log(event.type); },
+          on_position_event() { throw new Error("Fresh strategy inherited old positions"); },
+        };
+    "#,
+    )
     .unwrap();
+
+    venue.state.lock().unwrap().lookup_visible = true;
+    venue.private_frames.send(Message::Close(None)).unwrap();
+    wait_venue(&venue, |state| {
+        state.connections >= 3 && state.private_subscriptions >= 3
+    })
+    .await;
+    wait_for_state(&endpoint, "ready").await;
+    let old_resting_run = start(&endpoint, workdir.path(), "fresh").await;
+    wait_logs(&endpoint, &old_resting_run, "OrderAccepted").await;
+    let mut old_order = fixture_order("BTC", PREVIEW_ORDER_ID + 4, "45000", "0.001");
+    old_order["cloid"] = json!(venue.state.lock().unwrap().writes[3]);
+    venue.state.lock().unwrap().recovery_open = Some(vec![old_order.clone()]);
+
+    service.child.kill().await.unwrap();
+    assert!(!service.child.wait().await.unwrap().success());
+    venue.wait_disconnected().await;
+    let mut restarted = FixtureService::start(Environment::Testnet, &journal, &namespace, &venue);
+    restarted.event("fixture_ready").await;
+    wait_for_state(&endpoint, "ready").await;
+    let runs = query(&endpoint, "strat status", "strategy_runs").await;
+    assert_eq!(runs, json!([]));
+    let open = query_at(&endpoint, "query orders", "orders", Some("BTC")).await;
+    assert_eq!(
+        open[0]["venue_order_id"],
+        (PREVIEW_ORDER_ID + 4).to_string()
+    );
+    let fresh_run = start(&endpoint, workdir.path(), "fresh").await;
+    assert_ne!(fresh_run, old_resting_run);
+    wait_logs(&endpoint, &fresh_run, "OrderAccepted").await;
+    send(
+        &venue,
+        json!({"channel": "orderUpdates",
+        "data": [fixture_order_status(old_order, "canceled")]}),
+    );
+    send(
+        &venue,
+        json!({"channel": "user",
+        "data": {"fills": [fixture_fill("BTC", PREVIEW_ORDER_ID + 4, 21, "45000", "0.001")]}}),
+    );
+    let mut fresh = fixture_order("BTC", PREVIEW_ORDER_ID + 5, "45000", "0.001");
+    fresh["cloid"] = json!(venue.state.lock().unwrap().writes[4]);
+    send(
+        &venue,
+        json!({"channel": "orderUpdates",
+        "data": [fixture_order_status(fresh, "canceled")]}),
+    );
+    assert_eq!(
+        wait_logs(&endpoint, &fresh_run, "OrderCanceled").await,
+        json!(["OrderAccepted", "OrderCanceled"])
+    );
+    acknowledgments::assert_execution_tables_empty(
+        &rusqlite::Connection::open(&journal).unwrap(),
+        5,
+    );
+    acknowledgments::stop(&mut restarted).await;
 }
 
 pub(super) async fn start(endpoint: &Endpoint, workdir: &Path, strategy: &str) -> String {
