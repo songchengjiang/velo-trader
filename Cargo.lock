@@ -7137,7 +7137,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
- "engine-dylib",
  "futures",
  "futures-util",
  "nautilus-analysis",

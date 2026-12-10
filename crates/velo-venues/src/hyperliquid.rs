@@ -87,7 +87,7 @@ const MAX_TWAP_MINUTES: u32 = 7 * 24 * 60;
 const RECENT_TWAP_LIMIT: usize = 50;
 const OPEN_PROTECTION_TIMEOUT: Duration = Duration::from_secs(4);
 const HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5); // 0.00015 (1.5 bps)
-const HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(45, 0, 0, false, 5); // 0.00045 (4.5 bps)
+const HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4); // 0.00050 (5.0 bps)
 
 /// Hyperliquid exchange plugin implementing [`VenuePlugin`].
 #[derive(Clone, Debug, Default)]

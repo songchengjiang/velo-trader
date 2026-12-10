@@ -10,7 +10,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
-engine-dylib.workspace = true
 futures.workspace = true
 futures-util = "0.3"
 nautilus-analysis.workspace = true
@@ -41,7 +40,6 @@ velo-venues.workspace = true
 [dev-dependencies]
 arrow-array = "60.2"
 arrow-schema = "60.2"
-engine-dylib = { workspace = true, features = ["recovery-fixture"] }
 futures-util = { version = "0.3", features = ["sink"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow"] }
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }

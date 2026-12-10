@@ -361,7 +361,12 @@ impl<'a> Parser<'a> {
             let hexadecimal = id.strip_prefix("0x").is_some_and(|hex| {
                 hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
             });
-            if !numeric && !hexadecimal {
+            let nautilus_id = id.contains('-')
+                && id.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+            if !numeric && !hexadecimal && !nautilus_id {
                 return Err(DslError::new(
                     "invalid_argument",
                     offset,

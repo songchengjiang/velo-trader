@@ -639,3 +639,155 @@ impl DataClient for FixtureDataClient {
         Ok(())
     }
 }
+
+/// Venue-agnostic candle timeframe parser (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `8h`, `12h`, `1d`, `3d`, `1w`, `1M`).
+pub fn parse_candle_bar_type(
+    instrument_id: InstrumentId,
+    interval: &str,
+) -> Result<nautilus_model::data::BarType, velo_command::protocol::CommandError> {
+    use nautilus_model::{
+        data::{BarSpecification, BarType},
+        enums::{AggregationSource, BarAggregation, PriceType},
+    };
+    let (step, aggregation) = match interval {
+        "1m" => (1, BarAggregation::Minute),
+        "3m" => (3, BarAggregation::Minute),
+        "5m" => (5, BarAggregation::Minute),
+        "15m" => (15, BarAggregation::Minute),
+        "30m" => (30, BarAggregation::Minute),
+        "1h" => (1, BarAggregation::Hour),
+        "2h" => (2, BarAggregation::Hour),
+        "4h" => (4, BarAggregation::Hour),
+        "8h" => (8, BarAggregation::Hour),
+        "12h" => (12, BarAggregation::Hour),
+        "1d" => (1, BarAggregation::Day),
+        "3d" => (3, BarAggregation::Day),
+        "1w" => (1, BarAggregation::Week),
+        "1M" => (1, BarAggregation::Month),
+        other => {
+            return Err(velo_command::protocol::CommandError::new(
+                "invalid_candle_interval",
+                format!("Unsupported candle interval {other:?}"),
+            ));
+        }
+    };
+    Ok(BarType::new(
+        instrument_id,
+        BarSpecification::new(step, aggregation, PriceType::Last),
+        AggregationSource::External,
+    ))
+}
+
+/// Generates the deterministic 3-tick native Nautilus fixture stream for offline `--environment paper --offline`
+/// strategy smoke tests without requiring `OfflineKernel` or `LiveMarketRelay`.
+#[must_use]
+pub fn offline_paper_fixture_ticks(
+    instrument_id: InstrumentId,
+    bar_types: &[nautilus_model::data::BarType],
+) -> Vec<crate::bridge::BridgeMarketEvent> {
+    use nautilus_model::{
+        data::{Bar, BookOrder, OrderBookDelta, OrderBookDeltas, TradeTick},
+        enums::{AggressorSide, BarAggregation, BookAction, OrderSide, RecordFlag},
+        identifiers::TradeId,
+    };
+
+    const FIRST_EVENT_NS: u64 = 1_700_000_000_000_000_000;
+    const QUOTE_PRICES: [(&str, &str); 3] = [
+        ("50000.0", "50000.1"),
+        ("50001.0", "50001.1"),
+        ("50002.0", "50002.1"),
+    ];
+
+    let mut trace = Vec::with_capacity(QUOTE_PRICES.len() * (3 + bar_types.len()));
+    for (index, (bid, ask)) in QUOTE_PRICES.into_iter().enumerate() {
+        let ts_event = FIRST_EVENT_NS + index as u64 * 1_000_000_000;
+        let quote = QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("0.001"),
+            Quantity::from("0.002"),
+            ts_event.into(),
+            (ts_event + 1_000).into(),
+        );
+        let trade = TradeTick::new(
+            instrument_id,
+            quote.ask_price,
+            quote.ask_size,
+            AggressorSide::Buy,
+            TradeId::from(format!("paper-{}", index + 1).as_str()),
+            (ts_event + 1).into(),
+            (ts_event + 1_001).into(),
+        );
+        let sequence = 9_007_199_254_740_993 + index as u64;
+        let book_ts = (ts_event + 2).into();
+        let book_init = (quote.ts_init.as_u64() + 2).into();
+        let snapshot = RecordFlag::F_SNAPSHOT as u8;
+        let book = OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(instrument_id, sequence, book_ts, book_init),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        quote.bid_price,
+                        quote.bid_size,
+                        9_007_199_254_741_010,
+                    ),
+                    snapshot,
+                    sequence,
+                    book_ts,
+                    book_init,
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Sell,
+                        quote.ask_price,
+                        quote.ask_size,
+                        9_007_199_254_741_011,
+                    ),
+                    snapshot | RecordFlag::F_LAST as u8,
+                    sequence,
+                    book_ts,
+                    book_init,
+                ),
+            ],
+        );
+
+        trace.push(crate::bridge::BridgeMarketEvent::Quote(quote));
+        trace.push(crate::bridge::BridgeMarketEvent::Trade(trade));
+        trace.push(crate::bridge::BridgeMarketEvent::BookDeltas(Box::new(book)));
+
+        for &bar_type in bar_types {
+            let spec = bar_type.spec();
+            let unit_ns: u64 = match spec.aggregation {
+                BarAggregation::Second => 1_000_000_000,
+                BarAggregation::Minute => 60_000_000_000,
+                BarAggregation::Hour => 3_600_000_000_000,
+                BarAggregation::Day => 86_400_000_000_000,
+                BarAggregation::Week => 7 * 86_400_000_000_000,
+                BarAggregation::Month => 30 * 86_400_000_000_000,
+                _ => 60_000_000_000,
+            };
+            let interval = (spec.step.get() as u64) * unit_ns;
+            let boundary = FIRST_EVENT_NS - FIRST_EVENT_NS % interval;
+            let open_time = boundary - (QUOTE_PRICES.len() - index) as u64 * interval;
+            let bar = Bar::new(
+                bar_type,
+                quote.bid_price,
+                quote.ask_price,
+                quote.bid_price,
+                quote.ask_price,
+                Quantity::from("0.003"),
+                open_time.into(),
+                (quote.ts_init.as_u64() + 3).into(),
+            );
+            trace.push(crate::bridge::BridgeMarketEvent::Bar(bar));
+        }
+    }
+    trace
+}

@@ -7,14 +7,24 @@ pub mod order_planner;
 pub mod paper_sim;
 pub mod risk_gate;
 
-use engine_dylib::OfflineKernel;
+use nautilus_core::consts::NAUTILUS_VERSION;
+use nautilus_model::types::fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD};
 use serde::Serialize;
 use thiserror::Error;
 
 pub use velo_command::protocol::Environment;
 
+const HIGH_PRECISION: bool = FIXED_PRECISION > FIXED_PRECISION_STANDARD;
+const _: () = assert!(HIGH_PRECISION);
+
+/// Build identifier reported in `process_ready`.
+#[must_use]
+pub fn engine_build_id() -> &'static str {
+    option_env!("VELO_ENGINE_BUILD_LABEL").unwrap_or("nautilus-0.69.0")
+}
+
 #[derive(Debug, Error)]
-#[error("could not initialize the offline engine: {0}")]
+#[error("could not initialize the Velo trading service: {0}")]
 pub struct ServiceError(#[source] Box<dyn std::error::Error>);
 
 #[derive(Debug, Serialize)]
@@ -32,25 +42,20 @@ pub enum ServiceStatus {
 }
 
 pub struct Service {
-    _kernel: OfflineKernel,
     status: ServiceStatus,
 }
 
 impl Service {
     pub fn start(environment: Environment) -> Result<Self, ServiceError> {
-        let kernel = OfflineKernel::initialize().map_err(ServiceError)?;
         let status = ServiceStatus::ProcessReady {
-            engine_build_id: engine_dylib::build_id(),
-            engine_version: engine_dylib::upstream_version(),
-            high_precision: engine_dylib::high_precision(),
+            engine_build_id: engine_build_id(),
+            engine_version: NAUTILUS_VERSION,
+            high_precision: HIGH_PRECISION,
             service_version: env!("CARGO_PKG_VERSION"),
             environment,
             kernel_initialized: true,
         };
-        Ok(Self {
-            _kernel: kernel,
-            status,
-        })
+        Ok(Self { status })
     }
 
     pub fn status(&self) -> &ServiceStatus {

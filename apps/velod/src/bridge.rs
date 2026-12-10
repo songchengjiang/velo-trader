@@ -133,6 +133,20 @@ pub struct BacktestStepOutput {
 pub trait BacktestStepHandler: Send + 'static {
     /// Processes one synchronous frame and returns commands to buffer for the next frame.
     fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput;
+
+    /// Extended step callback providing read-only access to Nautilus [`Cache`] so TS strategies
+    /// can execute synchronous `ctx.query.*` calls during backtest/replay callbacks.
+    fn on_step_with_cache(
+        &mut self,
+        input: BacktestStepInput,
+        _cache: &nautilus_common::cache::Cache,
+    ) -> BacktestStepOutput {
+        self.on_step(input)
+    }
+
+    /// Invoked when the backtest/replay stops so TS strategies can process any trailing events
+    /// and run their `on_stop` lifecycle callback.
+    fn on_finish(&mut self, _trailing_exec_events: Vec<StrategyExecutionEvent>) {}
 }
 
 /// Shared metrics/inspection handle for a `VeloStrategyBridge` instance.
@@ -757,6 +771,15 @@ impl DataActor for VeloStrategyBridge {
         for bar_type in self.subscriptions.bar_types.clone() {
             self.unsubscribe_bars(bar_type, None, None);
         }
+        if let BridgeMode::Backtest {
+            handler,
+            pending_exec_events,
+            ..
+        } = &mut self.mode
+        {
+            let trailing = std::mem::take(pending_exec_events);
+            handler.on_finish(trailing);
+        }
         Ok(())
     }
 
@@ -828,6 +851,7 @@ impl DataActor for VeloStrategyBridge {
                     self.flush_backtest_next_frame_buffer(ts_ns);
                 }
 
+                let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
                         handler,
@@ -849,7 +873,8 @@ impl DataActor for VeloStrategyBridge {
                             trade: None,
                             bar: None,
                         };
-                        handler.on_step(input)
+                        let cache_ref = cache_rc.borrow();
+                        handler.on_step_with_cache(input, &cache_ref)
                     }
                     BridgeMode::Live { .. } => return Ok(()),
                 };

@@ -67,4 +67,18 @@ impl VenueRegistry {
     pub fn venues(&self) -> Vec<Venue> {
         self.plugins.keys().copied().collect()
     }
+
+    /// Returns the primary default registered venue (first registered plugin).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry has no registered venues.
+    #[must_use]
+    pub fn default_venue(&self) -> Venue {
+        *self
+            .plugins
+            .keys()
+            .next()
+            .expect("VenueRegistry must contain at least one registered venue")
+    }
 }

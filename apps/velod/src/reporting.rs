@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use nautilus_model::data::QuoteTick;
 use serde::Serialize;
 use velo_command::protocol::Reply;
 use velod::ServiceStatus;
@@ -17,36 +16,8 @@ use velod::ServiceStatus;
 const LOG_CAPACITY: usize = 128;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum MarketStatus {
-    MarketDataReady { quote: QuoteTick },
-    MarketDataUnavailable { reason: String },
-}
-
-#[derive(Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum ExecutionStatus {
-    OrderJournalError {
-        operation: &'static str,
-        reason: String,
-    },
-    OrderRecoveryError {
-        reason: String,
-    },
-    OrderRecovered {
-        cloid: String,
-        status: serde_json::Value,
-    },
-    OrderRecoveryPending {
-        cloid: String,
-    },
-}
-
 pub enum Report {
     Command(Reply),
-    Market(MarketStatus),
-    Execution(ExecutionStatus),
     Replay(serde_json::Value),
 }
 
@@ -113,8 +84,6 @@ fn drain(pending: Receiver<Report>, state: &State) -> io::Result<()> {
     for message in pending {
         match message {
             Report::Command(reply) => report(&reply)?,
-            Report::Market(status) => report(&status)?,
-            Report::Execution(status) => report(&status)?,
             Report::Replay(status) => report(&status)?,
         }
         report_dropped(state)?;

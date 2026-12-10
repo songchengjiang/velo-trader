@@ -34,6 +34,42 @@ pub trait HistoricalDataDecoder: Send + Sync {
     fn decode_frame(&self, frame: &Frame) -> Result<DecodedFrame, ReplayError>;
 }
 
+impl HistoricalDataDecoder for Box<dyn HistoricalDataDecoder> {
+    fn instrument(&self) -> &InstrumentAny {
+        (**self).instrument()
+    }
+
+    fn decode_frame(&self, frame: &Frame) -> Result<DecodedFrame, ReplayError> {
+        (**self).decode_frame(frame)
+    }
+}
+
+/// Resolves the default L2 Parquet decoder for a given venue without coupling callers
+/// to venue-specific decoder implementations.
+pub fn default_decoder_for_venue(
+    venue: nautilus_model::identifiers::Venue,
+) -> Result<Box<dyn HistoricalDataDecoder>, ReplayError> {
+    let inst = InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(InstrumentId::from(format!("BTC-USD-PERP.{venue}").as_str()))
+            .raw_symbol(Symbol::from("BTC"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(1)
+            .size_precision(5)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.00001"))
+            .margin_init(Decimal::ONE)
+            .ts_event(0.into())
+            .ts_init(0.into())
+            .build()
+            .map_err(|e| ReplayError::Instrument(e.to_string()))?,
+    );
+    Ok(Box::new(HyperliquidL2ParquetDecoder::with_instrument(inst)))
+}
+
 /// Decoder for Hyperliquid L2 Parquet recordings (`BTC-USD-PERP.HYPERLIQUID` default).
 #[derive(Clone, Debug)]
 pub struct HyperliquidL2ParquetDecoder {

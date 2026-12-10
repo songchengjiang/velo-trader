@@ -9,5 +9,7 @@ pub mod decode;
 pub mod reader;
 
 pub use batch::{DEFAULT_CHUNK_FRAMES, DataBatch, StreamingDataBatcher, frame_to_nautilus_data};
-pub use decode::{DecodedFrame, HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
+pub use decode::{
+    DecodedFrame, HistoricalDataDecoder, HyperliquidL2ParquetDecoder, default_decoder_for_venue,
+};
 pub use reader::{BATCH_SIZE, Frame, Level, ReplayError, ReplayReader};

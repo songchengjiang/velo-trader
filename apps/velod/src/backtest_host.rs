@@ -116,6 +116,10 @@ pub enum BacktestControl {
     Stop {
         reply: oneshot::Sender<Result<BacktestStatus, CommandError>>,
     },
+    AttachStrategy {
+        strategy: MountedBacktestStrategy,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
     ManualCommand {
         command: CompiledCommand,
         instrument: Option<String>,
@@ -214,6 +218,11 @@ impl BacktestHostHandle {
     }
 
     #[must_use]
+    pub fn subscribe_status(&self) -> watch::Receiver<BacktestStatus> {
+        self.status_rx.clone()
+    }
+
+    #[must_use]
     pub fn backtest_status(&self) -> BacktestStatus {
         self.status_rx.borrow().clone()
     }
@@ -268,6 +277,21 @@ impl BacktestHostHandle {
             return res;
         }
         Ok(self.backtest_status())
+    }
+
+    pub async fn attach_strategy(
+        &self,
+        strategy: MountedBacktestStrategy,
+    ) -> Result<(), CommandError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(BacktestControl::AttachStrategy {
+                strategy,
+                reply: tx,
+            })
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
+        rx.await
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
     }
 
     pub async fn execute_manual_command(
@@ -391,6 +415,12 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                 "Backtest batch mode does not support resume",
                             )));
                         }
+                        BacktestControl::AttachStrategy { reply, .. } => {
+                            let _ = reply.send(Err(CommandError::new(
+                                "backtest_already_running",
+                                "Mount strategies with `strat start` before running `backtest start`",
+                            )));
+                        }
                         BacktestControl::ManualCommand { reply, .. } => {
                             let _ = reply.send(Err(CommandError::new(
                                 "unsupported_in_backtest",
@@ -465,6 +495,32 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                         BacktestControl::Stop { reply } => {
                             was_stopped = true;
                             stopped_reply = Some(reply);
+                        }
+                        BacktestControl::AttachStrategy { strategy, reply } => {
+                            let id = strategy.strategy_id;
+                            let telemetry = strategy.telemetry.clone();
+                            let bridge = VeloStrategyBridge::new_backtest(
+                                id,
+                                strategy.subscriptions,
+                                strategy.handler,
+                                cfg.latency_ms,
+                                cfg.risk_gate.clone(),
+                                telemetry.clone(),
+                            );
+                            let res = engine
+                                .add_strategy(bridge)
+                                .map_err(|e| CommandError::new("strategy_attach_failed", e.to_string()));
+                            if res.is_ok() {
+                                telemetries.push(telemetry);
+                                if ran_any_chunk
+                                    && let Some(mut actor) =
+                                        try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
+                                {
+                                    use nautilus_common::component::Component;
+                                    let _ = actor.start();
+                                }
+                            }
+                            let _ = reply.send(res);
                         }
                         BacktestControl::ManualCommand {
                             command,

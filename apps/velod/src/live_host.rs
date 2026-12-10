@@ -40,7 +40,7 @@ use nautilus_model::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
-    reports::{OrderStatusReport, PositionStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
@@ -52,10 +52,10 @@ use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
         CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchResult,
-        CommandError, CommandResult, ExchangeResult, FundingPayment, MarginAdjustment,
-        MarginSettings, MarginSettingsChange, PendingOrder, PendingOrders, PositionDetails,
-        RecoveryState, RecoveryStatus, TwapCancelResult, TwapHistoryRow,
-        TwapPlacedResult,
+        CommandError, CommandResult, ExchangeResult, FundingPayment, InstrumentInfo,
+        InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange, MarketProduct,
+        PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
+        TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
     },
 };
 use velo_venues::{
@@ -455,6 +455,58 @@ impl LiveNodeContext {
         self.node_handle.state() == NodeState::Running
     }
 
+    /// Waits until `LiveNode` reaches `NodeState::Running` (or fails/times out).
+    pub async fn wait_until_running(&self, max_wait: Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            match self.node_handle.state() {
+                NodeState::Running => return Ok(()),
+                NodeState::ShuttingDown | NodeState::Stopped => {
+                    anyhow::bail!("LiveNode stopped before reaching Running state");
+                }
+                _ => {
+                    if tokio::time::Instant::now() >= deadline {
+                        anyhow::bail!("Timed out waiting for LiveNode startup");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+
+    /// Returns a cloned handle to the shared [`RiskAdmissionGate`].
+    #[must_use]
+    pub fn risk_gate(&self) -> RiskAdmissionGate {
+        self.risk_gate.clone()
+    }
+
+    /// Returns the optional [`VeloIntentDatabase`] handle.
+    #[must_use]
+    pub fn intent_db(&self) -> Option<VeloIntentDatabase> {
+        self.intent_db.clone()
+    }
+
+    /// Dynamically creates and starts a [`crate::bridge::VeloStrategyBridge`] on this `LiveNode`
+    /// via Nautilus `Controller::create_strategy(bridge, true)`.
+    pub fn attach_strategy(
+        &self,
+        bridge: crate::bridge::VeloStrategyBridge,
+    ) -> Result<(), CommandError> {
+        self.controller
+            .borrow_mut()
+            .create_strategy(bridge, true)
+            .map(|_| ())
+            .map_err(|e| CommandError::new("strategy_attach_failed", e.to_string()))
+    }
+
+    /// Dynamically stops and removes a strategy from this `LiveNode` via Nautilus `Controller`.
+    pub fn remove_strategy(&self, strategy_id: &StrategyId) -> Result<(), CommandError> {
+        let ctrl = self.controller.borrow_mut();
+        let _ = ctrl.stop_strategy(strategy_id);
+        ctrl.remove_strategy(strategy_id)
+            .map_err(|e| CommandError::new("strategy_detach_failed", e.to_string()))
+    }
+
     /// Returns the `VenueExtension` for `venue` (or the primary venue).
     #[must_use]
     pub fn extension(&self, venue: Option<Venue>) -> Option<Arc<dyn VenueExtension>> {
@@ -581,6 +633,11 @@ impl LiveNodeContext {
         };
 
         match &command.action {
+            Action::Use { symbol } => {
+                let inst = self.resolve_instrument(symbol)?;
+                result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
+                return Ok(result);
+            }
             Action::Halt => {
                 let status = self
                     .risk_gate
@@ -609,18 +666,70 @@ impl LiveNodeContext {
                 order_id,
                 start_ms,
                 end_ms,
-                ..
+                page,
             } => {
                 let effective_inst = instrument.as_deref().or(instrument_query);
                 match target.as_str() {
+                    "instrument" => {
+                        let q = effective_inst.ok_or_else(|| {
+                            CommandError::new(
+                                "instrument_required",
+                                "Select an instrument first with `use <symbol>` or run `query instruments`.",
+                            )
+                        })?;
+                        let inst = self.resolve_instrument(q)?;
+                        result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
+                    }
+                    "instruments" => {
+                        let all: Vec<InstrumentInfo> = {
+                            let cache = self.cache.borrow();
+                            let mut items: Vec<InstrumentInfo> = cache
+                                .instruments(&self.primary_venue, None)
+                                .into_iter()
+                                .map(instrument_to_info)
+                                .collect();
+                            items.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                            items
+                        };
+                        let per_page = 50_u32;
+                        let total = all.len();
+                        let pages = (total.div_ceil(per_page as usize)).max(1) as u32;
+                        let requested = page.unwrap_or(1).clamp(1, pages);
+                        let start = ((requested - 1) * per_page) as usize;
+                        let slice = all.into_iter().skip(start).take(per_page as usize).collect();
+                        result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
+                            page: requested,
+                            page_size: per_page,
+                            total: total as u32,
+                            instruments: slice,
+                        }));
+                    }
+                    "status" | "recovery" => {
+                        result.exchange = Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
+                    }
                     "risk" => {
                         result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
                     }
-                    "recovery" => {
-                        result.exchange = Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
-                    }
                     "pending" => {
                         result.exchange = Some(ExchangeResult::PendingOrders(self.pending_orders()));
+                    }
+                    "fills" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        let fills = self.query_fills_from_cache(
+                            inst.as_ref().map(Instrument::id),
+                            *start_ms,
+                            *end_ms,
+                        );
+                        result.exchange = Some(ExchangeResult::Fills(fills));
+                    }
+                    "history" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        let history = self.query_order_history_from_cache(inst.as_ref().map(Instrument::id));
+                        result.exchange = Some(ExchangeResult::OrderHistory(history));
                     }
                     "quote" => {
                         let inst = self.resolve_instrument(effective_inst.unwrap_or("BTC"))?;
@@ -1182,6 +1291,340 @@ impl LiveNodeContext {
             .and_then(|o| order_to_status_report(&o, self.account_id))
     }
 
+    fn query_order_history_from_cache(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Vec<OrderStatusReport> {
+        let cache = self.cache.borrow();
+        let mut out: Vec<OrderStatusReport> = cache
+            .orders(None, instrument_id.as_ref(), None, None, None)
+            .into_iter()
+            .filter_map(|o| order_to_status_report(&o, self.account_id))
+            .collect();
+        out.sort_by_key(|r| r.ts_last);
+        out
+    }
+
+    fn query_fills_from_cache(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    ) -> Vec<FillReport> {
+        let cache = self.cache.borrow();
+        let mut fills = Vec::new();
+        for order in cache.orders(None, instrument_id.as_ref(), None, None, None) {
+            for event in order.events() {
+                if let nautilus_model::events::OrderEventAny::Filled(filled) = event {
+                    let ts_ms = filled.ts_event.as_millis();
+                    if start_ms.is_some_and(|s| ts_ms < s) || end_ms.is_some_and(|e| ts_ms > e) {
+                        continue;
+                    }
+                    let commission = filled
+                        .commission
+                        .unwrap_or_else(|| nautilus_model::types::Money::new(0.0, filled.currency));
+                    fills.push(FillReport::new(
+                        filled.account_id,
+                        filled.instrument_id,
+                        filled.venue_order_id,
+                        filled.trade_id,
+                        filled.order_side,
+                        filled.last_qty,
+                        filled.last_px,
+                        commission,
+                        filled.liquidity_side,
+                        Some(filled.client_order_id),
+                        None,
+                        filled.ts_event,
+                        filled.ts_init,
+                        None,
+                    ));
+                }
+            }
+        }
+        fills.sort_by_key(|f| f.ts_event);
+        fills
+    }
+
+    /// Executes a TS strategy trade command through a live [`crate::bridge::VeloStrategyBridge`]
+    /// registered on this [`LiveNode`] (or `VenueExtension` for native TWAP).
+    pub async fn execute_strategy_command(
+        &self,
+        strategy_id: StrategyId,
+        command: &CompiledCommand,
+        instrument: &InstrumentAny,
+    ) -> Result<CommandResult, CommandError> {
+        self.require_running()?;
+        let mut result = CommandResult {
+            command: command.clone(),
+            limit: None,
+            quote: None,
+            market_estimate: None,
+            exchange: None,
+        };
+
+        match &command.action {
+            Action::Cancel { order_id } => {
+                let cid = ClientOrderId::from(order_id.as_str());
+                let rx = {
+                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                        &strategy_id.inner(),
+                    )
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
+                    bridge
+                        .cancel_strategy_order(cid, None)
+                        .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?
+                };
+                match timeout(ORDER_ACK_TIMEOUT, rx).await {
+                    Ok(Ok(ManualActionAck::Confirmed)) => {
+                        result.exchange = Some(ExchangeResult::Cancel(CancelResult {
+                            order_id: order_id.to_string(),
+                        }));
+                        return Ok(result);
+                    }
+                    Ok(Ok(ManualActionAck::Rejected(reason))) => {
+                        return Err(CommandError::new("cancel_rejected", reason));
+                    }
+                    _ => {
+                        return Err(CommandError::new(
+                            "cancel_timeout",
+                            "Cancel timed out waiting for acknowledgment",
+                        ));
+                    }
+                }
+            }
+            Action::CancelAll => {
+                {
+                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                        &strategy_id.inner(),
+                    )
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
+                    bridge
+                        .cancel_all_strategy_orders(instrument.id(), None)
+                        .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+                }
+                result.exchange = Some(ExchangeResult::CancelBatch(CancelBatchResult {
+                    canceled: 0,
+                    rejected: 0,
+                    unknown: 0,
+                    not_sent: 0,
+                    items: vec![],
+                }));
+                return Ok(result);
+            }
+            Action::Amend {
+                order_id,
+                price,
+                amount,
+            } => {
+                let cid = ClientOrderId::from(order_id.as_str());
+                let new_px = price
+                    .as_ref()
+                    .and_then(|p| p.literal())
+                    .map(|s| {
+                        s.parse::<nautilus_model::types::Price>()
+                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                    })
+                    .transpose()?;
+                let new_qty = amount
+                    .as_ref()
+                    .and_then(|a| a.literal())
+                    .map(|s| {
+                        s.parse::<nautilus_model::types::Quantity>()
+                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                    })
+                    .transpose()?;
+                let rx = {
+                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                        &strategy_id.inner(),
+                    )
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
+                    bridge
+                        .modify_strategy_order(cid, new_qty, new_px, None, None)
+                        .map_err(|e| CommandError::new("modify_failed", e.to_string()))?
+                };
+                match timeout(ORDER_ACK_TIMEOUT, rx).await {
+                    Ok(Ok(ManualActionAck::Confirmed)) => return Ok(result),
+                    Ok(Ok(ManualActionAck::Rejected(reason))) => {
+                        return Err(CommandError::new("modify_rejected", reason));
+                    }
+                    _ => {
+                        return Err(CommandError::new(
+                            "modify_timeout",
+                            "Modify timed out waiting for acknowledgment",
+                        ));
+                    }
+                }
+            }
+            Action::NativeTwap { .. } | Action::CancelTwap { .. } => {
+                return self
+                    .execute_manual_command(command, Some(instrument.raw_symbol().as_str()))
+                    .await;
+            }
+            _ => {}
+        }
+
+        let quote = self.query_quote(instrument).await.ok();
+        let (avail_balance, open_pos) = {
+            let cache = self.cache.borrow();
+            let balance = cache
+                .account(&self.account_id)
+                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
+                .map(|m| m.as_decimal());
+            let pos = cache
+                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
+                .into_iter()
+                .find(|p| !p.quantity.is_zero())
+                .map(|p| {
+                    let side = match p.side {
+                        PositionSide::Short => OrderSide::Sell,
+                        _ => OrderSide::Buy,
+                    };
+                    (side, p.quantity.as_decimal().abs())
+                });
+            (balance, pos)
+        };
+        let planned = OrderPlanner::plan(
+            command,
+            &PlanContext {
+                trader_id: self.trader_id,
+                strategy_id,
+                instrument,
+                quote,
+                mark_price: None,
+                available_quote_balance: avail_balance,
+                open_position_qty: open_pos,
+                ts_init: get_atomic_clock_realtime().get_time_ns(),
+            },
+        )?;
+
+        match planned {
+            PlannedSubmission::Single {
+                order,
+                params,
+                risk,
+            } => {
+                {
+                    let cache = self.cache.borrow();
+                    self.risk_gate.admit(&cache, &risk)?;
+                }
+                let pos_id = if order.is_reduce_only() {
+                    let cache = self.cache.borrow();
+                    cache
+                        .positions_open(
+                            None,
+                            Some(&order.instrument_id()),
+                            Some(&strategy_id),
+                            None,
+                            None,
+                        )
+                        .into_iter()
+                        .find(|p| !p.quantity.is_zero())
+                        .map(|p| p.id)
+                } else {
+                    None
+                };
+                let rx = {
+                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                        &strategy_id.inner(),
+                    )
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
+                    bridge
+                        .submit_strategy_order(order, pos_id, None, params)
+                        .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+                };
+                let ack = timeout(ORDER_ACK_TIMEOUT, rx)
+                    .await
+                    .map_err(|_| {
+                        CommandError::new(
+                            "order_outcome_unknown",
+                            "Strategy order timed out waiting for acknowledgment",
+                        )
+                    })?
+                    .map_err(|_| {
+                        CommandError::new(
+                            "order_outcome_unknown",
+                            "Strategy order acknowledgment channel closed",
+                        )
+                    })?;
+                match ack {
+                    ManualOrderAck::Accepted { report, .. }
+                    | ManualOrderAck::Filled { report, .. } => {
+                        if let Some(r) = report {
+                            result.exchange = Some(ExchangeResult::Order(r));
+                        }
+                    }
+                    ManualOrderAck::Denied { reason, .. } => {
+                        return Err(denial_reason_to_cmd(&reason));
+                    }
+                    ManualOrderAck::Rejected { reason, .. } => {
+                        return Err(CommandError::new("order_rejected", reason));
+                    }
+                }
+            }
+            PlannedSubmission::List {
+                orders,
+                params,
+                risk,
+            } => {
+                {
+                    let cache = self.cache.borrow();
+                    self.risk_gate.admit(&cache, &risk)?;
+                }
+                let receivers = {
+                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                        &strategy_id.inner(),
+                    )
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
+                    bridge
+                        .submit_strategy_order_list(orders, None, None, params)
+                        .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+                };
+                let mut reports = Vec::with_capacity(receivers.len());
+                for (_, rx) in receivers {
+                    let ack = timeout(ORDER_ACK_TIMEOUT, rx)
+                        .await
+                        .map_err(|_| {
+                            CommandError::new(
+                                "order_outcome_unknown",
+                                "Strategy order list timed out waiting for acknowledgment",
+                            )
+                        })?
+                        .map_err(|_| {
+                            CommandError::new(
+                                "order_outcome_unknown",
+                                "Strategy order list acknowledgment channel closed",
+                            )
+                        })?;
+                    match ack {
+                        ManualOrderAck::Accepted { report: Some(r), .. }
+                        | ManualOrderAck::Filled { report: Some(r), .. } => reports.push(r),
+                        ManualOrderAck::Denied { reason, .. } => {
+                            return Err(denial_reason_to_cmd(&reason));
+                        }
+                        ManualOrderAck::Rejected { reason, .. } => {
+                            return Err(CommandError::new("order_rejected", reason));
+                        }
+                        _ => {}
+                    }
+                }
+                result.exchange = Some(ExchangeResult::Orders(reports));
+            }
+        }
+
+        Ok(result)
+    }
+
     /// Resolves the manual-desk-owned open position ID when `order` is `reduce_only`.
     fn resolve_reduce_only_position_id(
         &self,
@@ -1551,7 +1994,7 @@ fn venue_err_to_cmd(err: velo_venues::VenueError) -> CommandError {
     CommandError::new(err.code(), err.to_string())
 }
 
-fn order_to_status_report(order: &OrderAny, default_account: AccountId) -> Option<OrderStatusReport> {
+pub fn order_to_status_report(order: &OrderAny, default_account: AccountId) -> Option<OrderStatusReport> {
     let account_id = order.account_id().unwrap_or(default_account);
     let venue_order_id = order
         .venue_order_id()
@@ -1585,6 +2028,22 @@ fn order_to_status_report(order: &OrderAny, default_account: AccountId) -> Optio
         report = report.with_post_only(true);
     }
     Some(report)
+}
+
+/// Converts a Nautilus [`InstrumentAny`] into the CLI [`InstrumentInfo`] summary.
+#[must_use]
+pub fn instrument_to_info(inst: &InstrumentAny) -> InstrumentInfo {
+    let product = match inst {
+        InstrumentAny::CryptoPerpetual(_) => MarketProduct::Perpetual,
+        _ => MarketProduct::Spot,
+    };
+    InstrumentInfo {
+        symbol: inst.raw_symbol().as_str().to_owned(),
+        instrument: inst.id(),
+        product,
+        price_increment: inst.price_increment(),
+        size_increment: inst.size_increment(),
+    }
 }
 
 /// Helper loading credentials for a `(venue, environment)` via [`CredentialsStore`].

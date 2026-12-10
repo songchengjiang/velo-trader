@@ -27,6 +27,20 @@ pub enum BookFeedMode {
     Compact,
 }
 
+impl std::str::FromStr for BookFeedMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "l2Book" | "snapshot" | "Snapshot" => Ok(Self::Snapshot),
+            "l2" | "compact" | "Compact" => Ok(Self::Compact),
+            other => Err(format!(
+                "Invalid book feed '{other}'; expected 'l2Book' or 'l2'"
+            )),
+        }
+    }
+}
+
 /// Options controlling how a [`VenuePlugin`] registers live clients into a [`LiveNodeBuilder`].
 #[derive(Clone, Debug)]
 pub struct VenueLiveOptions {
