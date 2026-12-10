@@ -50,7 +50,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use nautilus_network::{
-    ConnectionUrl, SocketStateSink,
+    ConnectionUrl, SocketState, SocketStateSink,
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
@@ -130,6 +130,20 @@ pub(super) enum AssetContextDataType {
     OpenInterest,
 }
 
+struct StateCallback(Arc<dyn Fn(SocketState) + Send + Sync>);
+
+impl Clone for StateCallback {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for StateCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StateCallback(..)")
+    }
+}
+
 /// Hyperliquid WebSocket client.
 ///
 /// Orchestrates WebSocket connection and subscriptions using a command-based architecture,
@@ -172,6 +186,7 @@ pub struct HyperliquidWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    state_callback: Option<StateCallback>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -213,6 +228,7 @@ impl Clone for HyperliquidWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            state_callback: self.state_callback.clone(),
         }
     }
 }
@@ -295,6 +311,7 @@ impl HyperliquidWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            state_callback: None,
         }
     }
 
@@ -302,6 +319,16 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub fn with_state_sink(mut self, state_sink: SocketStateSink) -> Self {
         self.socket_sink = Some(state_sink);
+        self
+    }
+
+    /// Attaches an observer invoked on every socket state edge alongside `SocketControl`.
+    #[must_use]
+    pub fn with_state_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(SocketState) + Send + Sync + 'static,
+    {
+        self.state_callback = Some(StateCallback(Arc::new(callback)));
         self
     }
 
@@ -405,18 +432,28 @@ impl HyperliquidWebSocketClient {
             max_frame_size_bytes: None,
         };
         let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
+        let base_sink = self
+            .socket_control
+            .as_ref()
+            .map(SocketControl::sink)
+            .or_else(|| self.socket_sink.clone());
+        let state_sink = match (base_sink, self.state_callback.clone()) {
+            (Some(sink), Some(callback)) => {
+                Some(sink.with_callback(move |state| (callback.0)(state)))
+            }
+            (Some(sink), None) => Some(sink),
+            (None, Some(callback)) => {
+                Some(SocketStateSink::new(move |state| (callback.0)(state)))
+            }
+            (None, None) => None,
+        };
         let client_result = WebSocketClient::builder()
             .config(cfg)
             .message_handler(message_handler)
             .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)
-            .maybe_state_sink(
-                self.socket_control
-                    .as_ref()
-                    .map(SocketControl::sink)
-                    .or_else(|| self.socket_sink.clone()),
-            )
+            .maybe_state_sink(state_sink)
             .connect()
             .await;
         let client = match client_result {

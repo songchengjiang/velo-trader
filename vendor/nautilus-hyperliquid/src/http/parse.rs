@@ -866,6 +866,15 @@ pub fn create_instrument_from_def(
             let quote_currency = get_currency(&def.quote);
             let min_notional = Some(min_order_notional(quote_currency)?);
 
+            let mut perp_info = IndexMap::new();
+            if let Some(max_leverage) = def.max_leverage.filter(|&m| m > 0) {
+                perp_info.insert(
+                    crate::velo::MAX_LEVERAGE_INFO_KEY.to_string(),
+                    json!(max_leverage),
+                );
+            }
+            let info = info_with_asset_index(Some(perp_info), def.asset_index);
+
             Some(InstrumentAny::CryptoPerpetual(
                 CryptoPerpetual::builder()
                     .instrument_id(instrument_id)
@@ -879,7 +888,7 @@ pub fn create_instrument_from_def(
                     .price_increment(price_increment)
                     .size_increment(size_increment)
                     .maybe_min_notional(min_notional)
-                    .info(info_with_asset_index(None, def.asset_index))
+                    .info(info)
                     // Identical to ts_init for now
                     .ts_event(ts_init)
                     .ts_init(ts_init)

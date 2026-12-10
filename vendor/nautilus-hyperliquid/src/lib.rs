@@ -77,6 +77,7 @@ pub mod factories;
 pub mod http;
 pub mod outcome_settlement;
 pub mod signing;
+pub mod velo;
 pub mod websocket;
 
 mod book;

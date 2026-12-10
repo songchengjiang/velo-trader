@@ -34,6 +34,7 @@ use crate::{
     config::{HyperliquidDataClientConfig, HyperliquidExecutionClientConfig},
     data::HyperliquidDataClient,
     execution::HyperliquidExecutionClient,
+    velo::{HyperliquidDataVeloConfig, HyperliquidExecutionVeloConfig},
 };
 
 impl ClientConfig for HyperliquidDataClientConfig {
@@ -169,6 +170,114 @@ impl ExecutionClientFactory for HyperliquidExecutionClientFactory {
         );
 
         let client = HyperliquidExecutionClient::new(core, hyperliquid_config)?;
+        Ok(Box::new(client))
+    }
+
+    fn name(&self) -> &'static str {
+        HYPERLIQUID
+    }
+
+    fn config_type(&self) -> &'static str {
+        "HyperliquidExecutionClientConfig"
+    }
+}
+
+/// Factory for creating Velo-instrumented [`HyperliquidDataClient`] instances.
+#[derive(Clone, Debug, Default)]
+pub struct HyperliquidVeloDataClientFactory {
+    velo_config: HyperliquidDataVeloConfig,
+}
+
+impl HyperliquidVeloDataClientFactory {
+    /// Creates a new factory backed by the supplied Velo market-health hooks.
+    #[must_use]
+    pub const fn new(velo_config: HyperliquidDataVeloConfig) -> Self {
+        Self { velo_config }
+    }
+}
+
+impl DataClientFactory for HyperliquidVeloDataClientFactory {
+    fn create(
+        &self,
+        name: &str,
+        config: &dyn ClientConfig,
+        _cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn DataClient>> {
+        let hyperliquid_config = config
+            .as_any()
+            .downcast_ref::<HyperliquidDataClientConfig>()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid config type for HyperliquidVeloDataClientFactory. Expected HyperliquidDataClientConfig, was {config:?}",
+                )
+            })?
+            .clone();
+
+        let client_id = ClientId::from(name);
+        let client =
+            HyperliquidDataClient::new_with_velo(client_id, hyperliquid_config, self.velo_config.clone())?;
+        Ok(Box::new(client))
+    }
+
+    fn name(&self) -> &'static str {
+        HYPERLIQUID
+    }
+
+    fn config_type(&self) -> &'static str {
+        "HyperliquidDataClientConfig"
+    }
+}
+
+/// Factory for creating Velo-instrumented [`HyperliquidExecutionClient`] instances.
+#[derive(Clone, Debug, Default)]
+pub struct HyperliquidVeloExecutionClientFactory {
+    velo_config: HyperliquidExecutionVeloConfig,
+}
+
+impl HyperliquidVeloExecutionClientFactory {
+    /// Creates a new factory backed by the supplied Velo execution hooks and handle slot.
+    #[must_use]
+    pub const fn new(velo_config: HyperliquidExecutionVeloConfig) -> Self {
+        Self { velo_config }
+    }
+}
+
+impl ExecutionClientFactory for HyperliquidVeloExecutionClientFactory {
+    fn create(
+        &self,
+        trader_id: TraderId,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let hyperliquid_config = config
+            .as_any()
+            .downcast_ref::<HyperliquidExecutionClientConfig>()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid config type for HyperliquidVeloExecutionClientFactory. Expected HyperliquidExecutionClientConfig, was {config:?}",
+                )
+            })?
+            .clone();
+
+        let core = ExecutionClientCore::new(
+            trader_id,
+            ClientId::from(name),
+            *HYPERLIQUID_VENUE,
+            OmsType::Netting,
+            hyperliquid_config.account_id,
+            AccountType::Margin,
+            None,
+            cache,
+        );
+
+        let client = HyperliquidExecutionClient::new_with_velo(
+            core,
+            hyperliquid_config,
+            self.velo_config.clone(),
+        )?;
         Ok(Box::new(client))
     }
 

@@ -96,8 +96,13 @@ use crate::{
         parse::derive_outcome_settlements,
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
+    velo::{
+        HyperliquidExecutionGates, HyperliquidExecutionHandle, HyperliquidExecutionVeloConfig,
+        TrailingStopResponseOutcome, apply_close_position_semantics, build_trailing_stop_action,
+        is_close_position_params, parse_trailing_stop_response, requested_grouping,
+    },
     websocket::{
-        ExecutionReport, NautilusWsMessage, USER_STREAMS_ENDPOINT,
+        ExecutionReport, NautilusWsMessage, OrderGuard, SocketState, USER_STREAMS_ENDPOINT,
         client::{HyperliquidWebSocketClient, PostRequestError},
         dispatch::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
@@ -132,6 +137,8 @@ pub struct HyperliquidExecutionClient {
     ws_dispatch_state: Arc<WsDispatchState>,
     staged_brackets: Arc<Mutex<StagedBracketState>>,
     outcome_settlement_tracker: Arc<Mutex<OutcomeSettlementTracker>>,
+    velo_gates: HyperliquidExecutionGates,
+    auto_open_recovery_on_connect: bool,
 }
 
 impl HyperliquidExecutionClient {
@@ -407,6 +414,20 @@ impl HyperliquidExecutionClient {
         core: ExecutionClientCore,
         config: HyperliquidExecutionClientConfig,
     ) -> anyhow::Result<Self> {
+        Self::new_with_velo(core, config, HyperliquidExecutionVeloConfig::default())
+    }
+
+    /// Creates a new [`HyperliquidExecutionClient`] wired with Velo's shared `ActionWriter`,
+    /// `OrderGate`s, and handle slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid or either transport fails to construct.
+    pub fn new_with_velo(
+        core: ExecutionClientCore,
+        config: HyperliquidExecutionClientConfig,
+        velo_config: HyperliquidExecutionVeloConfig,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
 
         let secrets = Secrets::resolve(
@@ -461,6 +482,8 @@ impl HyperliquidExecutionClient {
         }
 
         let ws_url = config.base_url_ws.clone();
+        let velo_gates = velo_config.gates;
+        let state_gates = velo_gates.clone();
         let mut ws_client = HyperliquidWebSocketClient::new(
             ws_url,
             config.environment,
@@ -468,12 +491,29 @@ impl HyperliquidExecutionClient {
             config.transport_backend,
             proxy_url,
         );
-        ws_client = ws_client.with_socket_control(SocketControl::new(
-            core.client_id,
-            Some(*HYPERLIQUID_VENUE),
-            USER_STREAMS_ENDPOINT,
-        ));
+        ws_client = ws_client
+            .with_socket_control(SocketControl::new(
+                core.client_id,
+                Some(*HYPERLIQUID_VENUE),
+                USER_STREAMS_ENDPOINT,
+            ))
+            .with_state_callback(move |state| match state {
+                SocketState::Connected => state_gates.mark_connected(),
+                SocketState::Disconnected => state_gates.mark_disconnected(),
+            })
+            .with_action_limit(velo_config.action_limit, velo_gates.connection.clone())
+            .context("invalid Hyperliquid WebSocket action limit")?;
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
+
+        let resolved_address = http_client.get_account_address()?;
+        velo_config.handle_slot.set(HyperliquidExecutionHandle {
+            ws_client: ws_client.clone(),
+            http_client: http_client.clone(),
+            gates: velo_gates.clone(),
+            account_address: resolved_address,
+            account_id: core.account_id,
+            environment: config.environment,
+        });
 
         let clock = get_atomic_clock_realtime();
         let emitter = ExecutionEventEmitter::new(
@@ -502,7 +542,46 @@ impl HyperliquidExecutionClient {
             ws_dispatch_state: Arc::new(WsDispatchState::new()),
             staged_brackets: Arc::new(Mutex::new(StagedBracketState::default())),
             outcome_settlement_tracker: Arc::new(Mutex::new(OutcomeSettlementTracker::new())),
+            velo_gates,
+            auto_open_recovery_on_connect: velo_config.auto_open_recovery_on_connect,
         })
+    }
+
+    /// Returns a reference to the Velo execution safety gates (`connection`, `recovery`, `opening`).
+    #[must_use]
+    pub fn velo_gates(&self) -> &HyperliquidExecutionGates {
+        &self.velo_gates
+    }
+
+    fn restore_cached_order_cloids(&self) {
+        let orders: Vec<OrderAny> = self
+            .core
+            .cache()
+            .orders(Some(&self.core.venue), None, None, None, None)
+            .into_iter()
+            .map(|order| (*order).clone())
+            .collect();
+        for order in &orders {
+            if order.is_closed() {
+                continue;
+            }
+            let client_order_id = order.client_order_id();
+            let cloid = self
+                .http_client
+                .cached_client_order_id_cloid(&client_order_id)
+                .unwrap_or_else(|| Cloid::from_client_order_id(client_order_id));
+            self.http_client
+                .cache_client_order_id_cloid(client_order_id, cloid);
+            self.ws_client
+                .cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.ws_dispatch_state
+                .register_context(OrderContext::from(order));
+            if let Some(venue_order_id) = order.venue_order_id() {
+                self.ws_dispatch_state
+                    .record_venue_order_id(client_order_id, venue_order_id);
+                self.ws_dispatch_state.insert_accepted(client_order_id);
+            }
+        }
     }
 
     async fn ensure_instruments_initialized_async(&self) -> anyhow::Result<()> {
@@ -810,6 +889,7 @@ impl HyperliquidExecutionClient {
     }
 
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
+        self.velo_gates.mark_disconnected();
         self.begin_session_shutdown();
         self.pending_tasks.begin_shutdown();
 
@@ -1015,6 +1095,15 @@ impl ExecutionClient for HyperliquidExecutionClient {
             return Ok(());
         }
 
+        let opens_exposure = !order.is_reduce_only();
+        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+            Ok(guard) => guard,
+            Err(denial) => {
+                self.emitter.emit_order_denied(&order, &denial.to_string());
+                return Ok(());
+            }
+        };
+
         if let Err(e) = self.validate_order_submission(&order) {
             let reason = submission_validation_reason(&e, ToString::to_string);
 
@@ -1041,6 +1130,114 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
 
         let price_decimals = http_client.get_price_precision_for_symbol(symbol);
+
+        // Route TrailingStopMarket directly to Hyperliquid's native trailingStop action.
+        if order.order_type() == OrderType::TrailingStopMarket {
+            let action = match build_trailing_stop_action(
+                &order,
+                asset,
+                price_decimals,
+                self.config.normalize_prices,
+                cmd.params.as_ref(),
+            ) {
+                Ok(action) => action,
+                Err(e) => {
+                    self.emitter.emit_order_denied(
+                        &order,
+                        &OrderDeniedReason::ValidationFailed {
+                            detail: format!("Trailing stop conversion failed: {e}"),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+            };
+
+            let task_spawner = match self.pending_tasks.spawner() {
+                Ok(spawner) => spawner,
+                Err(e) => {
+                    log::warn!("Skipping Hyperliquid submit_order after shutdown began: {e}");
+                    self.emitter.emit_order_denied(
+                        &order,
+                        &OrderDeniedReason::SubmitFailed {
+                            detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+            };
+
+            let emitter = self.emitter.clone();
+            let clock = self.clock;
+            let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+            if opens_exposure {
+                ws_client = ws_client
+                    .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+            }
+            let dispatch_state = self.ws_dispatch_state.clone();
+            let denied_order = order.clone();
+
+            if let Err(e) = task_spawner.spawn(async move {
+                register_order_context_into(&dispatch_state, &order);
+                emitter.emit_order_submitted(&order);
+
+                match ws_client
+                    .post_action_command(&http_client, &action)
+                    .await
+                    .map_err(classify_post_failure)
+                {
+                    Ok(response) => match parse_trailing_stop_response(&response) {
+                        TrailingStopResponseOutcome::Accepted(oid) => {
+                            let venue_order_id = VenueOrderId::from(oid.to_string());
+                            dispatch_state
+                                .record_venue_order_id(order.client_order_id(), venue_order_id);
+                            dispatch_state.insert_accepted(order.client_order_id());
+                            emitter.emit_order_accepted(
+                                &order,
+                                venue_order_id,
+                                clock.get_time_ns(),
+                            );
+                        }
+                        TrailingStopResponseOutcome::Rejected(reason) => {
+                            emitter.emit_order_rejected(
+                                &order,
+                                &reason,
+                                clock.get_time_ns(),
+                                false,
+                            );
+                        }
+                        TrailingStopResponseOutcome::Ambiguous(reason) => {
+                            log::warn!(
+                                "Trailing stop outcome unknown for {}: {reason}; awaiting reconciliation",
+                                order.client_order_id()
+                            );
+                        }
+                    },
+                    Err(CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) => {
+                        emitter.emit_order_rejected(&order, &reason, clock.get_time_ns(), false);
+                    }
+                    Err(CommandFailure::Ambiguous(reason)) => {
+                        log::warn!(
+                            "Trailing stop outcome unknown for {}: {reason}; awaiting reconciliation",
+                            order.client_order_id()
+                        );
+                    }
+                }
+            }) {
+                log::warn!("Skipping Hyperliquid submit_order after shutdown began: {e}");
+                self.emitter.emit_order_denied(
+                    &denied_order,
+                    &OrderDeniedReason::SubmitFailed {
+                        detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
+                    }
+                    .to_string(),
+                );
+            }
+
+            return Ok(());
+        }
+
         let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
         let mut hyperliquid_order = match order_to_hyperliquid_request_with_optional_decimals(
             &order,
@@ -1062,6 +1259,26 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 return Ok(());
             }
         };
+
+        let close_position = is_close_position_params(cmd.params.as_ref());
+        if close_position
+            && let Err(e) = apply_close_position_semantics(&order, &mut hyperliquid_order)
+        {
+            self.emitter.emit_order_denied(
+                &order,
+                &OrderDeniedReason::ValidationFailed {
+                    detail: e.to_string(),
+                }
+                .to_string(),
+            );
+            return Ok(());
+        }
+        let grouping = requested_grouping(cmd.params.as_ref()).unwrap_or(if close_position {
+            HyperliquidExchangeGrouping::PositionTpsl
+        } else {
+            HyperliquidExchangeGrouping::Na
+        });
+
         let task_spawner = match self.pending_tasks.spawner() {
             Ok(spawner) => spawner,
             Err(e) => {
@@ -1081,12 +1298,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .unwrap_or_else(|| Cloid::from_client_order_id(order.client_order_id()));
         hyperliquid_order.cloid = Some(cloid);
 
-        match self.quote_converted_size(&order) {
-            Ok(Some(base_size)) => hyperliquid_order.size = base_size,
-            Ok(None) => {}
-            Err(reason) => {
-                self.emitter.emit_order_denied(&order, &reason.to_string());
-                return Ok(());
+        if !close_position {
+            match self.quote_converted_size(&order) {
+                Ok(Some(base_size)) => hyperliquid_order.size = base_size,
+                Ok(None) => {}
+                Err(reason) => {
+                    self.emitter.emit_order_denied(&order, &reason.to_string());
+                    return Ok(());
+                }
             }
         }
 
@@ -1118,18 +1337,23 @@ impl ExecutionClient for HyperliquidExecutionClient {
         }
 
         log::debug!(
-            "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}",
+            "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}, grouping={:?}",
             order.client_order_id(),
             order.order_type(),
             order.order_side(),
             hyperliquid_order.price,
             hyperliquid_order.size,
             hyperliquid_order.kind,
+            grouping,
         );
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client = self.ws_client.clone();
+        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+        if opens_exposure {
+            ws_client = ws_client
+                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+        }
         let cloid_hex = Ustr::from(&cloid.to_hex());
         let dispatch_state = self.ws_dispatch_state.clone();
         let nested_spawner = task_spawner.clone();
@@ -1144,7 +1368,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let action = HyperliquidExchangeAction::Order {
                 orders: vec![hyperliquid_order],
-                grouping: HyperliquidExchangeGrouping::Na,
+                grouping,
                 builder,
             };
             let rejection_route = PostRejectionRoute::new(
@@ -1198,15 +1422,45 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let http_client = self.http_client.clone();
         let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
+        let close_position = is_close_position_params(cmd.params.as_ref());
+        let explicit_grouping = requested_grouping(cmd.params.as_ref());
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+
+        // Gate check BEFORE per-order conversion so disconnected / recovering / halted
+        // lists fail fast and atomically with explicit OrderDenied events.
+        let opens_exposure = orders.iter().any(|o| !o.is_closed() && !o.is_reduce_only());
+        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+            Ok(guard) => guard,
+            Err(denial) => {
+                let reason = denial.to_string();
+                for order in &orders {
+                    if !order.is_closed() {
+                        self.emitter.emit_order_denied(order, &reason);
+                    }
+                }
+                return Ok(());
+            }
+        };
 
         let mut valid_orders = Vec::new();
         let mut hyperliquid_orders = Vec::new();
 
         for order in &orders {
             match self.order_request(order, slippage_bps) {
-                Ok(request) => {
+                Ok(mut request) => {
+                    if close_position
+                        && let Err(e) = apply_close_position_semantics(order, &mut request)
+                    {
+                        self.emitter.emit_order_denied(
+                            order,
+                            &OrderDeniedReason::ValidationFailed {
+                                detail: e.to_string(),
+                            }
+                            .to_string(),
+                        );
+                        continue;
+                    }
                     // Deny MARKET orders without a cached quote, matching
                     // the single-order path.
                     if order.order_type() == OrderType::Market {
@@ -1280,7 +1534,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
         let denied_orders = valid_orders.clone();
 
-        let grouping = determine_order_list_grouping(&valid_orders);
+        let grouping = explicit_grouping.unwrap_or_else(|| {
+            if close_position {
+                HyperliquidExchangeGrouping::PositionTpsl
+            } else {
+                determine_order_list_grouping(&valid_orders)
+            }
+        });
         log::debug!("Order list grouping: {grouping:?}");
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
@@ -1304,7 +1564,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client = self.ws_client.clone();
+        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+        if opens_exposure {
+            ws_client = ws_client
+                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+        }
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
         let builder = self.http_client.builder_attribution();
@@ -1376,6 +1640,21 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     reason,
                     self.clock.get_time_ns(),
                     Some(cmd.command_id),
+                );
+                return Ok(());
+            }
+        };
+
+        let opens_exposure = !order.is_reduce_only();
+        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+            Ok(guard) => guard,
+            Err(denial) => {
+                emit_modify_failure(
+                    &self.emitter,
+                    &cmd,
+                    venue_order_id,
+                    CommandFailure::not_sent(denial.to_string()),
+                    self.clock.get_time_ns(),
                 );
                 return Ok(());
             }
@@ -1594,7 +1873,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
         hyperliquid_order.cloid = Some(cloid);
 
         let dispatch_state = self.ws_dispatch_state.clone();
-        let ws_client = self.ws_client.clone();
+        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+        if opens_exposure {
+            ws_client = ws_client
+                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+        }
 
         if let Some(cloid) = hyperliquid_order.cloid {
             http_client.cache_client_order_id_cloid(client_order_id, cloid);
@@ -1721,8 +2004,21 @@ impl ExecutionClient for HyperliquidExecutionClient {
             return Ok(());
         }
 
+        let cancel_guard = match self.velo_gates.acquire_cancel_guard() {
+            Ok(guard) => guard,
+            Err(denial) => {
+                emit_cancel_failure(
+                    &emitter,
+                    &entry,
+                    CommandFailure::not_sent(denial.to_string()),
+                    clock.get_time_ns(),
+                );
+                return Ok(());
+            }
+        };
+
         let http_client = self.http_client.clone();
-        let ws_client = self.ws_client.clone();
+        let ws_client = self.ws_client.clone().with_action_guard(cancel_guard);
         let rejected_entry = entry.clone();
 
         if !self.spawn_task("cancel_order", async move {
@@ -1844,8 +2140,24 @@ impl ExecutionClient for HyperliquidExecutionClient {
             return Ok(());
         }
 
+        let cancel_guard = match self.velo_gates.acquire_cancel_guard() {
+            Ok(guard) => guard,
+            Err(denial) => {
+                let reason = denial.to_string();
+                for entry in &entries {
+                    emit_cancel_failure(
+                        &emitter,
+                        entry,
+                        CommandFailure::not_sent(reason.clone()),
+                        clock.get_time_ns(),
+                    );
+                }
+                return Ok(());
+            }
+        };
+
         let http_client = self.http_client.clone();
-        let ws_client = self.ws_client.clone();
+        let ws_client = self.ws_client.clone().with_action_guard(cancel_guard);
         let rejected_entries = entries.clone();
 
         if !self.spawn_task("cancel_all_orders", async move {
@@ -1931,10 +2243,26 @@ impl ExecutionClient for HyperliquidExecutionClient {
             })
             .collect();
 
+        let cancel_guard = match self.velo_gates.acquire_cancel_guard() {
+            Ok(guard) => guard,
+            Err(denial) => {
+                let reason = denial.to_string();
+                for entry in &entries {
+                    emit_cancel_failure(
+                        &self.emitter,
+                        entry,
+                        CommandFailure::not_sent(reason.clone()),
+                        self.clock.get_time_ns(),
+                    );
+                }
+                return Ok(());
+            }
+        };
+
         let http_client = self.http_client.clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client = self.ws_client.clone();
+        let ws_client = self.ws_client.clone().with_action_guard(cancel_guard);
 
         let rejected_entries = entries.clone();
 
@@ -2192,6 +2520,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             });
 
         self.ensure_instruments_initialized_async().await?;
+        self.restore_cached_order_cloids();
         let ready_bracket_parents = self.restore_staged_brackets();
 
         let setup = async {
@@ -2246,6 +2575,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
             log::warn!("Outcome settlement polling not started: {e}");
         }
 
+        if self.auto_open_recovery_on_connect {
+            self.velo_gates.mark_recovery_ready();
+        }
         self.core.set_connected();
         setup_guard.disarm();
 
@@ -2891,6 +3223,7 @@ impl HyperliquidExecutionClient {
         let http_client = self.http_client.clone();
         let builder = self.http_client.builder_attribution();
         let clock = self.clock;
+        let velo_gates = self.velo_gates.clone();
         let session_spawner = self
             .session_tasks
             .spawner()
@@ -3159,6 +3492,9 @@ impl HyperliquidExecutionClient {
                                     "Recovered {} execution reports missed while disconnected",
                                     reports.len(),
                                 );
+                                if velo_gates.connection.state().ready {
+                                    velo_gates.mark_recovery_ready();
+                                }
                             })
                             .inspect_err(|e| {
                                 log::error!(
@@ -4346,6 +4682,11 @@ pub fn validate_order_for_hyperliquid(order: &OrderAny) -> anyhow::Result<()> {
         HYPERLIQUID_SUPPORTED_ORDER_TYPES.contains(&order_type),
         unsupported_type,
     );
+
+    // Trailing stops are venue-managed perpetual actions on Hyperliquid.
+    if order_type == OrderType::TrailingStopMarket && product_type != HyperliquidProductType::Perp {
+        anyhow::bail!("Trailing stops require a perpetual market: {symbol}");
+    }
 
     // HIP-4 outcomes are fully-collateralized side tokens with no margin,
     // funding, or trigger machinery. Reject features that don't apply.

@@ -87,11 +87,12 @@ use crate::{
         parse::parse_recent_trade,
     },
     websocket::{
-        DATA_STREAMS_ENDPOINT,
+        DATA_STREAMS_ENDPOINT, SocketState,
         book::{BookStreamOptions, BookStreamUse},
         client::HyperliquidWebSocketClient,
         messages::NautilusWsMessage,
     },
+    velo::{HyperliquidDataGates, HyperliquidDataHandle, HyperliquidDataVeloConfig},
 };
 
 #[derive(Debug)]
@@ -116,6 +117,7 @@ pub struct HyperliquidDataClient {
     book_sync: BookSyncTracker,
     compact_book_publications: AHashMap<(InstrumentId, BookStreamUse), CancellationToken>,
     compact_book_command_tail: Option<tokio::sync::oneshot::Receiver<()>>,
+    velo_gates: HyperliquidDataGates,
 }
 
 impl HyperliquidDataClient {
@@ -125,6 +127,19 @@ impl HyperliquidDataClient {
     ///
     /// Returns an error if the HTTP client fails to initialize.
     pub fn new(client_id: ClientId, config: HyperliquidDataClientConfig) -> anyhow::Result<Self> {
+        Self::new_with_velo(client_id, config, HyperliquidDataVeloConfig::default())
+    }
+
+    /// Creates a new [`HyperliquidDataClient`] instance with Velo market-health hooks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the HTTP client fails to initialize.
+    pub fn new_with_velo(
+        client_id: ClientId,
+        config: HyperliquidDataClientConfig,
+        velo_config: HyperliquidDataVeloConfig,
+    ) -> anyhow::Result<Self> {
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();
 
@@ -172,11 +187,23 @@ impl HyperliquidDataClient {
             proxy_url,
             config.book_feed,
         );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
-            client_id,
-            Some(*HYPERLIQUID_VENUE),
-            DATA_STREAMS_ENDPOINT,
-        ));
+        let velo_gates = velo_config.gates;
+        let state_gates = velo_gates.clone();
+        let ws_client = ws_client
+            .with_socket_control(SocketControl::new(
+                client_id,
+                Some(*HYPERLIQUID_VENUE),
+                DATA_STREAMS_ENDPOINT,
+            ))
+            .with_state_callback(move |state| match state {
+                SocketState::Connected => state_gates.mark_connected(),
+                SocketState::Disconnected => state_gates.mark_disconnected(),
+            });
+        velo_config.handle_slot.set(HyperliquidDataHandle {
+            gates: velo_gates.clone(),
+            http_client: http_client.clone(),
+            environment: config.environment,
+        });
         let mut stream_health_monitor = MarketDataStreamHealthMonitor::new(
             Duration::from_secs(config.stale_stream_receive_timeout_secs),
             Duration::from_secs(config.stale_stream_warning_cooldown_secs),
@@ -223,6 +250,7 @@ impl HyperliquidDataClient {
             book_sync: BookSyncTracker::default(),
             compact_book_publications: AHashMap::new(),
             compact_book_command_tail: None,
+            velo_gates,
         })
     }
 
@@ -468,6 +496,7 @@ impl HyperliquidDataClient {
         let book_sync = self.book_sync.clone();
         let snapshot_timeout = self.book_snapshot_timeout();
         let book_tasks = self.pending_tasks.spawner()?;
+        let velo_gates = self.velo_gates.clone();
 
         self.session_tasks.spawn(async move {
             log::debug!("Hyperliquid stream health monitor started");
@@ -482,6 +511,10 @@ impl HyperliquidDataClient {
                         let events = stream_health
                             .lock()
                             .check_stale(Instant::now(), clock.get_time_ns());
+
+                        for event in &events {
+                            velo_gates.mark_instrument_stale(event.instrument_id);
+                        }
 
                         handle_stream_health_events(
                             &ws_client,
@@ -662,6 +695,7 @@ impl HyperliquidDataClient {
         let book_sync = self.book_sync.clone();
         let snapshot_timeout = self.book_snapshot_timeout();
         let book_tasks = self.pending_tasks.spawner()?;
+        let velo_gates = self.velo_gates.clone();
 
         self.session_tasks.spawn(async move {
             log::debug!("Hyperliquid WebSocket consumption loop started");
@@ -683,6 +717,7 @@ impl HyperliquidDataClient {
                                     instrument_id,
                                     ts_event,
                                 );
+                                velo_gates.mark_instrument_fresh(instrument_id);
                             }
 
                             match msg {
