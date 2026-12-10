@@ -17,10 +17,13 @@ edition = "2024"
 rust-version = "1.100.1"
 
 [workspace.dependencies]
+ahash = "0.8"
 anyhow = "1"
 async-trait = "0.1"
+bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 engine-dylib = { path = "crates/engine-dylib" }
+futures = "0.3"
 nautilus-analysis = { version = "=0.69.0", default-features = false }
 nautilus-backtest = { version = "=0.69.0", default-features = false }
 nautilus-common = { version = "=0.69.0", default-features = false }

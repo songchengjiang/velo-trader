@@ -1,3 +1,9 @@
+pub mod intent_db;
+pub mod live_host;
+pub mod manual_desk;
+pub mod order_planner;
+pub mod risk_gate;
+
 use engine_dylib::OfflineKernel;
 use serde::Serialize;
 use thiserror::Error;

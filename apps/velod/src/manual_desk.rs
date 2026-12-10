@@ -1,0 +1,428 @@
+//! Permanent manual trading strategy (`VELO-MANUAL-001`) hosted inside `LiveNode`.
+//!
+//! Routes all interactive CLI orders (`buy`/`sell`, brackets, whole-position `PositionTpsl`,
+//! `Scale`, `TrailingStop`, `amend`, `cancel`, `close`) through the exact same Nautilus
+//! `RiskEngine` / `ExecutionEngine` / `Cache` / `Portfolio` pipeline as TS strategies.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fmt,
+    rc::Rc,
+};
+
+use nautilus_common::actor::{DataActor, DataActorNative};
+use nautilus_core::{Params, UnixNanos};
+use nautilus_model::{
+    enums::OrderStatus,
+    events::{
+        OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
+        OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
+        OrderUpdated,
+    },
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, VenueOrderId},
+    orders::{Order, OrderAny},
+    reports::OrderStatusReport,
+};
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{Strategy, StrategyConfig, StrategyCore},
+};
+use tokio::sync::oneshot;
+
+use crate::{intent_db::VeloIntentDatabase, risk_gate::RiskAdmissionGate};
+
+/// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
+pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";
+
+/// Synchronous acknowledgment delivered back to an awaiting CLI IPC handler.
+#[derive(Clone, Debug)]
+pub enum ManualOrderAck {
+    Accepted {
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        report: Option<OrderStatusReport>,
+    },
+    Filled {
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        report: Option<OrderStatusReport>,
+    },
+    Denied {
+        client_order_id: ClientOrderId,
+        reason: String,
+    },
+    Rejected {
+        client_order_id: ClientOrderId,
+        reason: String,
+    },
+}
+
+/// Outcome delivered back to an awaiting CLI `cancel` or `amend` handler.
+#[derive(Clone, Debug)]
+pub enum ManualActionAck {
+    Confirmed,
+    Rejected(String),
+}
+
+/// Shared single-threaded waiter tables linking `VeloManualDesk` callbacks to IPC futures.
+#[derive(Clone, Default)]
+pub struct ManualDeskWaiters {
+    inner: Rc<RefCell<WaitersInner>>,
+}
+
+#[derive(Default)]
+struct WaitersInner {
+    order_acks: HashMap<ClientOrderId, oneshot::Sender<ManualOrderAck>>,
+    cancel_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
+    modify_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
+}
+
+impl fmt::Debug for ManualDeskWaiters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.borrow();
+        f.debug_struct("ManualDeskWaiters")
+            .field("pending_orders", &inner.order_acks.len())
+            .field("pending_cancels", &inner.cancel_acks.len())
+            .field("pending_modifies", &inner.modify_acks.len())
+            .finish()
+    }
+}
+
+impl ManualDeskWaiters {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_order(&self, client_order_id: ClientOrderId) -> oneshot::Receiver<ManualOrderAck> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.borrow_mut().order_acks.insert(client_order_id, tx);
+        rx
+    }
+
+    pub fn register_cancel(&self, client_order_id: ClientOrderId) -> oneshot::Receiver<ManualActionAck> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.borrow_mut().cancel_acks.insert(client_order_id, tx);
+        rx
+    }
+
+    pub fn register_modify(&self, client_order_id: ClientOrderId) -> oneshot::Receiver<ManualActionAck> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.borrow_mut().modify_acks.insert(client_order_id, tx);
+        rx
+    }
+
+    pub fn resolve_order(&self, client_order_id: &ClientOrderId, ack: ManualOrderAck) {
+        if let Some(tx) = self.inner.borrow_mut().order_acks.remove(client_order_id) {
+            let _ = tx.send(ack);
+        }
+    }
+
+    pub fn resolve_cancel(&self, client_order_id: &ClientOrderId, ack: ManualActionAck) {
+        if let Some(tx) = self.inner.borrow_mut().cancel_acks.remove(client_order_id) {
+            let _ = tx.send(ack);
+        }
+    }
+
+    pub fn resolve_modify(&self, client_order_id: &ClientOrderId, ack: ManualActionAck) {
+        if let Some(tx) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
+            let _ = tx.send(ack);
+        }
+    }
+}
+
+/// Permanent Nautilus [`Strategy`] handling manual CLI trading commands.
+pub struct VeloManualDesk {
+    core: StrategyCore,
+    waiters: ManualDeskWaiters,
+    risk_gate: RiskAdmissionGate,
+    intent_db: Option<VeloIntentDatabase>,
+}
+
+impl fmt::Debug for VeloManualDesk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VeloManualDesk")
+            .field("strategy_id", &MANUAL_DESK_STRATEGY_ID)
+            .field("waiters", &self.waiters)
+            .finish()
+    }
+}
+
+impl VeloManualDesk {
+    /// Creates a new permanent manual desk strategy.
+    #[must_use]
+    pub fn new(
+        waiters: ManualDeskWaiters,
+        risk_gate: RiskAdmissionGate,
+        intent_db: Option<VeloIntentDatabase>,
+    ) -> Self {
+        let config = StrategyConfig {
+            strategy_id: Some(StrategyId::from(MANUAL_DESK_STRATEGY_ID)),
+            order_id_tag: None,
+            ..StrategyConfig::default()
+        };
+        Self {
+            core: StrategyCore::new(config),
+            waiters,
+            risk_gate,
+            intent_db,
+        }
+    }
+
+    /// Submits a single order through the Nautilus `Strategy` pipeline and returns an ACK receiver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Nautilus `Strategy::submit_order` fails.
+    pub fn submit_manual_order(
+        &mut self,
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<oneshot::Receiver<ManualOrderAck>> {
+        let cid = order.client_order_id();
+        let rx = self.waiters.register_order(cid);
+        if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
+            self.waiters.resolve_order(
+                &cid,
+                ManualOrderAck::Denied {
+                    client_order_id: cid,
+                    reason: err.to_string(),
+                },
+            );
+            self.risk_gate.release(&cid);
+            return Err(err);
+        }
+        Ok(rx)
+    }
+
+    /// Submits an order list (e.g. `NormalTpsl`, `PositionTpsl`, `Scale`) and returns ACK receivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Nautilus `Strategy::submit_order_list` fails.
+    pub fn submit_manual_order_list(
+        &mut self,
+        orders: Vec<OrderAny>,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<Vec<(ClientOrderId, oneshot::Receiver<ManualOrderAck>)>> {
+        let mut receivers = Vec::with_capacity(orders.len());
+        let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
+        for &cid in &cids {
+            receivers.push((cid, self.waiters.register_order(cid)));
+        }
+        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
+            for cid in &cids {
+                self.waiters.resolve_order(
+                    cid,
+                    ManualOrderAck::Denied {
+                        client_order_id: *cid,
+                        reason: err.to_string(),
+                    },
+                );
+                self.risk_gate.release(cid);
+            }
+            return Err(err);
+        }
+        Ok(receivers)
+    }
+
+    /// Cancels an order owned by the manual desk and returns an action ACK receiver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Nautilus `Strategy::cancel_order` fails.
+    pub fn cancel_manual_order(
+        &mut self,
+        order: &OrderAny,
+        client_id: Option<ClientId>,
+    ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
+        let cid = order.client_order_id();
+        let rx = self.waiters.register_cancel(cid);
+        Strategy::cancel_order(self, cid, client_id, None)?;
+        Ok(rx)
+    }
+
+    /// Cancels all open orders for `instrument_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Nautilus `Strategy::cancel_all_orders` fails.
+    pub fn cancel_all_manual_orders(
+        &mut self,
+        instrument_id: InstrumentId,
+        client_id: Option<ClientId>,
+    ) -> anyhow::Result<()> {
+        Strategy::cancel_all_orders(self, instrument_id, None, client_id, false, None)
+    }
+
+    /// Modifies an open order owned by the manual desk and returns an action ACK receiver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Nautilus `Strategy::modify_order` fails.
+    pub fn modify_manual_order(
+        &mut self,
+        order: &OrderAny,
+        quantity: Option<nautilus_model::types::Quantity>,
+        price: Option<nautilus_model::types::Price>,
+        trigger_price: Option<nautilus_model::types::Price>,
+        client_id: Option<ClientId>,
+    ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
+        let cid = order.client_order_id();
+        let rx = self.waiters.register_modify(cid);
+        Strategy::modify_order(self, cid, quantity, price, trigger_price, client_id, None)?;
+        Ok(rx)
+    }
+
+    fn build_order_report(&self, client_order_id: ClientOrderId) -> Option<OrderStatusReport> {
+        let cache = DataActorNative::cache_rc(self);
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id)?;
+        let account_id = order.account_id()?;
+        let venue_order_id = order
+            .venue_order_id()
+            .unwrap_or_else(|| VenueOrderId::from(client_order_id.as_str()));
+        let mut report = OrderStatusReport::new(
+            account_id,
+            order.instrument_id(),
+            Some(client_order_id),
+            venue_order_id,
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            order.status(),
+            order.quantity(),
+            order.filled_qty(),
+            order.init_event().ts_event,
+            order.ts_last(),
+            UnixNanos::default(),
+            None,
+        );
+        if let Some(px) = order.price() {
+            report = report.with_price(px);
+        }
+        if let Some(tp) = order.trigger_price() {
+            report = report.with_trigger_price(tp);
+        }
+        if order.is_reduce_only() {
+            report = report.with_reduce_only(true);
+        }
+        if order.is_post_only() {
+            report = report.with_post_only(true);
+        }
+        Some(report)
+    }
+
+    fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
+        self.risk_gate.release(client_order_id);
+        if let Some(db) = &self.intent_db {
+            let _ = db.remove_order_intent(client_order_id);
+        }
+    }
+}
+
+impl DataActor for VeloManualDesk {}
+
+nautilus_strategy!(VeloManualDesk, {
+    fn on_order_denied(&mut self, event: OrderDenied) {
+        self.cleanup_terminal(&event.client_order_id);
+        self.waiters.resolve_order(
+            &event.client_order_id,
+            ManualOrderAck::Denied {
+                client_order_id: event.client_order_id,
+                reason: event.reason.to_string(),
+            },
+        );
+    }
+
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.cleanup_terminal(&event.client_order_id);
+        self.waiters.resolve_order(
+            &event.client_order_id,
+            ManualOrderAck::Rejected {
+                client_order_id: event.client_order_id,
+                reason: event.reason.to_string(),
+            },
+        );
+    }
+
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
+        self.risk_gate.release(&event.client_order_id);
+        let report = self.build_order_report(event.client_order_id);
+        self.waiters.resolve_order(
+            &event.client_order_id,
+            ManualOrderAck::Accepted {
+                client_order_id: event.client_order_id,
+                venue_order_id: event.venue_order_id,
+                report,
+            },
+        );
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        let is_closed = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&event.client_order_id)
+            .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
+        if is_closed {
+            self.cleanup_terminal(&event.client_order_id);
+        }
+        let report = self.build_order_report(event.client_order_id);
+        self.waiters.resolve_order(
+            &event.client_order_id,
+            ManualOrderAck::Filled {
+                client_order_id: event.client_order_id,
+                venue_order_id: event.venue_order_id,
+                report,
+            },
+        );
+    }
+
+    fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        self.cleanup_terminal(&event.client_order_id);
+        self.waiters
+            .resolve_cancel(&event.client_order_id, ManualActionAck::Confirmed);
+    }
+
+    fn on_order_expired(&mut self, event: OrderExpired) {
+        self.cleanup_terminal(&event.client_order_id);
+    }
+
+    fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        self.waiters.resolve_cancel(
+            &event.client_order_id,
+            ManualActionAck::Rejected(event.reason.to_string()),
+        );
+    }
+
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        self.waiters.resolve_cancel(
+            &event.client_order_id,
+            ManualActionAck::Rejected(event.reason.to_string()),
+        );
+    }
+
+    fn on_order_updated(&mut self, event: OrderUpdated) {
+        self.waiters
+            .resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
+    }
+
+    fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
+        self.waiters.resolve_modify(
+            &event.client_order_id,
+            ManualActionAck::Rejected(event.reason.to_string()),
+        );
+    }
+
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        self.waiters.resolve_modify(
+            &event.client_order_id,
+            ManualActionAck::Rejected(event.reason.to_string()),
+        );
+    }
+});
