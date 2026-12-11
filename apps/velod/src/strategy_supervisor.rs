@@ -13,7 +13,7 @@
 //!   or per-instrument OS relay threads.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     fs::{self, File},
     io::{self, Read, Write},
@@ -992,7 +992,10 @@ async fn supervise_async(
                         return Ok(None);
                     };
                     let req = match &event {
-                        BridgeMarketEvent::Quote(q) => StrategyHostRequest::Quote { quote: *q },
+                        BridgeMarketEvent::Quote(q) => {
+                            host.last_quote = Some(*q);
+                            StrategyHostRequest::Quote { quote: *q }
+                        }
                         BridgeMarketEvent::Trade(t) => StrategyHostRequest::TradeTick { trade: *t },
                         BridgeMarketEvent::BookDeltas(d) => StrategyHostRequest::BookDeltas { deltas: d.clone() },
                         BridgeMarketEvent::Bar(b) => StrategyHostRequest::Bar { bar: *b },
@@ -1108,6 +1111,7 @@ struct AsyncHost {
     outstanding_trades: HashSet<u32>,
     pending_trades: VecDeque<QueuedTrade>,
     execution_callbacks: bool,
+    last_quote: Option<nautilus_model::data::QuoteTick>,
 }
 
 impl AsyncHost {
@@ -1157,6 +1161,7 @@ impl AsyncHost {
             outstanding_trades: HashSet::new(),
             pending_trades: VecDeque::new(),
             execution_callbacks: false,
+            last_quote: None,
         })
     }
 
@@ -1298,8 +1303,17 @@ impl AsyncHost {
             let trade = req.trade.expect("ok trade");
             let backend = self.backend.clone();
             let instrument = self.instrument.clone();
+            let last_quote = self.last_quote;
             in_flight.push(tokio::task::spawn_local(async move {
-                let res = match execute_strategy_trade(&backend, strategy_id, &instrument, trade).await {
+                let res = match execute_strategy_trade(
+                    &backend,
+                    strategy_id,
+                    &instrument,
+                    trade,
+                    last_quote,
+                )
+                .await
+                {
                     Ok((data, dependency_succeeded)) => StrategyTradeResult::Ok {
                         data,
                         dependency_succeeded,
@@ -1466,6 +1480,7 @@ pub struct TsBacktestStepHandler {
     status_tx: watch::Sender<StrategyStatus>,
     paused: Arc<AtomicBool>,
     recent_logs: VecDeque<String>,
+    settled_trade_ok: HashMap<u32, bool>,
     finished: bool,
 }
 
@@ -1541,6 +1556,7 @@ impl TsBacktestStepHandler {
             status_tx,
             paused,
             recent_logs: VecDeque::new(),
+            settled_trade_ok: HashMap::new(),
             finished: false,
         };
 
@@ -1577,17 +1593,95 @@ impl TsBacktestStepHandler {
         jobs: Option<&BacktestJobManager>,
         ts_event_ns: u64,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
+        let mut pending_trades: VecDeque<(u32, Option<u32>, StrategyTrade)> = VecDeque::new();
+        let mut logs = self.exchange_sync_frame(request, cache, jobs, &mut pending_trades)?;
+        let mut commands = Vec::new();
+
+        // Drain all trades (including nested trades emitted from `.then()` handlers) in strict
+        // `after` dependency order, returning full `order_batch` receipts for batch submissions.
+        while !pending_trades.is_empty() {
+            let ready_idx = pending_trades
+                .iter()
+                .position(|(_, after, _)| {
+                    after.is_none_or(|dep| self.settled_trade_ok.contains_key(&dep))
+                })
+                .unwrap_or(0);
+            let (id, after, trade) = pending_trades
+                .remove(ready_idx)
+                .expect("non-empty pending_trades");
+
+            let dep_failed = after
+                .is_some_and(|dep| self.settled_trade_ok.get(&dep).copied() != Some(true));
+            let trade_result = if dep_failed {
+                self.settled_trade_ok.insert(id, false);
+                StrategyTradeResult::Error {
+                    error: error(
+                        "trade_dependency_failed",
+                        "Dependent trade was canceled because the prerequisite trade did not succeed",
+                    ),
+                }
+            } else {
+                let is_batch = matches!(&trade, StrategyTrade::Batch { .. });
+                match plan_backtest_trade(
+                    self.strategy_id,
+                    &self.instrument,
+                    trade,
+                    cache,
+                    ts_event_ns,
+                ) {
+                    Ok(cmd) => {
+                        let data = build_backtest_trade_payload(
+                            &self.instrument,
+                            &cmd,
+                            is_batch,
+                            cache,
+                        )?;
+                        commands.push(cmd);
+                        self.settled_trade_ok.insert(id, true);
+                        StrategyTradeResult::Ok {
+                            data,
+                            dependency_succeeded: true,
+                        }
+                    }
+                    Err(error) => {
+                        self.settled_trade_ok.insert(id, false);
+                        StrategyTradeResult::Error { error }
+                    }
+                }
+            };
+
+            let follow_logs = self.exchange_sync_frame(
+                StrategyHostRequest::TradeResult {
+                    id,
+                    result: trade_result,
+                },
+                cache,
+                jobs,
+                &mut pending_trades,
+            )?;
+            logs.extend(follow_logs);
+        }
+
+        Ok((logs, commands))
+    }
+
+    fn exchange_sync_frame(
+        &mut self,
+        request: StrategyHostRequest,
+        cache: Option<&Cache>,
+        jobs: Option<&BacktestJobManager>,
+        pending_trades: &mut VecDeque<(u32, Option<u32>, StrategyTrade)>,
+    ) -> io::Result<Vec<String>> {
         write_frame_sync(&mut self.input, &request).map_err(io::Error::other)?;
-        let mut pending_trades: Vec<(u32, StrategyTrade)> = Vec::new();
-        let mut logs = loop {
+        loop {
             let reply: StrategyHostReply = read_frame_sync(&mut self.output)
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
             match reply {
-                StrategyHostReply::Completed { logs } => break logs,
+                StrategyHostReply::Completed { logs } => return Ok(logs),
                 StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                StrategyHostReply::Trade { id, trade, .. } => {
-                    pending_trades.push((id, trade));
+                StrategyHostReply::Trade { id, trade, after } => {
+                    pending_trades.push_back((id, after, trade));
                 }
                 StrategyHostReply::Query { id, query } => {
                     let result = match answer_backtest_query(&self.instrument, query, cache, jobs) {
@@ -1604,98 +1698,7 @@ impl TsBacktestStepHandler {
                     return Err(io::Error::other("Unexpected Ready during callback"));
                 }
             }
-        };
-
-        // Plan each trade emitted during this callback into BufferedStrategyCommand (submitted on frame k+1!)
-        // and settle TS promises cleanly before returning.
-        let mut commands = Vec::new();
-        for (id, trade) in pending_trades {
-            let planned = plan_backtest_trade(
-                self.strategy_id,
-                &self.instrument,
-                trade,
-                cache,
-                ts_event_ns,
-            );
-            let trade_result = match planned {
-                Ok(cmd) => {
-                    commands.push(cmd);
-                    StrategyTradeResult::Ok {
-                        data: json!({"simulated": true}),
-                        dependency_succeeded: true,
-                    }
-                }
-                Err(error) => StrategyTradeResult::Error { error },
-            };
-            let (follow_logs, follow_cmds) = self.settle_trade_sync(id, trade_result, cache, jobs, ts_event_ns)?;
-            logs.extend(follow_logs);
-            commands.extend(follow_cmds);
         }
-
-        Ok((logs, commands))
-    }
-
-    fn settle_trade_sync(
-        &mut self,
-        id: u32,
-        result: StrategyTradeResult,
-        cache: Option<&Cache>,
-        jobs: Option<&BacktestJobManager>,
-        ts_event_ns: u64,
-    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        write_frame_sync(&mut self.input, &StrategyHostRequest::TradeResult { id, result })
-            .map_err(io::Error::other)?;
-        let mut nested_trades: Vec<(u32, StrategyTrade)> = Vec::new();
-        let mut logs = loop {
-            let reply: StrategyHostReply = read_frame_sync(&mut self.output)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during trade settle"))?;
-            match reply {
-                StrategyHostReply::Completed { logs } => break logs,
-                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                StrategyHostReply::Trade { id, trade, .. } => {
-                    nested_trades.push((id, trade));
-                }
-                StrategyHostReply::Query { id, query } => {
-                    let result = match answer_backtest_query(&self.instrument, query, cache, jobs) {
-                        Ok(data) => StrategyQueryResult::Ok { data },
-                        Err(error) => StrategyQueryResult::Error { error },
-                    };
-                    write_frame_sync(
-                        &mut self.input,
-                        &StrategyHostRequest::QueryResult { id, result },
-                    )
-                    .map_err(io::Error::other)?;
-                }
-                StrategyHostReply::Ready { .. } => {
-                    return Err(io::Error::other("Unexpected Ready during trade settle"));
-                }
-            }
-        };
-        let mut commands = Vec::new();
-        for (nid, trade) in nested_trades {
-            let planned = plan_backtest_trade(
-                self.strategy_id,
-                &self.instrument,
-                trade,
-                cache,
-                ts_event_ns,
-            );
-            let trade_result = match planned {
-                Ok(cmd) => {
-                    commands.push(cmd);
-                    StrategyTradeResult::Ok {
-                        data: json!({"simulated": true}),
-                        dependency_succeeded: true,
-                    }
-                }
-                Err(error) => StrategyTradeResult::Error { error },
-            };
-            let (fl, fc) = self.settle_trade_sync(nid, trade_result, cache, jobs, ts_event_ns)?;
-            logs.extend(fl);
-            commands.extend(fc);
-        }
-        Ok((logs, commands))
     }
 }
 
@@ -2396,11 +2399,79 @@ fn evaluate_offline_paper_query(
     Ok(result)
 }
 
+fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -> nautilus_model::data::QuoteTick {
+    nautilus_model::data::QuoteTick::new(
+        instrument_id,
+        Price::from("50000.0"),
+        Price::from("50000.1"),
+        Quantity::from("0.001"),
+        Quantity::from("0.002"),
+        1_700_000_000_000_000_000u64.into(),
+        1_700_000_000_000_001_000u64.into(),
+    )
+}
+
+fn build_backtest_trade_payload(
+    instrument: &InstrumentAny,
+    cmd: &BufferedStrategyCommand,
+    is_batch: bool,
+    cache: Option<&Cache>,
+) -> io::Result<Value> {
+    if is_batch
+        && let BufferedStrategyCommand::SubmitOrderList { orders, .. } = cmd
+    {
+        let account_id = cache
+            .and_then(|c| c.account_for_venue(&instrument.id().venue).map(|a| a.id()))
+            .unwrap_or_else(|| nautilus_model::identifiers::AccountId::from("SIM-001"));
+        let items: Vec<OrderBatchItem> = orders
+            .iter()
+            .filter_map(|o| {
+                let report = order_to_status_report(o, account_id)?;
+                Some(OrderBatchItem {
+                    client_order_id: o.client_order_id().to_string(),
+                    outcome: OrderBatchOutcome::Accepted(report),
+                })
+            })
+            .collect();
+        let accepted = items.len();
+        let exchange = ExchangeResult::OrderBatch(OrderBatchResult {
+            instrument: instrument.id(),
+            accepted,
+            filled: 0,
+            denied: 0,
+            rejected: 0,
+            unknown: 0,
+            orders: items,
+        });
+
+        #[derive(serde::Serialize)]
+        struct TradeResultPayload {
+            simulated: bool,
+            exchange: Option<ExchangeResult>,
+            limit: Option<LimitResult>,
+            market_estimate: Option<MarketEstimate>,
+        }
+
+        let mut data = serde_json::to_value(TradeResultPayload {
+            simulated: true,
+            exchange: Some(exchange),
+            limit: None,
+            market_estimate: None,
+        })
+        .map_err(io::Error::other)?;
+        normalize_strategy_data(&mut data, None);
+        return Ok(data);
+    }
+
+    Ok(json!({"simulated": true}))
+}
+
 async fn execute_strategy_trade(
     backend: &SupervisorBackend,
     strategy_id: StrategyId,
     bound: &InstrumentAny,
     trade: StrategyTrade,
+    last_quote: Option<nautilus_model::data::QuoteTick>,
 ) -> Result<(Value, bool), CommandError> {
     if let StrategyTrade::Batch { orders } = trade {
         let (simulated, batch) = match backend {
@@ -2418,13 +2489,15 @@ async fn execute_strategy_trade(
                 (*environment == Environment::Paper, batch)
             }
             SupervisorBackend::OfflinePaperFixture => {
+                let quote = last_quote
+                    .or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
                 let planned = OrderPlanner::plan_batch(
                     &orders,
                     &PlanContext {
                         trader_id: TraderId::from("TRADER-PAPER"),
                         strategy_id,
                         instrument: bound,
-                        quote: None,
+                        quote,
                         mark_price: None,
                         available_quote_balance: None,
                         open_position_qty: None,
@@ -2475,7 +2548,8 @@ async fn execute_strategy_trade(
             }
         };
         let exchange = ExchangeResult::OrderBatch(batch);
-        let dependency_succeeded = simulated || confirmed_trade(&exchange);
+        // Never allow `simulated || ...` to mask partial/full batch rejections in Paper LiveNode!
+        let dependency_succeeded = confirmed_trade(&exchange);
 
         #[derive(serde::Serialize)]
         struct TradeResultPayload {
@@ -2541,8 +2615,10 @@ async fn execute_strategy_trade(
         }
     };
 
-    let dependency_succeeded =
-        simulated || result.exchange.as_ref().is_some_and(confirmed_trade);
+    let dependency_succeeded = match result.exchange.as_ref() {
+        Some(exchange) => confirmed_trade(exchange),
+        None => simulated,
+    };
 
     #[derive(serde::Serialize)]
     struct TradeResultPayload {
