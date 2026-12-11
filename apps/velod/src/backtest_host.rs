@@ -454,6 +454,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         }
         BacktestRunMode::Replay { speed } => {
             let speed_f64 = speed.to_f64().filter(|v| *v > 0.0).unwrap_or(1.0);
+            let control_poll_interval = Duration::from_millis(5);
             let wall_start = Instant::now();
             let mut paused_at: Option<Instant> = None;
             let mut paused_total = Duration::ZERO;
@@ -544,7 +545,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 }
 
                 if paused_at.is_some() {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(control_poll_interval);
                     continue;
                 }
 
@@ -552,15 +553,15 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     break;
                 };
 
-                // Pace wall clock according to `speed`
                 let sim_offset_ms = frame.time_ms.saturating_sub(cfg.from_ms);
-                let target_elapsed =
-                    Duration::from_secs_f64((sim_offset_ms as f64) / 1_000.0 / speed_f64);
-                let deadline = wall_start + paused_total + target_elapsed;
-                let now = Instant::now();
-                if now < deadline {
-                    // Sleep in small slices so Pause/Stop/ManualCommand remain responsive (<5ms)
-                    let step = (deadline - now).min(Duration::from_millis(5));
+                let target_secs = sim_offset_ms as f64 / 1_000.0 / speed_f64;
+                let elapsed_secs = wall_start.elapsed().saturating_sub(paused_total).as_secs_f64();
+                let remaining_secs = target_secs - elapsed_secs;
+                if remaining_secs > 0.0 {
+                    // The full delay may exceed the wall clock range. Convert only one poll slice.
+                    let step = Duration::from_secs_f64(
+                        remaining_secs.min(control_poll_interval.as_secs_f64()),
+                    );
                     pending_frame = Some(frame);
                     std::thread::sleep(step);
                     continue;

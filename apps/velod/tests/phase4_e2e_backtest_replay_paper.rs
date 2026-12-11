@@ -427,6 +427,27 @@ export default VeloStrategy({
 }
 
 #[test]
+fn e2e_replay_can_pause_and_stop_with_extremely_slow_speed() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("slow.parquet");
+    write_l2_parquet(&parquet, &[(1001, "50000.0", "50001.0")]);
+    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    daemon.cli(&format!(
+        "replay input \"{}\" from 1000 to 1002 speed 0.0000000000000000000000000001",
+        parquet.display()
+    ));
+    daemon.cli("replay start");
+    let (_, paused) = daemon.cli("replay pause");
+    assert_eq!(paused["result"]["exchange"]["data"]["state"], "paused");
+    assert_eq!(paused["result"]["exchange"]["data"]["frames"], 0);
+    daemon.cli("replay resume");
+    let (_, stopped) = daemon.cli("replay stop");
+    assert_eq!(stopped["result"]["exchange"]["data"]["state"], "stopped");
+    assert_eq!(stopped["result"]["exchange"]["data"]["frames"], 0);
+    daemon.stop();
+}
+
+#[test]
 fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
     const T0: i64 = 1_704_083_260_000;
     let dir = tempfile::tempdir().unwrap();
