@@ -14,11 +14,11 @@ use std::{
 use nautilus_common::actor::{DataActor, DataActorNative};
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
-    enums::OrderStatus,
+    enums::{OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
-        OrderUpdated,
+        OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
+        OrderRejected, OrderUpdated,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, VenueOrderId},
     orders::{Order, OrderAny},
@@ -395,9 +395,33 @@ nautilus_strategy!(VeloManualDesk, {
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
-        self.cleanup_terminal(&event.client_order_id);
+        let cid = event.client_order_id;
+        self.cleanup_terminal(&cid);
         self.waiters
-            .resolve_cancel(&event.client_order_id, ManualActionAck::Confirmed);
+            .resolve_cancel(&cid, ManualActionAck::Confirmed);
+
+        // A zero-fill immediate order can be canceled without an acceptance or fill event.
+        let canceled_on_submission = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&cid)
+            .is_some_and(|order| {
+                order.status() == OrderStatus::Canceled
+                    && order.filled_qty().is_zero()
+                    && (order.time_in_force() == TimeInForce::Ioc
+                        || order.order_type() == OrderType::Market)
+                    && matches!(order.last_event(), OrderEventAny::Canceled(applied) if applied.event_id == event.event_id)
+            });
+        if canceled_on_submission && let Some(mut report) = self.build_order_report(cid) {
+            report.cancel_reason = event.reason.map(|reason| reason.to_string());
+            self.waiters.resolve_order(
+                &cid,
+                ManualOrderAck::Canceled {
+                    client_order_id: cid,
+                    venue_order_id: event.venue_order_id,
+                    report: Some(report),
+                },
+            );
+        }
     }
 
     fn on_order_expired(&mut self, event: OrderExpired) {

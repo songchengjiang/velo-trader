@@ -20,6 +20,10 @@ use arrow_array::{
     builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
 };
 use arrow_schema::{DataType, Field};
+use nautilus_model::{
+    enums::{OrderStatus, OrderType, TimeInForce},
+    types::Quantity,
+};
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
 use velo_command::{
@@ -121,22 +125,26 @@ impl E2eDaemon {
         daemon
     }
 
-    fn run_cli(&self, expression: &str) -> Output {
+    fn cli_command(&self, expression: &str) -> Command {
         let cli_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
             .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
         assert!(
             cli_bin.is_file(),
             "build velo-cli before running phase4 e2e tests"
         );
-        Command::new(cli_bin)
+        let mut command = Command::new(cli_bin);
+        command
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env(
                 "VELO_ALIASES_FILE",
                 std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
             )
-            .args(["--environment", self.environment.as_str(), expression])
-            .output()
-            .expect("run velo cli")
+            .args(["--environment", self.environment.as_str(), expression]);
+        command
+    }
+
+    fn run_cli(&self, expression: &str) -> Output {
+        self.cli_command(expression).output().expect("run velo cli")
     }
 
     fn cli(&self, expression: &str) -> (Output, Value) {
@@ -827,6 +835,15 @@ fn e2e_paper_cancel_all_confirms_only_the_selected_market() {
     let orders = open["result"]["exchange"]["data"].as_array().unwrap();
     assert_eq!(orders.len(), 1, "{orders:?}");
     assert_eq!(orders[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    let order_id = orders[0]["venue_order_id"].as_str().unwrap();
+    let (_, cancel) = daemon.cli(&format!("cancel {order_id} for eth"));
+    assert_eq!(cancel["result"]["exchange"]["kind"], "cancel", "{cancel}");
+    assert_eq!(cancel["result"]["exchange"]["data"]["order_id"], order_id);
+    let (_, order) = daemon.cli(&format!("query order {order_id} for eth"));
+    assert_eq!(
+        order["result"]["exchange"]["data"]["order_status"], "CANCELED",
+        "{order}"
+    );
     daemon.stop();
 }
 
@@ -882,6 +899,117 @@ fn check_paper_cancel_all_bounded_details(count: usize) {
             .unwrap()
             .is_empty()
     );
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, first) = daemon.cli("buy 5 for eth");
+    let first = &first["result"]["exchange"]["data"];
+    assert_eq!(first["order_status"], "FILLED", "{first}");
+    assert_eq!(first["filled_qty"], "5.0000", "{first}");
+
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &daemon.namespace).unwrap();
+    let (output, canceled) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let query = async |expression: &str| {
+                let mut stream = connect(&endpoint).await.unwrap();
+                let request = Request {
+                    expression: expression.to_owned(),
+                    instrument: None,
+                    workdir: None,
+                };
+                write_frame(&mut stream, &request).await.unwrap();
+                let reply: Reply = read_frame(&mut stream).await.unwrap().unwrap();
+                let Reply::CommandResult {
+                    simulated: true,
+                    result,
+                } = reply
+                else {
+                    panic!("expected a Paper query result: {reply:?}");
+                };
+                result.exchange.unwrap()
+            };
+            let mut cli = tokio::process::Command::from(daemon.cli_command("buy 0.01 for eth"));
+            let observe = async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let ExchangeResult::OrderHistory(orders) =
+                            query("query history for eth").await
+                        else {
+                            panic!("expected order history");
+                        };
+                        if let Some(canceled) = orders.into_iter().find(|order| {
+                            order.quantity == Quantity::from("0.0100")
+                                && order.order_status == OrderStatus::Canceled
+                        }) {
+                            break canceled;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("second IPC connection did not see the terminal IOC order")
+            };
+            let (output, canceled) = tokio::join!(cli.output(), observe);
+            let ExchangeResult::Positions(positions) = query("query positions for eth").await
+            else {
+                panic!("expected Paper positions");
+            };
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("5.0000"));
+            (output.unwrap(), canceled)
+        });
+
+    assert_eq!(canceled.filled_qty, Quantity::from("0.0000"));
+    assert_eq!(canceled.order_type, OrderType::Market);
+    assert_eq!(canceled.time_in_force, TimeInForce::Ioc);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let daemon_error = if stderr.contains("did not reply") {
+            Some(daemon.event("command_error"))
+        } else {
+            None
+        };
+        panic!(
+            "known canceled order returned a CLI error: {canceled:?}; stdout={stdout}; stderr={stderr}; daemon={daemon_error:?}"
+        );
+    }
+    assert!(
+        stdout.contains("Order Receipt") && stdout.contains("CANCELED"),
+        "{stdout}"
+    );
+    let receipt = loop {
+        let event = daemon.event("command_result");
+        if event["result"]["exchange"]["kind"] == "order" {
+            break event;
+        }
+    };
+    let report = &receipt["result"]["exchange"]["data"];
+    assert_eq!(receipt["simulated"], true, "{receipt}");
+    assert_eq!(
+        report["client_order_id"],
+        canceled.client_order_id.unwrap().as_str(),
+        "{report}"
+    );
+    assert_eq!(
+        report["venue_order_id"],
+        canceled.venue_order_id.as_str(),
+        "{report}"
+    );
+    assert_eq!(report["order_status"], "CANCELED", "{report}");
+    assert_eq!(report["quantity"], "0.0100", "{report}");
+    assert_eq!(report["filled_qty"], "0.0000", "{report}");
     daemon.stop();
 }
 

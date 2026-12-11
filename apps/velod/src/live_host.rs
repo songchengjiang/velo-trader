@@ -2902,7 +2902,8 @@ impl LiveNodeContext {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
                             Ok(Ok(
                                 ManualOrderAck::Accepted { report: Some(r), .. }
-                                | ManualOrderAck::Filled { report: Some(r), .. },
+                                | ManualOrderAck::Filled { report: Some(r), .. }
+                                | ManualOrderAck::Canceled { report: Some(r), .. },
                             )) => {
                                 items.push(velo_command::protocol::CloseBatchItem {
                                     instrument: inst.id(),

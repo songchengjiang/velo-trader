@@ -31,7 +31,8 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, TimeInForce, TradingState},
     events::{
-        AccountState, OrderCancelDenied, OrderEventAny, OrderExpired, OrderRejected, OrderTriggered,
+        AccountState, OrderCancelDenied, OrderCanceled, OrderEventAny, OrderExpired, OrderRejected,
+        OrderTriggered,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue},
     instruments::Instrument,
@@ -77,6 +78,8 @@ struct MockOpenOrder {
 
 #[derive(Default)]
 struct MockVenueState {
+    omit_submit_reply: AtomicBool,
+    unanswered_submit: Notify,
     hold_cancel_reply: AtomicBool,
     cancel_reply_ready: Notify,
     send_cancel_reply: Notify,
@@ -118,6 +121,8 @@ impl MockVenueState {
     fn new() -> Arc<Self> {
         let (tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
+            omit_submit_reply: AtomicBool::new(false),
+            unanswered_submit: Notify::new(),
             hold_cancel_reply: AtomicBool::new(false),
             cancel_reply_ready: Notify::new(),
             send_cancel_reply: Notify::new(),
@@ -649,6 +654,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                             state.record_action(action.clone());
                             let action_type =
                                 action.get("type").and_then(Value::as_str).unwrap_or("");
+                            if action_type == "order"
+                                && state.omit_submit_reply.swap(false, Ordering::Relaxed)
+                            {
+                                state.unanswered_submit.notify_one();
+                                continue;
+                            }
 
                             let mut ws_pushes: Vec<Value> = Vec::new();
                             let response_payload = match action_type {
@@ -1878,7 +1889,17 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
                 TradingState::Active
             );
 
-            // 7. Disconnect immediately denies orders (Invariant #1) — NEVER queues!
+            // Hold a submitted order without an acknowledgment before disconnecting.
+            state_for_test.omit_submit_reply.store(true, Ordering::Relaxed);
+            let unresolved = parse_command("buy 0.001 for BTC").unwrap();
+            let unresolved = ctx.execute_manual_command(&unresolved, Some("BTC"));
+            tokio::pin!(unresolved);
+            tokio::select! {
+                result = &mut unresolved => panic!("unexpected reply before venue submission: {result:?}"),
+                sent = timeout(Duration::from_secs(3), state_for_test.unanswered_submit.notified()) => sent.unwrap(),
+            }
+
+            // The disconnect makes subsequent orders fail before they reach the venue.
             let actions_before_drop = state_for_test.actions().len();
             state_for_test.trigger_ws_disconnect();
             // Wait until connection_gate observes the disconnect
@@ -1908,6 +1929,33 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
                 actions_before_drop,
                 "Disconnected order must never be sent to venue"
             );
+            assert_eq!(unresolved.await.unwrap_err().code, "order_outcome_unknown");
+
+            // Reconcile the deliberately unanswered submission before the shutdown checks.
+            let query = parse_command("query history for BTC").unwrap();
+            let history = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::OrderHistory(orders)) = history.exchange else {
+                panic!("expected order history");
+            };
+            let pending = orders.iter().find(|order| {
+                order.quantity == Quantity::from("0.0010") && order.order_status == OrderStatus::Submitted
+            }).expect("unconfirmed submission should still be in flight");
+            let cid = pending.client_order_id.unwrap();
+            let now = get_atomic_clock_realtime().get_time_ns();
+            get_exec_event_sender().send(ExecutionEvent::Order(OrderEventAny::Canceled(
+                OrderCanceled::new(ctx.trader_id, StrategyId::from(MANUAL_DESK_STRATEGY_ID), pending.instrument_id,
+                    cid, UUID4::new(), now, now, true, None, Some(pending.account_id), None),
+            ))).unwrap();
+            let query = parse_command(&format!("query order {cid}")).unwrap();
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let result = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
+                    if matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(order))) if order.order_status == OrderStatus::Canceled) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("the recovered venue cancellation should reach the cache");
 
             // Halt again before stopping so we can verify pause persistence across restart
             ctx.execute_manual_command(&halt_cmd, Some("BTC")).await.unwrap();
