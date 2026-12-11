@@ -13,9 +13,10 @@ use tokio::{
 };
 use velo_command::{
     dsl::{Action, CompiledCommand},
-    ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
+    ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, Reply, Request,
+        CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, Environment,
+        ExchangeResult, InstrumentPage, Reply, Request,
     },
 };
 
@@ -29,6 +30,8 @@ use crate::{
 
 const MAX_CONNECTIONS: usize = 32;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CANCEL_DETAILS: usize = 100;
+const MAX_CANCEL_MESSAGE_BYTES: usize = 400;
 
 #[cfg(test)]
 mod tests;
@@ -136,7 +139,7 @@ async fn serve(
         request = timeout(FRAME_TIMEOUT, read_frame(&mut stream)) => request,
     };
 
-    let reply = match request {
+    let mut reply = match request {
         Ok(Ok(Some(request))) => {
             match dispatch_request(request, environment, backend, supervisor).await {
                 Ok((simulated, result)) => Reply::CommandResult { simulated, result },
@@ -149,6 +152,10 @@ async fn serve(
         Ok(Ok(None)) | Err(_) => return,
     };
 
+    if matches!(backend, LocalBackend::Live { .. }) {
+        limit_cancel_batch_reply(&mut reply);
+    }
+
     let sent = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
     reports.send(Report::Command(reply));
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
@@ -159,6 +166,59 @@ async fn serve(
             ),
         };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+    }
+}
+
+fn cancel_batch_mut(reply: &mut Reply) -> Option<&mut CancelBatchResult> {
+    match reply {
+        Reply::CommandResult {
+            result:
+                CommandResult {
+                    exchange: Some(ExchangeResult::CancelBatch(batch)),
+                    ..
+                },
+            ..
+        } => Some(batch),
+        _ => None,
+    }
+}
+
+fn limit_cancel_batch_reply(reply: &mut Reply) {
+    let Some(batch) = cancel_batch_mut(reply) else {
+        return;
+    };
+    let mut candidates = std::mem::take(&mut batch.items);
+    batch.omitted += candidates.len();
+
+    // Use the actual JSON envelope and rows, including escaping and the array separators.
+    // Counting the initial, largest omitted value leaves room for the final count.
+    let Ok(envelope) = serde_json::to_vec(reply) else {
+        return;
+    };
+    let mut payload_bytes = envelope.len();
+    let batch = cancel_batch_mut(reply).expect("reply still contains the cancel batch");
+
+    candidates.sort_by_key(|item| item.status == CancelBatchStatus::Canceled);
+    for mut item in candidates {
+        if batch.items.len() == MAX_CANCEL_DETAILS {
+            break;
+        }
+        if let Some(message) = &mut item.message
+            && message.len() > MAX_CANCEL_MESSAGE_BYTES
+        {
+            let end = message.floor_char_boundary(MAX_CANCEL_MESSAGE_BYTES - '…'.len_utf8());
+            message.truncate(end);
+            message.push('…');
+        }
+        let Ok(row) = serde_json::to_vec(&item) else {
+            continue;
+        };
+        let next_size = payload_bytes + row.len() + usize::from(!batch.items.is_empty());
+        if next_size <= MAX_FRAME_BYTES {
+            payload_bytes = next_size;
+            batch.items.push(item);
+            batch.omitted -= 1;
+        }
     }
 }
 
@@ -420,5 +480,81 @@ fn frame_error(error: FrameError) -> CommandError {
             CommandError::new("invalid_frame", "IPC frame payload is malformed")
         }
         FrameError::Io(err) => CommandError::new("ipc_io_error", err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod cancel_batch_tests {
+    use super::*;
+    use velo_command::{
+        ipc::{read_frame_sync, write_frame_sync},
+        protocol::CancelBatchItem,
+    };
+
+    #[test]
+    fn cancel_batch_prioritizes_failures_and_fits_the_serialized_frame() {
+        let canceled = 1200;
+        let rejected = 100;
+        let reason = format!(
+            "venue rejected: {}{}",
+            "\0".repeat(375),
+            "é🦀\\\"".repeat(1000)
+        );
+        let items = (0..canceled + rejected)
+            .map(|index| {
+                let failed = index >= canceled;
+                CancelBatchItem {
+                    order_id: format!("VELO-TEST-{index}"),
+                    status: if failed {
+                        CancelBatchStatus::Rejected
+                    } else {
+                        CancelBatchStatus::Canceled
+                    },
+                    message: failed.then(|| reason.clone()),
+                }
+            })
+            .collect();
+        let mut reply = Reply::CommandResult {
+            simulated: true,
+            result: CommandResult {
+                command: velo_command::dsl::compile("cancel all for BTC").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CancelBatch(CancelBatchResult {
+                    canceled,
+                    rejected,
+                    unknown: 0,
+                    not_sent: 0,
+                    omitted: 0,
+                    items,
+                })),
+            },
+        };
+
+        limit_cancel_batch_reply(&mut reply);
+        let mut frame = Vec::new();
+        write_frame_sync(&mut frame, &reply).unwrap();
+        let mut decoded: Reply = read_frame_sync(&mut frame.as_slice()).unwrap().unwrap();
+        let batch = cancel_batch_mut(&mut decoded).unwrap();
+        assert_eq!((batch.canceled, batch.rejected), (canceled, rejected));
+        let detail_count = batch.items.len();
+        let failures = batch
+            .items
+            .iter()
+            .take_while(|item| item.status == CancelBatchStatus::Rejected)
+            .count();
+        assert!((1..MAX_CANCEL_DETAILS).contains(&failures));
+        assert_eq!(batch.omitted + detail_count, canceled + rejected);
+        assert!(
+            batch.items[failures..]
+                .iter()
+                .all(|item| item.status == CancelBatchStatus::Canceled)
+        );
+        for item in &batch.items[..failures] {
+            let clipped = item.message.as_deref().unwrap();
+            assert!(clipped.starts_with("venue rejected: ") && clipped.ends_with('…'));
+            assert!(clipped.len() <= MAX_CANCEL_MESSAGE_BYTES);
+        }
     }
 }

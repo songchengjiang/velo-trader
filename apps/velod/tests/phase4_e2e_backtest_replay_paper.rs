@@ -22,7 +22,10 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
-use velo_command::protocol::Environment;
+use velo_command::{
+    ipc::{Endpoint, connect, read_frame, write_frame},
+    protocol::{Environment, ExchangeResult, Reply, Request},
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
@@ -754,6 +757,61 @@ fn e2e_paper_cancel_all_confirms_only_the_selected_market() {
     let orders = open["result"]["exchange"]["data"].as_array().unwrap();
     assert_eq!(orders.len(), 1, "{orders:?}");
     assert_eq!(orders[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_cancel_all_keeps_summary_for_101_orders() {
+    check_paper_cancel_all_bounded_details(101);
+}
+
+#[test]
+fn e2e_paper_cancel_all_keeps_summary_for_1400_orders() {
+    check_paper_cancel_all_bounded_details(1400);
+}
+
+fn check_paper_cancel_all_bounded_details(count: usize) {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &daemon.namespace).unwrap();
+    let request = Request {
+        expression: "limit buy 0.001 at 49000 for btc".to_owned(),
+        instrument: None,
+        workdir: None,
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        for index in 0..count {
+            if index > 0 && index % 100 == 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let mut stream = connect(&endpoint).await.unwrap();
+            write_frame(&mut stream, &request).await.unwrap();
+            let reply: Reply = read_frame(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(&reply, Reply::CommandResult { result, .. } if matches!(&result.exchange, Some(ExchangeResult::Order(report)) if report.order_status == nautilus_model::enums::OrderStatus::Accepted)), "order {index} was not accepted: {reply:?}");
+            daemon.event("command_result");
+        }
+    });
+
+    let (output, canceled) = daemon.cli("cancel all for btc");
+    let batch = &canceled["result"]["exchange"]["data"];
+    assert_eq!(batch["canceled"], count, "{batch}");
+    for outcome in ["rejected", "unknown", "not_sent"] {
+        assert_eq!(batch[outcome], 0, "{batch}");
+    }
+    assert_eq!(batch["items"].as_array().unwrap().len(), 100);
+    assert_eq!(batch["omitted"], count - 100);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Omitted"));
+    let (_, open) = daemon.cli("query orders for btc");
+    assert!(
+        open["result"]["exchange"]["data"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     daemon.stop();
 }
 

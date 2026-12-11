@@ -126,6 +126,7 @@ async fn paper_cli_waits_past_five_seconds_for_cancel_batch_status() {
                     rejected: 0,
                     unknown: 1,
                     not_sent: 0,
+                    omitted: 0,
                     items: vec![CancelBatchItem {
                         order_id: "VELO-TEST-001".into(),
                         status: CancelBatchStatus::Unknown,

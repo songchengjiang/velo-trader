@@ -70,6 +70,7 @@ use crate::{
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
+const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
 struct CancelBatchSubscription(TypedHandler<OrderEventAny>);
 
@@ -1424,6 +1425,7 @@ impl LiveNodeContext {
                     rejected: 0,
                     unknown: 0,
                     not_sent: 0,
+                    omitted: 0,
                     items: vec![],
                 }));
                 return Ok(result);
@@ -1812,21 +1814,23 @@ impl LiveNodeContext {
         let _subscription = CancelBatchSubscription(handler);
         let deadline = tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT;
         for (inst_id, cancels) in cancels_by_instrument {
-            let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
-                self.trader_id,
-                None,
-                StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                inst_id,
-                cancels,
-                nautilus_core::UUID4::new(),
-                now,
-                None,
-                None,
-            ));
-            msgbus::send_trading_command(
-                MessagingSwitchboard::exec_engine_queue_execute(),
-                command,
-            );
+            for chunk in cancels.chunks(MAX_NATIVE_CANCEL_ORDERS) {
+                let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
+                    self.trader_id,
+                    None,
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    inst_id,
+                    chunk.to_vec(),
+                    nautilus_core::UUID4::new(),
+                    now,
+                    None,
+                    None,
+                ));
+                msgbus::send_trading_command(
+                    MessagingSwitchboard::exec_engine_queue_execute(),
+                    command,
+                );
+            }
         }
 
         let mut result = CancelBatchResult {
@@ -1834,6 +1838,7 @@ impl LiveNodeContext {
             rejected: 0,
             unknown: 0,
             not_sent: 0,
+            omitted: 0,
             items: Vec::with_capacity(receivers.len()),
         };
         for (cid, receiver) in receivers {

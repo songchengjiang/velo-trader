@@ -1016,6 +1016,7 @@ fn execute_backtest_manual_command(
                 rejected: 0,
                 unknown: 0,
                 not_sent: 0,
+                omitted: 0,
                 items,
             }));
             return Ok(result);

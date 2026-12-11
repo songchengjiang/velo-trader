@@ -419,6 +419,8 @@ pub struct CancelBatchResult {
     pub rejected: usize,
     pub unknown: usize,
     pub not_sent: usize,
+    #[serde(default)]
+    pub omitted: usize,
     pub items: Vec<CancelBatchItem>,
 }
 
@@ -574,6 +576,17 @@ impl From<DslError> for CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_batch_accepts_legacy_replies_without_an_omitted_count() {
+        let result: CancelBatchResult = serde_json::from_str(
+            r#"{"canceled":1,"rejected":0,"unknown":0,"not_sent":0,"items":[{"order_id":"1","status":"canceled"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.canceled, 1);
+        assert_eq!(result.omitted, 0);
+        assert_eq!(result.items.len(), 1);
+    }
 
     #[test]
     fn environment_labels_round_trip_and_paper_is_the_default() {

@@ -874,6 +874,7 @@ fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
             assert!(batch.items.iter().any(|item| {
                 item.order_id == rejected.client_order_id.unwrap().as_str()
                     && item.status == CancelBatchStatus::Rejected
+                    && item.message.as_deref() == Some("mock cancel rejection")
             }));
 
             let query = parse_command("query orders").unwrap();
@@ -1103,9 +1104,81 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
     });
 }
 
+fn check_cancel_all_splits_101_orders_across_native_requests() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            dir.path().join("intents.db"),
+            None,
+            None,
+        );
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+            let order = parse_command("limit buy 0.001 at 49000").unwrap();
+            let mut placed = std::collections::HashSet::new();
+            for index in 0..101 {
+                if index == 100 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let result = ctx
+                    .execute_manual_command(&order, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Order(report)) = result.exchange else {
+                    panic!("expected an accepted order");
+                };
+                assert!(placed.insert(report.client_order_id.unwrap().to_string()));
+            }
+
+            let cancel = parse_command("cancel all for BTC").unwrap();
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (101, 0, 0, 0)
+            );
+            assert_eq!(batch.items.len(), 101);
+            for item in batch.items {
+                assert_eq!(item.status, CancelBatchStatus::Canceled);
+                assert!(placed.remove(&item.order_id));
+            }
+            assert!(placed.is_empty());
+            let mut sizes: Vec<_> = state
+                .actions()
+                .iter()
+                .filter_map(|action| action["cancels"].as_array().map(Vec::len))
+                .collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, [1, 100]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
 #[test]
 fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
     // Nautilus permits only one LiveNode at a time per test process.
+    check_cancel_all_splits_101_orders_across_native_requests();
     check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders();
     check_amend_size_targets_leaves_after_partial_fill();
 
