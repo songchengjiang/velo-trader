@@ -12,7 +12,7 @@
   delete globalThis.__bootstrap;
   delete globalThis.console;
 
-  const { create, freeze, keys, setPrototypeOf } = Object;
+  const { create, freeze, isFrozen, keys, setPrototypeOf } = Object;
   const { apply } = Reflect;
   const isArray = Array.isArray;
   const arrayIncludes = Array.prototype.includes;
@@ -496,8 +496,10 @@
       freeze(ctx);
       try {
         if (event !== undefined) {
-          if (name === "on_book_deltas") freezeBookDeltas(event);
-          freezeTimedEvent(event);
+          if (!isFrozen(event)) {
+            if (name === "on_book_deltas") freezeBookDeltas(event);
+            freezeTimedEvent(event);
+          }
           indicators.update(name, event);
         }
         const mainBar = name !== "on_bar" || mainBarType === undefined || event.bar_type === mainBarType;

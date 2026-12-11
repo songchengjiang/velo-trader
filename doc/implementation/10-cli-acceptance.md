@@ -4,7 +4,7 @@
 
 ## 先装一份只有 CLI 的候选版本
 
-1. 从同一源码修订构建并列出 `velo`、`velod`、`ts-strategy-host`、`velo-venues` 与 `velo-replay`（注：`engine-dylib` 已于 PR #4 退役，`velod` 直接集成锁定版 NautilusTrader `0.69.0`）。记录工具链、配置与样本的版本。提供一份可重跑的终端快速开始说明，包含启动、选择环境与账户、凭据引用、配对、执行预演、正常停机、恢复和导出诊断。
+1. 从同一源码修订构建并列出 `velo`、`velod`、`velo-runner`、`velo-engine`、`velo-ts-runtime`、`velo-venues` 与 `velo-replay`（注：`engine-dylib` 与 `ts-strategy-host` 已退役，`velod` 直接集成锁定版 NautilusTrader `0.69.0` 且零 V8）。记录工具链、配置与样本的版本。提供一份可重跑的终端快速开始说明，包含启动、选择环境与账户、凭据引用、配对、执行预演、正常停机、恢复和导出诊断。
 2. 在独立临时目录启动真实二进制。纸面账户从零建立；测试网使用单独的端点、账本和已授权凭据。用本机可信终端完成配对和需要的人工确认。将终端会话与第二个只读 CLI 同时接入，验证 CLI 自身提供能力发现、用法、出错原因和可机器读取的结果。
 3. 在 `apps/velod/tests/step_10.rs` 新增跨进程验收，复用 04～09 的夹具和故障注入。驱动程序调用产品 CLI；场所一侧可以注入行情、成交、断连等测试输入。每个操作都从命令返回值、查询或订阅核对终态。直接读库只作定位问题的辅助证据。
 
@@ -29,7 +29,7 @@
 
 ## 验证入口与交接
 
-以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `ts-strategy-host` 二进制。
+以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `velo-runner` 二进制。
 
 ```powershell
 cargo build --locked --workspace

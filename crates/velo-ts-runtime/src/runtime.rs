@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt::{self, Write as _},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -14,6 +15,7 @@ use deno_core::{
 use deno_error::JsErrorBox;
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{AggressorSide, BookAction, OrderSide},
     identifiers::InstrumentId,
 };
 use oxc::{
@@ -213,9 +215,495 @@ impl Drop for GuardedJsRuntime {
     }
 }
 
+/// Stack-allocated UTF-8 formatter for prices, quantities, and 64-bit integers on the V8 hot path.
+struct StackFmt {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl StackFmt {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 96],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl fmt::Write for StackFmt {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[inline]
+fn v8_interned<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: &str,
+) -> Result<v8::Global<v8::String>, String> {
+    let local = v8::String::new_from_utf8(scope, text.as_bytes(), v8::NewStringType::Internalized)
+        .ok_or_else(|| format!("Could not intern V8 string '{text}'"))?;
+    Ok(v8::Global::new(scope, local))
+}
+
+#[inline]
+fn v8_str_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Result<v8::Local<'s, v8::String>, String> {
+    v8::String::new_from_utf8(scope, bytes, v8::NewStringType::Normal)
+        .ok_or_else(|| "Could not allocate V8 string".to_owned())
+}
+
+#[inline]
+fn v8_display<'s, T: fmt::Display>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: T,
+) -> Result<v8::Local<'s, v8::String>, String> {
+    let mut stack = StackFmt::new();
+    if write!(&mut stack, "{value}").is_ok() {
+        v8_str_bytes(scope, stack.as_bytes())
+    } else {
+        let owned = value.to_string();
+        v8_str_bytes(scope, owned.as_bytes())
+    }
+}
+
+#[inline]
+fn v8_u64_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: u64,
+) -> Result<v8::Local<'s, v8::String>, String> {
+    let mut buf = [0u8; 20];
+    let mut n = value;
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    v8_str_bytes(scope, &buf[pos..])
+}
+
+#[inline]
+fn freeze_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<'s, v8::Object>,
+) -> Result<(), String> {
+    if obj
+        .set_integrity_level(scope, v8::IntegrityLevel::Frozen)
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err("Could not freeze V8 market object".to_owned())
+    }
+}
+
+#[inline]
+fn build_frozen_null_record<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    names: &[v8::Local<'s, v8::Name>],
+    values: &[v8::Local<'s, v8::Value>],
+) -> Result<v8::Local<'s, v8::Object>, String> {
+    let null_proto: v8::Local<'s, v8::Value> = v8::null(scope).into();
+    let obj = v8::Object::with_prototype_and_properties(scope, null_proto, names, values);
+    freeze_obj(scope, obj)?;
+    Ok(obj)
+}
+
+/// Pre-interned V8 property keys, enum literals, and bound-instrument string cache.
+/// Eliminates per-frame `serde_v8` reflection and repeated key/string allocations on hot market callbacks.
+struct V8MarketCache {
+    k_type: v8::Global<v8::String>,
+    k_instrument_id: v8::Global<v8::String>,
+    k_bid_price: v8::Global<v8::String>,
+    k_ask_price: v8::Global<v8::String>,
+    k_bid_size: v8::Global<v8::String>,
+    k_ask_size: v8::Global<v8::String>,
+    k_ts_event: v8::Global<v8::String>,
+    k_ts_init: v8::Global<v8::String>,
+    k_price: v8::Global<v8::String>,
+    k_size: v8::Global<v8::String>,
+    k_aggressor_side: v8::Global<v8::String>,
+    k_trade_id: v8::Global<v8::String>,
+    k_deltas: v8::Global<v8::String>,
+    k_flags: v8::Global<v8::String>,
+    k_sequence: v8::Global<v8::String>,
+    k_action: v8::Global<v8::String>,
+    k_order: v8::Global<v8::String>,
+    k_side: v8::Global<v8::String>,
+    k_order_id: v8::Global<v8::String>,
+    k_bar_type: v8::Global<v8::String>,
+    k_open: v8::Global<v8::String>,
+    k_high: v8::Global<v8::String>,
+    k_low: v8::Global<v8::String>,
+    k_close: v8::Global<v8::String>,
+    k_volume: v8::Global<v8::String>,
+
+    v_quote_tick: v8::Global<v8::String>,
+    v_trade_tick: v8::Global<v8::String>,
+    v_order_book_delta: v8::Global<v8::String>,
+    v_bar: v8::Global<v8::String>,
+
+    v_action_add: v8::Global<v8::String>,
+    v_action_update: v8::Global<v8::String>,
+    v_action_delete: v8::Global<v8::String>,
+    v_action_clear: v8::Global<v8::String>,
+
+    v_side_buy: v8::Global<v8::String>,
+    v_side_sell: v8::Global<v8::String>,
+    v_side_none: v8::Global<v8::String>,
+    v_aggressor_none: v8::Global<v8::String>,
+
+    hook_quote: v8::Global<v8::String>,
+    hook_trade: v8::Global<v8::String>,
+    hook_book_deltas: v8::Global<v8::String>,
+    hook_bar: v8::Global<v8::String>,
+
+    cached_instrument: Option<(InstrumentId, v8::Global<v8::String>)>,
+}
+
+impl V8MarketCache {
+    fn new(scope: &mut v8::PinScope<'_, '_>) -> Result<Self, String> {
+        Ok(Self {
+            k_type: v8_interned(scope, "type")?,
+            k_instrument_id: v8_interned(scope, "instrument_id")?,
+            k_bid_price: v8_interned(scope, "bid_price")?,
+            k_ask_price: v8_interned(scope, "ask_price")?,
+            k_bid_size: v8_interned(scope, "bid_size")?,
+            k_ask_size: v8_interned(scope, "ask_size")?,
+            k_ts_event: v8_interned(scope, "ts_event")?,
+            k_ts_init: v8_interned(scope, "ts_init")?,
+            k_price: v8_interned(scope, "price")?,
+            k_size: v8_interned(scope, "size")?,
+            k_aggressor_side: v8_interned(scope, "aggressor_side")?,
+            k_trade_id: v8_interned(scope, "trade_id")?,
+            k_deltas: v8_interned(scope, "deltas")?,
+            k_flags: v8_interned(scope, "flags")?,
+            k_sequence: v8_interned(scope, "sequence")?,
+            k_action: v8_interned(scope, "action")?,
+            k_order: v8_interned(scope, "order")?,
+            k_side: v8_interned(scope, "side")?,
+            k_order_id: v8_interned(scope, "order_id")?,
+            k_bar_type: v8_interned(scope, "bar_type")?,
+            k_open: v8_interned(scope, "open")?,
+            k_high: v8_interned(scope, "high")?,
+            k_low: v8_interned(scope, "low")?,
+            k_close: v8_interned(scope, "close")?,
+            k_volume: v8_interned(scope, "volume")?,
+
+            v_quote_tick: v8_interned(scope, "QuoteTick")?,
+            v_trade_tick: v8_interned(scope, "TradeTick")?,
+            v_order_book_delta: v8_interned(scope, "OrderBookDelta")?,
+            v_bar: v8_interned(scope, "Bar")?,
+
+            v_action_add: v8_interned(scope, "ADD")?,
+            v_action_update: v8_interned(scope, "UPDATE")?,
+            v_action_delete: v8_interned(scope, "DELETE")?,
+            v_action_clear: v8_interned(scope, "CLEAR")?,
+
+            v_side_buy: v8_interned(scope, "BUY")?,
+            v_side_sell: v8_interned(scope, "SELL")?,
+            v_side_none: v8_interned(scope, "NO_ORDER_SIDE")?,
+            v_aggressor_none: v8_interned(scope, "NO_AGGRESSOR")?,
+
+            hook_quote: v8_interned(scope, "on_quote")?,
+            hook_trade: v8_interned(scope, "on_trade")?,
+            hook_book_deltas: v8_interned(scope, "on_book_deltas")?,
+            hook_bar: v8_interned(scope, "on_bar")?,
+
+            cached_instrument: None,
+        })
+    }
+
+    #[inline]
+    fn instrument_str<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        id: InstrumentId,
+    ) -> Result<v8::Local<'s, v8::String>, String> {
+        if let Some((cached_id, ref global)) = self.cached_instrument
+            && cached_id == id
+        {
+            return Ok(v8::Local::new(scope, global));
+        }
+        let local = v8_str_bytes(scope, id.to_string().as_bytes())?;
+        self.cached_instrument = Some((id, v8::Global::new(scope, local)));
+        Ok(local)
+    }
+
+    fn build_quote<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        tick: &QuoteTick,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let inst = self.instrument_str(scope, tick.instrument_id)?;
+        let bid_px = v8_display(scope, tick.bid_price)?;
+        let ask_px = v8_display(scope, tick.ask_price)?;
+        let bid_sz = v8_display(scope, tick.bid_size)?;
+        let ask_sz = v8_display(scope, tick.ask_size)?;
+        let ts_ev = v8_u64_str(scope, tick.ts_event.as_u64())?;
+        let ts_in = if tick.ts_init == tick.ts_event {
+            ts_ev
+        } else {
+            v8_u64_str(scope, tick.ts_init.as_u64())?
+        };
+        let ty = v8::Local::new(scope, &self.v_quote_tick);
+        let names: [v8::Local<'s, v8::Name>; 8] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_bid_price).into(),
+            v8::Local::new(scope, &self.k_ask_price).into(),
+            v8::Local::new(scope, &self.k_bid_size).into(),
+            v8::Local::new(scope, &self.k_ask_size).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let values: [v8::Local<'s, v8::Value>; 8] = [
+            ty.into(),
+            inst.into(),
+            bid_px.into(),
+            ask_px.into(),
+            bid_sz.into(),
+            ask_sz.into(),
+            ts_ev.into(),
+            ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &names, &values)?;
+        Ok(obj.into())
+    }
+
+    fn build_trade<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        tick: &TradeTick,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let inst = self.instrument_str(scope, tick.instrument_id)?;
+        let px = v8_display(scope, tick.price)?;
+        let sz = v8_display(scope, tick.size)?;
+        let side = match tick.aggressor_side {
+            AggressorSide::Buy => v8::Local::new(scope, &self.v_side_buy),
+            AggressorSide::Sell => v8::Local::new(scope, &self.v_side_sell),
+            AggressorSide::NoAggressor => v8::Local::new(scope, &self.v_aggressor_none),
+        };
+        let trade_id = v8_str_bytes(scope, tick.trade_id.as_str().as_bytes())?;
+        let ts_ev = v8_u64_str(scope, tick.ts_event.as_u64())?;
+        let ts_in = if tick.ts_init == tick.ts_event {
+            ts_ev
+        } else {
+            v8_u64_str(scope, tick.ts_init.as_u64())?
+        };
+        let ty = v8::Local::new(scope, &self.v_trade_tick);
+        let names: [v8::Local<'s, v8::Name>; 8] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_price).into(),
+            v8::Local::new(scope, &self.k_size).into(),
+            v8::Local::new(scope, &self.k_aggressor_side).into(),
+            v8::Local::new(scope, &self.k_trade_id).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let values: [v8::Local<'s, v8::Value>; 8] = [
+            ty.into(),
+            inst.into(),
+            px.into(),
+            sz.into(),
+            side.into(),
+            trade_id.into(),
+            ts_ev.into(),
+            ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &names, &values)?;
+        Ok(obj.into())
+    }
+
+    fn build_book_deltas<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        batch: &OrderBookDeltas,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let _delta_len = i32::try_from(batch.deltas.len())
+            .map_err(|_| "OrderBookDeltas length exceeds V8 array limit".to_owned())?;
+        let batch_inst = self.instrument_str(scope, batch.instrument_id)?;
+        let batch_ts_ev = v8_u64_str(scope, batch.ts_event.as_u64())?;
+        let batch_ts_in = if batch.ts_init == batch.ts_event {
+            batch_ts_ev
+        } else {
+            v8_u64_str(scope, batch.ts_init.as_u64())?
+        };
+        let batch_seq = v8_u64_str(scope, batch.sequence)?;
+        let delta_ty = v8::Local::new(scope, &self.v_order_book_delta);
+
+        let order_names: [v8::Local<'s, v8::Name>; 4] = [
+            v8::Local::new(scope, &self.k_side).into(),
+            v8::Local::new(scope, &self.k_price).into(),
+            v8::Local::new(scope, &self.k_size).into(),
+            v8::Local::new(scope, &self.k_order_id).into(),
+        ];
+        let delta_names: [v8::Local<'s, v8::Name>; 8] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_action).into(),
+            v8::Local::new(scope, &self.k_order).into(),
+            v8::Local::new(scope, &self.k_flags).into(),
+            v8::Local::new(scope, &self.k_sequence).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+
+        let mut elements: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(batch.deltas.len());
+        for delta in &batch.deltas {
+            let side = match delta.order.side {
+                Some(OrderSide::Buy) => v8::Local::new(scope, &self.v_side_buy),
+                Some(OrderSide::Sell) => v8::Local::new(scope, &self.v_side_sell),
+                None => v8::Local::new(scope, &self.v_side_none),
+            };
+            let px = v8_display(scope, delta.order.price)?;
+            let sz = v8_display(scope, delta.order.size)?;
+            let oid = v8_u64_str(scope, delta.order.order_id)?;
+            let order_values: [v8::Local<'s, v8::Value>; 4] =
+                [side.into(), px.into(), sz.into(), oid.into()];
+            let o_obj = build_frozen_null_record(scope, &order_names, &order_values)?;
+
+            let d_inst = if delta.instrument_id == batch.instrument_id {
+                batch_inst
+            } else {
+                v8_str_bytes(scope, delta.instrument_id.to_string().as_bytes())?
+            };
+            let action = match delta.action {
+                BookAction::Add => v8::Local::new(scope, &self.v_action_add),
+                BookAction::Update => v8::Local::new(scope, &self.v_action_update),
+                BookAction::Delete => v8::Local::new(scope, &self.v_action_delete),
+                BookAction::Clear => v8::Local::new(scope, &self.v_action_clear),
+            };
+            let d_flags = v8::Integer::new_from_unsigned(scope, u32::from(delta.flags));
+            let d_seq = if delta.sequence == batch.sequence {
+                batch_seq
+            } else {
+                v8_u64_str(scope, delta.sequence)?
+            };
+            let d_ts_ev = if delta.ts_event == batch.ts_event {
+                batch_ts_ev
+            } else {
+                v8_u64_str(scope, delta.ts_event.as_u64())?
+            };
+            let d_ts_in = if delta.ts_init == batch.ts_init {
+                batch_ts_in
+            } else if delta.ts_init == delta.ts_event {
+                d_ts_ev
+            } else {
+                v8_u64_str(scope, delta.ts_init.as_u64())?
+            };
+
+            let delta_values: [v8::Local<'s, v8::Value>; 8] = [
+                delta_ty.into(),
+                d_inst.into(),
+                action.into(),
+                o_obj.into(),
+                d_flags.into(),
+                d_seq.into(),
+                d_ts_ev.into(),
+                d_ts_in.into(),
+            ];
+            let d_obj = build_frozen_null_record(scope, &delta_names, &delta_values)?;
+            elements.push(d_obj.into());
+        }
+
+        // Packed own-element array creation: completely immune to `Array.prototype` numeric accessors.
+        let arr = v8::Array::new_with_elements(scope, &elements);
+        freeze_obj(scope, arr.into())?;
+
+        let b_flags = v8::Integer::new_from_unsigned(scope, u32::from(batch.flags));
+        let batch_names: [v8::Local<'s, v8::Name>; 6] = [
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_deltas).into(),
+            v8::Local::new(scope, &self.k_flags).into(),
+            v8::Local::new(scope, &self.k_sequence).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let batch_values: [v8::Local<'s, v8::Value>; 6] = [
+            batch_inst.into(),
+            arr.into(),
+            b_flags.into(),
+            batch_seq.into(),
+            batch_ts_ev.into(),
+            batch_ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &batch_names, &batch_values)?;
+        Ok(obj.into())
+    }
+
+    fn build_bar<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        bar: &Bar,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let bar_type = v8_display(scope, bar.bar_type)?;
+        let open = v8_display(scope, bar.open)?;
+        let high = v8_display(scope, bar.high)?;
+        let low = v8_display(scope, bar.low)?;
+        let close = v8_display(scope, bar.close)?;
+        let volume = v8_display(scope, bar.volume)?;
+        let ts_ev = v8_u64_str(scope, bar.ts_event.as_u64())?;
+        let ts_in = if bar.ts_init == bar.ts_event {
+            ts_ev
+        } else {
+            v8_u64_str(scope, bar.ts_init.as_u64())?
+        };
+        let ty = v8::Local::new(scope, &self.v_bar);
+        let names: [v8::Local<'s, v8::Name>; 9] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_bar_type).into(),
+            v8::Local::new(scope, &self.k_open).into(),
+            v8::Local::new(scope, &self.k_high).into(),
+            v8::Local::new(scope, &self.k_low).into(),
+            v8::Local::new(scope, &self.k_close).into(),
+            v8::Local::new(scope, &self.k_volume).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let values: [v8::Local<'s, v8::Value>; 9] = [
+            ty.into(),
+            bar_type.into(),
+            open.into(),
+            high.into(),
+            low.into(),
+            close.into(),
+            volume.into(),
+            ts_ev.into(),
+            ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &names, &values)?;
+        Ok(obj.into())
+    }
+}
+
 pub struct StrategyRuntime {
-    // Field order matters: `invoke` (v8::Global) MUST drop before `runtime` (GuardedJsRuntime).
+    // Field order matters: `invoke` & `market_cache` (v8::Global) MUST drop before `runtime` (GuardedJsRuntime).
     invoke: Option<v8::Global<v8::Function>>,
+    market_cache: Option<V8MarketCache>,
     runtime: GuardedJsRuntime,
     native_declarations: BTreeMap<String, Value>,
     pub execution_callbacks: bool,
@@ -224,6 +712,7 @@ pub struct StrategyRuntime {
 impl Drop for StrategyRuntime {
     fn drop(&mut self) {
         self.runtime.enter();
+        drop(self.market_cache.take());
         drop(self.invoke.take());
     }
 }
@@ -387,10 +876,15 @@ impl StrategyRuntime {
         }
         let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) =
             init_result?;
+        let market_cache = {
+            deno_core::scope!(scope, runtime.js());
+            V8MarketCache::new(scope)?
+        };
         runtime.exit();
         Ok((
             Self {
                 invoke: Some(invoke),
+                market_cache: Some(market_cache),
                 runtime,
                 native_declarations,
                 execution_callbacks,
@@ -471,26 +965,118 @@ impl StrategyRuntime {
         hook: &str,
         event: Option<MarketEvent<'_>>,
     ) -> Result<Vec<String>, String> {
+        if let Some(market_event) = event {
+            return self.invoke_market_fast(hook, market_event).await;
+        }
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
             let args = {
                 deno_core::scope!(scope, self.runtime.js());
                 let hook = v8::String::new(scope, hook).ok_or("Could not allocate hook name")?;
-                let argument = match event {
-                    Some(MarketEvent::Quote(tick)) => serde_v8::to_v8(scope, tick),
-                    Some(MarketEvent::Trade(tick)) => serde_v8::to_v8(scope, tick),
-                    Some(MarketEvent::BookDeltas(deltas)) => serde_v8::to_v8(scope, deltas),
-                    Some(MarketEvent::Bar(bar)) => serde_v8::to_v8(scope, bar),
-                    None => Ok(v8::undefined(scope).into()),
-                }
-                .map_err(|error| error.to_string())?;
+                let argument = v8::undefined(scope);
                 [
                     v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                    v8::Global::new(scope, argument),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(argument)),
                 ]
             };
             self.call_logs_with_budget(&args, hook == "on_start").await
+        }
+        .await;
+        self.runtime.exit();
+        res
+    }
+
+    /// Single-scope hot path for market callbacks (`on_quote`, `on_trade`, `on_book_deltas`,
+    /// `on_bar`): builds pre-frozen V8 objects directly without `serde_v8` reflection, calls
+    /// `invoke` directly without allocating temporary `v8::Global`s, fast-returns empty log
+    /// arrays with zero allocation, checks `poll_event_loop` for unhandled Promise rejections
+    /// inside the guard window, and unconditionally disarms the execution guard on every exit path.
+    async fn invoke_market_fast(
+        &mut self,
+        hook: &str,
+        event: MarketEvent<'_>,
+    ) -> Result<Vec<String>, String> {
+        self.runtime.enter();
+        let res = async {
+            self.runtime.check_preconditions()?;
+            if self.invoke.is_none() {
+                return Err("Strategy dispatcher has been dropped".to_owned());
+            }
+            if self.market_cache.is_none() {
+                deno_core::scope!(scope, self.runtime.js());
+                self.market_cache = Some(V8MarketCache::new(scope)?);
+            }
+            let guard_token = if hook == "on_start" {
+                self.runtime.enter_start()
+            } else {
+                self.runtime.enter_callback()
+            };
+
+            let scope_res = (|| -> Result<Vec<String>, String> {
+                let invoke_global = self.invoke.as_ref().expect("invoke presence checked above");
+                let cache = self
+                    .market_cache
+                    .as_mut()
+                    .expect("market_cache initialized");
+                deno_core::scope!(scope, self.runtime.js());
+                let hook_local: v8::Local<v8::Value> = match hook {
+                    "on_quote" => v8::Local::new(scope, &cache.hook_quote).into(),
+                    "on_trade" => v8::Local::new(scope, &cache.hook_trade).into(),
+                    "on_book_deltas" => v8::Local::new(scope, &cache.hook_book_deltas).into(),
+                    "on_bar" => v8::Local::new(scope, &cache.hook_bar).into(),
+                    other => v8_str_bytes(scope, other.as_bytes())?.into(),
+                };
+                let arg_local = match event {
+                    MarketEvent::Quote(tick) => cache.build_quote(scope, tick)?,
+                    MarketEvent::Trade(tick) => cache.build_trade(scope, tick)?,
+                    MarketEvent::BookDeltas(deltas) => cache.build_book_deltas(scope, deltas)?,
+                    MarketEvent::Bar(bar) => cache.build_bar(scope, bar)?,
+                };
+                let func = v8::Local::new(scope, invoke_global);
+                let recv = v8::undefined(scope).into();
+
+                v8::tc_scope!(let tc_scope, scope);
+                let ret = func.call(tc_scope, recv, &[hook_local, arg_local]);
+                match ret {
+                    Some(val) => extract_logs_fast(tc_scope, val),
+                    None => {
+                        if let Some(exc) = tc_scope.exception() {
+                            Err(format_v8_exception(tc_scope, exc))
+                        } else {
+                            Err("Strategy execution terminated".to_owned())
+                        }
+                    }
+                }
+            })();
+
+            let call_res = match scope_res {
+                Ok(logs) => {
+                    let waker = std::task::Waker::noop();
+                    let mut cx = std::task::Context::from_waker(waker);
+                    let event_loop_res = match self
+                        .runtime
+                        .js()
+                        .poll_event_loop(&mut cx, PollEventLoopOptions::default())
+                    {
+                        std::task::Poll::Ready(Ok(())) => Ok(()),
+                        std::task::Poll::Ready(Err(err)) => Err(err.to_string()),
+                        std::task::Poll::Pending => self
+                            .runtime
+                            .js()
+                            .run_event_loop(PollEventLoopOptions::default())
+                            .await
+                            .map_err(|err| err.to_string()),
+                    };
+                    event_loop_res.map(|()| logs)
+                }
+                Err(err) => Err(err),
+            };
+
+            if let Some(fault) = self.runtime.leave(guard_token) {
+                return Err(fault.message().to_owned());
+            }
+            call_res
         }
         .await;
         self.runtime.exit();
@@ -601,8 +1187,39 @@ impl StrategyRuntime {
         event_loop_result?;
         deno_core::scope!(scope, self.runtime.js());
         let logs = v8::Local::new(scope, result);
-        serde_v8::from_v8(scope, logs).map_err(|error| error.to_string())
+        extract_logs_fast(scope, logs)
     }
+}
+
+fn extract_logs_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Vec<String>, String> {
+    if let Ok(arr) = v8::Local::<v8::Array>::try_from(value) {
+        let len = arr.length();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut logs = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item = arr
+                .get_index(scope, i)
+                .ok_or_else(|| "Missing strategy log item".to_owned())?;
+            let text = v8::Local::<v8::String>::try_from(item)
+                .map_err(|error| error.to_string())?
+                .to_rust_string_lossy(scope);
+            logs.push(text);
+        }
+        return Ok(logs);
+    }
+    serde_v8::from_v8(scope, value).map_err(|error| error.to_string())
+}
+
+fn format_v8_exception<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    exception: v8::Local<'s, v8::Value>,
+) -> String {
+    deno_core::error::JsError::from_v8_exception(scope, exception).to_string()
 }
 
 fn as_function(
@@ -1294,6 +1911,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1393,6 +2011,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1475,6 +2094,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1577,6 +2197,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(js, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1654,5 +2275,521 @@ mod tests {
         assert_eq!(state.queries.len(), 1);
         assert_eq!(state.trades.len(), 1);
         assert_eq!(state.trades[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn direct_v8_market_builders_match_serde_v8_field_for_field() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let quote = QuoteTick::new(
+            inst,
+            Price::from("50000.5"),
+            Price::from("50001.0"),
+            Quantity::from("1.25000"),
+            Quantity::from("2.50000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let trade = TradeTick::new(
+            inst,
+            Price::from("50000.5"),
+            Quantity::from("0.50000"),
+            AggressorSide::Buy,
+            TradeId::new("T-42"),
+            1_765_000_000_000_000_003u64.into(),
+            1_765_000_000_000_000_004u64.into(),
+        );
+        let deltas = OrderBookDeltas::new(
+            inst,
+            vec![
+                OrderBookDelta::clear(
+                    inst,
+                    1,
+                    1_765_000_000_000_000_005u64.into(),
+                    1_765_000_000_000_000_005u64.into(),
+                ),
+                OrderBookDelta::new(
+                    inst,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("50000.0"),
+                        Quantity::from("3.00000"),
+                        99,
+                    ),
+                    RecordFlag::F_LAST as u8,
+                    2,
+                    1_765_000_000_000_000_005u64.into(),
+                    1_765_000_000_000_000_006u64.into(),
+                ),
+            ],
+        );
+        let bar = Bar::new(
+            "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"
+                .parse()
+                .unwrap(),
+            Price::from("50000.0"),
+            Price::from("50100.0"),
+            Price::from("49900.0"),
+            Price::from("50050.5"),
+            Quantity::from("12.34500"),
+            1_765_000_000_000_000_007u64.into(),
+            1_765_000_000_000_000_008u64.into(),
+        );
+
+        let source = r#"
+            function assertFrozenNullRecord(obj, label) {
+                if (Object.getPrototypeOf(obj) !== null) {
+                    throw new Error(`${label} must have null prototype`);
+                }
+                if ("toString" in obj) {
+                    throw new Error(`${label} must not inherit Object.prototype properties`);
+                }
+                if (!Object.isFrozen(obj)) {
+                    throw new Error(`${label} must be frozen`);
+                }
+                const descs = Object.getOwnPropertyDescriptors(obj);
+                for (const key of Object.keys(obj)) {
+                    const d = descs[key];
+                    if (d.writable !== false || d.configurable !== false || d.enumerable !== true) {
+                        throw new Error(`${label}.${key} unexpected descriptor: ${JSON.stringify(d)}`);
+                    }
+                }
+            }
+            function logChunked(ctx, e) {
+                const s = JSON.stringify(e);
+                for (let i = 0; i < s.length; i += 400) {
+                    ctx.log(s.slice(i, i + 400));
+                }
+            }
+            export default {
+                on_quote(ctx, e) {
+                    assertFrozenNullRecord(e, "quote");
+                    logChunked(ctx, e);
+                },
+                on_trade(ctx, e) {
+                    assertFrozenNullRecord(e, "trade");
+                    logChunked(ctx, e);
+                },
+                on_book_deltas(ctx, e) {
+                    assertFrozenNullRecord(e, "book_deltas");
+                    if (!Array.isArray(e.deltas) || !Object.isFrozen(e.deltas)) {
+                        throw new Error("book_deltas.deltas must be a frozen array");
+                    }
+                    for (let i = 0; i < e.deltas.length; i++) {
+                        assertFrozenNullRecord(e.deltas[i], `delta[${i}]`);
+                        assertFrozenNullRecord(e.deltas[i].order, `delta[${i}].order`);
+                    }
+                    logChunked(ctx, e);
+                },
+                on_bar(ctx, e) {
+                    assertFrozenNullRecord(e, "bar");
+                    logChunked(ctx, e);
+                },
+            };
+        "#;
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("parity.ts"), source, None, None)
+            .await
+            .unwrap();
+
+        let normalize = |mut v: Value| -> Value {
+            fn fix(val: &mut Value) {
+                if let Some(obj) = val.as_object_mut() {
+                    for key in ["ts_event", "ts_init", "sequence", "order_id"] {
+                        if let Some(n) = obj.get(key).and_then(Value::as_u64) {
+                            obj.insert(key.to_owned(), Value::String(n.to_string()));
+                        }
+                    }
+                    for child in obj.values_mut() {
+                        fix(child);
+                    }
+                } else if let Some(arr) = val.as_array_mut() {
+                    for child in arr {
+                        fix(child);
+                    }
+                }
+            }
+            fix(&mut v);
+            v
+        };
+
+        let q_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::Quote(&quote))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(q_log, normalize(serde_json::to_value(&quote).unwrap()));
+
+        let t_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::Trade(&trade))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(t_log, normalize(serde_json::to_value(&trade).unwrap()));
+
+        let b_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::BookDeltas(&deltas))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(b_log, normalize(serde_json::to_value(&deltas).unwrap()));
+
+        let bar_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::Bar(&bar))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(bar_log, normalize(serde_json::to_value(&bar).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn unhandled_promise_rejections_in_market_callbacks_fault_immediately() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+
+        // Case 1: direct `Promise.reject(new Error("boom"))` inside `on_quote`
+        let direct_reject = r#"
+            export default {
+                on_quote() {
+                    Promise.reject(new Error("boom"));
+                },
+            };
+        "#;
+        let (mut rt_direct, _, _) =
+            StrategyRuntime::new(Path::new("reject_direct.ts"), direct_reject, None, None)
+                .await
+                .unwrap();
+        let err_direct = rt_direct
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("Promise.reject inside on_quote must immediately fault");
+        assert!(
+            err_direct.contains("boom"),
+            "expected 'boom' in unhandled rejection error, got: {err_direct}"
+        );
+
+        // Case 2: microtask rejection `Promise.resolve().then(() => { throw new Error("microtask boom"); })`
+        let microtask_reject = r#"
+            export default {
+                on_quote() {
+                    Promise.resolve().then(() => {
+                        throw new Error("microtask boom");
+                    });
+                },
+            };
+        "#;
+        let (mut rt_micro, _, _) =
+            StrategyRuntime::new(Path::new("reject_micro.ts"), microtask_reject, None, None)
+                .await
+                .unwrap();
+        let err_micro = rt_micro
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("microtask throw inside on_quote must immediately fault");
+        assert!(
+            err_micro.contains("microtask boom"),
+            "expected 'microtask boom' in unhandled rejection error, got: {err_micro}"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_market_callbacks_are_rejected_synchronously() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let source = "export default { async on_quote(_ctx, _q) {} };";
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("async_quote.ts"), source, None, None)
+                .await
+                .unwrap();
+        let err = runtime
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("async on_quote must be rejected");
+        assert!(
+            err.contains("Strategy on_quote must complete synchronously"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn market_callback_guard_faults_classify_oom_and_timeout_and_disarm_watchdog() {
+        use std::time::Duration;
+
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let deltas = OrderBookDeltas::new(
+            inst,
+            vec![
+                OrderBookDelta::clear(inst, 1, 100u64.into(), 100u64.into()),
+                OrderBookDelta::new(
+                    inst,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("50000.0"),
+                        Quantity::from("1.00000"),
+                        1,
+                    ),
+                    RecordFlag::F_LAST as u8,
+                    2,
+                    100u64.into(),
+                    100u64.into(),
+                ),
+            ],
+        );
+
+        // Case 1: OOM during `on_book_deltas` classifies as `GuardFault::OutOfMemory` and disarms guard
+        let oom_source = r#"
+            const sink = [];
+            export default {
+                on_book_deltas() {
+                    while (true) {
+                        sink.push(new Array(262144).fill("velo-market-oom"));
+                    }
+                },
+            };
+        "#;
+        let oom_cfg = RuntimeGuardConfig {
+            heap_limit_bytes: 16 * 1024 * 1024,
+            oom_headroom_bytes: 8 * 1024 * 1024,
+            callback_timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(25),
+            ..RuntimeGuardConfig::default()
+        };
+        let (mut oom_rt, _, _) = StrategyRuntime::new_with_guard(
+            Path::new("oom_book.ts"),
+            oom_source,
+            None,
+            None,
+            Some(oom_cfg),
+        )
+        .await
+        .unwrap();
+        let oom_err = oom_rt
+            .invoke_market(MarketEvent::BookDeltas(&deltas))
+            .await
+            .expect_err("OOM inside on_book_deltas must return Err");
+        assert_eq!(oom_rt.guard_fault(), Some(GuardFault::OutOfMemory));
+        assert!(oom_rt.is_oom());
+        assert_eq!(oom_err, GuardFault::OutOfMemory.message());
+        // Wait past multiple poll intervals to verify the watchdog was cleanly disarmed and
+        // does not overwrite the OOM fault with a spurious CallbackTimeout.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(oom_rt.guard_fault(), Some(GuardFault::OutOfMemory));
+
+        // Case 2: infinite loop during `on_quote` triggers `GuardFault::CallbackTimeout` and disarms watchdog
+        let tick = QuoteTick::new(
+            inst,
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            200u64.into(),
+            200u64.into(),
+        );
+        let loop_source = "export default { on_quote() { while (true) {} } };";
+        let timeout_cfg = RuntimeGuardConfig {
+            callback_timeout: Duration::from_millis(120),
+            poll_interval: Duration::from_millis(20),
+            ..RuntimeGuardConfig::default()
+        };
+        let (mut loop_rt, _, _) = StrategyRuntime::new_with_guard(
+            Path::new("loop_quote.ts"),
+            loop_source,
+            None,
+            None,
+            Some(timeout_cfg),
+        )
+        .await
+        .unwrap();
+        let loop_err = loop_rt
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("infinite loop inside on_quote must time out");
+        assert_eq!(loop_rt.guard_fault(), Some(GuardFault::CallbackTimeout));
+        assert!(!loop_rt.is_oom());
+        assert_eq!(loop_err, GuardFault::CallbackTimeout.message());
+        // Subsequent call must immediately fail preconditions with the recorded timeout fault.
+        let follow_up = loop_rt
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("faulted runtime must reject subsequent market calls");
+        assert_eq!(follow_up, GuardFault::CallbackTimeout.message());
+    }
+
+    #[tokio::test]
+    async fn invoke_with_non_canonical_hook_and_market_event_dispatches_requested_hook() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let source = r#"
+            export default {
+                on_quote(ctx) { ctx.log("called_on_quote"); },
+                on_stop(ctx, ev) { ctx.log(`called_on_stop:${ev.bid_price}`); },
+            };
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("custom_hook.ts"), source, None, None)
+                .await
+                .unwrap();
+        let logs = runtime
+            .invoke("on_stop", Some(MarketEvent::Quote(&tick)))
+            .await
+            .unwrap();
+        assert_eq!(logs, ["called_on_stop:50000.0"]);
+    }
+
+    #[tokio::test]
+    async fn book_deltas_array_uses_own_elements_immune_to_array_prototype_accessor() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut raw_deltas = Vec::with_capacity(7);
+        raw_deltas.push(OrderBookDelta::clear(inst, 1, 100u64.into(), 100u64.into()));
+        for i in 1..7u64 {
+            raw_deltas.push(OrderBookDelta::new(
+                inst,
+                BookAction::Add,
+                BookOrder::new(
+                    if i % 2 == 1 {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    },
+                    Price::from("50000.0"),
+                    Quantity::from("1.00000"),
+                    1000 + i,
+                ),
+                if i == 6 { RecordFlag::F_LAST as u8 } else { 0 },
+                i + 1,
+                100u64.into(),
+                100u64.into(),
+            ));
+        }
+        let batch = OrderBookDeltas::new(inst, raw_deltas);
+
+        let source = r#"
+            let setterCalls = 0;
+            export default {
+                on_start() {
+                    Object.defineProperty(Array.prototype, 5, {
+                        configurable: true,
+                        get() { return "poisoned"; },
+                        set() { setterCalls += 1; },
+                    });
+                },
+                on_book_deltas(ctx, book) {
+                    const hasOwn5 = Object.hasOwn(book.deltas, 5);
+                    const d5 = book.deltas[5];
+                    const ownAll = book.deltas.every((d, idx) =>
+                        Object.hasOwn(book.deltas, idx)
+                        && Object.isFrozen(d)
+                        && Object.getPrototypeOf(d) === null
+                        && Object.isFrozen(d.order)
+                        && Object.getPrototypeOf(d.order) === null
+                    );
+                    ctx.log(JSON.stringify({
+                        setterCalls,
+                        len: book.deltas.length,
+                        frozenArr: Object.isFrozen(book.deltas),
+                        hasOwn5,
+                        ownAll,
+                        orderId5: d5.order.order_id,
+                    }));
+                },
+            };
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("proto_accessor.ts"), source, None, None)
+                .await
+                .unwrap();
+        assert!(
+            runtime
+                .start(inst, None, BTreeMap::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let logs = runtime
+            .invoke_market(MarketEvent::BookDeltas(&batch))
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        let report: Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "setterCalls": 0,
+                "len": 7,
+                "frozenArr": true,
+                "hasOwn5": true,
+                "ownAll": true,
+                "orderId5": "1005",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn synchronous_market_throw_preserves_js_error_stack_and_guard_precedence() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let source = r#"
+export default {
+  on_quote(_ctx, _q) {
+    throw new Error("sync_quote_boom");
+  },
+};
+"#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("sync_throw.ts"), source, None, None)
+                .await
+                .unwrap();
+        let err = runtime
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("synchronous throw in on_quote must return Err");
+        assert!(
+            err.contains("Error: sync_quote_boom"),
+            "missing exception message: {err}"
+        );
+        assert!(
+            err.contains("on_quote") && err.contains("velo:strategy.ts:"),
+            "expected deno_core JsError stack frame with callback name and source line, got: {err}"
+        );
     }
 }
