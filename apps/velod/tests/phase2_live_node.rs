@@ -79,8 +79,10 @@ struct MockVenueState {
     position_szi: Mutex<String>,
     leverage: AtomicU64,
     verify_sqlite_on_order: Mutex<Option<std::path::PathBuf>>,
+    verify_sqlite_min_intents_on_order: AtomicU64,
     sqlite_missing_at_venue_recv: AtomicU64,
     reject_price_exact: Mutex<Option<String>>,
+    fill_first_non_trigger_order: AtomicBool,
 }
 
 impl MockVenueState {
@@ -94,8 +96,10 @@ impl MockVenueState {
             position_szi: Mutex::new("0.1".to_owned()),
             leverage: AtomicU64::new(5),
             verify_sqlite_on_order: Mutex::new(None),
+            verify_sqlite_min_intents_on_order: AtomicU64::new(0),
             sqlite_missing_at_venue_recv: AtomicU64::new(0),
             reject_price_exact: Mutex::new(None),
+            fill_first_non_trigger_order: AtomicBool::new(false),
         })
     }
 
@@ -443,6 +447,23 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                                     .sqlite_missing_at_venue_recv
                                                     .fetch_add(1, Ordering::SeqCst);
                                             }
+                                            let min_intents = state
+                                                .verify_sqlite_min_intents_on_order
+                                                .load(Ordering::SeqCst);
+                                            if min_intents > 0 && o.pointer("/t/trigger").is_none() {
+                                                let total_intents: i64 = conn
+                                                    .query_row(
+                                                        "SELECT COUNT(*) FROM order_intents WHERE client_order_id LIKE 'VELO-%'",
+                                                        [],
+                                                        |row| row.get(0),
+                                                    )
+                                                    .unwrap_or(0);
+                                                if (total_intents as u64) < min_intents {
+                                                    state
+                                                        .sqlite_missing_at_venue_recv
+                                                        .fetch_add(1, Ordering::SeqCst);
+                                                }
+                                            }
                                         }
                                         let side_str =
                                             if o.get("b").and_then(Value::as_bool).unwrap_or(true) {
@@ -468,6 +489,63 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             .and_then(Value::as_str)
                                             .unwrap_or("0.1")
                                             .to_owned();
+                                        let is_trigger = o.pointer("/t/trigger").is_some();
+                                        let fill_now = !is_trigger
+                                            && state
+                                                .fill_first_non_trigger_order
+                                                .swap(false, Ordering::SeqCst);
+                                        if fill_now {
+                                            let mut filled = json!({
+                                                "totalSz": sz,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+                                            let mut order_obj = json!({
+                                                "coin": "BTC",
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": "0.0",
+                                                "oid": oid,
+                                                "timestamp": 1_700_000_000_000u64,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": order_obj,
+                                                "status": "filled",
+                                                "statusTimestamp": 1_700_000_000_000u64
+                                            }));
+                                            let mut fill_obj = json!({
+                                                "coin": "BTC",
+                                                "px": limit_px,
+                                                "sz": sz,
+                                                "side": side_str,
+                                                "time": 1_700_000_000_000u64,
+                                                "startPosition": "0.0",
+                                                "dir": "Open Long",
+                                                "closedPnl": "0.0",
+                                                "hash": "0x01",
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": oid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                            continue;
+                                        }
                                         state.open_orders.lock().unwrap().push(MockOpenOrder {
                                             oid,
                                             cloid: cloid.clone(),
@@ -475,7 +553,7 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             side: side_str.to_owned(),
                                             limit_px: limit_px.clone(),
                                             sz: sz.clone(),
-                                            is_trigger: o.pointer("/t/trigger").is_some(),
+                                            is_trigger,
                                             is_position_tpsl: action
                                                 .get("grouping")
                                                 .and_then(Value::as_str)
@@ -1792,6 +1870,192 @@ fn mixed_single_and_batch_submissions_share_per_leg_submit_rate_limit() {
             assert_eq!(res4.accepted, 4);
 
             ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn normal_tpsl_blocks_parent_when_child_sqlite_write_fails() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("normal_tpsl_child_fail.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+        let db_path_check = db_path.clone();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Abort ONLY the SL child write; parent + TP would otherwise succeed.
+            {
+                let raw = rusqlite::Connection::open(&db_path_check).unwrap();
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_sl_child_intent
+                     BEFORE INSERT ON order_intents
+                     WHEN NEW.client_order_id LIKE 'VELO-SL-%'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated SL child SQLite failure');
+                     END;",
+                )
+                .unwrap();
+            }
+
+            let bracket = parse_command("limit buy 0.05 at 49000 sl 45000 tp 55000").unwrap();
+            let err = ctx
+                .execute_manual_command(&bracket, Some("BTC"))
+                .await
+                .expect_err("NormalTpsl parent must be blocked when a TP/SL child fails SQLite persistence");
+            assert!(
+                err.message.contains("SQLite")
+                    || err.message.contains("persisted")
+                    || err.message.contains("simulated SL child SQLite failure"),
+                "expected persistence failure reason, got: {err:?}"
+            );
+
+            let order_actions = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(
+                order_actions, 0,
+                "parent MUST NOT be dispatched to mock venue when SL child failed persistence"
+            );
+
+            // Atomic OrderList rollback + rejection cleanup must leave 0 orphan bracket intents in SQLite.
+            let db = ctx.intent_db().unwrap();
+            let _ = db.flush_writes();
+            let bracket_intents: Vec<_> = db
+                .list_order_intents()
+                .unwrap()
+                .into_iter()
+                .filter(|i| i.client_order_id.as_str().starts_with("VELO-"))
+                .collect();
+            assert!(
+                bracket_intents.is_empty(),
+                "no orphan parent/child intent may remain in SQLite after bracket persistence failure, got: {bracket_intents:?}"
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn normal_tpsl_waits_for_all_children_persisted_and_fences_child_dispatch_on_parent_fill() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("normal_tpsl_delayed_child.sqlite3");
+
+        let state = MockVenueState::new();
+        *state.verify_sqlite_on_order.lock().unwrap() = Some(db_path.clone());
+        // Parent + SL + TP = 3 intent rows MUST all be committed in SQLite BEFORE mock venue sees parent!
+        state
+            .verify_sqlite_min_intents_on_order
+            .store(3, Ordering::SeqCst);
+        // Immediately fill the parent order at mock venue to trigger `spawn_staged_children`!
+        state
+            .fill_first_non_trigger_order
+            .store(true, Ordering::SeqCst);
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+        let db_path_lock = db_path.clone();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Hold a brief SQLite IMMEDIATE write lock on a separate thread so the background
+            // writer thread cannot commit the bracket intents until the lock releases (simulating
+            // delayed child persistence). The parent WS dispatch must wait on the group fence!
+            let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let lock_thread = std::thread::spawn(move || {
+                let mut conn = rusqlite::Connection::open(&db_path_lock).unwrap();
+                conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                let _ = lock_acquired_tx.send(());
+                std::thread::sleep(Duration::from_millis(80));
+                tx.commit().unwrap();
+            });
+            lock_acquired_rx.recv().unwrap();
+
+            let bracket = parse_command("limit buy 0.05 at 49000 sl 45000 tp 55000").unwrap();
+            ctx.execute_manual_command(&bracket, Some("BTC"))
+                .await
+                .expect("NormalTpsl bracket must succeed once delayed SQLite persistence commits");
+            lock_thread.join().unwrap();
+
+            // Wait for parent fill -> `spawn_staged_children` to dispatch the 2 TP/SL trigger orders.
+            let mut dispatched_children = false;
+            for _ in 0..60 {
+                let order_actions: Vec<Value> = state_check
+                    .actions()
+                    .into_iter()
+                    .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                    .collect();
+                if order_actions.len() >= 2 {
+                    let parent_orders = order_actions[0]
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .unwrap();
+                    let child_orders = order_actions[1]
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .unwrap();
+                    assert_eq!(parent_orders.len(), 1, "first WS action must be parent leg");
+                    assert_eq!(
+                        child_orders.len(),
+                        2,
+                        "second WS action after parent fill must dispatch both SL and TP children"
+                    );
+                    assert!(
+                        child_orders.iter().all(|o| o.pointer("/t/trigger").is_some()),
+                        "dispatched children must be TP/SL trigger orders: {child_orders:?}"
+                    );
+                    dispatched_children = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                dispatched_children,
+                "timed out waiting for parent fill to trigger staged TP/SL child dispatch; actions={:?}",
+                state_check.actions()
+            );
+
+            assert_eq!(
+                state_check
+                    .sqlite_missing_at_venue_recv
+                    .load(Ordering::SeqCst),
+                0,
+                "ALL 3 bracket intents (parent + SL + TP) must be committed in SQLite BEFORE mock venue receives parent or children"
+            );
+
             Ok(())
         })
         .await

@@ -358,11 +358,19 @@ impl HyperliquidExecutionClient {
             let parent = orders.remove(0);
             let parent_request = requests.remove(0);
             let parent_id = parent.client_order_id();
+            let restored_fence = self
+                .intent_persistence_fence
+                .as_ref()
+                .map(|fence| (fence.clone(), 0, 0));
             let (staged_children, active_children): (Vec<_>, Vec<_>) = orders
                 .drain(..)
                 .zip(requests.drain(..))
                 .filter(|(order, _)| order.is_active_local())
-                .map(|(order, request)| StagedBracketChild { order, request })
+                .map(|(order, request)| StagedBracketChild {
+                    order,
+                    request,
+                    persistence_fence: restored_fence.clone(),
+                })
                 .partition(|child| child.order.status() == OrderStatus::Initialized);
 
             if (staged_children.is_empty() && active_children.is_empty())
@@ -1586,6 +1594,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
 
+        let all_cids: Vec<ClientOrderId> =
+            valid_orders.iter().map(Order::client_order_id).collect();
+        let group_persistence_fence = self.intent_persistence_fence.as_ref().map(|fence| {
+            let (start_seq, end_seq) = fence.resolve_order_seq_range(&all_cids);
+            (fence.clone(), start_seq, end_seq)
+        });
+
         let (submission_grouping, staged_children) =
             if grouping == HyperliquidExchangeGrouping::NormalTpsl {
                 let parent = valid_orders.remove(0);
@@ -1593,7 +1608,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 let children = valid_orders
                     .drain(..)
                     .zip(hyperliquid_orders.drain(..))
-                    .map(|(order, request)| StagedBracketChild { order, request })
+                    .map(|(order, request)| StagedBracketChild {
+                        order,
+                        request,
+                        persistence_fence: group_persistence_fence.clone(),
+                    })
                     .collect();
                 let staged_children = Some((parent.client_order_id(), children));
                 valid_orders.push(parent);
@@ -1605,9 +1624,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let valid_cids: Vec<ClientOrderId> =
-            valid_orders.iter().map(Order::client_order_id).collect();
-        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure, &valid_cids);
+        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+        if opens_exposure {
+            ws_client =
+                ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+        }
+        if let Some((fence, start_seq, end_seq)) = group_persistence_fence {
+            ws_client = ws_client.with_persistence_fence(fence, start_seq, end_seq);
+        }
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
         let builder = self.http_client.builder_attribution();
@@ -3977,6 +4001,7 @@ fn opening_report(report: &OrderStatusReport) -> OrderStatusReport {
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
+    persistence_fence: Option<(IntentPersistenceFence, u64, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -4924,6 +4949,21 @@ async fn post_order_batch(
     }
 }
 
+fn merge_staged_child_fences(
+    children: &[StagedBracketChild],
+) -> Option<(IntentPersistenceFence, u64, u64)> {
+    let mut child_fence: Option<(IntentPersistenceFence, u64, u64)> = None;
+    for child in children {
+        if let Some((fence, start_seq, end_seq)) = &child.persistence_fence {
+            child_fence = Some(match child_fence {
+                Some((f, min_s, max_e)) => (f, min_s.min(*start_seq), max_e.max(*end_seq)),
+                None => (fence.clone(), *start_seq, *end_seq),
+            });
+        }
+    }
+    child_fence
+}
+
 #[expect(clippy::too_many_arguments)]
 fn spawn_staged_children(
     children: Vec<StagedBracketChild>,
@@ -4936,6 +4976,8 @@ fn spawn_staged_children(
     clock: &'static AtomicTime,
     task_spawner: &TaskSpawner,
 ) {
+    let child_fence = merge_staged_child_fences(&children);
+
     let (orders, requests): (Vec<_>, Vec<_>) = children
         .into_iter()
         .map(|child| (child.order, child.request))
@@ -4943,7 +4985,10 @@ fn spawn_staged_children(
 
     let denied_orders = orders.clone();
     let task_emitter = emitter.clone();
-    let ws_client = ws_client.clone();
+    let mut ws_client = ws_client.clone();
+    if let Some((fence, start_seq, end_seq)) = child_fence {
+        ws_client = ws_client.with_persistence_fence(fence, start_seq, end_seq);
+    }
     let http_client = http_client.clone();
     let child_spawner = task_spawner.clone();
 
@@ -6330,7 +6375,34 @@ mod tests {
                 },
                 cloid: Some(Cloid::from_client_order_id(ClientOrderId::from(id))),
             },
+            persistence_fence: None,
         }
+    }
+
+    #[rstest]
+    fn test_staged_bracket_merge_child_fences_covers_full_group_range() {
+        let (fence, writer) = IntentPersistenceFence::new();
+        let mut sl = staged_child("O-SL", "O-TP");
+        let mut tp = staged_child("O-TP", "O-SL");
+        sl.persistence_fence = Some((fence.clone(), 10, 12));
+        tp.persistence_fence = Some((fence.clone(), 11, 13));
+
+        let (merged, start_seq, end_seq) =
+            merge_staged_child_fences(&[sl, tp]).expect("children must carry group fence");
+        assert_eq!((start_seq, end_seq), (10, 13));
+
+        // Simulate child seq 12 failing SQLite persistence -> merged child fence rejects dispatch.
+        writer.mark_committed(11);
+        writer.mark_failed(12, "child write failed");
+        writer.mark_committed(13);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(merged.wait_persisted_range(start_seq, end_seq))
+            .expect_err("failed child persistence must fail merged child fence");
+        assert!(err.contains("child write failed"));
     }
 
     #[rstest]

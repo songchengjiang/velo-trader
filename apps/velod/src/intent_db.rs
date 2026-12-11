@@ -866,18 +866,52 @@ fn commit_async_batch(
             None
         }
         Err(err) if ops.len() > 1 => {
-            // Isolate individual op failures so a single failing write in a co-batched slice does
-            // not poison healthy sibling writes, while still failing every op that truly failed.
-            let mut last_err = err.to_string();
-            for op in ops {
-                let seq = match op {
-                    DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => *seq,
-                    _ => continue,
+            // Isolate failing groups so a single failing write in a co-batched slice does not
+            // poison unrelated sibling writes, while preserving all-or-nothing atomicity for
+            // orders belonging to the same `OrderList` (e.g. `NormalTpsl` brackets).
+            eprintln!(
+                "velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}), retrying in isolated groups: {err}"
+            );
+            let mut any_failed_err: Option<String> = None;
+            let mut idx = 0;
+            while idx < ops.len() {
+                let group_list_id = match &ops[idx] {
+                    DbCommand::AddOrder { order, .. } => order.order_list_id(),
+                    _ => None,
                 };
-                match apply_async_ops_in_tx(conn, account_id, std::slice::from_ref(op)) {
+                let mut end = idx + 1;
+                if let Some(list_id) = group_list_id {
+                    while end < ops.len() {
+                        if let DbCommand::AddOrder { order, .. } = &ops[end]
+                            && order.order_list_id() == Some(list_id)
+                        {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let group = &ops[idx..end];
+                let mut grp_min = u64::MAX;
+                let mut grp_max = 0u64;
+                for op in group {
+                    let seq = match op {
+                        DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => {
+                            *seq
+                        }
+                        _ => continue,
+                    };
+                    grp_min = grp_min.min(seq);
+                    grp_max = grp_max.max(seq);
+                }
+                if grp_max == 0 {
+                    idx = end;
+                    continue;
+                }
+                match apply_async_ops_in_tx(conn, account_id, group) {
                     Ok(count) => {
                         committed_write_count.fetch_add(count, Ordering::AcqRel);
-                        fence_writer.mark_committed(seq);
+                        fence_writer.mark_committed(grp_max);
                         if let Some(notifier) = checkpoint_notifier
                             && count > 0
                         {
@@ -886,13 +920,16 @@ fn commit_async_batch(
                     }
                     Err(op_err) => {
                         let msg = op_err.to_string();
-                        eprintln!("velod intent_db: SQLite write failed (seq {seq}): {msg}");
-                        fence_writer.mark_failed(seq, msg.clone());
-                        last_err = msg;
+                        eprintln!(
+                            "velod intent_db: SQLite write failed (seq {grp_min}..={grp_max}): {msg}"
+                        );
+                        fence_writer.mark_failed_range(grp_min, grp_max, msg.clone());
+                        any_failed_err = Some(msg);
                     }
                 }
+                idx = end;
             }
-            Some(last_err)
+            any_failed_err
         }
         Err(err) => {
             let msg = err.to_string();
@@ -1979,6 +2016,169 @@ mod tests {
             .expect("flush_writes must succeed after recovery");
         // Earlier failed seq must still report failure if queried directly.
         assert!(rt.block_on(fence.wait_persisted(fail_seq)).is_err());
+    }
+
+    fn sample_limit_order_in_list(cid: &str, list_id: Option<&str>) -> OrderAny {
+        OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-TEST"),
+            StrategyId::from("STRAT-TEST"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            ClientOrderId::from(cid),
+            OrderSide::Buy,
+            Quantity::from("0.1000"),
+            Price::from("50000.0"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            list_id.map(nautilus_model::identifiers::OrderListId::from),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000u64),
+        ))
+    }
+
+    #[test]
+    fn fallback_retry_all_succeeded_does_not_fail_flush_writes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("retry_ok.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        // `total_changes()` increments on the first row inside the multi-op batch (`== 1`) and
+        // is NOT decremented on ROLLBACK. So the batch fails on row 2 (`total_changes() == 1`),
+        // then isolated fallback retries row 1 (`total_changes()` becomes 2) and row 2 (`2 != 1`)
+        // so BOTH succeed!
+        conn.execute_batch(
+            "CREATE TRIGGER transient_batch_fail
+             BEFORE INSERT ON order_intents
+             WHEN NEW.client_order_id = 'VELO-RETRY-OK-2' AND total_changes() = 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'transient batch write error');
+             END;",
+        )
+        .unwrap();
+
+        let (fence, fence_writer) = IntentPersistenceFence::new();
+        let committed = AtomicU64::new(0);
+        let ops = vec![
+            DbCommand::AddOrder {
+                seq: 1,
+                order: Box::new(sample_limit_order("VELO-RETRY-OK-1")),
+                client_id: None,
+            },
+            DbCommand::AddOrder {
+                seq: 2,
+                order: Box::new(sample_limit_order("VELO-RETRY-OK-2")),
+                client_id: None,
+            },
+        ];
+
+        let err = commit_async_batch(&mut conn, account_id, &ops, &fence_writer, &committed, None);
+        assert!(
+            err.is_none(),
+            "fallback retry where all ops succeeded must not report an error to flush_writes, got: {err:?}"
+        );
+        assert_eq!(committed.load(Ordering::Acquire), 2);
+        rt.block_on(fence.wait_persisted_range(1, 2))
+            .expect("both retried orders must satisfy persistence fence");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM order_intents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn order_list_fallback_retry_is_atomic_on_child_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("list_atomic.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_sl_child
+             BEFORE INSERT ON order_intents
+             WHEN NEW.client_order_id = 'VELO-SL-FAIL'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated SL child write failure');
+             END;",
+        )
+        .unwrap();
+
+        let (fence, fence_writer) = IntentPersistenceFence::new();
+        let committed = AtomicU64::new(0);
+        let ops = vec![
+            DbCommand::AddOrder {
+                seq: 1,
+                order: Box::new(sample_limit_order_in_list("VELO-PARENT-1", Some("OL-BRACKET-1"))),
+                client_id: None,
+            },
+            DbCommand::AddOrder {
+                seq: 2,
+                order: Box::new(sample_limit_order_in_list("VELO-SL-FAIL", Some("OL-BRACKET-1"))),
+                client_id: None,
+            },
+            DbCommand::AddOrder {
+                seq: 3,
+                order: Box::new(sample_limit_order_in_list("VELO-TP-1", Some("OL-BRACKET-1"))),
+                client_id: None,
+            },
+            DbCommand::AddOrder {
+                seq: 4,
+                order: Box::new(sample_limit_order("VELO-UNRELATED-OK")),
+                client_id: None,
+            },
+        ];
+
+        let err = commit_async_batch(&mut conn, account_id, &ops, &fence_writer, &committed, None);
+        assert!(
+            err.as_deref()
+                .is_some_and(|m| m.contains("simulated SL child write failure")),
+            "failed bracket must surface child failure, got: {err:?}"
+        );
+
+        // Parent + SL + TP must roll back atomically (0 orphan parent row in SQLite),
+        // while the unrelated order in the same co-batched slice still commits cleanly.
+        let remaining: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT client_order_id FROM order_intents ORDER BY client_order_id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(remaining, vec!["VELO-UNRELATED-OK".to_owned()]);
+        assert!(
+            rt.block_on(fence.wait_persisted_range(1, 3)).is_err(),
+            "whole bracket fence 1..=3 must fail when SL child fails"
+        );
+        assert!(
+            rt.block_on(fence.wait_persisted(1)).is_err(),
+            "parent seq 1 alone must also be marked failed when its OrderList rolled back"
+        );
+        rt.block_on(fence.wait_persisted(4))
+            .expect("unrelated sibling order seq 4 must commit independently");
     }
 
     #[test]
