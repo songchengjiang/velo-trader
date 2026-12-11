@@ -301,10 +301,10 @@ impl BacktestJobManager {
                 format!("Input Parquet file not found: {}", path.display()),
             ));
         }
-        if to_ms <= from_ms {
+        if to_ms < from_ms {
             return Err(CommandError::new(
                 "invalid_time_range",
-                "End timestamp `to` must be strictly greater than `from`",
+                "End timestamp `to` must be at or after `from`",
             ));
         }
         let path = path.to_owned();

@@ -299,32 +299,97 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
 }
 
 #[test]
-fn e2e_historical_input_rejects_equal_and_reversed_bounds() {
+fn e2e_backtest_zero_frame_strategy_stops_and_restarts() {
+    check_zero_frame_strategy_lifecycle(Environment::Backtest, "backtest", "");
+}
+
+#[test]
+fn e2e_replay_zero_frame_strategy_stops_and_restarts() {
+    check_zero_frame_strategy_lifecycle(Environment::Replay, "replay", " speed 1");
+}
+
+fn check_zero_frame_strategy_lifecycle(environment: Environment, verb: &str, suffix: &str) {
     let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("window_lifecycle.ts"),
+        r#"
+export default {
+  on_start(ctx) { ctx.log("window started"); },
+  on_quote(ctx) { ctx.log("window quote"); },
+  on_stop(ctx) { ctx.log("window stopped"); },
+};
+"#,
+    )
+    .unwrap();
     let parquet = dir.path().join("l2.parquet");
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
 
-    for (environment, verb, suffix) in [
-        (Environment::Replay, "replay", " speed 1"),
-        (Environment::Backtest, "backtest", ""),
+    let daemon = E2eDaemon::spawn(environment, &["--execute"], Some(dir.path()), &[]);
+    let input = |from, to| {
+        format!(
+            "{verb} input \"{}\" from {from} to {to}{suffix}",
+            parquet.display()
+        )
+    };
+    daemon.cli_error(&input(1000, 999), "invalid_argument");
+
+    let mut strategy_start = "strat start window_lifecycle for btc".to_owned();
+    let mut previous_run_id = String::new();
+    let mut previous_job_id = Value::Null;
+    for (from, to, frames) in [
+        (2000, 3000, 0),
+        (1000, 1000, 0),
+        (1000, 1000, 0),
+        (1000, 1001, 1),
     ] {
-        let daemon = E2eDaemon::spawn(environment, &["--execute"], None, &[]);
-        daemon.cli_error(
-            &format!(
-                "{verb} input \"{}\" from 1000 to 999{suffix}",
-                parquet.display()
-            ),
-            "invalid_argument",
-        );
-        daemon.cli_error(
-            &format!(
-                "{verb} input \"{}\" from 1000 to 1000{suffix}",
-                parquet.display()
-            ),
-            "invalid_time_range",
-        );
-        daemon.stop();
+        daemon.cli(&input(from, to));
+        let (_, mounted) = daemon.cli(&strategy_start);
+        let run_id = mounted["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap();
+        assert_ne!(run_id, previous_run_id);
+        let waiting = daemon.strategy_until(run_id, |run| run["state"] == "running");
+        assert_eq!(waiting["quotes_processed"], 0, "{waiting}");
+
+        let (_, started) = daemon.cli(&format!("{verb} start"));
+        let job_id = &started["result"]["exchange"]["data"]["job_id"];
+        assert!(job_id.is_u64(), "{started}");
+        assert_ne!(*job_id, previous_job_id);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (_, event) = daemon.cli(&format!("{verb} status"));
+            let status = &event["result"]["exchange"]["data"];
+            assert_eq!(status["job_id"], *job_id, "{status}");
+            if status["state"] != "running" {
+                assert_eq!(status["state"], "completed", "{status}");
+                assert_eq!(status["frames"], frames, "{status}");
+                assert_eq!(status["error"], Value::Null, "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{verb} did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let run = daemon.strategy_until(run_id, |run| run["state"] == "stopped");
+        assert_eq!(run["quotes_processed"], frames, "{run}");
+        assert_eq!(run["last_error"], Value::Null, "{run}");
+        let logs: Vec<_> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| log.as_str().unwrap())
+            .collect();
+        let mut expected = vec!["window started"];
+        if frames != 0 {
+            expected.push("window quote");
+        }
+        expected.push("window stopped");
+        assert_eq!(logs, expected, "{run}");
+        strategy_start = format!("strat start {run_id}");
+        previous_run_id = run_id.to_owned();
+        previous_job_id = job_id.clone();
     }
+    daemon.stop();
 }
 
 #[test]
