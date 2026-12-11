@@ -326,7 +326,9 @@ pub async fn run_control(command: ControlCommand) -> Result<ExitCode, Box<dyn Er
 
 async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(args.environment)?;
-    if let Some(existing) = query_daemon_info(&endpoint, CONTROL_TIMEOUT).await? {
+    if let Some(existing) =
+        probe_or_wait_for_existing(&endpoint, args.environment, PROBE_ATTEMPT_TIMEOUT).await?
+    {
         check_start_compatibility(&existing, &args)?;
         let mut stdout = io::stdout().lock();
         writeln!(
@@ -414,7 +416,9 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
 /// that no daemon is running for `environment`, and waits for application-level readiness.
 pub async fn ensure_auto_started(environment: Environment) -> Result<DaemonInfo, io::Error> {
     let endpoint = Endpoint::for_environment(environment)?;
-    if let Some(existing) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
+    if let Some(existing) =
+        probe_or_wait_for_existing(&endpoint, environment, PROBE_ATTEMPT_TIMEOUT).await?
+    {
         return Ok(existing);
     }
     let spec = auto_start_spec(environment);
@@ -430,13 +434,87 @@ pub async fn ensure_auto_started(environment: Environment) -> Result<DaemonInfo,
     .await
 }
 
+/// Probes an existing daemon; if the IPC endpoint is already bound and mid-startup
+/// (returning a transient probe error such as `TimedOut`, `UnexpectedEof`, `BrokenPipe`,
+/// `ConnectionReset`, or Windows `ERROR_PIPE_BUSY`), waits for it to become ready via
+/// [`wait_for_existing_ready`]. Returns `Ok(None)` if no daemon is bound or if the starting
+/// daemon exits before becoming ready so callers can fall through cleanly to spawn.
+async fn probe_or_wait_for_existing(
+    endpoint: &Endpoint,
+    environment: Environment,
+    initial_timeout: Duration,
+) -> io::Result<Option<DaemonInfo>> {
+    match query_daemon_info(endpoint, initial_timeout).await {
+        Ok(Some(info)) => Ok(Some(info)),
+        Ok(None) => Ok(None),
+        Err(error) if is_transient_startup_probe_error(&error) => {
+            wait_for_existing_ready(endpoint, environment).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Waits for an already-bound `velod` (e.g., mid-startup on a concurrent cold start) to reply
-/// to `DaemonInfo`.
+/// to `DaemonInfo`. Returns `Ok(None)` promptly if the endpoint disappears before replying so
+/// callers do not spin for the full 25s readiness budget.
 pub async fn wait_for_existing_ready(
     endpoint: &Endpoint,
     environment: Environment,
-) -> Result<DaemonInfo, io::Error> {
-    wait_for_daemon_ready(endpoint, None, None, 0, environment, DAEMON_READY_TIMEOUT).await
+) -> Result<Option<DaemonInfo>, io::Error> {
+    wait_for_existing_ready_with_timeout(endpoint, environment, DAEMON_READY_TIMEOUT).await
+}
+
+async fn wait_for_existing_ready_with_timeout(
+    endpoint: &Endpoint,
+    environment: Environment,
+    max_wait: Duration,
+) -> Result<Option<DaemonInfo>, io::Error> {
+    let deadline = Instant::now() + max_wait;
+    let mut backoff = INITIAL_BACKOFF;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            match query_daemon_info(endpoint, PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
+                Ok(Some(info)) => return Ok(Some(info)),
+                Ok(None) => {
+                    if !endpoint_in_use(endpoint).unwrap_or(false) {
+                        return Ok(None);
+                    }
+                }
+                Err(error) if is_transient_startup_probe_error(&error) => {
+                    if !endpoint_in_use(endpoint).unwrap_or(false) {
+                        return Ok(None);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "velod ({environment}) did not become ready within {} seconds",
+                    max_wait.as_secs()
+                ),
+            ));
+        }
+
+        sleep(backoff.min(deadline - now)).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn is_transient_startup_probe_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+    ) || is_pipe_busy_error(error)
 }
 
 /// Returns true when an IPC `connect()` error indicates no daemon is listening.
@@ -590,14 +668,7 @@ async fn wait_for_daemon_ready(
             match query_daemon_info(endpoint, PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
                 Ok(Some(info)) => return Ok(info),
                 Ok(None) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::TimedOut
-                            | io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::ConnectionReset
-                    ) || is_pipe_busy_error(&error) => {}
+                Err(error) if is_transient_startup_probe_error(&error) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -932,5 +1003,101 @@ mod tests {
         let mut want_compact = matching;
         want_compact.book_feed = BookFeedArg::Compact;
         assert!(check_start_compatibility(&running, &want_compact).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mid_startup_bound_listener_delayed_past_probe_timeout_converges_cleanly() {
+        use velo_command::ipc::LocalListener;
+
+        let ns = format!("cli-mid-startup-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let expected = DaemonInfo {
+            pid: 98765,
+            environment: Environment::Testnet,
+            execute_enabled: false,
+            offline: true,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+            ws_action_inflight: None,
+        };
+
+        let server_info = expected.clone();
+        let server = tokio::spawn(async move {
+            // Delay past PROBE_ATTEMPT_TIMEOUT (500ms) while holding the bound endpoint.
+            sleep(Duration::from_millis(750)).await;
+            let reply = Reply::DaemonInfo { info: server_info };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                if let Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo))) =
+                    read_frame::<_, IpcRequest>(&mut stream).await
+                    && write_frame(&mut stream, &reply).await.is_ok()
+                {
+                    return;
+                }
+            }
+            panic!("delayed listener never served a live DaemonInfo probe");
+        });
+
+        let started = Instant::now();
+        let resolved =
+            probe_or_wait_for_existing(&endpoint, Environment::Testnet, PROBE_ATTEMPT_TIMEOUT)
+                .await
+                .expect("mid-startup probe should converge without TimedOut or ERROR_PIPE_BUSY")
+                .expect("expected converged DaemonInfo");
+        assert_eq!(resolved, expected);
+        assert!(
+            started.elapsed() >= Duration::from_millis(700),
+            "should have waited through delayed bind window: {:?}",
+            started.elapsed()
+        );
+
+        // Verify compatibility checks run cleanly against the converged DaemonInfo.
+        let mut compatible = auto_start_spec(Environment::Testnet);
+        compatible.offline = true;
+        assert!(check_start_compatibility(&resolved, &compatible).is_ok());
+
+        let mut incompatible = auto_start_spec(Environment::Testnet);
+        incompatible.execute = true;
+        let err = check_start_compatibility(&resolved, &incompatible).unwrap_err();
+        assert!(err.to_string().contains("velo stop --environment testnet"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mid_startup_listener_disappearance_returns_none_without_waiting_25s() {
+        use velo_command::ipc::LocalListener;
+
+        let ns = format!("cli-mid-disappear-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &ns).unwrap();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+
+        let dropper = tokio::spawn(async move {
+            sleep(Duration::from_millis(150)).await;
+            drop(listener);
+        });
+
+        let started = Instant::now();
+        let resolved =
+            probe_or_wait_for_existing(&endpoint, Environment::Paper, PROBE_ATTEMPT_TIMEOUT)
+                .await
+                .expect("disappeared listener should return Ok(None) rather than failing");
+        assert!(resolved.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "disappeared listener must not spin for 25s; took {:?}",
+            started.elapsed()
+        );
+
+        dropper.await.unwrap();
     }
 }

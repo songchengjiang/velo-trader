@@ -837,7 +837,19 @@ async fn send_command(
         Err(error)
             if daemon::is_pipe_busy_error(&error) && daemon::supports_auto_start(environment) =>
         {
-            daemon::wait_for_existing_ready(&endpoint, environment).await?;
+            if daemon::wait_for_existing_ready(&endpoint, environment)
+                .await?
+                .is_none()
+            {
+                if is_offline_incomplete_input(expression) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("could not connect to velod: {error}"),
+                    )
+                    .into());
+                }
+                daemon::ensure_auto_started(environment).await?;
+            }
             connect(&endpoint).await.map_err(|err| {
                 io::Error::new(err.kind(), format!("could not connect to velod: {err}"))
             })?

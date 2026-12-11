@@ -876,3 +876,165 @@ fn log_rotation_fast_crash_diagnosis_and_legacy_cwd_db_guard() {
         "must not silently create an empty DB when legacy cwd DB is present"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibility() {
+    use velo_command::ipc::LocalListener;
+
+    let data_dir = TempDir::new().unwrap();
+
+    // Helper: bind a LocalListener, sleep 750ms (> 500ms PROBE_ATTEMPT_TIMEOUT), then serve DaemonInfo.
+    async fn spawn_delayed_server(
+        endpoint: Endpoint,
+        info: DaemonInfo,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            let reply = Reply::DaemonInfo { info };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                if let Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo))) =
+                    read_frame::<_, IpcRequest>(&mut stream).await
+                    && write_frame(&mut stream, &reply).await.is_ok()
+                {
+                    return;
+                }
+            }
+            panic!("delayed listener never served DaemonInfo to velo start");
+        })
+    }
+
+    // 1. Compatible `velo start` waits past 500ms and converges cleanly.
+    let ns_ok = next_namespace("delayed-start-ok");
+    let endpoint_ok = Endpoint::with_namespace(Environment::Testnet, &ns_ok).unwrap();
+    let info_ok = DaemonInfo {
+        pid: 424242,
+        environment: Environment::Testnet,
+        execute_enabled: false,
+        offline: true,
+        book_feed: "l2Book".into(),
+        log_path: None,
+        max_order_notional: None,
+        max_market_exposure: None,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
+        ws_action_inflight: None,
+    };
+    let server_ok = spawn_delayed_server(endpoint_ok, info_ok).await;
+    let ns_ok_cli = ns_ok.clone();
+    let dir_ok = data_dir.path().to_path_buf();
+    let start_ok = tokio::task::spawn_blocking(move || {
+        run_velo(
+            &ns_ok_cli,
+            &dir_ok,
+            &["start", "--environment", "testnet", "--offline"],
+        )
+    })
+    .await
+    .unwrap();
+    server_ok.await.unwrap();
+    assert!(
+        start_ok.status.success(),
+        "compatible velo start against delayed listener failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&start_ok.stdout),
+        String::from_utf8_lossy(&start_ok.stderr)
+    );
+    let stdout_ok = String::from_utf8_lossy(&start_ok.stdout);
+    assert!(
+        stdout_ok.contains("already running") && stdout_ok.contains("pid=424242"),
+        "{stdout_ok}"
+    );
+
+    // 2. Incompatible `velo start` waits past 500ms, converges, and refuses cleanly.
+    let ns_bad = next_namespace("delayed-start-conflict");
+    let endpoint_bad = Endpoint::with_namespace(Environment::Testnet, &ns_bad).unwrap();
+    let info_bad = DaemonInfo {
+        pid: 434343,
+        environment: Environment::Testnet,
+        execute_enabled: false,
+        offline: true,
+        book_feed: "l2Book".into(),
+        log_path: None,
+        max_order_notional: None,
+        max_market_exposure: None,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
+        ws_action_inflight: None,
+    };
+    let server_bad = spawn_delayed_server(endpoint_bad, info_bad).await;
+    let ns_bad_cli = ns_bad.clone();
+    let dir_bad = data_dir.path().to_path_buf();
+    let start_bad = tokio::task::spawn_blocking(move || {
+        run_velo(
+            &ns_bad_cli,
+            &dir_bad,
+            &["start", "--environment", "testnet", "--execute"],
+        )
+    })
+    .await
+    .unwrap();
+    server_bad.await.unwrap();
+    assert!(!start_bad.status.success());
+    let stderr_bad = String::from_utf8_lossy(&start_bad.stderr);
+    assert!(
+        stderr_bad.contains("velo stop --environment testnet"),
+        "{stderr_bad}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mid_wait_disappearing_listener_falls_through_to_fresh_velod_without_25s_wait() {
+    use velo_command::ipc::LocalListener;
+
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("disappear-fallthrough");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Replay]);
+
+    let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+    let listener = LocalListener::bind(&endpoint).unwrap();
+    let dropper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(listener);
+    });
+
+    let started_at = Instant::now();
+    let ns_cli = ns.clone();
+    let dir_cli = data_dir.path().to_path_buf();
+    let out = tokio::task::spawn_blocking(move || {
+        run_velo(&ns_cli, &dir_cli, &["start", "--environment", "replay"])
+    })
+    .await
+    .unwrap();
+    dropper.await.unwrap();
+
+    assert!(
+        out.status.success(),
+        "velo start should fall through to spawn after disappearing listener:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        started_at.elapsed() < Duration::from_secs(5),
+        "disappearing listener must not cause a 25s wait; took {:?}",
+        started_at.elapsed()
+    );
+    let mut stream = connect(&endpoint)
+        .await
+        .expect("fresh velod should be running after fallthrough");
+    write_frame(
+        &mut stream,
+        &IpcRequest::Control(ControlRequest::DaemonInfo),
+    )
+    .await
+    .unwrap();
+    let Reply::DaemonInfo { info } = read_frame::<_, Reply>(&mut stream).await.unwrap().unwrap()
+    else {
+        panic!("expected daemon_info reply from fresh velod");
+    };
+    assert_eq!(info.environment, Environment::Replay);
+}
