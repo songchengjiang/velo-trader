@@ -421,31 +421,70 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     // Pre-mount all strategies BEFORE feeding any data -> ZERO missed frames (including Frame 0)!
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
     let mut mounted_strategy_ids = Vec::with_capacity(cfg.strategies.len());
-    for strat in cfg.strategies {
-        let (handler, subscriptions) = match strat.handler {
+    let mut strategies_iter = cfg.strategies.into_iter();
+    while let Some(strat) = strategies_iter.next() {
+        let built = match strat.handler {
             MountedHandler::Ready {
                 subscriptions,
                 handler,
-            } => (handler as Box<dyn BacktestStepHandler>, subscriptions),
+            } => Ok((handler as Box<dyn BacktestStepHandler>, subscriptions)),
             MountedHandler::Factory(factory) => {
                 let cache_rc = engine.kernel().cache.clone();
-                factory.build_on_engine_thread_with_stop_flag(cache_rc, Arc::clone(stop_flag))?
+                factory.build_on_engine_thread_with_stop_flag(cache_rc, Arc::clone(stop_flag))
             }
         };
-        telemetries.push(strat.telemetry.clone());
-        mounted_strategy_ids.push(strat.strategy_id);
-        let bridge = VeloStrategyBridge::new_backtest(
-            strat.strategy_id,
-            subscriptions,
-            handler,
-            cfg.latency_ms,
-            cfg.risk_gate.clone(),
-            strat.telemetry,
-        );
-        engine.add_strategy(bridge)?;
+        let mount_res: anyhow::Result<()> = match built {
+            Ok((handler, subscriptions)) => {
+                let bridge = VeloStrategyBridge::new_backtest(
+                    strat.strategy_id,
+                    subscriptions,
+                    handler,
+                    cfg.latency_ms,
+                    cfg.risk_gate.clone(),
+                    strat.telemetry.clone(),
+                );
+                engine.add_strategy(bridge).map(|()| {
+                    telemetries.push(strat.telemetry);
+                    mounted_strategy_ids.push(strat.strategy_id);
+                })
+            }
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = mount_res {
+            for strategy_id in &mounted_strategy_ids {
+                if let Some(mut bridge) =
+                    try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                {
+                    bridge.finish_unstarted_backtest();
+                }
+            }
+            for remaining in strategies_iter {
+                match remaining.handler {
+                    MountedHandler::Factory(factory) => factory.abort_startup(),
+                    MountedHandler::Ready { mut handler, .. } => {
+                        handler.on_finish_with_context(Vec::new(), Vec::new());
+                    }
+                }
+            }
+            engine.dispose();
+            return Err(err);
+        }
     }
 
-    let reader = ReplayReader::open(&cfg.parquet_path, cfg.from_ms, cfg.to_ms)?;
+    let reader = match ReplayReader::open(&cfg.parquet_path, cfg.from_ms, cfg.to_ms) {
+        Ok(reader) => reader,
+        Err(err) => {
+            for strategy_id in &mounted_strategy_ids {
+                if let Some(mut bridge) =
+                    try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                {
+                    bridge.finish_unstarted_backtest();
+                }
+            }
+            engine.dispose();
+            return Err(err.into());
+        }
+    };
     let chunk_size = match &cfg.mode {
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
         BacktestRunMode::Replay { .. } => 1,

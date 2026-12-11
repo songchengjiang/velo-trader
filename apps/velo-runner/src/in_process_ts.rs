@@ -266,6 +266,17 @@ impl BacktestStepHandlerFactory for InProcessBacktestStepHandlerFactory {
     ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
         self.build_inner(cache_rc, Some(stop_flag))
     }
+
+    fn abort_startup(self: Box<Self>) {
+        self.status_tx.send_modify(|s| {
+            if matches!(
+                s.state,
+                StrategyState::Starting | StrategyState::Running | StrategyState::Paused
+            ) {
+                s.state = StrategyState::Stopped;
+            }
+        });
+    }
 }
 
 /// In-process V8 [`BacktestStepHandler`] living strictly on `BacktestEngine`'s OS thread.
@@ -627,6 +638,61 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         match self.tokio_rt.block_on(self.runtime.invoke("on_stop", None)) {
             Ok(stop_logs) => {
                 self.core.publish_status(&self.status_tx, stop_logs, |_| {});
+                if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
+                    let msg = self
+                        .runtime
+                        .guard_fault()
+                        .map_or("Strategy faulted during on_stop", |f| f.message());
+                    self.status_tx.send_modify(|s| {
+                        s.state = StrategyState::Faulted;
+                        s.last_error = Some(bounded_message(msg));
+                    });
+                    return;
+                }
+
+                // Drain and settle any cancellations/trades emitted by `on_stop` (or trailing
+                // execution hooks) via the historical finish settlement path without submitting
+                // new venue orders past the final frame.
+                let stop_queued = self.drain_emitted_trades();
+                self.core.extend_queued_trades(stop_queued);
+                let stop_settle_res = {
+                    let runtime = &mut self.runtime;
+                    let tokio_rt = &self.tokio_rt;
+                    let emitted = &self.emitted_trades;
+                    self.core.fail_unsettled_on_finish(&mut |id, result| {
+                        Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
+                    })
+                };
+                match stop_settle_res {
+                    Ok(logs) => {
+                        self.core.publish_status(&self.status_tx, logs, |_| {});
+                    }
+                    Err(err) => {
+                        let msg = self
+                            .runtime
+                            .guard_fault()
+                            .map_or_else(|| err.to_string(), |f| f.message().to_owned());
+                        self.status_tx.send_modify(|s| {
+                            s.state = StrategyState::Faulted;
+                            s.last_error = Some(bounded_message(&msg));
+                        });
+                        return;
+                    }
+                }
+                if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
+                    let msg = self
+                        .runtime
+                        .guard_fault()
+                        .map_or("Strategy faulted during on_stop settlement", |f| {
+                            f.message()
+                        });
+                    self.status_tx.send_modify(|s| {
+                        s.state = StrategyState::Faulted;
+                        s.last_error = Some(bounded_message(msg));
+                    });
+                    return;
+                }
+
                 self.status_tx.send_modify(|s| {
                     if matches!(
                         s.state,
@@ -637,9 +703,13 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
                 });
             }
             Err(err) => {
+                let msg = self
+                    .runtime
+                    .guard_fault()
+                    .map_or(err, |f| f.message().to_owned());
                 self.status_tx.send_modify(|s| {
                     s.state = StrategyState::Faulted;
-                    s.last_error = Some(bounded_message(&err));
+                    s.last_error = Some(bounded_message(&msg));
                 });
             }
         }

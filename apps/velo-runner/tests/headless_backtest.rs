@@ -1536,3 +1536,399 @@ export default VeloStrategy({
         "on_stop must be skipped after unsettled finish fault: {logs:?}"
     );
 }
+
+#[test]
+fn faulted_strategy_discards_buffered_orders_and_releases_risk_reservations() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1 (exact Reviewer repro): 4 L2 frames 100 ms apart, --latency-ms 250.
+    // Strategy queues a market order on quote 1 (eligible at T0+250ms => frame 4 at T0+300ms)
+    // and throws on quote 2 (T0+100ms). Frame 4 MUST NOT fill the faulted strategy's order.
+    let parquet_4 = dir.path().join("four_frames.parquet");
+    write_l2_parquet(
+        &parquet_4,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "100.5"),
+            (T0 + 200, "100.0", "100.5"),
+            (T0 + 300, "100.0", "100.5"),
+        ],
+    );
+
+    let faulty_strat = dir.path().join("faulty_latency.ts");
+    fs::write(
+        &faulty_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx) {
+    seen += 1;
+    if (seen === 1) {
+      ctx.trade.market({ side: "BUY", amount: "0.02000" });
+    } else if (seen === 2) {
+      throw new Error("boom_on_quote_2");
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_solo = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_4.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 400).to_string(),
+            "--strategy",
+            faulty_strat.to_str().unwrap(),
+            "--latency-ms",
+            "250",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_solo.status.success());
+    let solo_json: Value = serde_json::from_slice(&out_solo.stdout).unwrap();
+    assert_eq!(solo_json["status"], "failed");
+    assert_eq!(solo_json["summary"]["fill_count"], 0, "{solo_json}");
+    assert_eq!(
+        solo_json["summary"]["pending_unsubmitted_commands"], 0,
+        "{solo_json}"
+    );
+    assert_eq!(solo_json["strategies"][0]["state"], "faulted");
+    assert!(
+        solo_json["strategies"][0]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_on_quote_2")
+    );
+
+    // Case 2: Co-mounted healthy strategy sharing RiskAdmissionGate (--max-market-exposure 2.50).
+    // Faulting strategy reserves ~$2.01 on frame 1 and faults on frame 2 -> its buffered order and
+    // risk reservation must be discarded immediately so the healthy peer can submit ~$2.01 on
+    // frame 3 and fill on frame 6 (T0+500ms) with exactly 1 fill total.
+    let parquet_6 = dir.path().join("six_frames.parquet");
+    write_l2_parquet(
+        &parquet_6,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "100.5"),
+            (T0 + 200, "100.0", "100.5"),
+            (T0 + 300, "100.0", "100.5"),
+            (T0 + 400, "100.0", "100.5"),
+            (T0 + 500, "100.0", "100.5"),
+        ],
+    );
+
+    let healthy_strat = dir.path().join("healthy_peer.ts");
+    fs::write(
+        &healthy_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx) {
+    seen += 1;
+    if (seen === 3) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.02000" })
+        .then(() => ctx.log("healthy_buy_ok"))
+        .catch((e) => ctx.log(`healthy_buy_err=${e?.code}`));
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_pair = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_6.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 600).to_string(),
+            "--strategy",
+            faulty_strat.to_str().unwrap(),
+            "--strategy",
+            healthy_strat.to_str().unwrap(),
+            "--latency-ms",
+            "250",
+            "--max-market-exposure",
+            "2.50",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_pair.status.success());
+    let pair_json: Value = serde_json::from_slice(&out_pair.stdout).unwrap();
+    assert_eq!(pair_json["status"], "failed");
+    assert_eq!(pair_json["summary"]["fill_count"], 1, "{pair_json}");
+    assert_eq!(pair_json["strategies"][0]["state"], "faulted");
+    assert_eq!(pair_json["strategies"][1]["state"], "stopped");
+    let healthy_logs: Vec<&str> = pair_json["strategies"][1]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        healthy_logs.contains(&"healthy_buy_ok"),
+        "expected healthy peer order to succeed after faulted peer released reservation: {healthy_logs:?}"
+    );
+}
+
+#[test]
+fn failed_startup_finalizes_mounted_and_unstarted_strategies_in_both_orders() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("startup_fail.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(T0, "100.0", "100.5"), (T0 + 100, "100.0", "100.5")],
+    );
+
+    let healthy = dir.path().join("healthy.ts");
+    fs::write(
+        &healthy,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log("healthy_started");
+  },
+  on_stop(ctx) {
+    ctx.log("healthy_stopped");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let bad_start = dir.path().join("bad_start.ts");
+    fs::write(
+        &bad_start,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start() {
+    throw new Error("boom_in_on_start");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Order A: [healthy, bad_start] -> [stopped, faulted], healthy ran on_stop cleanly.
+    let out_a = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            healthy.to_str().unwrap(),
+            "--strategy",
+            bad_start.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_a.status.success());
+    let json_a: Value = serde_json::from_slice(&out_a.stdout).unwrap();
+    assert_eq!(json_a["status"], "failed", "{json_a}");
+    assert_eq!(json_a["strategies"][0]["state"], "stopped", "{json_a}");
+    assert_eq!(json_a["strategies"][1]["state"], "faulted", "{json_a}");
+    assert!(
+        json_a["strategies"][1]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_in_on_start")
+    );
+    let logs_a0: Vec<&str> = json_a["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_a0.contains(&"healthy_started") && logs_a0.contains(&"healthy_stopped"),
+        "already-started healthy strategy must run on_stop during startup abort: {logs_a0:?}"
+    );
+
+    // Order B: [bad_start, healthy] -> [faulted, stopped], zero strategies left starting/running.
+    let out_b = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            bad_start.to_str().unwrap(),
+            "--strategy",
+            healthy.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_b.status.success());
+    let json_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    assert_eq!(json_b["status"], "failed", "{json_b}");
+    assert_eq!(json_b["strategies"][0]["state"], "faulted", "{json_b}");
+    assert!(
+        json_b["strategies"][0]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_in_on_start")
+    );
+    assert_eq!(json_b["strategies"][1]["state"], "stopped", "{json_b}");
+    assert!(json_b["strategies"][1]["last_error"].is_null());
+}
+
+#[test]
+fn on_stop_cancellation_receives_receipt_and_propagates_settlement_faults() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("on_stop_cancel.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(T0, "100.0", "100.5"), (T0 + 100, "100.0", "100.5")],
+    );
+
+    // Case A: valid ctx.trade.cancel() inside on_stop gets its finish settlement receipt cleanly
+    // without submitting any venue order past the final frame.
+    let cancel_ok = dir.path().join("on_stop_cancel_ok.ts");
+    fs::write(
+        &cancel_ok,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx) {
+    ctx.log("quote_seen");
+  },
+  on_stop(ctx) {
+    ctx.log("entering_on_stop");
+    ctx.trade
+      .cancel({ order_id: "O-STOP-1" })
+      .then(() => ctx.log("stop_cancel_resolved"))
+      .catch((e) => ctx.log(`stop_cancel_rejected=${e?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_ok = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            cancel_ok.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let json_ok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(json_ok["status"], "completed");
+    assert_eq!(json_ok["summary"]["fill_count"], 0);
+    assert_eq!(json_ok["strategies"][0]["state"], "stopped");
+    let logs_ok: Vec<&str> = json_ok["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_ok.contains(&"entering_on_stop"),
+        "missing on_stop log: {logs_ok:?}"
+    );
+    assert!(
+        logs_ok.contains(&"stop_cancel_rejected=backtest_ended_unsubmitted"),
+        "expected on_stop cancel receipt handler to fire: {logs_ok:?}"
+    );
+
+    // Case B: throwing inside on_stop cancel settlement handler marks strategy Faulted.
+    let cancel_throw = dir.path().join("on_stop_cancel_throw.ts");
+    fs::write(
+        &cancel_throw,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_stop(ctx) {
+    ctx.log("entering_faulting_on_stop");
+    ctx.trade.cancel({ order_id: "O-STOP-2" }).catch(() => {
+      throw new Error("boom_in_on_stop_cancel_receipt");
+    });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_err = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            cancel_throw.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_err.status.success());
+    let json_err: Value = serde_json::from_slice(&out_err.stdout).unwrap();
+    assert_eq!(json_err["status"], "failed");
+    assert_eq!(json_err["strategies"][0]["state"], "faulted");
+    assert!(
+        json_err["strategies"][0]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_in_on_stop_cancel_receipt")
+    );
+    let logs_err: Vec<&str> = json_err["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_err.contains(&"entering_faulting_on_stop"),
+        "expected on_stop log to be preserved on settlement fault: {logs_err:?}"
+    );
+}

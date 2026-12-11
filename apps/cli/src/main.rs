@@ -70,17 +70,30 @@ pub(crate) struct Options {
     pub(crate) command: Vec<String>,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     match try_backtest_passthrough(env::args_os().skip(1)) {
-        Ok(Some(code)) => return code,
+        Ok(Some(code)) => {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            std::process::exit(code);
+        }
         Ok(None) => {}
         Err(error) => {
             eprintln!("velo: {error}");
             return ExitCode::FAILURE;
         }
     }
-    match run(Options::parse()).await {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("velo: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(Options::parse())) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("velo: {error}");
@@ -91,7 +104,7 @@ async fn main() -> ExitCode {
 
 fn try_backtest_passthrough(
     mut args: impl Iterator<Item = OsString>,
-) -> Result<Option<ExitCode>, Box<dyn Error>> {
+) -> Result<Option<i32>, Box<dyn Error>> {
     let Some(first) = args.next() else {
         return Ok(None);
     };
@@ -114,19 +127,19 @@ fn try_backtest_passthrough(
                         format!("failed to execute {}: {err}", runner.display()),
                     )
                 })?;
-            Ok(Some(exit_code_from_status(status)))
+            Ok(Some(status.code().unwrap_or(1)))
         }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
                 "Run a stateless headless parallel backtest via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n\nRun `velo backtest run --help` for full option details."
             );
-            Ok(Some(ExitCode::SUCCESS))
+            Ok(Some(0))
         }
         _ => {
             eprintln!(
                 "velo: interactive backtest mode has been removed; use `velo backtest run ...` (or `velo bt run ...`). Run `velo backtest run --help` for options."
             );
-            Ok(Some(ExitCode::FAILURE))
+            Ok(Some(1))
         }
     }
 }
@@ -154,16 +167,6 @@ fn resolve_velo_runner() -> io::Result<PathBuf> {
             sibling.display()
         ),
     ))
-}
-
-fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
-    if status.success() {
-        return ExitCode::SUCCESS;
-    }
-    match status.code().and_then(|c| u8::try_from(c).ok()) {
-        Some(code) if code != 0 => ExitCode::from(code),
-        _ => ExitCode::FAILURE,
-    }
 }
 
 async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {

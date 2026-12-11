@@ -194,6 +194,11 @@ pub trait BacktestStepHandlerFactory: Send + 'static {
     ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
         self.build_on_engine_thread(cache_rc)
     }
+
+    /// Invoked if the engine aborts startup before this factory is built (e.g. an earlier strategy
+    /// failed `on_start`), allowing implementations to transition any status channel to a terminal
+    /// state (`Stopped`) instead of leaving it stuck in `Starting`.
+    fn abort_startup(self: Box<Self>) {}
 }
 
 /// Shared metrics/inspection handle for a `VeloStrategyBridge` instance.
@@ -642,6 +647,9 @@ impl VeloStrategyBridge {
     /// Phase A helper for `BridgeMode::Backtest`: flushes every command in `next_frame_buffer`
     /// whose `eligible_ts_ns <= current_ts_ns` against frame `k`'s newly applied order book.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
+        if matches!(&self.mode, BridgeMode::Backtest { faulted: true, .. }) {
+            return;
+        }
         let mut due = Vec::new();
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
@@ -757,9 +765,25 @@ impl VeloStrategyBridge {
     fn enqueue_backtest_output(&mut self, frame_ts_ns: u64, output: BacktestStepOutput) {
         if let Some(err) = output.faulted {
             *self.telemetry.fault.lock().unwrap() = Some(err);
-            if let BridgeMode::Backtest { faulted, .. } = &mut self.mode {
+            if let BridgeMode::Backtest {
+                faulted,
+                pending_deltas,
+                pending_exec_events,
+                pending_command_rejections,
+                ..
+            } = &mut self.mode
+            {
                 *faulted = true;
+                *pending_deltas = None;
+                pending_exec_events.clear();
+                pending_command_rejections.clear();
             }
+            // Discard all unsubmitted scheduled commands and immediately release their risk
+            // reservations so a faulted strategy can neither fill later nor starve healthy peers.
+            self.release_buffered_backtest_reservations();
+            self.telemetry
+                .pending_unsubmitted_commands
+                .store(0, Ordering::Relaxed);
             return;
         }
 
@@ -994,7 +1018,10 @@ impl DataActor for VeloStrategyBridge {
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            BridgeMode::Backtest { .. } => {
+            BridgeMode::Backtest { faulted, .. } => {
+                if *faulted {
+                    return Ok(());
+                }
                 let ts_ns = quote.ts_event.as_u64();
                 let wants_deltas = self.subscriptions.book_deltas;
                 let wants_quotes = self.subscriptions.quotes;
