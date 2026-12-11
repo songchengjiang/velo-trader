@@ -193,7 +193,13 @@ impl LiveSimulatedPaperClient {
     ) -> anyhow::Result<()> {
         let previous = last_quotes.get(&quote.instrument_id);
         if previous.is_some_and(|previous| {
-            quote == *previous
+            // A venue update may be delivered again with a different receive timestamp.
+            let same_venue_quote = quote.ts_event == previous.ts_event
+                && quote.bid_price == previous.bid_price
+                && quote.ask_price == previous.ask_price
+                && quote.bid_size == previous.bid_size
+                && quote.ask_size == previous.ask_size;
+            same_venue_quote
                 || (quote.ts_event, quote.ts_init) < (previous.ts_event, previous.ts_init)
         }) {
             return Ok(());
@@ -743,6 +749,10 @@ mod tests {
         for ignored in [
             eth,
             QuoteTick {
+                ts_init: 4.into(),
+                ..eth
+            },
+            QuoteTick {
                 ts_event: 1.into(),
                 ts_init: 3.into(),
                 ..eth
@@ -756,13 +766,28 @@ mod tests {
             );
         }
         assert!(exchange.get_book(btc.instrument_id).unwrap().update_count > 0);
-        let fresh = QuoteTick {
-            ts_event: 4.into(),
-            ts_init: 4.into(),
+        let repriced = QuoteTick {
+            ask_price: Price::from("3001.01"),
+            ts_init: 5.into(),
             ..eth
         };
-        LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, fresh).unwrap();
-        assert!(exchange.get_book(eth.instrument_id).unwrap().update_count > updates);
+        let resized = QuoteTick {
+            ask_size: Quantity::from("4.0000"),
+            ts_init: 6.into(),
+            ..repriced
+        };
+        let fresh = QuoteTick {
+            ts_event: 3.into(),
+            ts_init: 7.into(),
+            ..resized
+        };
+        let mut updates = updates;
+        for accepted in [repriced, resized, fresh] {
+            LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, accepted).unwrap();
+            let count = exchange.get_book(eth.instrument_id).unwrap().update_count;
+            assert!(count > updates, "{accepted:?}");
+            updates = count;
+        }
     }
 }
 

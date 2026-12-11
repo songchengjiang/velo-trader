@@ -11,7 +11,7 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    data::Data,
+    data::{Data, QuoteTick},
     enums::{OrderSide, OrderStatus, TimeInForce},
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
     orders::{MarketOrder, OrderAny},
@@ -458,31 +458,70 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     order
                 };
                 let assert_empty = async || {
+                    let started = std::time::Instant::now();
                     let report = submit("buy 0.01").await;
-                    assert_eq!(report.order_status, OrderStatus::Canceled, "{report:?}");
-                    assert!(report.filled_qty.is_zero(), "{report:?}");
+                    assert!(
+                        started.elapsed() < Duration::from_secs(3),
+                        "Zero-fill IOC did not return promptly: {report:?}"
+                    );
                     let order = read_order().await;
+                    assert_eq!(
+                        report.order_status, OrderStatus::Canceled,
+                        "IOC receipt: {report:?}; resting order: {order:?}"
+                    );
+                    assert!(report.filled_qty.is_zero(), "{report:?}");
                     assert_eq!(order.order_status, OrderStatus::PartiallyFilled);
                     assert_eq!(order.filled_qty, Quantity::from("5.0000"));
                 };
                 assert_empty().await;
 
+                let restamped = QuoteTick {
+                    ts_init: (current.ts_init.as_u64() + 2).into(),
+                    ..current
+                };
                 let mut stale = current;
                 stale.ts_event = (current.ts_event.as_u64() - 1).into();
                 stale.ts_init = (current.ts_init.as_u64() + 1).into();
                 let mut fresh_btc = btc_quote;
                 fresh_btc.ts_event = stale.ts_init;
                 fresh_btc.ts_init = stale.ts_init;
-                for quote in [current, stale, fresh_btc] {
+                for quote in [current, restamped, stale, fresh_btc] {
                     ctx.data_engine
                         .borrow_mut()
                         .process_data(Data::Quote(quote));
                     assert_empty().await;
                 }
+                let resized = QuoteTick {
+                    ask_size: Quantity::from("0.4000"),
+                    ts_init: (current.ts_init.as_u64() + 3).into(),
+                    ..current
+                };
+                let next_event = QuoteTick {
+                    ts_event: (resized.ts_event.as_u64() + 1).into(),
+                    ts_init: (resized.ts_init.as_u64() + 1).into(),
+                    ..resized
+                };
+                for (quote, expected) in [(resized, "5.4000"), (next_event, "5.8000")] {
+                    ctx.data_engine
+                        .borrow_mut()
+                        .process_data(Data::Quote(quote));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let order = read_order().await;
+                        if order.filled_qty == Quantity::from(expected) {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "Quote {quote:?} did not fill up to {expected}: {order:?}"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                }
                 assert_eq!(tokio::time::Instant::now(), frozen);
 
                 // Only the manual desk owns the ETH stream. Its next 3,001 ask
-                // must complete the resting order after the fixture clock resumes.
+                // must fill the last 0.2 after the fixture clock resumes.
                 release.send(()).unwrap();
                 clock_hold.await.unwrap().unwrap();
                 tokio::time::resume();
@@ -515,7 +554,9 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 assert_eq!(
                     sizes,
                     [
-                        Quantity::from("1.0000").as_decimal(),
+                        Quantity::from("0.2000").as_decimal(),
+                        Quantity::from("0.4000").as_decimal(),
+                        Quantity::from("0.4000").as_decimal(),
                         Quantity::from("5.0000").as_decimal()
                     ]
                 );
