@@ -134,6 +134,13 @@ async fn refresh(
                 Reply::CommandError { error } => {
                     return Err(terminal_command_error(environment, error).into());
                 }
+                Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "velod returned an unexpected control reply",
+                    )
+                    .into());
+                }
             };
         if !matches!(
             result.exchange.as_ref(),

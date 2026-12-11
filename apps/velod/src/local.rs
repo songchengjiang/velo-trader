@@ -15,8 +15,8 @@ use velo_command::{
     dsl::{Action, CompiledCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, Environment,
-        ExchangeResult, InstrumentPage, Reply, Request,
+        CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, ControlRequest,
+        DaemonInfo, Environment, ExchangeResult, InstrumentPage, IpcRequest, Reply, Request,
     },
 };
 
@@ -52,14 +52,16 @@ pub enum LocalBackend {
     OfflineUnavailable,
 }
 
-/// Runs the local IPC accept loop on the current `LocalSet` until `shutdown` resolves,
-/// then gracefully stops all TS strategies and drains in-flight IPC connections.
+/// Runs the local IPC accept loop on the current `LocalSet` until `shutdown` resolves or an
+/// IPC `Shutdown` control request arrives, then gracefully stops all TS strategies and drains
+/// in-flight IPC connections.
 pub async fn run(
-    mut listener: LocalListener,
+    listener: &mut LocalListener,
     environment: Environment,
     shutdown: impl Future<Output = io::Result<()>>,
     backend: LocalBackend,
     reports: Reports,
+    daemon_info: DaemonInfo,
 ) -> io::Result<()> {
     let available = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let supervisor_backend = match &backend {
@@ -80,11 +82,18 @@ pub async fn run(
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
     let (accepting, stop_accepting) = watch::channel(());
+    let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
+    let daemon_info = Arc::new(daemon_info);
     tokio::pin!(shutdown);
 
     let result = loop {
         tokio::select! {
             result = &mut shutdown => break result,
+            changed = ipc_shutdown_rx.changed() => {
+                if changed.is_err() || *ipc_shutdown_rx.borrow() {
+                    break Ok(());
+                }
+            }
             connection = listener.accept() => {
                 let stream = match connection {
                     Ok(stream) => stream,
@@ -95,6 +104,8 @@ pub async fn run(
                     let reports = reports.clone();
                     let supervisor = Rc::clone(&supervisor);
                     let stop_accepting = stop_accepting.clone();
+                    let daemon_info = Arc::clone(&daemon_info);
+                    let ipc_shutdown_tx = ipc_shutdown_tx.clone();
                     tokio::task::spawn_local(async move {
                         let _permit = permit;
                         serve(
@@ -103,6 +114,8 @@ pub async fn run(
                             &backend,
                             &reports,
                             &supervisor,
+                            &daemon_info,
+                            ipc_shutdown_tx,
                             stop_accepting,
                         )
                         .await;
@@ -112,7 +125,6 @@ pub async fn run(
         }
     };
 
-    drop(listener);
     drop(accepting);
     if let LocalBackend::Historical(jobs) = &backend {
         jobs.shutdown_nonblocking();
@@ -125,31 +137,53 @@ pub async fn run(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     mut stream: LocalConnection,
     environment: Environment,
     backend: &LocalBackend,
     reports: &Reports,
     supervisor: &VeloStrategySupervisor,
+    daemon_info: &DaemonInfo,
+    ipc_shutdown_tx: watch::Sender<bool>,
     mut stop_accepting: watch::Receiver<()>,
 ) {
     let request = tokio::select! {
         biased;
         _ = stop_accepting.changed() => return,
-        request = timeout(FRAME_TIMEOUT, read_frame(&mut stream)) => request,
+        request = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream)) => request,
     };
 
-    let mut reply = match request {
-        Ok(Ok(Some(request))) => {
-            match dispatch_request(request, environment, backend, supervisor).await {
-                Ok((simulated, result)) => Reply::CommandResult { simulated, result },
-                Err(error) => Reply::CommandError { error },
-            }
+    let request = match request {
+        Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
+            let reply = Reply::DaemonInfo {
+                info: daemon_info.clone(),
+            };
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+            return;
         }
-        Ok(Err(error)) => Reply::CommandError {
-            error: frame_error(error),
-        },
+        Ok(Ok(Some(IpcRequest::Control(ControlRequest::Shutdown)))) => {
+            // Trigger graceful shutdown, acknowledge immediately, and exit serve() so the
+            // connection permit is dropped before `available.acquire_many(MAX_CONNECTIONS)`.
+            let _ = ipc_shutdown_tx.send(true);
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
+            return;
+        }
+        Ok(Ok(Some(IpcRequest::Command(request)))) => request,
+        Ok(Err(error)) => {
+            let reply = Reply::CommandError {
+                error: frame_error(error),
+            };
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+            reports.send(Report::Command(reply));
+            return;
+        }
         Ok(Ok(None)) | Err(_) => return,
+    };
+
+    let mut reply = match dispatch_request(request, environment, backend, supervisor).await {
+        Ok((simulated, result)) => Reply::CommandResult { simulated, result },
+        Err(error) => Reply::CommandError { error },
     };
 
     if matches!(backend, LocalBackend::Live { .. }) {

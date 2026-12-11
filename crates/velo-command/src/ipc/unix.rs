@@ -60,6 +60,28 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
     Ok(connection)
 }
 
+/// Checks whether a listener is currently bound to `endpoint` without blocking on retries.
+pub fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
+    let path = match socket_path(endpoint, false) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn current_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and returns the OS identity of this process.
     unsafe { libc::geteuid() }

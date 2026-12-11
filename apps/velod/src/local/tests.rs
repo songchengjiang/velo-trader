@@ -211,6 +211,20 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             .unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
             let (_accepting, stop_accepting) = watch::channel(());
+            let (ipc_shutdown_tx, _ipc_shutdown_rx) = watch::channel(false);
+            let test_info = DaemonInfo {
+                pid: std::process::id(),
+                environment,
+                execute_enabled: true,
+                offline: false,
+                book_feed: "l2Book".into(),
+                log_path: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+                ws_action_inflight: None,
+            };
             let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
             let mut stop_client = stop_client.unwrap();
             write_frame(&mut stop_client, &replay_request("replay stop"))
@@ -222,6 +236,8 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 &backend,
                 &reports,
                 &supervisor,
+                &test_info,
+                ipc_shutdown_tx.clone(),
                 stop_accepting.clone(),
             );
             tokio::pin!(stop);
@@ -254,6 +270,8 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 &backend,
                 &reports,
                 &supervisor,
+                &test_info,
+                ipc_shutdown_tx,
                 stop_accepting,
             );
             let ((), changed) = tokio::join!(input, async {
@@ -299,6 +317,97 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 (status.state, status.job_id, positions.len()),
                 (ReplayState::Ready, None, 0)
             );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_connections() {
+    LocalSet::new()
+        .run_until(async {
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let environment = Environment::Paper;
+            let endpoint = Endpoint::with_namespace(
+                environment,
+                &format!("local-shutdown-{}", std::process::id()),
+            )
+            .unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let expected_info = DaemonInfo {
+                pid: std::process::id(),
+                environment,
+                execute_enabled: false,
+                offline: true,
+                book_feed: "l2Book".into(),
+                log_path: Some(std::path::PathBuf::from("velod-paper.log")),
+                max_order_notional: None,
+                max_market_exposure: None,
+                max_order_submit_rate: Some("100/00:00:01".into()),
+                max_order_modify_rate: Some("100/00:00:01".into()),
+                ws_action_inflight: None,
+            };
+
+            let server = tokio::task::spawn_local({
+                let info = expected_info.clone();
+                async move {
+                    run(
+                        &mut listener,
+                        environment,
+                        std::future::pending(),
+                        LocalBackend::OfflinePaperFixture,
+                        reports,
+                        info,
+                    )
+                    .await
+                }
+            });
+
+            // Open multiple concurrent idle connections (holding semaphore permits) plus an active
+            // command connection while issuing DaemonInfo and Shutdown.
+            let mut idle_clients = Vec::new();
+            for _ in 0..8 {
+                idle_clients.push(connect(&endpoint).await.unwrap());
+            }
+
+            let mut info_client = connect(&endpoint).await.unwrap();
+            write_frame(
+                &mut info_client,
+                &IpcRequest::Control(ControlRequest::DaemonInfo),
+            )
+            .await
+            .unwrap();
+            let info_reply: Reply = read_frame(&mut info_client).await.unwrap().unwrap();
+            let Reply::DaemonInfo { info } = info_reply else {
+                panic!("expected daemon_info reply, got {info_reply:?}");
+            };
+            assert_eq!(info, expected_info);
+
+            let mut cmd_client = connect(&endpoint).await.unwrap();
+            write_frame(&mut cmd_client, &replay_request("query instruments"))
+                .await
+                .unwrap();
+            let cmd_reply: Reply = read_frame(&mut cmd_client).await.unwrap().unwrap();
+            assert!(matches!(cmd_reply, Reply::CommandResult { .. }));
+
+            let mut shutdown_client = connect(&endpoint).await.unwrap();
+            write_frame(
+                &mut shutdown_client,
+                &IpcRequest::Control(ControlRequest::Shutdown),
+            )
+            .await
+            .unwrap();
+            let ack: Reply = timeout(FRAME_TIMEOUT, read_frame(&mut shutdown_client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(ack, Reply::ShutdownAck));
+
+            // Server must exit promptly without deadlocking on permits held by idle or shutdown clients.
+            let run_result = timeout(FRAME_TIMEOUT, server).await.unwrap().unwrap();
+            assert!(run_result.is_ok(), "{run_result:?}");
+            drop((idle_clients, info_client, cmd_client, shutdown_client));
         })
         .await;
 }

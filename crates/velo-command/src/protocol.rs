@@ -65,6 +65,41 @@ impl FromStr for Environment {
 #[error("unknown environment {0:?}. Expected paper, testnet, mainnet, replay, or backtest")]
 pub struct UnknownEnvironment(String);
 
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlRequest {
+    DaemonInfo,
+    Shutdown,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum IpcRequest {
+    Control(ControlRequest),
+    Command(Request),
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub environment: Environment,
+    pub execute_enabled: bool,
+    pub offline: bool,
+    pub book_feed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_notional: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_market_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_submit_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_modify_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_action_inflight: Option<usize>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Request {
     pub expression: String,
@@ -84,6 +119,10 @@ pub enum Reply {
     CommandError {
         error: CommandError,
     },
+    DaemonInfo {
+        info: DaemonInfo,
+    },
+    ShutdownAck,
 }
 
 impl From<Result<CommandResult, CommandError>> for Reply {
@@ -669,5 +708,65 @@ mod tests {
         assert_eq!(body["instrument"], "dex:COIN");
         let decoded: Request = serde_json::from_value(body).unwrap();
         assert_eq!(decoded.instrument.as_deref(), Some("dex:COIN"));
+    }
+
+    #[test]
+    fn ipc_request_and_reply_extend_protocol_without_breaking_legacy_requests() {
+        let legacy = serde_json::json!({
+            "expression": "query quote",
+            "instrument": "BTC",
+            "workdir": "/tmp/work"
+        });
+        let decoded: IpcRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            IpcRequest::Command(Request { ref expression, .. }) if expression == "query quote"
+        ));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+
+        let info_req = IpcRequest::Control(ControlRequest::DaemonInfo);
+        let info_json = serde_json::to_value(&info_req).unwrap();
+        assert_eq!(info_json, serde_json::json!({"control": "daemon_info"}));
+        assert!(matches!(
+            serde_json::from_value::<IpcRequest>(info_json).unwrap(),
+            IpcRequest::Control(ControlRequest::DaemonInfo)
+        ));
+
+        let shutdown_req = IpcRequest::Control(ControlRequest::Shutdown);
+        let shutdown_json = serde_json::to_value(&shutdown_req).unwrap();
+        assert_eq!(shutdown_json, serde_json::json!({"control": "shutdown"}));
+        assert!(matches!(
+            serde_json::from_value::<IpcRequest>(shutdown_json).unwrap(),
+            IpcRequest::Control(ControlRequest::Shutdown)
+        ));
+
+        let info = DaemonInfo {
+            pid: 4242,
+            environment: Environment::Testnet,
+            execute_enabled: true,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: Some(PathBuf::from("/tmp/velod-testnet.log")),
+            max_order_notional: Some("5000".parse().unwrap()),
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: Some(24),
+        };
+        let reply = Reply::DaemonInfo { info: info.clone() };
+        let reply_json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply_json["event"], "daemon_info");
+        let Reply::DaemonInfo { info: decoded_info } = serde_json::from_value(reply_json).unwrap()
+        else {
+            panic!("expected daemon_info reply");
+        };
+        assert_eq!(decoded_info, info);
+
+        let ack_json = serde_json::to_value(Reply::ShutdownAck).unwrap();
+        assert_eq!(ack_json, serde_json::json!({"event": "shutdown_ack"}));
+        assert!(matches!(
+            serde_json::from_value::<Reply>(ack_json).unwrap(),
+            Reply::ShutdownAck
+        ));
     }
 }

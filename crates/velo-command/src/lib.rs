@@ -1,5 +1,6 @@
 //! Velo's local command contract and transport adapters.
 
+pub mod data_dir;
 pub mod dsl;
 pub mod indicator_registry;
 pub mod ipc;

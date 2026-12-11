@@ -6,7 +6,10 @@ use tokio::{
     time::{Instant, sleep},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_NO_DATA, ERROR_PIPE_BUSY, HANDLE, LocalFree},
+    Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT,
+        HANDLE, LocalFree,
+    },
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -15,7 +18,7 @@ use windows_sys::Win32::{
         GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::{
-        Pipes::GetNamedPipeServerProcessId,
+        Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW},
         Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         },
@@ -82,6 +85,27 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Checks whether a listener is currently bound to `endpoint` without consuming a pipe instance.
+pub fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
+    let owner_sid = current_sid()?;
+    let name: Vec<u16> = pipe_name(endpoint, &owner_sid)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: `name` is a valid nul-terminated UTF-16 pipe path; 1ms avoids blocking on busy pipes.
+    if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == ERROR_FILE_NOT_FOUND as i32 => Ok(false),
+        Some(code) if code == ERROR_SEM_TIMEOUT as i32 || code == ERROR_PIPE_BUSY as i32 => {
+            Ok(true)
+        }
+        _ => Err(error),
     }
 }
 

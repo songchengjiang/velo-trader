@@ -8,9 +8,9 @@ use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
         AttachedProtectionState, BacktestStatus, CancelBatchResult, CancelBatchStatus,
-        CloseBatchOutcome, CloseBatchResult, CommandResult, ExchangeResult, InstrumentInfo,
-        MarketProduct, ProtectedEntryResult, ProtectionKind, RecoveryState, ReplayStatus,
-        ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonInfo, ExchangeResult,
+        InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind, RecoveryState,
+        ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -73,6 +73,46 @@ pub fn write_result(output: &mut impl Write, result: &CommandResult) -> io::Resu
         write_exchange(output, exchange)?;
     }
     Ok(())
+}
+
+pub(crate) fn write_daemon_status(output: &mut impl Write, info: &DaemonInfo) -> io::Result<()> {
+    let mut rows = vec![
+        field("Environment", info.environment),
+        field("Status", "running"),
+        field("PID", info.pid),
+        field(
+            "Execution",
+            if info.execute_enabled {
+                "enabled"
+            } else {
+                "read-only"
+            },
+        ),
+        field("Offline", info.offline),
+        field("Book Feed", &info.book_feed),
+        field(
+            "Log Path",
+            info.log_path
+                .as_ref()
+                .map_or_else(|| "external".to_owned(), |p| p.display().to_string()),
+        ),
+    ];
+    if let Some(rate) = &info.max_order_submit_rate {
+        rows.push(field("Max Order Submit Rate", rate));
+    }
+    if let Some(rate) = &info.max_order_modify_rate {
+        rows.push(field("Max Order Modify Rate", rate));
+    }
+    if let Some(inflight) = info.ws_action_inflight {
+        rows.push(field("WS Action Inflight", inflight));
+    }
+    if let Some(limit) = info.max_order_notional {
+        rows.push(field("Max Order Notional", limit));
+    }
+    if let Some(limit) = info.max_market_exposure {
+        rows.push(field("Max Market Exposure", limit));
+    }
+    table(output, "Daemon Status", ["Field", "Value"], rows, "")
 }
 
 pub(crate) fn write_backtest_status(

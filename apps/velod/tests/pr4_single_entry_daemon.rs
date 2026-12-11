@@ -1,0 +1,878 @@
+//! End-to-end integration tests for PR 4:
+//! - Single-entry `velo` connect-first-then-spawn singleton `velod` management
+//! - Multi-client concurrent sharing (shared state, independent local `use <symbol>`)
+//! - `velo start` / `velo stop` / `velo status` control subcommands & conflict protection
+//! - Concurrent cold-start race convergence & deadlock-free `Shutdown`
+//! - Unified `<velo_data_dir>`, namespace isolation, >10 MiB log rotation, legacy cwd DB guard,
+//!   and fast startup failure diagnostics with log tail.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+use tokio::time::timeout;
+use velo_command::{
+    data_dir::{DEFAULT_LOG_ROTATE_BYTES, daemon_log_path_in, rotated_log_path},
+    ipc::{Endpoint, connect, endpoint_in_use, read_frame, write_frame},
+    protocol::{ControlRequest, DaemonInfo, Environment, IpcRequest, Reply, Request},
+};
+
+static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
+const WAIT: Duration = Duration::from_secs(20);
+
+fn next_namespace(prefix: &str) -> String {
+    format!(
+        "pr4-{prefix}-{}-{}",
+        std::process::id(),
+        NEXT_NS.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn velo_bin() -> PathBuf {
+    let name = format!("velo{}", std::env::consts::EXE_SUFFIX);
+    let executable = std::env::var_os("VELO_TEST_CLI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_velod")).with_file_name(name));
+    assert!(
+        executable.is_file(),
+        "build velo-cli before running pr4 tests: expected {}",
+        executable.display()
+    );
+    executable
+}
+
+fn velo_cmd(namespace: &str, data_dir: &Path) -> Command {
+    let mut cmd = Command::new(velo_bin());
+    cmd.env("VELO_IPC_NAMESPACE", namespace)
+        .env("VELO_DATA_DIR", data_dir)
+        .env("VELO_ALIASES_FILE", data_dir.join("aliases.json"));
+    cmd
+}
+
+struct DaemonCleanup {
+    namespace: String,
+    data_dir: PathBuf,
+    environments: Vec<Environment>,
+}
+
+impl DaemonCleanup {
+    fn new(namespace: &str, data_dir: &Path, environments: &[Environment]) -> Self {
+        Self {
+            namespace: namespace.to_owned(),
+            data_dir: data_dir.to_path_buf(),
+            environments: environments.to_vec(),
+        }
+    }
+}
+
+impl Drop for DaemonCleanup {
+    fn drop(&mut self) {
+        for &env in &self.environments {
+            let _ = velo_cmd(&self.namespace, &self.data_dir)
+                .args(["stop", "--environment", env.as_str()])
+                .output();
+        }
+    }
+}
+
+fn run_velo(namespace: &str, data_dir: &Path, args: &[&str]) -> Output {
+    velo_cmd(namespace, data_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run velo")
+}
+
+fn query_daemon_info_blocking(environment: Environment, namespace: &str) -> Option<DaemonInfo> {
+    let endpoint = Endpoint::with_namespace(environment, namespace).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut stream = match connect(&endpoint).await {
+                Ok(stream) => stream,
+                Err(_) => return None,
+            };
+            write_frame(
+                &mut stream,
+                &IpcRequest::Control(ControlRequest::DaemonInfo),
+            )
+            .await
+            .unwrap();
+            match read_frame::<_, Reply>(&mut stream).await.unwrap() {
+                Some(Reply::DaemonInfo { info }) => Some(info),
+                other => panic!("unexpected reply to daemon_info: {other:?}"),
+            }
+        })
+}
+
+struct InteractiveCli {
+    child: Child,
+    stdout: Receiver<String>,
+}
+
+impl InteractiveCli {
+    fn spawn(namespace: &str, data_dir: &Path, args: &[&str]) -> Self {
+        let mut child = velo_cmd(namespace, data_dir)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn interactive velo");
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, stdout: rx }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn wait_stdout_contains(&self, needle: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.stdout.recv_timeout(remaining) {
+                Ok(line) => {
+                    seen.push(line.clone());
+                    if line.contains(needle) {
+                        return seen.join("\n");
+                    }
+                }
+                Err(err) => panic!(
+                    "timed out waiting for stdout containing {needle:?} ({err}); saw:\n{}",
+                    seen.join("\n")
+                ),
+            }
+        }
+    }
+
+    fn close(mut self) -> (std::process::ExitStatus, String) {
+        self.send("exit");
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "interactive velo did not exit");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut stderr = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        (status, stderr)
+    }
+}
+
+impl Drop for InteractiveCli {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("replay-share");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Replay]);
+
+    let status_before = run_velo(&ns, data_dir.path(), &["status", "--environment", "replay"]);
+    assert!(status_before.status.success());
+    assert!(
+        String::from_utf8_lossy(&status_before.stdout).contains("not running"),
+        "{}",
+        String::from_utf8_lossy(&status_before.stdout)
+    );
+
+    // 1st velo auto-spawns detached singleton `velod --environment replay` (read-only, no --execute).
+    let first = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--environment", "replay", "replay status"],
+    );
+    assert!(
+        first.status.success(),
+        "first auto-start failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains("Replay idle"),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+
+    let info = query_daemon_info_blocking(Environment::Replay, &ns)
+        .expect("daemon should be running after auto-start");
+    assert_eq!(info.environment, Environment::Replay);
+    assert!(
+        !info.execute_enabled,
+        "auto-start must never pass --execute"
+    );
+    assert!(!info.offline);
+    assert_eq!(info.book_feed, "l2Book");
+    let expected_log = daemon_log_path_in(data_dir.path(), Environment::Replay, Some(&ns)).unwrap();
+    assert_eq!(info.log_path.as_deref(), Some(expected_log.as_path()));
+    assert!(
+        expected_log.is_file(),
+        "daemon log must exist at {}",
+        expected_log.display()
+    );
+
+    // 2nd & 3rd concurrent velo sessions attach to the same singleton velod with independent `use`.
+    let mut cli2 = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "replay"]);
+    let mut cli3 = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "replay"]);
+
+    cli2.send("use btc");
+    cli2.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    cli2.send("query instrument");
+    cli2.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+
+    // Client 3 does NOT inherit client 2's instrument selection.
+    cli3.send("query instrument");
+    cli3.send("replay status");
+    cli3.wait_stdout_contains("Replay idle");
+
+    // Client 3 sets and clears its own selection without disturbing client 2.
+    cli3.send("use btc");
+    cli3.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    cli3.send("use --clear");
+    cli3.wait_stdout_contains("use --clear");
+
+    // Closing client 2 leaves velod and client 3 completely unaffected.
+    let (cli2_status, cli2_stderr) = cli2.close();
+    assert!(cli2_status.success(), "{cli2_stderr}");
+    assert_eq!(
+        query_daemon_info_blocking(Environment::Replay, &ns)
+            .unwrap()
+            .pid,
+        info.pid
+    );
+
+    cli3.send("replay status");
+    cli3.wait_stdout_contains("Replay idle");
+    let (_cli3_status, cli3_stderr) = cli3.close();
+    assert!(
+        cli3_stderr.contains("instrument_required"),
+        "expected client 3 without `use` to receive instrument_required: {cli3_stderr}"
+    );
+
+    // `velo status` reports the same singleton PID.
+    let status_running = run_velo(&ns, data_dir.path(), &["status", "--environment", "replay"]);
+    assert!(status_running.status.success());
+    let status_out = String::from_utf8_lossy(&status_running.stdout);
+    assert!(status_out.contains(&info.pid.to_string()), "{status_out}");
+    assert!(status_out.contains("running"), "{status_out}");
+
+    // `velo stop` releases the endpoint cleanly and an immediate `velo start --execute` succeeds.
+    let stopped = run_velo(&ns, data_dir.path(), &["stop", "--environment", "replay"]);
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+    assert!(
+        !endpoint_in_use(&endpoint).unwrap(),
+        "endpoint should be released before velo stop returns"
+    );
+
+    let restarted = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "replay", "--execute"],
+    );
+    assert!(
+        restarted.status.success(),
+        "immediate restart failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&restarted.stdout),
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let exec_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
+    assert!(exec_info.execute_enabled);
+    assert_ne!(exec_info.pid, info.pid);
+
+    // Shared replay state across separate velo processes.
+    let set_balance = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--environment", "replay", "replay account balance 25000"],
+    );
+    assert!(
+        set_balance.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_balance.stderr)
+    );
+    let check_balance = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--environment", "replay", "replay status"],
+    );
+    assert!(check_balance.status.success());
+    assert!(
+        String::from_utf8_lossy(&check_balance.stdout).contains("25000"),
+        "{}",
+        String::from_utf8_lossy(&check_balance.stdout)
+    );
+}
+
+#[test]
+fn paper_multi_client_shares_risk_and_strategies_and_default_stop_targets_paper_only() {
+    let data_dir = TempDir::new().unwrap();
+    let strategy_dir = TempDir::new().unwrap();
+    fs::write(
+        strategy_dir.path().join("observe_btc.ts"),
+        r#"
+export default {
+  on_start(ctx) { ctx.log("shared-paper-started"); },
+  on_quote(ctx) { ctx.log("quote"); },
+};
+"#,
+    )
+    .unwrap();
+
+    let ns = next_namespace("paper-share");
+    let _cleanup = DaemonCleanup::new(
+        &ns,
+        data_dir.path(),
+        &[Environment::Paper, Environment::Replay],
+    );
+
+    // Start both a paper daemon (offline simulated LiveNode) and a replay daemon in the same namespace.
+    let paper_start = velo_cmd(&ns, data_dir.path())
+        .env("VELO_PAPER_SIM", "1")
+        .env("VELO_STRATEGY_DIR", strategy_dir.path())
+        .args(["start", "--environment", "paper", "--offline"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        paper_start.status.success(),
+        "paper start failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&paper_start.stdout),
+        String::from_utf8_lossy(&paper_start.stderr)
+    );
+
+    let replay_start = run_velo(&ns, data_dir.path(), &["start", "--environment", "replay"]);
+    assert!(
+        replay_start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay_start.stderr)
+    );
+
+    let paper_info = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
+    let replay_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
+    assert_ne!(paper_info.pid, replay_info.pid);
+
+    // Two concurrent interactive paper clients share risk pause state & strategy list.
+    let mut cli_a = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "paper"]);
+    let mut cli_b = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "paper"]);
+
+    cli_a.send("halt");
+    cli_a.wait_stdout_contains("Trading Pause");
+    cli_b.send("query risk");
+    let risk_b = cli_b.wait_stdout_contains("On");
+    assert!(risk_b.contains("Trading Pause"), "{risk_b}");
+
+    cli_b.send("resume");
+    cli_b.wait_stdout_contains("Off");
+    cli_a.send("query risk");
+    cli_a.wait_stdout_contains("Off");
+
+    // Client A starts a strategy -> Client B immediately observes it in `strat status`.
+    cli_a.send("strat start observe_btc for btc");
+    cli_a.wait_stdout_contains("observe_btc");
+    cli_b.send("strat status");
+    cli_b.wait_stdout_contains("observe_btc");
+
+    // Independent local `use` + REPL does NOT intercept `stop` as daemon stop.
+    cli_a.send("use btc");
+    cli_a.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    cli_a.send("stop");
+    // Daemon must still be running after typing `stop` inside REPL!
+    cli_b.send("query instruments");
+    cli_b.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    assert_eq!(
+        query_daemon_info_blocking(Environment::Paper, &ns)
+            .unwrap()
+            .pid,
+        paper_info.pid
+    );
+
+    let (_status_a, stderr_a) = cli_a.close();
+    assert!(
+        stderr_a.contains("incomplete_input") || stderr_a.contains("unknown_action"),
+        "expected REPL `stop` to be treated as DSL, got: {stderr_a}"
+    );
+    let (status_b, stderr_b) = cli_b.close();
+    assert!(status_b.success(), "{stderr_b}");
+
+    // `velo stop` without `--environment` defaults to paper and must NOT touch replay.
+    let stop_default = run_velo(&ns, data_dir.path(), &["stop"]);
+    assert!(
+        stop_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_default.stderr)
+    );
+    assert!(query_daemon_info_blocking(Environment::Paper, &ns).is_none());
+    assert_eq!(
+        query_daemon_info_blocking(Environment::Replay, &ns)
+            .unwrap()
+            .pid,
+        replay_info.pid,
+        "default `velo stop` must never stop non-paper environments"
+    );
+
+    // Immediate restart of paper succeeds without endpoint race.
+    let restart_paper = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "paper", "--offline"],
+    );
+    assert!(
+        restart_paper.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restart_paper.stderr)
+    );
+}
+
+#[test]
+fn mainnet_auto_start_never_passes_execute_and_offline_mainnet_reports_readonly() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("mainnet-readonly");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Mainnet]);
+
+    // 1. Intercept auto-start argv via a tiny platform shim to prove `--execute` is never passed.
+    let recorded_argv = data_dir.path().join("recorded-argv.txt");
+    #[cfg(windows)]
+    let shim_path = {
+        let path = data_dir.path().join("fake-velod.cmd");
+        fs::write(
+            &path,
+            format!(
+                "@echo off\r\necho %* > \"{}\"\r\necho shim-sentinel >&2\r\nexit /b 1\r\n",
+                recorded_argv.display()
+            ),
+        )
+        .unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let shim_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data_dir.path().join("fake-velod.sh");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\necho shim-sentinel >&2\nexit 1\n",
+                recorded_argv.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    let started = Instant::now();
+    let auto = velo_cmd(&ns, data_dir.path())
+        .env("VELO_DAEMON_BIN", &shim_path)
+        .args(["--environment", "mainnet", "query quote"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!auto.status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "failed auto-start should fail fast instead of waiting 25s"
+    );
+    let argv_text = fs::read_to_string(&recorded_argv).expect("shim should have recorded argv");
+    assert!(argv_text.contains("--environment mainnet"), "{argv_text}");
+    assert!(
+        !argv_text.contains("--execute"),
+        "mainnet auto-start must NEVER pass --execute: {argv_text}"
+    );
+    let stderr = String::from_utf8_lossy(&auto.stderr);
+    assert!(stderr.contains("shim-sentinel"), "{stderr}");
+
+    // 2. Real mainnet velod in offline read-only mode reports execute_enabled=false.
+    let start_ro = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "mainnet", "--offline"],
+    );
+    assert!(
+        start_ro.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start_ro.stderr)
+    );
+    let info = query_daemon_info_blocking(Environment::Mainnet, &ns).unwrap();
+    assert_eq!(info.environment, Environment::Mainnet);
+    assert!(!info.execute_enabled);
+    assert!(info.offline);
+}
+
+#[test]
+fn conflicting_velo_start_refuses_without_killing_existing_daemon() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("conflict");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Testnet]);
+
+    let initial = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "testnet", "--offline"],
+    );
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let original = query_daemon_info_blocking(Environment::Testnet, &ns).unwrap();
+    assert!(!original.execute_enabled);
+    assert!(original.offline);
+    assert_eq!(original.book_feed, "l2Book");
+
+    // 1. Different execute/offline -> refuse cleanly.
+    let diff_execute = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "testnet", "--execute"],
+    );
+    assert!(!diff_execute.status.success());
+    let stderr = String::from_utf8_lossy(&diff_execute.stderr);
+    assert!(
+        stderr.contains("velo stop --environment testnet"),
+        "{stderr}"
+    );
+
+    // 2. Different book_feed -> refuse cleanly.
+    let diff_feed = run_velo(
+        &ns,
+        data_dir.path(),
+        &[
+            "start",
+            "--environment",
+            "testnet",
+            "--offline",
+            "--book-feed",
+            "l2",
+        ],
+    );
+    assert!(!diff_feed.status.success());
+    let stderr = String::from_utf8_lossy(&diff_feed.stderr);
+    assert!(
+        stderr.contains("velo stop --environment testnet"),
+        "{stderr}"
+    );
+
+    // 3. Different offline flag -> refuse cleanly.
+    let diff_offline = run_velo(&ns, data_dir.path(), &["start", "--environment", "testnet"]);
+    assert!(!diff_offline.status.success());
+    let stderr = String::from_utf8_lossy(&diff_offline.stderr);
+    assert!(
+        stderr.contains("velo stop --environment testnet"),
+        "{stderr}"
+    );
+
+    // Original daemon must still be alive with the exact same PID!
+    let still_running = query_daemon_info_blocking(Environment::Testnet, &ns).unwrap();
+    assert_eq!(still_running.pid, original.pid);
+
+    // Matching start succeeds cleanly and reports already running.
+    let matching = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "testnet", "--offline"],
+    );
+    assert!(
+        matching.status.success(),
+        "{}",
+        String::from_utf8_lossy(&matching.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&matching.stdout).contains("already running"),
+        "{}",
+        String::from_utf8_lossy(&matching.stdout)
+    );
+    assert_eq!(
+        query_daemon_info_blocking(Environment::Testnet, &ns)
+            .unwrap()
+            .pid,
+        original.pid
+    );
+}
+
+#[test]
+fn concurrent_cold_start_converges_on_a_single_velod() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("cold-race");
+    let _cleanup = DaemonCleanup::new(
+        &ns,
+        data_dir.path(),
+        &[Environment::Replay, Environment::Paper],
+    );
+
+    // 1. Concurrent cold-start via auto-start (`velo --environment replay replay status`).
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let ns = ns.clone();
+        let data_dir = data_dir.path().to_path_buf();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            run_velo(
+                &ns,
+                &data_dir,
+                &["--environment", "replay", "replay status"],
+            )
+        }));
+    }
+    for handle in handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent auto-start failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Replay idle"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let winner = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
+    assert!(winner.pid > 0);
+
+    // 2. Concurrent cold-start via `velo start --environment paper --offline`.
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut start_handles = Vec::new();
+    for _ in 0..3 {
+        let barrier = Arc::clone(&barrier);
+        let ns = ns.clone();
+        let data_dir = data_dir.path().to_path_buf();
+        start_handles.push(thread::spawn(move || {
+            barrier.wait();
+            run_velo(
+                &ns,
+                &data_dir,
+                &["start", "--environment", "paper", "--offline"],
+            )
+        }));
+    }
+    let mut outputs = Vec::new();
+    for handle in start_handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent velo start failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        outputs.push(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let paper_winner = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
+    let expected_pid = format!("pid={}", paper_winner.pid);
+    for out in &outputs {
+        assert!(
+            out.contains(&expected_pid),
+            "every concurrent starter should converge on {expected_pid}, got: {out}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_under_concurrent_active_connections_completes_without_deadlock() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("shutdown-concurrent");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Paper]);
+
+    let start = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "paper", "--offline"],
+    );
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &ns).unwrap();
+    let mut idle_streams = Vec::new();
+    for _ in 0..8 {
+        idle_streams.push(connect(&endpoint).await.unwrap());
+    }
+
+    // Also run an active command connection right before stopping.
+    let mut active = connect(&endpoint).await.unwrap();
+    write_frame(
+        &mut active,
+        &Request {
+            expression: "query instruments".into(),
+            instrument: None,
+            workdir: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reply: Reply = timeout(WAIT, read_frame(&mut active))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, Reply::CommandResult { .. }));
+
+    // Trigger `velo stop` while 8 idle connections still hold handles.
+    let ns_stop = ns.clone();
+    let data_dir_stop = data_dir.path().to_path_buf();
+    let stop_handle = thread::spawn(move || {
+        let started = Instant::now();
+        let output = run_velo(
+            &ns_stop,
+            &data_dir_stop,
+            &["stop", "--environment", "paper"],
+        );
+        (output, started.elapsed())
+    });
+
+    let (stop_out, elapsed) = stop_handle.join().unwrap();
+    assert!(
+        stop_out.status.success(),
+        "velo stop failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "shutdown under concurrent connections took too long: {elapsed:?}"
+    );
+    assert!(!endpoint_in_use(&endpoint).unwrap());
+    drop((idle_streams, active));
+}
+
+#[test]
+fn log_rotation_fast_crash_diagnosis_and_legacy_cwd_db_guard() {
+    // 1. >10 MiB log rotates to `.1` on spawn.
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("log-rotate");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Replay]);
+
+    let log_path = daemon_log_path_in(data_dir.path(), Environment::Replay, Some(&ns)).unwrap();
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    let oversize = vec![b'A'; (DEFAULT_LOG_ROTATE_BYTES + 1024) as usize];
+    fs::write(&log_path, &oversize).unwrap();
+
+    let started = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--environment", "replay", "replay status"],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let backup = rotated_log_path(&log_path);
+    assert!(
+        backup.is_file(),
+        "expected rotated backup at {}",
+        backup.display()
+    );
+    assert_eq!(fs::metadata(&backup).unwrap().len(), oversize.len() as u64);
+    assert!(
+        fs::metadata(&log_path).unwrap().len() < DEFAULT_LOG_ROTATE_BYTES,
+        "new log file should be freshly created after rotation"
+    );
+
+    // 2. Misconfigured `velod` startup fails fast with log tail (does not wait 25s).
+    let fail_ns = next_namespace("fast-fail");
+    let started_at = Instant::now();
+    let failed = run_velo(
+        &fail_ns,
+        data_dir.path(),
+        &["start", "--environment", "paper", "--execute"],
+    );
+    assert!(!failed.status.success());
+    assert!(
+        started_at.elapsed() < Duration::from_secs(5),
+        "misconfigured velod startup should fail fast, took {:?}",
+        started_at.elapsed()
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("invalid_execution_environment") && stderr.contains("--execute requires"),
+        "expected log tail in error, got:\n{stderr}"
+    );
+
+    // 3. Legacy cwd `.velo-testnet.sqlite3` guard refuses silent empty DB creation.
+    let legacy_cwd = TempDir::new().unwrap();
+    let legacy_data = TempDir::new().unwrap();
+    fs::write(
+        legacy_cwd.path().join(".velo-testnet.sqlite3"),
+        b"legacy-db",
+    )
+    .unwrap();
+
+    let legacy_out = Command::new(env!("CARGO_BIN_EXE_velod"))
+        .current_dir(legacy_cwd.path())
+        .env("VELO_DATA_DIR", legacy_data.path())
+        .env_remove("VELO_IPC_NAMESPACE")
+        .env(
+            "HYPERLIQUID_TESTNET_PK",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .env(
+            "HYPERLIQUID_ACCOUNT_ADDRESS",
+            "0x0000000000000000000000000000000000000001",
+        )
+        .args(["--environment", "testnet", "--execute"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!legacy_out.status.success());
+    let legacy_stderr = String::from_utf8_lossy(&legacy_out.stderr);
+    assert!(
+        legacy_stderr.contains("legacy_intent_db_migration_required")
+            && legacy_stderr.contains(".velo-testnet.sqlite3")
+            && legacy_stderr.contains("velo-testnet.sqlite3"),
+        "{legacy_stderr}"
+    );
+    assert!(
+        !legacy_data
+            .path()
+            .join("state")
+            .join("velo-testnet.sqlite3")
+            .exists(),
+        "must not silently create an empty DB when legacy cwd DB is present"
+    );
+}

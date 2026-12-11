@@ -4,17 +4,26 @@ mod local;
 mod reporting;
 mod strategy_supervisor;
 
-use std::{io, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use clap::Parser;
-use nautilus_model::{
-    identifiers::TraderId,
-    types::Money,
-};
+use nautilus_model::{identifiers::TraderId, types::Money};
 use rust_decimal::Decimal;
 use thiserror::Error;
 use tokio::{runtime::Builder, sync::oneshot, task::LocalSet};
-use velo_command::ipc::{Endpoint, LocalListener};
+use velo_command::{
+    data_dir::{
+        current_ipc_namespace, ensure_private_dir, intent_db_path_in, legacy_cwd_intent_db_path,
+        velo_data_dir,
+    },
+    ipc::{Endpoint, LocalListener},
+    protocol::DaemonInfo,
+};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT,
     VenueEnvironment, VenueLiveOptions, VenueRegistry,
@@ -99,6 +108,17 @@ enum RunError {
     WsActionEnvironment,
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    #[error(
+        "found legacy {environment} intent database at '{}' while '{}' does not exist; refusing to create an empty database and risk losing pending order recovery state. Move the legacy database (and any -wal/-shm files) to '{}' before restarting",
+        legacy_path.display(),
+        target_path.display(),
+        target_path.display()
+    )]
+    LegacyIntentDb {
+        environment: Environment,
+        legacy_path: PathBuf,
+        target_path: PathBuf,
+    },
     #[error("could not start {0} execution: {1}")]
     Execution(
         Environment,
@@ -124,6 +144,7 @@ impl RunError {
             | Self::ReplayClearRiskLimits
             | Self::WsActionEnvironment
             | Self::InvalidConfig(_) => "invalid_execution_environment",
+            Self::LegacyIntentDb { .. } => "legacy_intent_db_migration_required",
             Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(Environment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Execution(_, _) => "execution_init_failed",
@@ -181,12 +202,57 @@ fn resolve_rate_limit(cli_value: Option<String>, env_var: &str) -> Result<String
     Ok(DEFAULT_ORDER_RATE_LIMIT.to_owned())
 }
 
-fn intent_db_path(environment: Environment) -> Option<PathBuf> {
-    match environment {
-        Environment::Testnet => Some(PathBuf::from(".velo-testnet.sqlite3")),
-        Environment::Mainnet => Some(PathBuf::from(".velo-mainnet.sqlite3")),
-        Environment::Paper | Environment::Replay | Environment::Backtest => None,
+fn book_feed_label(mode: BookFeedMode) -> &'static str {
+    match mode {
+        BookFeedMode::Snapshot => "l2Book",
+        BookFeedMode::Compact => "l2",
     }
+}
+
+fn resolve_live_intent_db_path(
+    environment: Environment,
+    data_dir: &Path,
+    namespace: Option<&str>,
+    cwd: &Path,
+) -> Result<Option<PathBuf>, RunError> {
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+        return Ok(None);
+    }
+    let target_path = intent_db_path_in(data_dir, environment, namespace)
+        .map_err(|e| RunError::InvalidConfig(format!("failed to resolve intent DB path: {e}")))?;
+    if namespace.is_none()
+        && !target_path.exists()
+        && let Some(legacy_path) = legacy_cwd_intent_db_path(cwd, environment)
+        && legacy_path.exists()
+    {
+        return Err(RunError::LegacyIntentDb {
+            environment,
+            legacy_path,
+            target_path,
+        });
+    }
+    if let Some(parent) = target_path.parent() {
+        ensure_private_dir(parent).map_err(|e| {
+            RunError::InvalidConfig(format!(
+                "failed to create state directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(Some(target_path))
+}
+
+fn intent_db_path(environment: Environment) -> Result<Option<PathBuf>, RunError> {
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+        return Ok(None);
+    }
+    let data_dir = velo_data_dir()
+        .map_err(|e| RunError::InvalidConfig(format!("failed to resolve Velo data dir: {e}")))?;
+    let namespace = current_ipc_namespace()
+        .map_err(|e| RunError::InvalidConfig(format!("invalid VELO_IPC_NAMESPACE: {e}")))?;
+    let cwd = std::env::current_dir()
+        .map_err(|e| RunError::InvalidConfig(format!("failed to read current directory: {e}")))?;
+    resolve_live_intent_db_path(environment, &data_dir, namespace.as_deref(), &cwd)
 }
 
 fn main() -> ExitCode {
@@ -239,12 +305,34 @@ fn run(args: Args) -> Result<(), RunError> {
         None
     };
 
+    let live_intent_db_path = if args.execute && !args.offline && live_env.is_some() {
+        intent_db_path(args.environment)?
+    } else {
+        None
+    };
+
+    let daemon_info = DaemonInfo {
+        pid: std::process::id(),
+        environment: args.environment,
+        execute_enabled: args.execute,
+        offline: args.offline,
+        book_feed: book_feed_label(args.book_feed).to_owned(),
+        log_path: std::env::var_os("VELO_DAEMON_LOG_PATH")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        max_order_notional: args.max_order_notional,
+        max_market_exposure: args.max_market_exposure,
+        max_order_submit_rate: Some(max_order_submit_rate.clone()),
+        max_order_modify_rate: Some(max_order_modify_rate.clone()),
+        ws_action_inflight: (live_env.is_some() && args.execute).then_some(ws_action_limit),
+    };
+
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RunError::ShutdownSetup)?;
 
-    let listener = {
+    let mut listener = {
         let _guard = runtime.enter();
         let endpoint = Endpoint::for_environment(args.environment).map_err(RunError::IpcSetup)?;
         LocalListener::bind(&endpoint).map_err(RunError::IpcSetup)?
@@ -282,11 +370,12 @@ fn run(args: Args) -> Result<(), RunError> {
                 );
                 report(service.status()).map_err(RunError::Status)?;
                 local::run(
-                    listener,
+                    &mut listener,
                     args.environment,
                     shutdown,
                     LocalBackend::Historical(jobs),
                     reports,
+                    daemon_info,
                 )
                 .await
                 .map_err(RunError::Ipc)
@@ -296,11 +385,12 @@ fn run(args: Args) -> Result<(), RunError> {
                     // Offline dry-run + deterministic 3-tick fixture mode (preserves step_01/step_02)
                     report(service.status()).map_err(RunError::Status)?;
                     return local::run(
-                        listener,
+                        &mut listener,
                         args.environment,
                         shutdown,
                         LocalBackend::OfflinePaperFixture,
                         reports,
+                        daemon_info,
                     )
                     .await
                     .map_err(RunError::Ipc);
@@ -327,18 +417,28 @@ fn run(args: Args) -> Result<(), RunError> {
                 )
                 .map_err(|e| RunError::Execution(args.environment, e.into()))?;
 
-                run_hosted_live_node(host, listener, args.environment, true, shutdown, &service, reports)
-                    .await
+                run_hosted_live_node(
+                    host,
+                    &mut listener,
+                    args.environment,
+                    true,
+                    shutdown,
+                    &service,
+                    reports,
+                    daemon_info,
+                )
+                .await
             }
             Environment::Testnet | Environment::Mainnet => {
                 if args.offline {
                     report(service.status()).map_err(RunError::Status)?;
                     return local::run(
-                        listener,
+                        &mut listener,
                         args.environment,
                         shutdown,
                         LocalBackend::OfflineUnavailable,
                         reports,
+                        daemon_info,
                     )
                     .await
                     .map_err(RunError::Ipc);
@@ -366,7 +466,7 @@ fn run(args: Args) -> Result<(), RunError> {
                         book_feed: args.book_feed,
                         ..VenueLiveOptions::default()
                     },
-                    intent_db_path: args.execute.then(|| intent_db_path(args.environment)).flatten(),
+                    intent_db_path: live_intent_db_path,
                     max_order_notional: args.max_order_notional,
                     max_market_exposure: args.max_market_exposure,
                     clear_risk_limits: args.clear_risk_limits,
@@ -378,18 +478,20 @@ fn run(args: Args) -> Result<(), RunError> {
 
                 run_hosted_live_node(
                     host,
-                    listener,
+                    &mut listener,
                     args.environment,
                     args.execute,
                     shutdown,
                     &service,
                     reports,
+                    daemon_info,
                 )
                 .await
             }
         }
     }));
 
+    drop(listener);
     drop(service);
     drop(runtime);
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
@@ -400,14 +502,16 @@ fn run(args: Args) -> Result<(), RunError> {
 /// - Task A: `LiveNode::run_with_mode(NodeRunMode::Hosted)`
 /// - Task B: `LocalListener` IPC + `VeloStrategySupervisor`
 /// - Task C: Graceful shutdown coordinator (stop strategies -> close IPC -> `LiveNodeHandle::stop()`)
+#[allow(clippy::too_many_arguments)]
 async fn run_hosted_live_node(
     host: LiveNodeHost,
-    listener: LocalListener,
+    listener: &mut LocalListener,
     environment: Environment,
     execute_enabled: bool,
     shutdown: impl std::future::Future<Output = io::Result<()>>,
     service: &Service,
     reports: crate::reporting::Reports,
+    daemon_info: DaemonInfo,
 ) -> Result<(), RunError> {
     let status = service.status();
     let captured_err: std::cell::RefCell<Option<RunError>> = std::cell::RefCell::new(None);
@@ -455,6 +559,7 @@ async fn run_hosted_live_node(
                     execute_enabled,
                 },
                 reports,
+                daemon_info,
             )
             .await
             {
@@ -604,5 +709,50 @@ mod tests {
             validate_order_rate_limit(DEFAULT_ORDER_RATE_LIMIT).unwrap(),
             DEFAULT_ORDER_RATE_LIMIT
         );
+    }
+
+    #[test]
+    fn live_intent_db_uses_data_dir_and_guards_against_unmigrated_legacy_cwd_db() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let cwd = root.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Non-live environments do not use an intent DB.
+        assert_eq!(
+            resolve_live_intent_db_path(Environment::Paper, &data_dir, None, &cwd).unwrap(),
+            None
+        );
+
+        // Legacy file in cwd without new DB -> fail fast with migration guidance.
+        let legacy = cwd.join(".velo-testnet.sqlite3");
+        std::fs::write(&legacy, b"legacy-sqlite-sentinel").unwrap();
+        let err =
+            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &cwd).unwrap_err();
+        assert_eq!(err.code(), "legacy_intent_db_migration_required");
+        let msg = err.to_string();
+        assert!(msg.contains(".velo-testnet.sqlite3"), "{msg}");
+        assert!(msg.contains("velo-testnet.sqlite3"), "{msg}");
+        assert!(!data_dir.join("state").join("velo-testnet.sqlite3").exists());
+
+        // Namespaced test runs are isolated and not blocked by an unrelated cwd legacy DB.
+        let namespaced =
+            resolve_live_intent_db_path(Environment::Testnet, &data_dir, Some("ci-test"), &cwd)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            namespaced,
+            data_dir.join("state").join("velo-testnet.ci-test.sqlite3")
+        );
+        assert!(data_dir.join("state").is_dir());
+
+        // Once migrated (target exists), startup succeeds normally.
+        let target = data_dir.join("state").join("velo-testnet.sqlite3");
+        std::fs::write(&target, b"migrated").unwrap();
+        let resolved =
+            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &cwd)
+                .unwrap()
+                .unwrap();
+        assert_eq!(resolved, target);
     }
 }

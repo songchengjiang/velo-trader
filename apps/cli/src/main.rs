@@ -1,4 +1,5 @@
 mod aliases;
+mod daemon;
 mod indicators;
 mod output;
 mod strategy_watch;
@@ -47,7 +48,7 @@ const STRATEGY_LIST_HELP: &str =
     name = "velo",
     version,
     about = "Enter commands for the local velod service",
-    after_help = "Run velo help to list commands or velo help replay for historical L2 replay."
+    after_help = "Daemon control subcommands: velo start [OPTIONS], velo stop [--environment <ENV>], velo status [--environment <ENV>].\nRun velo help to list DSL commands or velo help replay for historical L2 replay."
 )]
 struct Options {
     /// Select the velod environment (paper, testnet, mainnet, or replay).
@@ -79,6 +80,18 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
+    match daemon::parse_control_command(
+        options.environment,
+        options.instrument.is_some() || options.workdir.is_some(),
+        &options.command,
+    ) {
+        Ok(Some(control)) => return daemon::run_control(control).await,
+        Ok(None) => {}
+        Err(daemon::ControlParseOutcome::DisplayedHelp) => return Ok(ExitCode::SUCCESS),
+        Err(daemon::ControlParseOutcome::ClapError) => return Ok(ExitCode::from(2)),
+        Err(daemon::ControlParseOutcome::Error(error)) => return Err(error.into()),
+    }
+
     let workdir = if let Some(path) = options.workdir.as_deref() {
         let root = resolve_workdir(path).map_err(|error| {
             io::Error::new(
@@ -109,6 +122,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 Reply::CommandResult { result, .. } => result,
                 Reply::CommandError { error } => {
                     return Err(terminal_command_error(options.environment, error).into());
+                }
+                Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "velod returned an unexpected control reply",
+                    )
+                    .into());
                 }
             };
             instrument = Some(confirmed_instrument(result.exchange.as_ref())?.to_owned());
@@ -369,6 +389,13 @@ async fn execute(
             }
             return Err(terminal_command_error(environment, error).into());
         }
+        Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "velod returned an unexpected control reply",
+            )
+            .into());
+        }
     };
     let next_instrument = if matches!(&result.command.action, Action::Use { .. }) {
         Some(confirmed_instrument(result.exchange.as_ref())?)
@@ -465,6 +492,13 @@ async fn watch_replay(
             Reply::CommandError { error } => {
                 return Err(terminal_command_error(environment, error).into());
             }
+            Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "velod returned an unexpected control reply",
+                )
+                .into());
+            }
         };
         if previous
             .as_ref()
@@ -514,6 +548,13 @@ async fn watch_backtest(
             },
             Reply::CommandError { error } => {
                 return Err(terminal_command_error(environment, error).into());
+            }
+            Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "velod returned an unexpected control reply",
+                )
+                .into());
             }
         };
         if previous
@@ -754,6 +795,14 @@ fn write_command_help(stdout: &mut impl Write, item: &CommandHelp) -> io::Result
     Ok(())
 }
 
+fn is_offline_incomplete_input(expression: &str) -> bool {
+    help_for_expression(expression).is_some()
+        && matches!(
+            compile(expression),
+            Err(error) if error.code == INCOMPLETE_INPUT || error.code == "invalid_candle_interval"
+        )
+}
+
 async fn send_command(
     environment: Environment,
     expression: &str,
@@ -768,10 +817,41 @@ async fn send_command(
         workdir: workdir.map(Path::to_path_buf),
     };
 
+    // Connect-first-then-spawn ("先连后启"): attach directly if velod is already running.
+    let mut stream = match connect(&endpoint).await {
+        Ok(stream) => stream,
+        Err(error) if daemon::is_not_running_error(&error) => {
+            if is_offline_incomplete_input(expression) || !daemon::supports_auto_start(environment)
+            {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not connect to velod: {error}"),
+                )
+                .into());
+            }
+            daemon::ensure_auto_started(environment).await?;
+            connect(&endpoint).await.map_err(|err| {
+                io::Error::new(err.kind(), format!("could not connect to velod: {err}"))
+            })?
+        }
+        Err(error)
+            if daemon::is_pipe_busy_error(&error) && daemon::supports_auto_start(environment) =>
+        {
+            daemon::wait_for_existing_ready(&endpoint, environment).await?;
+            connect(&endpoint).await.map_err(|err| {
+                io::Error::new(err.kind(), format!("could not connect to velod: {err}"))
+            })?
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not connect to velod: {error}"),
+            )
+            .into());
+        }
+    };
+
     timeout(command_timeout, async {
-        let mut stream = connect(&endpoint).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("could not connect to velod: {error}"))
-        })?;
         write_frame(&mut stream, &request).await?;
         read_frame(&mut stream).await?.ok_or_else(|| {
             io::Error::new(
