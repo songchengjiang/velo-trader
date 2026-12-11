@@ -4,9 +4,9 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,10 +24,11 @@ use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
     engine::BacktestEngine,
 };
+use nautilus_common::cache::Cache;
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
-    data::{Bar, BarType, Data, QuoteTick, TradeTick},
-    enums::{AggressorSide, BookType},
+    data::{Bar, BarType, BookOrder, Data, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
     identifiers::{StrategyId, TradeId, TraderId},
     instruments::Instrument,
     types::{Currency, Money, Price, Quantity},
@@ -35,17 +36,36 @@ use nautilus_model::{
 use parquet::arrow::ArrowWriter;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::{
+    io::{AsyncReadExt as _, ReadHalf, WriteHalf},
+    process::{Child, Command as TokioCommand},
+    sync::watch,
+    time::timeout,
+};
 use velo_command::{
-    protocol::ReplayState,
-    strategy::{StrategyState, StrategyStatus},
+    ipc::{Endpoint, LocalConnection, LocalListener},
+    protocol::{Environment, ReplayState},
+    strategy::{
+        SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyExecutionEvent,
+        StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus,
+    },
+    strategy_wire::{
+        AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
+        STRATEGY_ENDPOINT_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV, WIRE_TOKEN_BYTES,
+        WireReply, WireRequest, build_bar_type_table, encode_token_hex,
+    },
 };
 use velo_engine::{
     backtest_host::{
         BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
         MountedBacktestStrategy, MountedHandler,
     },
-    bridge::{BacktestStepHandlerFactory, BridgeTelemetry, VeloStrategyBridge},
+    backtest_strategy_core::answer_backtest_query,
+    bridge::{
+        BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
+        BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BridgeTelemetry,
+        VeloStrategyBridge,
+    },
     risk_gate::RiskAdmissionGate,
     strategy_staging::stage_strategy_file,
 };
@@ -876,5 +896,643 @@ export default VeloStrategy({
             "trade:50000.5/qbid=50000.0",
             "bar:50005.0/qask=50001.0/USDC",
         ]
+    );
+}
+
+#[test]
+fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
+    struct SubprocessWireStepHandler {
+        child: Option<Child>,
+        reader: AsyncWireReader<ReadHalf<LocalConnection>>,
+        writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+        runtime: tokio::runtime::Runtime,
+        instrument: nautilus_model::instruments::InstrumentAny,
+        callbacks: StrategyMarketCallbacks,
+        logs: Vec<String>,
+        quotes_processed: u64,
+        trades_processed: u64,
+        bars_processed: u64,
+        finished: bool,
+        status_tx: watch::Sender<StrategyStatus>,
+    }
+
+    impl SubprocessWireStepHandler {
+        fn exchange_frame(&mut self, request: WireRequest, cache: Option<&Cache>) -> Vec<String> {
+            let instrument = self.instrument.clone();
+            let reader = &mut self.reader;
+            let writer = &mut self.writer;
+            self.runtime.block_on(async move {
+                writer.write_request(&request).await.unwrap();
+                loop {
+                    match reader.read_reply().await.unwrap().expect("wire reply") {
+                        WireReply::Query { id, query } => {
+                            let result = match answer_backtest_query(&instrument, query, cache) {
+                                Ok(data) => StrategyQueryResult::Ok { data },
+                                Err(error) => StrategyQueryResult::Error { error },
+                            };
+                            writer
+                                .write_request(&WireRequest::QueryResult { id, result })
+                                .await
+                                .unwrap();
+                        }
+                        WireReply::Completed { logs } => return logs,
+                        other => panic!("unexpected wire reply: {other:?}"),
+                    }
+                }
+            })
+        }
+    }
+
+    impl Drop for SubprocessWireStepHandler {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = self.runtime.block_on(async {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+
+    impl BacktestStepHandler for SubprocessWireStepHandler {
+        fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+            panic!("VeloStrategyBridge must call on_step_with_cache for quote/trade/bar")
+        }
+
+        fn on_step_with_cache(
+            &mut self,
+            input: BacktestStepInput,
+            cache: &Cache,
+        ) -> BacktestStepOutput {
+            if self.callbacks.quote
+                && let Some(quote) = input.quote
+            {
+                let logs = self.exchange_frame(WireRequest::Quote(quote), Some(cache));
+                self.logs.extend(logs);
+                self.quotes_processed += 1;
+            }
+            if self.callbacks.trade
+                && let Some(trade) = input.trade
+            {
+                let logs = self.exchange_frame(WireRequest::TradeTick(trade), Some(cache));
+                self.logs.extend(logs);
+                self.trades_processed += 1;
+            }
+            if self.callbacks.bar
+                && let Some(bar) = input.bar
+            {
+                let logs = self.exchange_frame(WireRequest::Bar(bar), Some(cache));
+                self.logs.extend(logs);
+                self.bars_processed += 1;
+            }
+            let logs_snapshot = self.logs.clone();
+            let quotes = self.quotes_processed;
+            let trades = self.trades_processed;
+            let bars = self.bars_processed;
+            self.status_tx.send_modify(|s| {
+                s.quotes_processed = quotes;
+                s.trades_processed = trades;
+                s.bars_processed = bars;
+                s.recent_logs = logs_snapshot;
+            });
+            BacktestStepOutput::default()
+        }
+
+        fn on_finish(&mut self, trailing_exec_events: Vec<StrategyExecutionEvent>) {
+            self.on_finish_with_context(trailing_exec_events, Vec::new());
+        }
+
+        fn on_finish_with_context(
+            &mut self,
+            _trailing_exec_events: Vec<StrategyExecutionEvent>,
+            _trailing_rejections: Vec<BacktestCommandRejection>,
+        ) {
+            if self.finished {
+                return;
+            }
+            self.finished = true;
+            let stop_logs = self.exchange_frame(WireRequest::Stop, None);
+            self.logs.extend(stop_logs);
+            let logs_snapshot = self.logs.clone();
+            self.status_tx.send_modify(|s| {
+                s.state = StrategyState::Stopped;
+                s.recent_logs = logs_snapshot;
+            });
+            if let Some(mut child) = self.child.take() {
+                let _ = self.runtime.block_on(async {
+                    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let strat = dir.path().join("all_callbacks_query.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx, q) {
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`quote:${q.bid_price}/${cq.ask_price}/${bal.base_currency}`);
+  },
+  on_trade(ctx, t) {
+    const cq = ctx.query.quote();
+    ctx.log(`trade:${t.price}/qbid=${cq.bid_price}`);
+  },
+  on_bar(ctx, b) {
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`bar:${b.close}/qask=${cq.ask_price}/${bal.base_currency}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+    let bar_type: BarType = format!("{inst_id}-1-MINUTE-LAST-EXTERNAL").into();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (child, reader, writer, callbacks) = runtime.block_on(async {
+        let ep_ns = format!("sub-allcb-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ep_ns).unwrap();
+        let token = [0x5Au8; WIRE_TOKEN_BYTES];
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let mut cmd = TokioCommand::new(runner_bin());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_clear()
+            .env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
+            .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
+            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+            .env(STRATEGY_SOURCE_ENV, staged.source.path())
+            .env(
+                STRATEGY_PENDING_TRADES_ENV,
+                SIMULATED_PENDING_TRADES.to_string(),
+            )
+            .kill_on_drop(true);
+        for name in [
+            "PATH",
+            "SystemRoot",
+            "WINDIR",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            #[cfg(unix)]
+            "XDG_RUNTIME_DIR",
+        ] {
+            if let Some(val) = env::var_os(name) {
+                cmd.env(name, val);
+            }
+        }
+        let child = cmd.spawn().unwrap();
+        let mut conn = timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("host accept timeout")
+            .unwrap();
+        let mut received_token = [0u8; WIRE_TOKEN_BYTES];
+        timeout(Duration::from_secs(5), conn.read_exact(&mut received_token))
+            .await
+            .expect("host token timeout")
+            .unwrap();
+        assert_eq!(received_token, token);
+
+        let (read_half, write_half) = tokio::io::split(conn);
+        let mut reader = AsyncWireReader::new(read_half);
+        let writer = AsyncWireWriter::new(write_half);
+        let callbacks = match timeout(Duration::from_secs(10), reader.read_reply())
+            .await
+            .expect("host Ready timeout")
+            .unwrap()
+            .expect("Ready reply")
+        {
+            WireReply::Ready { callbacks, .. } => callbacks,
+            other => panic!("expected WireReply::Ready, got {other:?}"),
+        };
+        (child, reader, writer, callbacks)
+    });
+
+    let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        name: "all_callbacks_query".into(),
+        instrument_id: Some(inst_id),
+        run_id: "sub-all-cb".into(),
+        version: hash,
+        state: StrategyState::Running,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+    });
+
+    let mut handler = SubprocessWireStepHandler {
+        child: Some(child),
+        reader,
+        writer,
+        runtime,
+        instrument: instrument.clone(),
+        callbacks,
+        logs: Vec::new(),
+        quotes_processed: 0,
+        trades_processed: 0,
+        bars_processed: 0,
+        finished: false,
+        status_tx,
+    };
+    let bar_type_table = build_bar_type_table(Some(bar_type), &BTreeMap::new());
+    let start_logs = handler.exchange_frame(
+        WireRequest::Start {
+            instrument_id: inst_id,
+            bar_type: Some(bar_type),
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: bar_type_table.clone(),
+        },
+        None,
+    );
+    assert!(start_logs.is_empty());
+
+    let subscriptions = BridgeSubscriptions {
+        instrument_id: inst_id,
+        quotes: callbacks.quote,
+        trades: callbacks.trade,
+        book_deltas: true,
+        bar_types: bar_type_table,
+    };
+    assert!(subscriptions.quotes);
+    assert!(subscriptions.trades);
+    assert_eq!(subscriptions.bar_types, vec![bar_type]);
+
+    let sim_cfg = registry
+        .get(&venue)
+        .unwrap()
+        .build_simulated_venue(&SimulatedVenueOptions {
+            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
+            default_leverage: Decimal::ONE,
+            book_type: BookType::L1_MBP,
+        })
+        .unwrap();
+    let engine_cfg = BacktestEngineConfig::builder()
+        .trader_id(TraderId::from("TRADER-BT"))
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
+    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
+        sim_cfg.maker_fee,
+        sim_cfg.taker_fee,
+    ));
+    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
+        .venue(sim_cfg.venue)
+        .oms_type(sim_cfg.oms_type)
+        .account_type(sim_cfg.account_type)
+        .book_type(sim_cfg.book_type)
+        .starting_balances(sim_cfg.starting_balances)
+        .maybe_base_currency(sim_cfg.base_currency)
+        .default_leverage(sim_cfg.default_leverage)
+        .fee_model(fee_model)
+        .build()
+        .unwrap();
+    engine.add_venue(nautilus_venue).unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let bridge = VeloStrategyBridge::new_backtest(
+        StrategyId::from("VELO-SUB-ALLCB"),
+        subscriptions,
+        Box::new(handler),
+        0,
+        RiskAdmissionGate::in_memory(None, None),
+        BridgeTelemetry::default(),
+    );
+    engine.add_strategy(bridge).unwrap();
+
+    let quote = QuoteTick::new(
+        inst_id,
+        Price::from("50000.0"),
+        Price::from("50001.0"),
+        Quantity::from("1.00000"),
+        Quantity::from("1.00000"),
+        1_000_000_000u64.into(),
+        1_000_000_000u64.into(),
+    );
+    let trade = TradeTick::new(
+        inst_id,
+        Price::from("50000.5"),
+        Quantity::from("0.50000"),
+        AggressorSide::Buy,
+        TradeId::new("T-1"),
+        2_000_000_000u64.into(),
+        2_000_000_000u64.into(),
+    );
+    let bar = Bar::new(
+        bar_type,
+        Price::from("50000.0"),
+        Price::from("50010.0"),
+        Price::from("49990.0"),
+        Price::from("50005.0"),
+        Quantity::from("10.00000"),
+        3_000_000_000u64.into(),
+        3_000_000_000u64.into(),
+    );
+    engine
+        .add_data(
+            vec![Data::Quote(quote), Data::Trade(trade), Data::Bar(bar)],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+    engine.dispose();
+
+    let st = status_rx.borrow().clone();
+    assert_eq!(st.state, StrategyState::Stopped, "{st:?}");
+    assert_eq!(st.quotes_processed, 1);
+    assert_eq!(st.trades_processed, 1);
+    assert_eq!(st.bars_processed, 1);
+    assert_eq!(
+        st.recent_logs,
+        vec![
+            "quote:50000.0/50001.0/USDC",
+            "trade:50000.5/qbid=50000.0",
+            "bar:50005.0/qask=50001.0/USDC",
+        ]
+    );
+    drop(staged);
+}
+
+#[test]
+fn finish_trade_settlement_exception_marks_faulted_and_skips_on_stop() {
+    // Case 1 (`settle_completed_in_flight` during `on_finish_with_context`):
+    // Frame 0 submits a market buy (buffered for next frame); Frame 1 delivers ONLY L2 deltas
+    // (no QuoteTick) so Phase A flushes and fills the order into `trailing_exec_events`, then
+    // `on_finish_with_context` settles the trade Promise whose `.then(...)` throws a JS error.
+    let dir = tempfile::tempdir().unwrap();
+    let settled_strat = dir.path().join("finish_settled_throw.ts");
+    fs::write(
+        &settled_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let submitted = false;
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (!submitted) {
+      submitted = true;
+      ctx.trade.market({ side: "BUY", amount: "0.01000" }).then(() => {
+        throw new Error("boom_in_finish_settlement");
+      });
+    }
+  },
+  on_stop(ctx) {
+    ctx.log("on_stop_must_be_skipped");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let (staged, hash) = stage_strategy_file(&settled_strat, None).unwrap();
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+
+    let sim_cfg = registry
+        .get(&venue)
+        .unwrap()
+        .build_simulated_venue(&SimulatedVenueOptions {
+            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
+            default_leverage: Decimal::ONE,
+            book_type: BookType::L2_MBP,
+        })
+        .unwrap();
+    let engine_cfg = BacktestEngineConfig::builder()
+        .trader_id(TraderId::from("TRADER-BT"))
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
+    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
+        sim_cfg.maker_fee,
+        sim_cfg.taker_fee,
+    ));
+    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
+        .venue(sim_cfg.venue)
+        .oms_type(sim_cfg.oms_type)
+        .account_type(sim_cfg.account_type)
+        .book_type(sim_cfg.book_type)
+        .starting_balances(sim_cfg.starting_balances)
+        .maybe_base_currency(sim_cfg.base_currency)
+        .default_leverage(sim_cfg.default_leverage)
+        .fee_model(fee_model)
+        .build()
+        .unwrap();
+    engine.add_venue(nautilus_venue).unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        name: "finish_settled_throw".into(),
+        instrument_id: Some(inst_id),
+        run_id: "bt-finish-settled".into(),
+        version: hash,
+        state: StrategyState::Starting,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+    });
+    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+        staged,
+        StrategyId::from("VELO-BT-FINISH-SETTLE"),
+        instrument,
+        None,
+        BTreeMap::new(),
+        RuntimeGuardConfig::default(),
+        status_tx,
+    ));
+    let (handler, subscriptions) = factory
+        .build_on_engine_thread(engine.kernel().cache.clone())
+        .unwrap();
+    let bridge = VeloStrategyBridge::new_backtest(
+        StrategyId::from("VELO-BT-FINISH-SETTLE"),
+        subscriptions,
+        handler,
+        0,
+        RiskAdmissionGate::in_memory(None, None),
+        BridgeTelemetry::default(),
+    );
+    engine.add_strategy(bridge).unwrap();
+
+    let make_deltas = |ts: u64, seq: u64| -> Data {
+        let clear = OrderBookDelta::clear(inst_id, seq, ts.into(), ts.into());
+        let bid = OrderBookDelta::new(
+            inst_id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("100.0"),
+                Quantity::from("2.00000"),
+                1,
+            ),
+            0,
+            seq + 1,
+            ts.into(),
+            ts.into(),
+        );
+        let ask = OrderBookDelta::new(
+            inst_id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("100.5"),
+                Quantity::from("2.00000"),
+                2,
+            ),
+            RecordFlag::F_LAST as u8,
+            seq + 2,
+            ts.into(),
+            ts.into(),
+        );
+        Data::BookDeltas(Box::new(OrderBookDeltas::new(
+            inst_id,
+            vec![clear, bid, ask],
+        )))
+    };
+    let q0 = QuoteTick::new(
+        inst_id,
+        Price::from("100.0"),
+        Price::from("100.5"),
+        Quantity::from("2.00000"),
+        Quantity::from("2.00000"),
+        1_000_000_000u64.into(),
+        1_000_000_000u64.into(),
+    );
+    engine
+        .add_data(
+            vec![
+                make_deltas(1_000_000_000, 1),
+                Data::Quote(q0),
+                make_deltas(2_000_000_000, 10),
+            ],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+    engine.dispose();
+
+    let st = status_rx.borrow().clone();
+    assert_eq!(st.state, StrategyState::Faulted, "{st:?}");
+    let err = st
+        .last_error
+        .as_deref()
+        .expect("last_error must be populated on finish settlement exception");
+    assert!(
+        err.contains("boom_in_finish_settlement"),
+        "unexpected last_error: {err}"
+    );
+    assert!(
+        !st.recent_logs
+            .iter()
+            .any(|l| l.contains("on_stop_must_be_skipped")),
+        "on_stop must be skipped after finish settlement fault: {:?}",
+        st.recent_logs
+    );
+
+    // Case 2 (`fail_unsettled_on_finish` via `velo-runner run --json`):
+    // Strategy submits a market buy on the final frame so it remains unsettled at finish, and
+    // its rejection handler throws a normal JS exception.
+    const T0: i64 = 1_704_083_260_000;
+    let parquet = dir.path().join("single_frame.parquet");
+    write_l2_parquet(&parquet, &[(T0, "100.0", "100.5")]);
+
+    let unsettled_strat = dir.path().join("finish_unsettled_throw.ts");
+    fs::write(
+        &unsettled_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx) {
+    ctx.trade.market({ side: "BUY", amount: "0.01000" }).catch(() => {
+      throw new Error("boom_in_unsettled_finish");
+    });
+  },
+  on_stop(ctx) {
+    ctx.log("on_stop_must_be_skipped");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 100).to_string(),
+            "--strategy",
+            unsettled_strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "unsettled finish settlement exception must fail exit status: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON stdout ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(json["status"], "failed");
+    let strat_json = &json["strategies"][0];
+    assert_eq!(strat_json["state"], "faulted");
+    let last_err = strat_json["last_error"]
+        .as_str()
+        .expect("last_error must be present");
+    assert!(
+        last_err.contains("boom_in_unsettled_finish"),
+        "unexpected last_error: {last_err}"
+    );
+    let logs = strat_json["recent_logs"].as_array().unwrap();
+    assert!(
+        !logs.iter().any(|l| l
+            .as_str()
+            .is_some_and(|s| s.contains("on_stop_must_be_skipped"))),
+        "on_stop must be skipped after unsettled finish fault: {logs:?}"
     );
 }

@@ -532,17 +532,29 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         self.core
             .observe_outcomes(&trailing_rejections, &trailing_exec_events);
 
-        {
+        let settle_res = {
             let runtime = &mut self.runtime;
             let tokio_rt = &self.tokio_rt;
             let emitted = &self.emitted_trades;
-            if let Ok((logs, _)) =
-                self.core
-                    .settle_completed_in_flight(None, 0, &mut |id, result| {
-                        Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-                    })
-            {
+            self.core
+                .settle_completed_in_flight(None, 0, &mut |id, result| {
+                    Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
+                })
+        };
+        match settle_res {
+            Ok((logs, _)) => {
                 self.core.publish_status(&self.status_tx, logs, |_| {});
+            }
+            Err(err) => {
+                let msg = self
+                    .runtime
+                    .guard_fault()
+                    .map_or_else(|| err.to_string(), |f| f.message().to_owned());
+                self.status_tx.send_modify(|s| {
+                    s.state = StrategyState::Faulted;
+                    s.last_error = Some(bounded_message(&msg));
+                });
+                return;
             }
         }
         if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
@@ -557,14 +569,28 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             return;
         }
 
-        {
+        let fail_res = {
             let runtime = &mut self.runtime;
             let tokio_rt = &self.tokio_rt;
             let emitted = &self.emitted_trades;
-            if let Ok(logs) = self.core.fail_unsettled_on_finish(&mut |id, result| {
+            self.core.fail_unsettled_on_finish(&mut |id, result| {
                 Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-            }) {
+            })
+        };
+        match fail_res {
+            Ok(logs) => {
                 self.core.publish_status(&self.status_tx, logs, |_| {});
+            }
+            Err(err) => {
+                let msg = self
+                    .runtime
+                    .guard_fault()
+                    .map_or_else(|| err.to_string(), |f| f.message().to_owned());
+                self.status_tx.send_modify(|s| {
+                    s.state = StrategyState::Faulted;
+                    s.last_error = Some(bounded_message(&msg));
+                });
+                return;
             }
         }
         if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {

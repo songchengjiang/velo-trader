@@ -336,28 +336,28 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
             let reports = reporter.sender();
             let registry = Arc::new(VenueRegistry::with_defaults());
             let environment = Environment::Replay;
-            let jobs = Arc::new(
-                BacktestJobManager::new(environment, registry, true, reports.clone(), None, None)
-                    .unwrap(),
-            );
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reports.clone(), None, None).unwrap());
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let (at_stop, entered_stop) = oneshot::channel();
             let (complete_stop, finish_signal) = mpsc::channel();
             jobs.mount_strategy(MountedBacktestStrategy {
                 strategy_id: StrategyId::from("REPLAY-SATURATE-TEST"),
-                subscriptions: BridgeSubscriptions {
-                    instrument_id: instrument.id(),
-                    quotes: true,
-                    trades: false,
-                    book_deltas: true,
-                    bar_types: vec![],
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id: instrument.id(),
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                    handler: Box::new(ReplayStopFixture {
+                        instrument,
+                        entry: Some(compile("buy 0.1").unwrap()),
+                        on_stop: Some(at_stop),
+                        complete_stop: finish_signal,
+                    }),
                 },
-                handler: Box::new(ReplayStopFixture {
-                    instrument,
-                    entry: Some(compile("buy 0.1").unwrap()),
-                    on_stop: Some(at_stop),
-                    complete_stop: finish_signal,
-                }),
                 telemetry: BridgeTelemetry::default(),
             })
             .await

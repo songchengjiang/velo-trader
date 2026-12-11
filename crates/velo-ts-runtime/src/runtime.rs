@@ -585,10 +585,20 @@ impl StrategyRuntime {
             .call_with_args(invoke, args)
             .await
             .map_err(|error| error.to_string());
+        let event_loop_result = if result.is_ok() {
+            self.runtime
+                .js()
+                .run_event_loop(PollEventLoopOptions::default())
+                .await
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(())
+        };
         if let Some(fault) = self.runtime.leave(guard_token) {
             return Err(fault.message().to_owned());
         }
         let result = result?;
+        event_loop_result?;
         deno_core::scope!(scope, self.runtime.js());
         let logs = v8::Local::new(scope, result);
         serde_v8::from_v8(scope, logs).map_err(|error| error.to_string())

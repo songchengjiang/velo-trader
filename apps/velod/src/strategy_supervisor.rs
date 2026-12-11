@@ -3651,9 +3651,8 @@ mod tests {
         rt.block_on(local.run_until(async {
             let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
             let reporter = crate::reporting::Reporter::start().unwrap();
-            let jobs = Arc::new(
-                ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap(),
-            );
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let instrument_id = instrument.id();
             let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
@@ -3793,9 +3792,8 @@ mod tests {
         rt.block_on(local.run_until(async {
             let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
             let reporter = crate::reporting::Reporter::start().unwrap();
-            let jobs = Arc::new(
-                ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap(),
-            );
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
             let instrument_id = jobs.resolve_instrument("BTC").unwrap().id();
             let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
                 environment: Environment::Replay,

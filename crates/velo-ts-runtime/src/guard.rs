@@ -17,7 +17,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -43,13 +43,11 @@ pub const DEFAULT_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum number of temporary headroom grants during termination unwinding.
 const MAX_OOM_HEADROOM_GRANTS: usize = 2;
 
-/// High bit of `active_generation` set atomically by the watchdog when it claims termination
-/// of the currently active callback generation.
-const TERMINATED_BIT: u64 = 1 << 63;
-
-const REASON_NONE: u8 = 0;
-const REASON_TIMEOUT: u8 = 1;
-const REASON_CANCELLED: u8 = 2;
+/// Top 2 bits of `active_generation` encode termination and its exact reason atomically so the
+/// JS thread never observes a torn read between termination claim and fault classification.
+const TERMINATED_TIMEOUT_BIT: u64 = 1 << 62;
+const TERMINATED_CANCELLED_BIT: u64 = 1 << 63;
+const TERMINATED_MASK: u64 = TERMINATED_TIMEOUT_BIT | TERMINATED_CANCELLED_BIT;
 
 /// Reason why the in-process execution guard interrupted V8 execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,12 +205,12 @@ impl Drop for OomGuard {
 
 struct WatchdogShared {
     epoch: Instant,
-    /// Even => idle; Odd => active callback generation; `TERMINATED_BIT` => watchdog terminated it.
+    /// Even => idle; Odd => active callback generation; `TERMINATED_MASK` => watchdog terminated it
+    /// with the exact reason packed into the top 2 bits (`TERMINATED_TIMEOUT_BIT` /
+    /// `TERMINATED_CANCELLED_BIT`).
     active_generation: AtomicU64,
     /// Callback deadline in milliseconds since `epoch`.
     deadline_ms: AtomicU64,
-    /// Reason recorded when `TERMINATED_BIT` is claimed.
-    termination_reason: AtomicU8,
     /// Optional external cancellation flag (e.g. `BacktestHostHandle::stop_flag`).
     stop_flag: Option<Arc<AtomicBool>>,
     /// Shutdown signal for the watchdog thread.
@@ -243,7 +241,6 @@ impl ExecutionWatchdog {
             epoch: Instant::now(),
             active_generation: AtomicU64::new(0),
             deadline_ms: AtomicU64::new(u64::MAX),
-            termination_reason: AtomicU8::new(REASON_NONE),
             stop_flag,
             shutdown: AtomicBool::new(false),
         });
@@ -274,7 +271,7 @@ impl ExecutionWatchdog {
     pub(crate) fn enter(&mut self, timeout: Duration) -> u64 {
         let generation = self.next_generation;
         self.next_generation = generation.wrapping_add(2);
-        if (self.next_generation & TERMINATED_BIT) != 0 || self.next_generation == 0 {
+        if (self.next_generation & TERMINATED_MASK) != 0 || self.next_generation == 0 {
             self.next_generation = 1;
         }
         let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
@@ -290,16 +287,15 @@ impl ExecutionWatchdog {
     /// Returns `Some(GuardFault)` if the watchdog terminated this exact generation.
     #[inline]
     pub(crate) fn leave(&self, active_gen: u64) -> Option<GuardFault> {
-        let idle_gen = active_gen.wrapping_add(1) & !TERMINATED_BIT;
+        let idle_gen = active_gen.wrapping_add(1) & !TERMINATED_MASK;
         let prev = self
             .shared
             .active_generation
             .swap(idle_gen, Ordering::AcqRel);
-        if (prev & TERMINATED_BIT) != 0 {
-            match self.shared.termination_reason.load(Ordering::Acquire) {
-                REASON_CANCELLED => Some(GuardFault::Cancelled),
-                _ => Some(GuardFault::CallbackTimeout),
-            }
+        if (prev & TERMINATED_CANCELLED_BIT) != 0 {
+            Some(GuardFault::Cancelled)
+        } else if (prev & TERMINATED_TIMEOUT_BIT) != 0 {
+            Some(GuardFault::CallbackTimeout)
         } else {
             None
         }
@@ -331,34 +327,33 @@ fn watchdog_loop(
 ) {
     while !shared.shutdown.load(Ordering::Acquire) {
         let generation = shared.active_generation.load(Ordering::Acquire);
-        let is_active = (generation & 1) == 1 && (generation & TERMINATED_BIT) == 0;
+        let is_active = (generation & 1) == 1 && (generation & TERMINATED_MASK) == 0;
         if is_active {
-            let reason = if shared
+            let reason_bit = if shared
                 .stop_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
-                Some(REASON_CANCELLED)
+                Some(TERMINATED_CANCELLED_BIT)
             } else {
                 let deadline = shared.deadline_ms.load(Ordering::Relaxed);
-                (shared.now_ms() >= deadline).then_some(REASON_TIMEOUT)
+                (shared.now_ms() >= deadline).then_some(TERMINATED_TIMEOUT_BIT)
             };
 
-            if let Some(reason) = reason {
-                // Claim termination exclusively for this exact active generation. If the callback
-                // already finished (or advanced to the next generation), CAS fails and we never
-                // terminate the next healthy callback.
+            if let Some(reason_bit) = reason_bit {
+                // Claim termination and publish its exact reason atomically for this generation.
+                // If the callback already finished (or advanced to the next generation), CAS fails
+                // and we never terminate the next healthy callback.
                 if shared
                     .active_generation
                     .compare_exchange(
                         generation,
-                        generation | TERMINATED_BIT,
+                        generation | reason_bit,
                         Ordering::SeqCst,
                         Ordering::SeqCst,
                     )
                     .is_ok()
                 {
-                    shared.termination_reason.store(reason, Ordering::Release);
                     isolate_handle.terminate_execution();
                 }
             }
