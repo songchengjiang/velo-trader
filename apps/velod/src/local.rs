@@ -30,6 +30,9 @@ use crate::{
 const MAX_CONNECTIONS: usize = 32;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+mod tests;
+
 /// Active engine backend attached to the IPC listener.
 #[derive(Clone)]
 pub enum LocalBackend {

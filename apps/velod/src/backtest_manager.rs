@@ -476,12 +476,9 @@ impl BacktestJobManager {
         let Some(handle) = active else {
             return Ok(self.current_backtest_status().await);
         };
-        let status = handle.stop().await?;
-        let snap = handle.snapshot();
-        let mut st = self.state.lock().await;
-        st.last_status = Some(status.clone());
-        st.last_snapshot = Some(snap);
-        Ok(status)
+        // The handle already retains its terminal snapshot. A new input can replace it
+        // before this stop reply returns to its caller.
+        handle.stop().await
     }
 
     async fn active_handle(&self) -> Result<Arc<BacktestHostHandle>, CommandError> {
