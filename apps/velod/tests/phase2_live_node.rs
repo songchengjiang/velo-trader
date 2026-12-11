@@ -30,7 +30,7 @@ use nautilus_model::{
     enums::{AccountType, OrderSide, TimeInForce, TradingState},
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
-    orders::{LimitOrder, OrderAny},
+    orders::{LimitOrder, Order, OrderAny},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -573,6 +573,10 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {
+    static LIVE_NODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (tx, mut rx) = mpsc::channel::<Result<(), String>>(1);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -950,6 +954,139 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
                     .unwrap_err();
                 assert_eq!(err.code, "risk_paused");
 
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        http_task2.abort();
+        ws_task2.abort();
+    });
+}
+
+#[test]
+fn sqlite_cloid_matches_ws_wire_payload_and_crash_recovery_reconciles_by_cloid() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_s1 = db_path.clone();
+
+    let captured_order: Arc<Mutex<Option<(ClientOrderId, String, u64)>>> =
+        Arc::new(Mutex::new(None));
+    let captured_s1 = Arc::clone(&captured_order);
+
+    // Session 1: submit a real limit order, verify SQLite order_intents.cloid matches
+    // the exact Hyperliquid WS wire payload `cloid` byte-for-byte.
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path_s1, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_for_test = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let cmd = parse_command("limit buy 0.1 at 49000").unwrap();
+            let res = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::Order(report)) = res.exchange else {
+                panic!("Expected OrderStatusReport, got {:?}", res.exchange);
+            };
+            let cid = report.client_order_id.expect("client_order_id present");
+            let oid: u64 = report.venue_order_id.as_str().parse().expect("numeric oid");
+
+            // Extract wire cloid directly from the raw WS order action received by Mock Venue.
+            let actions = state_for_test.actions();
+            let wire_cloid = actions
+                .iter()
+                .find(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .and_then(|a| a["orders"][0]["c"].as_str())
+                .expect("WS order payload must include cloid")
+                .to_owned();
+
+            // Verify byte-for-byte equality with SQLite order_intents.cloid and cloid index lookup.
+            let db = ctx.intent_db().expect("intent_db enabled");
+            let intents = db.list_order_intents().unwrap();
+            let row = intents
+                .iter()
+                .find(|r| r.client_order_id == cid)
+                .expect("order intent must be persisted in SQLite");
+            assert_eq!(
+                row.cloid, wire_cloid,
+                "SQLite order_intents.cloid must match Hyperliquid WS wire cloid byte-for-byte"
+            );
+            assert_eq!(
+                velo_venues::Cloid::from_client_order_id(cid).to_hex(),
+                wire_cloid
+            );
+            let found_by_cloid = db
+                .find_order_intent_by_cloid(&wire_cloid)
+                .unwrap()
+                .expect("find_order_intent_by_cloid must resolve the persisted order");
+            assert_eq!(found_by_cloid.client_order_id, cid);
+
+            *captured_s1.lock().unwrap() = Some((cid, wire_cloid, oid));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+
+    let (expected_cid, expected_cloid, expected_oid) = captured_order
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Session 1 must capture submitted order");
+
+    // Session 2 (crash recovery): fresh LiveNodeHost using ONLY the persisted SQLite intent DB
+    // + Mock Venue returning the open order identified by `oid` and `cloid`.
+    let db_path_s2 = db_path.clone();
+    run_isolated_local_test(move || async move {
+        let state2 = MockVenueState::new();
+        state2.open_orders.lock().unwrap().push(MockOpenOrder {
+            oid: expected_oid,
+            cloid: Some(expected_cloid.clone()),
+            coin: "BTC".to_owned(),
+            side: "B".to_owned(),
+            limit_px: "49000.0".to_owned(),
+            sz: "0.1".to_owned(),
+            is_trigger: false,
+            is_position_tpsl: false,
+        });
+        let (http_addr2, http_task2) = spawn_mock_http_server(Arc::clone(&state2)).await;
+        let (ws_addr2, ws_task2) = spawn_mock_ws_server(Arc::clone(&state2)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg2 = make_live_config(http_addr2, ws_addr2, db_path_s2, None, None);
+        let host2 = LiveNodeHost::build(&registry, cfg2).unwrap();
+
+        host2
+            .run_hosted(|ctx| async move {
+                wait_until_running(&ctx).await;
+
+                // Verify LiveNode startup reconciliation matched the venue order's cloid back
+                // to the persisted ClientOrderId and updated its VenueOrderId + Accepted state.
+                let cache = ctx.cache.borrow();
+                let reconciled = cache
+                    .order(&expected_cid)
+                    .expect("persisted order must be present in Cache after restart");
+                assert_eq!(
+                    reconciled.venue_order_id(),
+                    Some(nautilus_model::identifiers::VenueOrderId::from(
+                        expected_oid.to_string().as_str()
+                    )),
+                    "reconciliation must bind venue_order_id via cloid match"
+                );
+                assert_eq!(
+                    reconciled.status(),
+                    nautilus_model::enums::OrderStatus::Accepted,
+                    "reconciled open order must be Accepted"
+                );
                 Ok(())
             })
             .await

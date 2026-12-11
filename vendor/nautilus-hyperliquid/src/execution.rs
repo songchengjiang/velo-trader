@@ -722,6 +722,7 @@ impl HyperliquidExecutionClient {
 
         Ok(HyperliquidReportClient {
             http_client: self.http_client.clone(),
+            ws_client: self.ws_client.clone(),
             account_address: self.get_account_address()?,
         })
     }
@@ -2818,6 +2819,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
             order_reports.extend(historical_reports);
         }
 
+        for report in &mut order_reports {
+            resolve_order_report_cloid(&self.ws_client, report);
+        }
+        for report in &mut fill_reports {
+            resolve_fill_report_cloid(&self.ws_client, report);
+        }
+
         let mut mass_status = ExecutionMassStatus::new(
             self.core.client_id,
             self.core.account_id,
@@ -2843,6 +2851,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
 struct HyperliquidReportClient {
     http_client: HyperliquidHttpClient,
+    ws_client: HyperliquidWebSocketClient,
     account_address: String,
 }
 
@@ -2925,10 +2934,11 @@ impl HyperliquidReportClient {
             return Err(e.context("cloid lookup failed and status lookup found no order"));
         }
 
-        if let Some(report) = &mut report
-            && let Some(client_order_id) = cmd.client_order_id
-        {
-            attach_known_client_order_id(report, client_order_id);
+        if let Some(report) = &mut report {
+            resolve_order_report_cloid(&self.ws_client, report);
+            if let Some(client_order_id) = cmd.client_order_id {
+                attach_known_client_order_id(report, client_order_id);
+            }
         }
 
         if let Some(report) = &mut report {
@@ -2961,6 +2971,10 @@ impl HyperliquidReportClient {
             .await
             .context("failed to generate order status reports")?;
 
+        for report in &mut reports {
+            resolve_order_report_cloid(&self.ws_client, report);
+        }
+
         retain_order_status_reports(&mut reports, cmd);
 
         log::debug!("Generated {} order status reports", reports.len());
@@ -2973,11 +2987,15 @@ impl HyperliquidReportClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         let account_address = &self.account_address;
 
-        let reports = self
+        let mut reports = self
             .http_client
             .request_fill_reports(account_address, cmd.instrument_id)
             .await
             .context("failed to generate fill reports")?;
+
+        for report in &mut reports {
+            resolve_fill_report_cloid(&self.ws_client, report);
+        }
 
         let reports = if let (Some(start), Some(end)) = (cmd.start, cmd.end) {
             reports
@@ -4243,6 +4261,27 @@ fn validate_query_order_fills(
     let mut fills: Vec<_> = unique.into_values().collect();
     fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
     Ok(fills)
+}
+
+fn resolve_order_report_cloid(
+    ws_client: &HyperliquidWebSocketClient,
+    report: &mut OrderStatusReport,
+) {
+    if let Some(raw_cid) = report.client_order_id {
+        let key = Ustr::from(&raw_cid.as_str().to_ascii_lowercase());
+        if let Some(mapped) = ws_client.get_cloid_mapping(&key) {
+            report.client_order_id = Some(mapped);
+        }
+    }
+}
+
+fn resolve_fill_report_cloid(ws_client: &HyperliquidWebSocketClient, report: &mut FillReport) {
+    if let Some(raw_cid) = report.client_order_id {
+        let key = Ustr::from(&raw_cid.as_str().to_ascii_lowercase());
+        if let Some(mapped) = ws_client.get_cloid_mapping(&key) {
+            report.client_order_id = Some(mapped);
+        }
+    }
 }
 
 fn attach_known_client_order_id(report: &mut OrderStatusReport, client_order_id: ClientOrderId) {

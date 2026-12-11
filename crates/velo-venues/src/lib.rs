@@ -20,6 +20,7 @@ pub use extension::{
 };
 pub use hyperliquid::{HyperliquidExtension, HyperliquidPlugin};
 pub use nautilus_hyperliquid::{
+    http::models::Cloid,
     velo::{
         DEFAULT_WS_ACTION_LIMIT, MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT,
         PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_TRAILING_RETRACEMENT_PCT,
@@ -32,3 +33,10 @@ pub use plugin::{
     VenueLiveRegistration, VenuePlugin,
 };
 pub use registry::VenueRegistry;
+
+/// Derives the deterministic 128-bit hex `cloid` (`0x` + 32 lowercase hex chars) from a Nautilus
+/// [`nautilus_model::identifiers::ClientOrderId`], matching the online Hyperliquid wire format.
+#[must_use]
+pub fn derive_cloid_hex(client_order_id: nautilus_model::identifiers::ClientOrderId) -> String {
+    Cloid::from_client_order_id(client_order_id).to_hex()
+}

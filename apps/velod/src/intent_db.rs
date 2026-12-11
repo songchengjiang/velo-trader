@@ -47,8 +47,8 @@ use nautilus_model::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
-use sha2::{Digest, Sha256};
 use ustr::Ustr;
+use velo_venues::derive_cloid_hex;
 
 /// Persisted account-level risk limits and pause flag (`account_risk_settings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -159,6 +159,32 @@ impl VeloIntentDatabase {
                 ON native_order_attempts (account_id, sequence)
                 WHERE venue_order_id IS NULL AND rejection IS NULL;",
         )?;
+        // Transparently backfill any legacy rows whose cloid used an older derivation
+        // so restart reconciliation by cloid stays 100% consistent with the wire adapter.
+        let mut stale_rows: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT client_order_id, cloid FROM order_intents WHERE account_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![account_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (cid, existing_cloid) = row?;
+                let canonical = derive_cloid_hex(ClientOrderId::from(cid.as_str()));
+                if !existing_cloid.eq_ignore_ascii_case(&canonical) {
+                    stale_rows.push((cid, canonical));
+                }
+            }
+        }
+        if !stale_rows.is_empty() {
+            let mut update = tx.prepare(
+                "UPDATE order_intents SET cloid = ?1 WHERE account_id = ?2 AND client_order_id = ?3",
+            )?;
+            for (cid, canonical) in stale_rows {
+                update.execute(params![canonical, account_id.as_str(), cid])?;
+            }
+        }
         tx.commit()?;
 
         Ok(Self {
@@ -224,6 +250,51 @@ impl VeloIntentDatabase {
             intents.push(row?);
         }
         Ok(intents)
+    }
+
+    /// Looks up a persisted pre-submission order intent by its 128-bit hex `cloid` (case-insensitive).
+    ///
+    /// Uses `idx_order_intents_account_cloid` for crash-recovery reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn find_order_intent_by_cloid(
+        &self,
+        cloid: &str,
+    ) -> anyhow::Result<Option<PersistedOrderIntent>> {
+        let conn = self.conn.lock().expect("intent_db lock poisoned");
+        conn.query_row(
+            "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only, client_id
+             FROM order_intents
+             WHERE account_id = ?1 AND cloid = ?2 COLLATE NOCASE",
+            params![self.account_id.as_str(), cloid],
+            |row| {
+                let cid: String = row.get(0)?;
+                let cloid: String = row.get(1)?;
+                let inst: String = row.get(2)?;
+                let side: String = row.get(3)?;
+                let qty: String = row.get(4)?;
+                let price: Option<String> = row.get(5)?;
+                let order_type: String = row.get(6)?;
+                let reduce_only: i64 = row.get(7)?;
+                let client_id: Option<String> = row.get(8)?;
+                Ok(PersistedOrderIntent {
+                    client_order_id: ClientOrderId::from(cid.as_str()),
+                    cloid,
+                    instrument_id: InstrumentId::from(inst.as_str()),
+                    side,
+                    qty,
+                    price,
+                    order_type,
+                    reduce_only: reduce_only != 0,
+                    account_id: self.account_id,
+                    client_id: client_id.map(|c| ClientId::from(c.as_str())),
+                })
+            },
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
     }
 
     /// Loads persisted risk limits and pause flag for this account.
@@ -436,23 +507,35 @@ impl VeloIntentDatabase {
         let mut map = AHashMap::new();
         for row in rows {
             let (cid, json) = row?;
-            let order: OrderAny = serde_json::from_str(&json)?;
+            let mut order: OrderAny = serde_json::from_str(&json)?;
+            // Pre-submission intents are persisted once in `Initialized` state (zero hot-path
+            // disk writes on `update_order`). On restart reload, hydrate `Initialized -> Submitted`
+            // with this account's `AccountId` so Nautilus startup reconciliation can transition the
+            // order to `Accepted` / `Filled` / `Canceled` / `Rejected` via `cloid` matching.
+            if order.status() == nautilus_model::enums::OrderStatus::Initialized {
+                let submitted = nautilus_model::events::OrderSubmitted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    order.client_order_id(),
+                    self.account_id,
+                    UUID4::new(),
+                    order.init_event().ts_event,
+                    order.ts_last(),
+                );
+                let _ = order.apply(OrderEventAny::Submitted(submitted));
+            }
             map.insert(ClientOrderId::from(cid.as_str()), order);
         }
         Ok(map)
     }
 }
 
-/// Deterministic 128-bit hex CLOID derived from a `ClientOrderId` (matching Nautilus convention).
-fn deterministic_cloid_hex(client_order_id: ClientOrderId) -> String {
-    let digest = Sha256::digest(client_order_id.as_str().as_bytes());
-    let mut hex = String::with_capacity(34);
-    hex.push_str("0x");
-    for byte in &digest[..16] {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+/// Deterministic 128-bit hex CLOID derived from a `ClientOrderId`, delegating to the
+/// canonical venue derivation (`Cloid::from_client_order_id`).
+#[must_use]
+pub fn deterministic_cloid_hex(client_order_id: ClientOrderId) -> String {
+    derive_cloid_hex(client_order_id)
 }
 
 #[async_trait]
@@ -858,5 +941,105 @@ impl CacheDatabaseFactory for VeloIntentDatabaseFactory {
         _config: CacheConfig,
     ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
         Ok(Box::new(self.db.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        enums::{OrderSide, TimeInForce},
+        orders::LimitOrder,
+        types::{Price, Quantity},
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn sample_limit_order(cid: &str) -> OrderAny {
+        OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-TEST"),
+            StrategyId::from("STRAT-TEST"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            ClientOrderId::from(cid),
+            OrderSide::Buy,
+            Quantity::from("0.1000"),
+            Price::from("50000.0"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000u64),
+        ))
+    }
+
+    #[test]
+    fn cloid_matches_canonical_hyperliquid_derivation_and_lookup_by_cloid() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cloid.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        let cid = ClientOrderId::from("VELO-LMT-CLOID-MATCH-1");
+        let expected_cloid = velo_venues::Cloid::from_client_order_id(cid).to_hex();
+        let order = sample_limit_order(cid.as_str());
+
+        db.add_order(&order, None).unwrap();
+
+        let intents = db.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].client_order_id, cid);
+        assert_eq!(intents[0].cloid, expected_cloid);
+
+        let by_cloid = db
+            .find_order_intent_by_cloid(&expected_cloid.to_ascii_uppercase())
+            .unwrap()
+            .expect("intent should be indexed by cloid");
+        assert_eq!(by_cloid.client_order_id, cid);
+        assert_eq!(by_cloid.cloid, expected_cloid);
+    }
+
+    #[test]
+    fn legacy_non_canonical_cloid_rows_are_backfilled_on_reopen() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy-cloid.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        let cid = ClientOrderId::from("VELO-LMT-LEGACY-1");
+        let expected_cloid = velo_venues::Cloid::from_client_order_id(cid).to_hex();
+        let order = sample_limit_order(cid.as_str());
+        db.add_order(&order, None).unwrap();
+        drop(db);
+
+        // Simulate a legacy row whose cloid was derived with a different hash (e.g. SHA-256).
+        let legacy_cloid = "0xdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert_ne!(legacy_cloid, expected_cloid);
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute(
+                "UPDATE order_intents SET cloid = ?1 WHERE account_id = ?2 AND client_order_id = ?3",
+                params![legacy_cloid, account_id.as_str(), cid.as_str()],
+            )
+            .unwrap();
+        }
+
+        let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let intents = reopened.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].cloid, expected_cloid);
+        assert!(reopened.find_order_intent_by_cloid(&expected_cloid).unwrap().is_some());
     }
 }
