@@ -1525,8 +1525,11 @@ export default VeloStrategy({
     assert_eq!(sub_final.state, ReplayState::Completed, "{sub_final:?}");
     let sub_summary = sub_final.summary.unwrap();
     let sub_status = status_rx.borrow().clone();
-    assert_eq!(sub_summary.frames, single_frames);
-    assert_eq!(sub_summary.fill_count, single_fills);
+    assert_eq!(
+        serde_json::to_value(&sub_summary).unwrap(),
+        single_json["summary"],
+        "subprocess strategy_wire v1 BacktestSummary must match in-process velo-runner run field-for-field"
+    );
     assert_eq!(sub_status.quotes_processed, single_quotes);
     assert_eq!(sub_status.book_updates_processed, single_books);
     let sub_fps = (sub_summary.frames as f64) / sub_elapsed.as_secs_f64();
@@ -1665,7 +1668,7 @@ export default VeloStrategy({
             writer.write_request(&quote_req).await.unwrap();
             let rep = reader.read_reply().await.unwrap();
             let dt = t0.elapsed().as_nanos() as u64;
-            debug_assert_eq!(rep, Some(WireReply::Completed { logs: Vec::new() }));
+            assert_eq!(rep, Some(WireReply::Completed { logs: Vec::new() }));
             quote_lat_ns.push(dt);
         }
         let quote_wall = quote_wall_start.elapsed();
@@ -1699,7 +1702,7 @@ export default VeloStrategy({
             writer.write_request(&book_req).await.unwrap();
             let rep = reader.read_reply().await.unwrap();
             let dt = t0.elapsed().as_nanos() as u64;
-            debug_assert_eq!(rep, Some(WireReply::Completed { logs: Vec::new() }));
+            assert_eq!(rep, Some(WireReply::Completed { logs: Vec::new() }));
             book_lat_ns.push(dt);
         }
         let book_wall = book_wall_start.elapsed();

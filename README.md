@@ -146,7 +146,10 @@ velo> query fills
 - **Phase B（`on_quote`）**：向 TS 策略同步交付 Phase A 的订单/仓位回调以及当前帧盘口与报价（`on_quote`/`on_trade`/`on_bar` 均统一透传只读 `&Cache` 保障差分 100% 一致），并将本帧新发出的委托缓存在 `NextFrameCommandBuffer` 中等待下一帧（同时在 `RiskAdmissionGate` 预占敞口）。
 - **期末防虚构成交**：数据流结束时，留在 `NextFrameCommandBuffer` 中的末帧指令绝不提交撮合，释放对应风险预占并在摘要 `pending_unsubmitted_commands` 中如实计数。
 
-回测与回放均支持手工与 TS 策略的市价单、GTC/IOC/ALO 限价单、条件触发单、批量 `ctx.trade.batch`（`SubmitOrderList`）、改单、`cancel` 与 `cancel all`，并通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 返回标准 Nautilus 报告与账户状态。风控限额（`--max-order-notional`、`--max-market-exposure`）、`halt`、`resume` 与 `query risk` 同样适用。原生 TWAP、杠杆/保证金调整等仅实盘扩展命令在历史模拟环境会返回明确不支持错误。
+- **交互回放（`velo --environment replay`）**：支持手工与 TS 策略的市价单、GTC/IOC/ALO 限价单、条件触发单、批量 `ctx.trade.batch`（`SubmitOrderList`）、改单、`cancel` 与 `cancel all`，并可通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions`、`query balance`、`query risk` 以及 `halt`/`resume` 实时查看与控制回放执行状态。
+- **无头批处理回测（`velo backtest run` / `velo bt run` / `velo-runner run`）**：作为一次性批处理 CLI，通过 `--strategy`（可重复指定多策略）运行 TS 策略（同样支持市价单、GTC/IOC/ALO 限价单、条件触发单、`ctx.trade.batch`、改单与撤单），配合 `--balance`、`--latency-ms`、`--symbol`、`--indicators` 及风控参数（`--max-order-notional`、`--max-market-exposure`）执行后输出人类可读汇总或 `--json` 结构化结果（`{ status, summary, strategies }`）。
+
+原生 TWAP、杠杆/保证金调整等仅实盘扩展命令在历史模拟环境会返回明确不支持错误。
 
 ## 运行 TypeScript 策略
 

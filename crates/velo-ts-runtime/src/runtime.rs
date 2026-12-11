@@ -305,24 +305,6 @@ fn v8_u64_str<'s>(
 }
 
 #[inline]
-fn set_prop<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: v8::Local<'s, v8::Object>,
-    key: &v8::Global<v8::String>,
-    val: v8::Local<'s, v8::Value>,
-) -> Result<(), String> {
-    let key = v8::Local::new(scope, key);
-    if obj
-        .create_data_property(scope, key.into(), val)
-        .unwrap_or(false)
-    {
-        Ok(())
-    } else {
-        Err("Could not set V8 market object property".to_owned())
-    }
-}
-
-#[inline]
 fn freeze_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<'s, v8::Object>,
@@ -335,6 +317,18 @@ fn freeze_obj<'s>(
     } else {
         Err("Could not freeze V8 market object".to_owned())
     }
+}
+
+#[inline]
+fn build_frozen_null_record<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    names: &[v8::Local<'s, v8::Name>],
+    values: &[v8::Local<'s, v8::Value>],
+) -> Result<v8::Local<'s, v8::Object>, String> {
+    let null_proto: v8::Local<'s, v8::Value> = v8::null(scope).into();
+    let obj = v8::Object::with_prototype_and_properties(scope, null_proto, names, values);
+    freeze_obj(scope, obj)?;
+    Ok(obj)
 }
 
 /// Pre-interned V8 property keys, enum literals, and bound-instrument string cache.
@@ -463,7 +457,6 @@ impl V8MarketCache {
         scope: &mut v8::PinScope<'s, '_>,
         tick: &QuoteTick,
     ) -> Result<v8::Local<'s, v8::Value>, String> {
-        let obj = v8::Object::new(scope);
         let inst = self.instrument_str(scope, tick.instrument_id)?;
         let bid_px = v8_display(scope, tick.bid_price)?;
         let ask_px = v8_display(scope, tick.ask_price)?;
@@ -476,15 +469,27 @@ impl V8MarketCache {
             v8_u64_str(scope, tick.ts_init.as_u64())?
         };
         let ty = v8::Local::new(scope, &self.v_quote_tick);
-        set_prop(scope, obj, &self.k_type, ty.into())?;
-        set_prop(scope, obj, &self.k_instrument_id, inst.into())?;
-        set_prop(scope, obj, &self.k_bid_price, bid_px.into())?;
-        set_prop(scope, obj, &self.k_ask_price, ask_px.into())?;
-        set_prop(scope, obj, &self.k_bid_size, bid_sz.into())?;
-        set_prop(scope, obj, &self.k_ask_size, ask_sz.into())?;
-        set_prop(scope, obj, &self.k_ts_event, ts_ev.into())?;
-        set_prop(scope, obj, &self.k_ts_init, ts_in.into())?;
-        freeze_obj(scope, obj)?;
+        let names: [v8::Local<'s, v8::Name>; 8] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_bid_price).into(),
+            v8::Local::new(scope, &self.k_ask_price).into(),
+            v8::Local::new(scope, &self.k_bid_size).into(),
+            v8::Local::new(scope, &self.k_ask_size).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let values: [v8::Local<'s, v8::Value>; 8] = [
+            ty.into(),
+            inst.into(),
+            bid_px.into(),
+            ask_px.into(),
+            bid_sz.into(),
+            ask_sz.into(),
+            ts_ev.into(),
+            ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &names, &values)?;
         Ok(obj.into())
     }
 
@@ -493,7 +498,6 @@ impl V8MarketCache {
         scope: &mut v8::PinScope<'s, '_>,
         tick: &TradeTick,
     ) -> Result<v8::Local<'s, v8::Value>, String> {
-        let obj = v8::Object::new(scope);
         let inst = self.instrument_str(scope, tick.instrument_id)?;
         let px = v8_display(scope, tick.price)?;
         let sz = v8_display(scope, tick.size)?;
@@ -510,15 +514,27 @@ impl V8MarketCache {
             v8_u64_str(scope, tick.ts_init.as_u64())?
         };
         let ty = v8::Local::new(scope, &self.v_trade_tick);
-        set_prop(scope, obj, &self.k_type, ty.into())?;
-        set_prop(scope, obj, &self.k_instrument_id, inst.into())?;
-        set_prop(scope, obj, &self.k_price, px.into())?;
-        set_prop(scope, obj, &self.k_size, sz.into())?;
-        set_prop(scope, obj, &self.k_aggressor_side, side.into())?;
-        set_prop(scope, obj, &self.k_trade_id, trade_id.into())?;
-        set_prop(scope, obj, &self.k_ts_event, ts_ev.into())?;
-        set_prop(scope, obj, &self.k_ts_init, ts_in.into())?;
-        freeze_obj(scope, obj)?;
+        let names: [v8::Local<'s, v8::Name>; 8] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_price).into(),
+            v8::Local::new(scope, &self.k_size).into(),
+            v8::Local::new(scope, &self.k_aggressor_side).into(),
+            v8::Local::new(scope, &self.k_trade_id).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let values: [v8::Local<'s, v8::Value>; 8] = [
+            ty.into(),
+            inst.into(),
+            px.into(),
+            sz.into(),
+            side.into(),
+            trade_id.into(),
+            ts_ev.into(),
+            ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &names, &values)?;
         Ok(obj.into())
     }
 
@@ -527,9 +543,8 @@ impl V8MarketCache {
         scope: &mut v8::PinScope<'s, '_>,
         batch: &OrderBookDeltas,
     ) -> Result<v8::Local<'s, v8::Value>, String> {
-        let delta_len = i32::try_from(batch.deltas.len())
+        let _delta_len = i32::try_from(batch.deltas.len())
             .map_err(|_| "OrderBookDeltas length exceeds V8 array limit".to_owned())?;
-        let obj = v8::Object::new(scope);
         let batch_inst = self.instrument_str(scope, batch.instrument_id)?;
         let batch_ts_ev = v8_u64_str(scope, batch.ts_event.as_u64())?;
         let batch_ts_in = if batch.ts_init == batch.ts_event {
@@ -540,13 +555,25 @@ impl V8MarketCache {
         let batch_seq = v8_u64_str(scope, batch.sequence)?;
         let delta_ty = v8::Local::new(scope, &self.v_order_book_delta);
 
-        let arr = v8::Array::new(scope, delta_len);
-        for (idx, delta) in batch.deltas.iter().enumerate() {
-            let arr_idx = u32::try_from(idx)
-                .map_err(|_| "OrderBookDeltas index exceeds u32::MAX".to_owned())?;
-            let d_obj = v8::Object::new(scope);
-            let o_obj = v8::Object::new(scope);
+        let order_names: [v8::Local<'s, v8::Name>; 4] = [
+            v8::Local::new(scope, &self.k_side).into(),
+            v8::Local::new(scope, &self.k_price).into(),
+            v8::Local::new(scope, &self.k_size).into(),
+            v8::Local::new(scope, &self.k_order_id).into(),
+        ];
+        let delta_names: [v8::Local<'s, v8::Name>; 8] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_action).into(),
+            v8::Local::new(scope, &self.k_order).into(),
+            v8::Local::new(scope, &self.k_flags).into(),
+            v8::Local::new(scope, &self.k_sequence).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
 
+        let mut elements: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(batch.deltas.len());
+        for delta in &batch.deltas {
             let side = match delta.order.side {
                 Some(OrderSide::Buy) => v8::Local::new(scope, &self.v_side_buy),
                 Some(OrderSide::Sell) => v8::Local::new(scope, &self.v_side_sell),
@@ -555,11 +582,9 @@ impl V8MarketCache {
             let px = v8_display(scope, delta.order.price)?;
             let sz = v8_display(scope, delta.order.size)?;
             let oid = v8_u64_str(scope, delta.order.order_id)?;
-            set_prop(scope, o_obj, &self.k_side, side.into())?;
-            set_prop(scope, o_obj, &self.k_price, px.into())?;
-            set_prop(scope, o_obj, &self.k_size, sz.into())?;
-            set_prop(scope, o_obj, &self.k_order_id, oid.into())?;
-            freeze_obj(scope, o_obj)?;
+            let order_values: [v8::Local<'s, v8::Value>; 4] =
+                [side.into(), px.into(), sz.into(), oid.into()];
+            let o_obj = build_frozen_null_record(scope, &order_names, &order_values)?;
 
             let d_inst = if delta.instrument_id == batch.instrument_id {
                 batch_inst
@@ -591,30 +616,42 @@ impl V8MarketCache {
                 v8_u64_str(scope, delta.ts_init.as_u64())?
             };
 
-            set_prop(scope, d_obj, &self.k_type, delta_ty.into())?;
-            set_prop(scope, d_obj, &self.k_instrument_id, d_inst.into())?;
-            set_prop(scope, d_obj, &self.k_action, action.into())?;
-            set_prop(scope, d_obj, &self.k_order, o_obj.into())?;
-            set_prop(scope, d_obj, &self.k_flags, d_flags.into())?;
-            set_prop(scope, d_obj, &self.k_sequence, d_seq.into())?;
-            set_prop(scope, d_obj, &self.k_ts_event, d_ts_ev.into())?;
-            set_prop(scope, d_obj, &self.k_ts_init, d_ts_in.into())?;
-            freeze_obj(scope, d_obj)?;
-
-            if !arr.set_index(scope, arr_idx, d_obj.into()).unwrap_or(false) {
-                return Err("Could not set V8 OrderBookDeltas array element".to_owned());
-            }
+            let delta_values: [v8::Local<'s, v8::Value>; 8] = [
+                delta_ty.into(),
+                d_inst.into(),
+                action.into(),
+                o_obj.into(),
+                d_flags.into(),
+                d_seq.into(),
+                d_ts_ev.into(),
+                d_ts_in.into(),
+            ];
+            let d_obj = build_frozen_null_record(scope, &delta_names, &delta_values)?;
+            elements.push(d_obj.into());
         }
+
+        // Packed own-element array creation: completely immune to `Array.prototype` numeric accessors.
+        let arr = v8::Array::new_with_elements(scope, &elements);
         freeze_obj(scope, arr.into())?;
 
         let b_flags = v8::Integer::new_from_unsigned(scope, u32::from(batch.flags));
-        set_prop(scope, obj, &self.k_instrument_id, batch_inst.into())?;
-        set_prop(scope, obj, &self.k_deltas, arr.into())?;
-        set_prop(scope, obj, &self.k_flags, b_flags.into())?;
-        set_prop(scope, obj, &self.k_sequence, batch_seq.into())?;
-        set_prop(scope, obj, &self.k_ts_event, batch_ts_ev.into())?;
-        set_prop(scope, obj, &self.k_ts_init, batch_ts_in.into())?;
-        freeze_obj(scope, obj)?;
+        let batch_names: [v8::Local<'s, v8::Name>; 6] = [
+            v8::Local::new(scope, &self.k_instrument_id).into(),
+            v8::Local::new(scope, &self.k_deltas).into(),
+            v8::Local::new(scope, &self.k_flags).into(),
+            v8::Local::new(scope, &self.k_sequence).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let batch_values: [v8::Local<'s, v8::Value>; 6] = [
+            batch_inst.into(),
+            arr.into(),
+            b_flags.into(),
+            batch_seq.into(),
+            batch_ts_ev.into(),
+            batch_ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &batch_names, &batch_values)?;
         Ok(obj.into())
     }
 
@@ -623,7 +660,6 @@ impl V8MarketCache {
         scope: &mut v8::PinScope<'s, '_>,
         bar: &Bar,
     ) -> Result<v8::Local<'s, v8::Value>, String> {
-        let obj = v8::Object::new(scope);
         let bar_type = v8_display(scope, bar.bar_type)?;
         let open = v8_display(scope, bar.open)?;
         let high = v8_display(scope, bar.high)?;
@@ -637,16 +673,29 @@ impl V8MarketCache {
             v8_u64_str(scope, bar.ts_init.as_u64())?
         };
         let ty = v8::Local::new(scope, &self.v_bar);
-        set_prop(scope, obj, &self.k_type, ty.into())?;
-        set_prop(scope, obj, &self.k_bar_type, bar_type.into())?;
-        set_prop(scope, obj, &self.k_open, open.into())?;
-        set_prop(scope, obj, &self.k_high, high.into())?;
-        set_prop(scope, obj, &self.k_low, low.into())?;
-        set_prop(scope, obj, &self.k_close, close.into())?;
-        set_prop(scope, obj, &self.k_volume, volume.into())?;
-        set_prop(scope, obj, &self.k_ts_event, ts_ev.into())?;
-        set_prop(scope, obj, &self.k_ts_init, ts_in.into())?;
-        freeze_obj(scope, obj)?;
+        let names: [v8::Local<'s, v8::Name>; 9] = [
+            v8::Local::new(scope, &self.k_type).into(),
+            v8::Local::new(scope, &self.k_bar_type).into(),
+            v8::Local::new(scope, &self.k_open).into(),
+            v8::Local::new(scope, &self.k_high).into(),
+            v8::Local::new(scope, &self.k_low).into(),
+            v8::Local::new(scope, &self.k_close).into(),
+            v8::Local::new(scope, &self.k_volume).into(),
+            v8::Local::new(scope, &self.k_ts_event).into(),
+            v8::Local::new(scope, &self.k_ts_init).into(),
+        ];
+        let values: [v8::Local<'s, v8::Value>; 9] = [
+            ty.into(),
+            bar_type.into(),
+            open.into(),
+            high.into(),
+            low.into(),
+            close.into(),
+            volume.into(),
+            ts_ev.into(),
+            ts_in.into(),
+        ];
+        let obj = build_frozen_null_record(scope, &names, &values)?;
         Ok(obj.into())
     }
 }
@@ -1166,17 +1215,11 @@ fn extract_logs_fast<'s>(
     serde_v8::from_v8(scope, value).map_err(|error| error.to_string())
 }
 
-fn format_v8_exception(
-    scope: &mut v8::PinScope<'_, '_>,
-    exception: v8::Local<'_, v8::Value>,
+fn format_v8_exception<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    exception: v8::Local<'s, v8::Value>,
 ) -> String {
-    let message = v8::Exception::create_message(scope, exception);
-    let text = message.get(scope).to_rust_string_lossy(scope);
-    if text.is_empty() {
-        exception.to_rust_string_lossy(scope)
-    } else {
-        text
-    }
+    deno_core::error::JsError::from_v8_exception(scope, exception).to_string()
 }
 
 fn as_function(
@@ -2294,6 +2337,24 @@ mod tests {
         );
 
         let source = r#"
+            function assertFrozenNullRecord(obj, label) {
+                if (Object.getPrototypeOf(obj) !== null) {
+                    throw new Error(`${label} must have null prototype`);
+                }
+                if ("toString" in obj) {
+                    throw new Error(`${label} must not inherit Object.prototype properties`);
+                }
+                if (!Object.isFrozen(obj)) {
+                    throw new Error(`${label} must be frozen`);
+                }
+                const descs = Object.getOwnPropertyDescriptors(obj);
+                for (const key of Object.keys(obj)) {
+                    const d = descs[key];
+                    if (d.writable !== false || d.configurable !== false || d.enumerable !== true) {
+                        throw new Error(`${label}.${key} unexpected descriptor: ${JSON.stringify(d)}`);
+                    }
+                }
+            }
             function logChunked(ctx, e) {
                 const s = JSON.stringify(e);
                 for (let i = 0; i < s.length; i += 400) {
@@ -2301,10 +2362,29 @@ mod tests {
                 }
             }
             export default {
-                on_quote(ctx, e) { logChunked(ctx, e); },
-                on_trade(ctx, e) { logChunked(ctx, e); },
-                on_book_deltas(ctx, e) { logChunked(ctx, e); },
-                on_bar(ctx, e) { logChunked(ctx, e); },
+                on_quote(ctx, e) {
+                    assertFrozenNullRecord(e, "quote");
+                    logChunked(ctx, e);
+                },
+                on_trade(ctx, e) {
+                    assertFrozenNullRecord(e, "trade");
+                    logChunked(ctx, e);
+                },
+                on_book_deltas(ctx, e) {
+                    assertFrozenNullRecord(e, "book_deltas");
+                    if (!Array.isArray(e.deltas) || !Object.isFrozen(e.deltas)) {
+                        throw new Error("book_deltas.deltas must be a frozen array");
+                    }
+                    for (let i = 0; i < e.deltas.length; i++) {
+                        assertFrozenNullRecord(e.deltas[i], `delta[${i}]`);
+                        assertFrozenNullRecord(e.deltas[i].order, `delta[${i}].order`);
+                    }
+                    logChunked(ctx, e);
+                },
+                on_bar(ctx, e) {
+                    assertFrozenNullRecord(e, "bar");
+                    logChunked(ctx, e);
+                },
             };
         "#;
         let (mut runtime, _, _) = StrategyRuntime::new(Path::new("parity.ts"), source, None, None)
@@ -2587,5 +2667,129 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(logs, ["called_on_stop:50000.0"]);
+    }
+
+    #[tokio::test]
+    async fn book_deltas_array_uses_own_elements_immune_to_array_prototype_accessor() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut raw_deltas = Vec::with_capacity(7);
+        raw_deltas.push(OrderBookDelta::clear(inst, 1, 100u64.into(), 100u64.into()));
+        for i in 1..7u64 {
+            raw_deltas.push(OrderBookDelta::new(
+                inst,
+                BookAction::Add,
+                BookOrder::new(
+                    if i % 2 == 1 {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    },
+                    Price::from("50000.0"),
+                    Quantity::from("1.00000"),
+                    1000 + i,
+                ),
+                if i == 6 { RecordFlag::F_LAST as u8 } else { 0 },
+                i + 1,
+                100u64.into(),
+                100u64.into(),
+            ));
+        }
+        let batch = OrderBookDeltas::new(inst, raw_deltas);
+
+        let source = r#"
+            let setterCalls = 0;
+            export default {
+                on_start() {
+                    Object.defineProperty(Array.prototype, 5, {
+                        configurable: true,
+                        get() { return "poisoned"; },
+                        set() { setterCalls += 1; },
+                    });
+                },
+                on_book_deltas(ctx, book) {
+                    const hasOwn5 = Object.hasOwn(book.deltas, 5);
+                    const d5 = book.deltas[5];
+                    const ownAll = book.deltas.every((d, idx) =>
+                        Object.hasOwn(book.deltas, idx)
+                        && Object.isFrozen(d)
+                        && Object.getPrototypeOf(d) === null
+                        && Object.isFrozen(d.order)
+                        && Object.getPrototypeOf(d.order) === null
+                    );
+                    ctx.log(JSON.stringify({
+                        setterCalls,
+                        len: book.deltas.length,
+                        frozenArr: Object.isFrozen(book.deltas),
+                        hasOwn5,
+                        ownAll,
+                        orderId5: d5.order.order_id,
+                    }));
+                },
+            };
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("proto_accessor.ts"), source, None, None)
+                .await
+                .unwrap();
+        assert!(
+            runtime
+                .start(inst, None, BTreeMap::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let logs = runtime
+            .invoke_market(MarketEvent::BookDeltas(&batch))
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        let report: Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "setterCalls": 0,
+                "len": 7,
+                "frozenArr": true,
+                "hasOwn5": true,
+                "ownAll": true,
+                "orderId5": "1005",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn synchronous_market_throw_preserves_js_error_stack_and_guard_precedence() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let source = r#"
+export default {
+  on_quote(_ctx, _q) {
+    throw new Error("sync_quote_boom");
+  },
+};
+"#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("sync_throw.ts"), source, None, None)
+                .await
+                .unwrap();
+        let err = runtime
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("synchronous throw in on_quote must return Err");
+        assert!(
+            err.contains("Error: sync_quote_boom"),
+            "missing exception message: {err}"
+        );
+        assert!(
+            err.contains("on_quote") && err.contains("velo:strategy.ts:"),
+            "expected deno_core JsError stack frame with callback name and source line, got: {err}"
+        );
     }
 }
