@@ -697,6 +697,44 @@ fn e2e_replay_can_cancel_using_the_venue_id_from_query_orders() {
 }
 
 #[test]
+fn e2e_paper_close_all_for_instrument_preserves_other_positions() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+
+    daemon.cli("buy 0.02 for btc");
+    daemon.cli("buy 0.1 for eth");
+    let (_, before) = daemon.cli("query positions");
+    let positions = before["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 2, "{positions:?}");
+
+    let (_, closed) = daemon.cli("close all for btc");
+    let items = closed["result"]["exchange"]["data"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["instrument"], "BTC-USD-PERP.HYPERLIQUID");
+    assert_eq!(items[0]["outcome"]["status"], "submitted");
+
+    let (_, after) = daemon.cli("query positions");
+    let positions = after["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1, "{positions:?}");
+    assert_eq!(positions[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    assert_eq!(positions[0]["quantity"], "0.1000");
+
+    daemon.cli("close all");
+    let (_, after_account_close) = daemon.cli("query positions");
+    assert_eq!(
+        after_account_close["result"]["exchange"]["data"],
+        serde_json::json!([])
+    );
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_live_node_simulated_exec_with_real_ts_strategy_and_manual_desk() {
     let dir = tempfile::tempdir().unwrap();
     let strat_dir = dir.path().join("strategies");

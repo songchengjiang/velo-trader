@@ -1074,7 +1074,13 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::CloseAll => {
-                let batch = self.close_all_positions().await?;
+                let instrument_id = instrument_query
+                    .map(|symbol| {
+                        self.resolve_instrument(symbol)
+                            .map(|instrument| instrument.id())
+                    })
+                    .transpose()?;
+                let batch = self.close_all_positions(instrument_id).await?;
                 result.exchange = Some(ExchangeResult::CloseBatch(batch));
                 return Ok(result);
             }
@@ -1829,11 +1835,14 @@ impl LiveNodeContext {
         }
     }
 
-    async fn close_all_positions(&self) -> Result<CloseBatchResult, CommandError> {
+    async fn close_all_positions(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<CloseBatchResult, CommandError> {
         let open_positions: Vec<(InstrumentAny, OrderSide, Decimal)> = {
             let cache = self.cache.borrow();
             cache
-                .positions_open(None, None, None, None, None)
+                .positions_open(None, instrument_id.as_ref(), None, None, None)
                 .into_iter()
                 .filter_map(|p| {
                     if p.quantity.is_zero() {
@@ -1951,7 +1960,7 @@ impl LiveNodeContext {
 
     async fn nuke_all(&self) -> Result<CloseBatchResult, CommandError> {
         let _ = self.cancel_all(None);
-        self.close_all_positions().await
+        self.close_all_positions(None).await
     }
 }
 
