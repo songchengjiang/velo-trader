@@ -376,9 +376,10 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        let inst = cmd.instrument_id;
         self.inner.modify_order(cmd)?;
-        self.schedule_flush(Some(inst));
+        // Apply the amendment against the current book without matching the old order again
+        // on a cached quote. The quote subscription continues to deliver new ticks.
+        self.schedule_flush(None);
         Ok(())
     }
 

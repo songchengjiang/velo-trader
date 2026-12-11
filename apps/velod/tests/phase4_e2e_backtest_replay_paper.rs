@@ -758,6 +758,110 @@ fn e2e_paper_cancel_all_confirms_only_the_selected_market() {
 }
 
 #[test]
+fn e2e_paper_amend_does_not_match_the_old_order_against_a_cached_quote() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+
+    for (amendment, total, remaining) in [
+        ("at 2900 size 9", "14.0000", "9.0000"),
+        ("at 2900", "15.0000", "10.0000"),
+    ] {
+        let (_, submitted) = daemon.cli("limit buy 15 at 3001 tif gtc for eth");
+        let order_id = submitted["result"]["exchange"]["data"]["venue_order_id"]
+            .as_str()
+            .unwrap();
+        let query = format!("query order {order_id} for eth");
+        let (_, before) = daemon.cli(&query);
+        assert_eq!(
+            before["result"]["exchange"]["data"]["filled_qty"], "5.0000",
+            "{before}"
+        );
+
+        let command = format!("amend {order_id} {amendment} for eth");
+        let (receipt, amended) = daemon.cli(&command);
+        let receipt = String::from_utf8(receipt.stdout).unwrap();
+        assert!(receipt.contains(&format!(" | {command}")), "{receipt}");
+        assert_eq!(amended["simulated"], true, "{amended}");
+        let (output, after) = daemon.cli(&query);
+        let order = &after["result"]["exchange"]["data"];
+        assert_eq!(order["venue_order_id"], order_id, "{order}");
+        assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
+        assert_eq!(order["price"], "2900.00", "{order}");
+        assert_eq!(order["quantity"], total, "{order}");
+        assert_eq!(order["filled_qty"], "5.0000", "{order}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.lines().any(|row| row
+                .split_once('|')
+                .is_some_and(|(field, value)| {
+                    field.trim() == "Remaining Quantity" && value.trim() == remaining
+                })),
+            "{output}"
+        );
+    }
+
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_amend_can_match_at_the_touch_and_on_new_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("observe_eth.ts"),
+        "export default { on_quote() {} };",
+    )
+    .unwrap();
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(dir.path()),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+
+    let (_, submitted) = daemon.cli("limit buy 6 at 2900 tif gtc for eth");
+    let order_id = submitted["result"]["exchange"]["data"]["venue_order_id"]
+        .as_str()
+        .unwrap();
+    let query = format!("query order {order_id} for eth");
+    let (_, before) = daemon.cli(&query);
+    assert_eq!(
+        before["result"]["exchange"]["data"]["filled_qty"], "0.0000",
+        "{before}"
+    );
+
+    daemon.cli(&format!("amend {order_id} at 3001 for eth"));
+    let (_, after_amend) = daemon.cli(&query);
+    let order = &after_amend["result"]["exchange"]["data"];
+    assert_eq!(order["price"], "3001.00", "{order}");
+    assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
+    assert_eq!(order["filled_qty"], "5.0000", "{order}");
+
+    // A read-only strategy starts the ETH fixture stream, whose first tick repeats
+    // the same prices and sizes with a new timestamp.
+    daemon.cli("strat start observe_eth for eth");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (_, after_quote) = daemon.cli(&query);
+        let order = &after_quote["result"]["exchange"]["data"];
+        if order["order_status"] == "FILLED" {
+            assert_eq!(order["filled_qty"], "6.0000", "{order}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "New quote did not fill the rest: {order}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_live_node_simulated_exec_with_real_ts_strategy_and_manual_desk() {
     let dir = tempfile::tempdir().unwrap();
     let strat_dir = dir.path().join("strategies");
