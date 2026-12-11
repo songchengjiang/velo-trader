@@ -6,7 +6,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     rc::Rc,
 };
@@ -143,6 +143,7 @@ pub struct VeloManualDesk {
     waiters: ManualDeskWaiters,
     risk_gate: RiskAdmissionGate,
     intent_db: Option<VeloIntentDatabase>,
+    paper_quote_instruments: HashSet<InstrumentId>,
 }
 
 impl fmt::Debug for VeloManualDesk {
@@ -172,6 +173,13 @@ impl VeloManualDesk {
             waiters,
             risk_gate,
             intent_db,
+            paper_quote_instruments: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
+        if self.paper_quote_instruments.insert(instrument_id) {
+            self.subscribe_quotes(instrument_id, None, None);
         }
     }
 
@@ -337,7 +345,14 @@ impl VeloManualDesk {
     }
 }
 
-impl DataActor for VeloManualDesk {}
+impl DataActor for VeloManualDesk {
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        for instrument_id in std::mem::take(&mut self.paper_quote_instruments) {
+            self.unsubscribe_quotes(instrument_id, None, None);
+        }
+        Ok(())
+    }
+}
 
 nautilus_strategy!(VeloManualDesk, {
     fn on_order_denied(&mut self, event: OrderDenied) {

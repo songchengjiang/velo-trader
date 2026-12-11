@@ -176,6 +176,7 @@ pub struct LiveNodeContext {
     /// True only when connected to real/mock exchange execution (mainnet/testnet `--execute`),
     /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
+    paper_manual_quotes: bool,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -309,6 +310,7 @@ impl LiveNodeHost {
             opening_gate: registration.opening_gate,
             market_gate: registration.market_gate,
             live_execution_enabled: live_options.connect_execution,
+            paper_manual_quotes: false,
         };
 
         Ok(Self { node, ctx })
@@ -414,7 +416,13 @@ impl LiveNodeHost {
                 Box::new(crate::paper_sim::FixtureDataClientFactory),
                 Box::new(crate::paper_sim::FixtureDataClientConfig {
                     venue,
-                    tick_interval: Duration::from_millis(100),
+                    tick_interval: if std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES")
+                        .is_some_and(|value| value == "1")
+                    {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(100)
+                    },
                 }),
             )?;
         } else {
@@ -475,6 +483,7 @@ impl LiveNodeHost {
             opening_gate: None,
             market_gate,
             live_execution_enabled: false,
+            paper_manual_quotes: true,
         };
 
         Ok(Self { node, ctx })
@@ -1382,6 +1391,15 @@ impl LiveNodeContext {
 
         // Standard order submission via OrderPlanner -> RiskAdmissionGate -> VeloManualDesk!
         let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+        if self.paper_manual_quotes {
+            // The permanent desk keeps its own acquisition after the IPC command
+            // returns, while Nautilus shares the underlying venue subscription.
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+                CommandError::new("internal", "VeloManualDesk strategy is not registered")
+            })?;
+            desk.pin_paper_quotes(inst.id());
+        }
         let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
         let quote = match cached_quote {
             Some(q) => Some(q),

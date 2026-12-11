@@ -908,7 +908,10 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
         Environment::Paper,
         &["--offline"],
         None,
-        &[("VELO_PAPER_SIM", "1")],
+        &[
+            ("VELO_PAPER_SIM", "1"),
+            ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+        ],
     );
     let (_, first) = daemon.cli("buy 5 for eth");
     let first = &first["result"]["exchange"]["data"];
@@ -1014,6 +1017,46 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
 }
 
 #[test]
+fn e2e_paper_manual_order_receives_fresh_quotes_without_a_strategy() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, placed) = daemon.cli("limit buy 6 at 3001 tif gtc for eth");
+    let order_id = placed["result"]["exchange"]["data"]["venue_order_id"]
+        .as_str()
+        .unwrap();
+    let query = format!("query order {order_id} for eth");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, readback) = daemon.cli(&query);
+        let order = &readback["result"]["exchange"]["data"];
+        if order["order_status"] == "FILLED" {
+            assert_eq!(order["filled_qty"], "6.0000", "{order}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Manual order never received a fresh quote: {order}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let (_, fills) = daemon.cli("query fills for eth");
+    let fills = fills["result"]["exchange"]["data"].as_array().unwrap();
+    let mut quantities: Vec<_> = fills
+        .iter()
+        .filter(|fill| fill["venue_order_id"] == order_id)
+        .map(|fill| fill["last_qty"].as_str().unwrap())
+        .collect();
+    quantities.sort_unstable();
+    assert_eq!(quantities, ["1.0000", "5.0000"]);
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
     for (amendment, price, total, remaining) in [
         ("size 9", "3001.00", "14.0000", "9.0000"),
@@ -1024,7 +1067,10 @@ fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
             Environment::Paper,
             &["--offline"],
             None,
-            &[("VELO_PAPER_SIM", "1")],
+            &[
+                ("VELO_PAPER_SIM", "1"),
+                ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+            ],
         );
         let (_, submitted) = daemon.cli("limit buy 15 at 3001 tif gtc for eth");
         let order_id = submitted["result"]["exchange"]["data"]["venue_order_id"]
@@ -1063,18 +1109,15 @@ fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
 }
 
 #[test]
-fn e2e_paper_amend_can_match_at_the_touch_and_on_new_quotes() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("observe_eth.ts"),
-        "export default { on_quote() {} };",
-    )
-    .unwrap();
+fn e2e_paper_amend_only_matches_available_quote_liquidity() {
     let daemon = E2eDaemon::spawn(
         Environment::Paper,
         &["--offline"],
-        Some(dir.path()),
-        &[("VELO_PAPER_SIM", "1")],
+        None,
+        &[
+            ("VELO_PAPER_SIM", "1"),
+            ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+        ],
     );
 
     let (_, submitted) = daemon.cli("limit buy 6 at 2900 tif gtc for eth");
@@ -1109,6 +1152,7 @@ fn e2e_paper_amend_can_match_at_the_touch_and_on_new_quotes() {
 
     // Submitting another order also reads the cached quote without replenishing it.
     daemon.cli("limit buy 1 at 2900 tif gtc for eth");
+    daemon.cli("limit buy 1 at 50001 tif gtc for btc");
     let (_, after_submit) = daemon.cli(&query);
     let (_, competing_after_submit) = daemon.cli(&competing_query);
     assert_eq!(
@@ -1119,29 +1163,6 @@ fn e2e_paper_amend_can_match_at_the_touch_and_on_new_quotes() {
         competing_after_submit["result"]["exchange"]["data"]["filled_qty"], "0.0000",
         "{competing_after_submit}"
     );
-
-    // A read-only strategy starts the ETH fixture stream, whose first tick repeats
-    // the same prices and sizes with a new timestamp.
-    daemon.cli("strat start observe_eth for eth");
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let (_, after_quote) = daemon.cli(&query);
-        let order = &after_quote["result"]["exchange"]["data"];
-        if order["order_status"] == "FILLED" {
-            assert_eq!(order["filled_qty"], "6.0000", "{order}");
-            let (_, after_competing_quote) = daemon.cli(&competing_query);
-            let competing = &after_competing_quote["result"]["exchange"]["data"];
-            if competing["order_status"] == "FILLED" {
-                assert_eq!(competing["filled_qty"], "4.0000", "{competing}");
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "New quote did not fill the rest: {order}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
 
     daemon.stop();
 }

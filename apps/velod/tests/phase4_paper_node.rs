@@ -5,7 +5,10 @@ use std::{sync::Mutex, time::Duration};
 
 static PAPER_NODE_LOCK: Mutex<()> = Mutex::new(());
 
-use nautilus_common::actor::registry::try_get_actor_unchecked;
+use nautilus_common::{
+    actor::registry::try_get_actor_unchecked,
+    msgbus::{self, switchboard::get_quotes_topic},
+};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
@@ -26,6 +29,7 @@ use velod::{
         VeloStrategyBridge,
     },
     live_host::LiveNodeHost,
+    manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
 
 #[test]
@@ -73,16 +77,23 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     .expect("Paper fixture quote did not populate Cache");
 
                     // 1. Manual market buy via VeloManualDesk -> RiskEngine -> LiveSimulatedPaperClient (SimulatedExchange)
+                    let quote_topic = get_quotes_topic(btc_id);
+                    assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 0);
                     let buy_cmd = parse_command("buy 0.1").unwrap();
-                    let buy_res = ctx
-                        .execute_manual_command(&buy_cmd, Some("BTC"))
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(buy_res.exchange, Some(ExchangeResult::Order(_))),
-                        "Expected paper simulated order report, got {:?}",
-                        buy_res.exchange
+                    let (first, second) = tokio::join!(
+                        ctx.execute_manual_command(&buy_cmd, Some("BTC")),
+                        ctx.execute_manual_command(&buy_cmd, Some("BTC-USD-PERP.HYPERLIQUID")),
                     );
+                    for result in [first, second] {
+                        let buy_res = result.unwrap();
+                        assert!(
+                            matches!(buy_res.exchange, Some(ExchangeResult::Order(_))),
+                            "Expected paper simulated order report, got {:?}",
+                            buy_res.exchange
+                        );
+                    }
+                    assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 1);
+                    assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [btc_id]);
 
                     // 2. Verify balance & position reflected in Cache/Portfolio
                     let pos_cmd = parse_command("query positions").unwrap();
@@ -116,6 +127,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         BridgeTelemetry::default(),
                     );
                     ctx.controller.borrow().create_strategy(bridge, true).unwrap();
+                    assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 2);
 
                     // Strategy receives live fixture quote stream
                     let q = timeout(Duration::from_secs(3), mkt_rx.recv())
@@ -169,6 +181,33 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
 
                     ctx.controller.borrow().stop_strategy(&sid).unwrap();
                     ctx.controller.borrow().remove_strategy(&sid).unwrap();
+                    assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 1);
+                    let previous = ctx.cache.borrow().quote(&btc_id).unwrap().ts_init;
+                    timeout(Duration::from_secs(3), async {
+                        while ctx.cache.borrow().quote(&btc_id).unwrap().ts_init == previous {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    })
+                    .await
+                    .expect("Paper stopped receiving quotes after removing the strategy");
+
+                    ctx.controller
+                        .borrow()
+                        .stop_strategy(&StrategyId::from(MANUAL_DESK_STRATEGY_ID))
+                        .unwrap();
+                    assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 0);
+                    timeout(Duration::from_secs(3), async {
+                        while ctx
+                            .data_engine
+                            .borrow()
+                            .subscribed_quotes()
+                            .contains(&btc_id)
+                        {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    })
+                    .await
+                    .expect("Stopping the final owner did not release the market stream");
                     Ok(())
                 })
                 .await
