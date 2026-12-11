@@ -24,16 +24,14 @@ nautilus-portfolio.workspace = true
 nautilus-risk.workspace = true
 nautilus-system.workspace = true
 nautilus-trading.workspace = true
-rusqlite = { version = "=0.44.0", features = ["bundled"] }
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
-tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time", "process"] }
 ustr.workspace = true
 velo-command.workspace = true
+velo-engine.workspace = true
 velo-replay.workspace = true
 velo-venues.workspace = true
 
@@ -42,5 +40,7 @@ arrow-array = "60.2"
 arrow-schema = "60.2"
 futures-util = { version = "0.3", features = ["sink"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }
 tokio-tungstenite = "0.30"

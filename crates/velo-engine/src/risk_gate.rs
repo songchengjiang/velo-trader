@@ -237,7 +237,9 @@ pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration), String> 
         .parse::<usize>()
         .ok()
         .filter(|&v| v > 0)
-        .ok_or_else(|| format!("Invalid rate limit count in {trimmed:?}: expected positive integer"))?;
+        .ok_or_else(|| {
+            format!("Invalid rate limit count in {trimmed:?}: expected positive integer")
+        })?;
     let parts: Vec<&str> = interval_str.split(':').collect();
     if parts.len() != 3 {
         return Err(format!(
@@ -437,7 +439,12 @@ impl RiskAdmissionGate {
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.
-    pub fn reserve(&self, client_order_id: ClientOrderId, instrument_id: InstrumentId, notional: Decimal) {
+    pub fn reserve(
+        &self,
+        client_order_id: ClientOrderId,
+        instrument_id: InstrumentId,
+        notional: Decimal,
+    ) {
         self.state
             .lock()
             .expect("risk gate state poisoned")
@@ -832,11 +839,7 @@ impl RiskAdmissionGate {
     ///
     /// Returns a [`CommandError`] with code `"risk_paused"`, `"risk_order_limit"`,
     /// `"risk_market_limit"`, `"risk_price_unbounded"`, or `"order_denied"`.
-    pub fn admit(
-        &self,
-        cache: &Cache,
-        orders: &[ProposedRiskOrder],
-    ) -> Result<(), CommandError> {
+    pub fn admit(&self, cache: &Cache, orders: &[ProposedRiskOrder]) -> Result<(), CommandError> {
         self.admit_with_leg_count(cache, orders, orders.len())
     }
 
@@ -880,7 +883,9 @@ impl RiskAdmissionGate {
                     if notional > limit {
                         return Err(CommandError::new(
                             "risk_order_limit",
-                            format!("Order notional {notional} exceeds the per-order limit {limit}"),
+                            format!(
+                                "Order notional {notional} exceeds the per-order limit {limit}"
+                            ),
                         ));
                     }
                 }
@@ -921,12 +926,13 @@ impl RiskAdmissionGate {
                         })
                         .map(|(_, (_, notional))| *notional)
                         .fold(Decimal::ZERO, |acc, v| acc + v);
-                    let twap_reserved =
-                        compute_twap_exposure(&guard, cache, instrument_id)?;
-                    let reserved = regular_reserved
-                        .checked_add(twap_reserved)
-                        .ok_or_else(|| {
-                            CommandError::new("risk_unavailable", "Reserved market exposure overflow")
+                    let twap_reserved = compute_twap_exposure(&guard, cache, instrument_id)?;
+                    let reserved =
+                        regular_reserved.checked_add(twap_reserved).ok_or_else(|| {
+                            CommandError::new(
+                                "risk_unavailable",
+                                "Reserved market exposure overflow",
+                            )
                         })?;
                     let total = observed
                         .checked_add(reserved)
@@ -1075,9 +1081,9 @@ fn compute_twap_exposure(
     cache: &Cache,
     instrument_id: InstrumentId,
 ) -> Result<Decimal, CommandError> {
-    let live_ref_px = cache.quote(&instrument_id).map(|q| {
-        (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
-    });
+    let live_ref_px = cache
+        .quote(&instrument_id)
+        .map(|q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO);
 
     let mut total = Decimal::ZERO;
 
@@ -1108,7 +1114,9 @@ fn compute_twap_exposure(
         .filter(|t| t.instrument_id == instrument_id)
     {
         let qty = match twap.lifecycle {
-            NativeTwapLifecycle::Running | NativeTwapLifecycle::CancelRequested => twap.reserved_qty,
+            NativeTwapLifecycle::Running | NativeTwapLifecycle::CancelRequested => {
+                twap.reserved_qty
+            }
             NativeTwapLifecycle::TerminalAwaitingPositionSync { executed_qty } => executed_qty,
         };
         let px = live_ref_px.unwrap_or(twap.fallback_ref_px);
@@ -1138,13 +1146,12 @@ fn observed_market_exposure(
     let mut active_cids = std::collections::HashSet::new();
 
     // 1. Open positions
-    let quote_mid = cache.quote(&instrument_id).map(|q| {
-        (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
-    });
+    let quote_mid = cache
+        .quote(&instrument_id)
+        .map(|q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO);
     for pos in cache.positions_open(None, Some(&instrument_id), None, None, None) {
-        let ref_px = quote_mid.unwrap_or_else(|| {
-            Decimal::try_from(pos.avg_px_open).unwrap_or(Decimal::ZERO)
-        });
+        let ref_px = quote_mid
+            .unwrap_or_else(|| Decimal::try_from(pos.avg_px_open).unwrap_or(Decimal::ZERO));
         let qty = pos.quantity.as_decimal().abs();
         exposure += qty * ref_px;
     }
@@ -1179,8 +1186,12 @@ mod tests {
 
         // 2 single orders (2/5) + 1 3-leg batch (5/5) succeed
         limiter.try_acquire(1, t0).unwrap();
-        limiter.try_acquire(1, t0 + Duration::from_millis(10)).unwrap();
-        limiter.try_acquire(3, t0 + Duration::from_millis(20)).unwrap();
+        limiter
+            .try_acquire(1, t0 + Duration::from_millis(10))
+            .unwrap();
+        limiter
+            .try_acquire(3, t0 + Duration::from_millis(20))
+            .unwrap();
 
         // Next single order (6 > 5) and batch (7 > 5) are denied without consuming quota
         let err1 = limiter
@@ -1194,8 +1205,14 @@ mod tests {
 
         // After 1s window slides past t0+10ms (2 slots freed), a 3-leg batch is still denied
         // without consuming the 2 freed slots, so a 2-leg batch immediately after succeeds!
-        assert!(limiter.try_acquire(3, t0 + Duration::from_millis(1_015)).is_err());
-        limiter.try_acquire(2, t0 + Duration::from_millis(1_015)).unwrap();
+        assert!(
+            limiter
+                .try_acquire(3, t0 + Duration::from_millis(1_015))
+                .is_err()
+        );
+        limiter
+            .try_acquire(2, t0 + Duration::from_millis(1_015))
+            .unwrap();
     }
 
     #[test]
@@ -1318,7 +1335,9 @@ mod tests {
                 }],
                 1,
             )
-            .expect_err("running TWAP must reserve full qty at live price without heuristic deduction");
+            .expect_err(
+                "running TWAP must reserve full qty at live price without heuristic deduction",
+            );
         assert_eq!(err_ahead.code, "risk_market_limit");
 
         // 2. When `twapHistory` reports `Finished` with `executed_qty = 0.2`, TWAP transitions to
@@ -1362,7 +1381,9 @@ mod tests {
                 }],
                 1,
             )
-            .expect_err("terminal TWAP with unreflected fills must keep reserving until Cache syncs");
+            .expect_err(
+                "terminal TWAP with unreflected fills must keep reserving until Cache syncs",
+            );
         assert_eq!(err_fin_ahead.code, "risk_market_limit");
 
         // Reduce-only order MUST still succeed!

@@ -232,7 +232,10 @@ impl BridgeLiveWaiters {
         client_order_id: ClientOrderId,
     ) -> oneshot::Receiver<ManualOrderAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner.borrow_mut().order_acks.insert(client_order_id, tx);
+        self.inner
+            .borrow_mut()
+            .order_acks
+            .insert(client_order_id, tx);
         rx
     }
 
@@ -467,7 +470,8 @@ impl VeloStrategyBridge {
                 .and_then(Order::order_list_id)
                 .map(|list_id| db.stage_order_list(list_id, orders.len()))
         });
-        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
+        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
+        {
             for cid in &cids {
                 waiters.resolve_order(
                     cid,
@@ -554,9 +558,9 @@ impl VeloStrategyBridge {
         let cache = cache.borrow();
         let order = cache.order(&client_order_id)?;
         let account_id = order.account_id()?;
-        let venue_order_id = order
-            .venue_order_id()
-            .unwrap_or_else(|| nautilus_model::identifiers::VenueOrderId::from(client_order_id.as_str()));
+        let venue_order_id = order.venue_order_id().unwrap_or_else(|| {
+            nautilus_model::identifiers::VenueOrderId::from(client_order_id.as_str())
+        });
         let mut report = OrderStatusReport::new(
             account_id,
             order.instrument_id(),
@@ -641,7 +645,8 @@ impl VeloStrategyBridge {
                     ..
                 } => {
                     let cid = order.client_order_id();
-                    if let Err(err) = Strategy::submit_order(self, order, position_id, None, params) {
+                    if let Err(err) = Strategy::submit_order(self, order, position_id, None, params)
+                    {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
                         self.risk_gate.release(&cid);
                         if let BridgeMode::Backtest {
@@ -765,8 +770,7 @@ impl VeloStrategyBridge {
             if let Err(err) = risk_check {
                 eprintln!(
                     "velod bridge: backtest strategy {} command denied by RiskAdmissionGate: {}",
-                    self.strategy_id,
-                    err.message
+                    self.strategy_id, err.message
                 );
                 if let BridgeMode::Backtest {
                     pending_command_rejections,
@@ -1028,9 +1032,7 @@ impl DataActor for VeloStrategyBridge {
         match &mut self.mode {
             BridgeMode::Live { market_tx, .. } => {
                 if self.subscriptions.trades
-                    && market_tx
-                        .try_send(BridgeMarketEvent::Trade(*tick))
-                        .is_err()
+                    && market_tx.try_send(BridgeMarketEvent::Trade(*tick)).is_err()
                 {
                     self.telemetry
                         .market_events_dropped
@@ -1163,9 +1165,7 @@ nautilus_strategy!(VeloStrategyBridge, {
                 )
             });
         let report = self.build_order_report(event.client_order_id);
-        if !is_immediate_tif
-            && let BridgeMode::Live { waiters, .. } = &self.mode
-        {
+        if !is_immediate_tif && let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
                 &event.client_order_id,
                 ManualOrderAck::Accepted {

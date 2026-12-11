@@ -13,10 +13,8 @@
 //!   or per-instrument OS relay threads.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    env,
-    fs::{self, File},
-    io::{self, Read, Write},
+    collections::{BTreeMap, HashSet, VecDeque},
+    env, io,
     path::{Path, PathBuf},
     process::{Child as SyncChild, ChildStdin as SyncStdin, ChildStdout as SyncStdout, Stdio},
     rc::Rc,
@@ -30,20 +28,13 @@ use std::{
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    accounts::Account,
     data::BarType,
-    enums::{ContingencyType, OrderSide, OrderStatus},
-    events::AccountState,
-    identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
+    identifiers::{InstrumentId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny},
-    reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Money, Price, Quantity},
+    orders::Order,
+    types::{Price, Quantity},
 };
-use rust_decimal::Decimal;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, TempDir};
+use serde_json::Value;
 use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Mutex, mpsc, oneshot, watch},
@@ -51,48 +42,50 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use velo_command::{
-    dsl::{Action, ActionKind, CompiledCommand, RequiredCapability, StrategyCommand},
-    indicator_registry,
+    dsl::{Action, CompiledCommand, RequiredCapability, StrategyCommand},
     ipc::{FrameError, read_frame, read_frame_sync, write_frame, write_frame_sync},
     protocol::{
-        AttachedProtectionState, CommandError, CommandResult, Environment, ExchangeResult,
-        InstrumentPage, LimitResult, MarketEstimate, OrderBatchItem, OrderBatchOutcome,
-        OrderBatchResult, PendingOrders, RecoveryState, RecoveryStatus, ScaleOrderOutcome,
+        CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, LimitResult,
+        MarketEstimate, OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrders,
+        RecoveryState, RecoveryStatus,
     },
     strategy::{
         LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV,
         STRATEGY_STOP_TIMEOUT, StrategyExecutionEvent, StrategyHostReply, StrategyHostRequest,
-        StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyState,
-        StrategyStatus, StrategyTrade, StrategyTradeResult,
+        StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus,
+        StrategyTrade, StrategyTradeResult,
     },
-    strategy_workspace::{
-        default_strategy_directory, resolve_workdir, valid_strategy_name, workspace_subdirectory,
+    strategy_workspace::valid_strategy_name,
+};
+use velo_engine::{
+    backtest_strategy_core::{
+        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
+        confirmed_trade, instrument_to_info, normalize_strategy_data, order_to_status_report,
+        publish_strategy_status, trade_expression, validate_order_id, validate_query_range,
     },
+    strategy_staging::{StagedStrategy, resolve_start_workdir, stage_source},
 };
 
 use velod::{
-    backtest_host::{MountedBacktestStrategy, validate_historical_instrument},
+    backtest_host::MountedBacktestStrategy,
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput,
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
         BufferedStrategyCommand, VeloStrategyBridge,
     },
-    live_host::{LiveNodeContext, instrument_to_info, order_to_status_report},
+    live_host::LiveNodeContext,
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
     paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type},
 };
 
 use crate::backtest_manager::BacktestJobManager;
 
-const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(23);
 const FIXTURE_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_LOGS: usize = 16;
-const MAX_MESSAGE_CHARS: usize = 256;
 const MAX_FINISHED_RUNS: usize = 32;
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
@@ -464,12 +457,13 @@ impl VeloStrategySupervisor {
         let strategy_name = name.to_owned();
         let (staged, hash, resolved_workdir) = tokio::task::spawn_blocking(move || {
             let wd = workdir.as_deref().map(resolve_start_workdir).transpose()?;
-            let (staged, hash) = stage_source(&strategy_name, wd.as_deref()).map_err(|failure| {
-                error(
-                    "strategy_load_failed",
-                    format!("Could not load {strategy_name}.ts: {failure}"),
-                )
-            })?;
+            let (staged, hash) =
+                stage_source(&strategy_name, wd.as_deref()).map_err(|failure| {
+                    error(
+                        "strategy_load_failed",
+                        format!("Could not load {strategy_name}.ts: {failure}"),
+                    )
+                })?;
             Ok::<_, CommandError>((staged, hash, wd))
         })
         .await
@@ -528,7 +522,6 @@ impl VeloStrategySupervisor {
                     pending_limit,
                     status_tx.clone(),
                     Arc::clone(&paused),
-                    Arc::clone(jobs),
                 )
                 .map_err(|e| error("strategy_start_failed", e.to_string()))?;
 
@@ -639,7 +632,9 @@ impl VeloStrategySupervisor {
                 });
                 Ok(initial)
             }
-            SupervisorBackend::OfflineUnavailable(_) => unreachable!("rejected in resolve_instrument"),
+            SupervisorBackend::OfflineUnavailable(_) => {
+                unreachable!("rejected in resolve_instrument")
+            }
         }
     }
 
@@ -742,7 +737,7 @@ async fn finish_run(
         Err(failure) => {
             status.send_modify(|current| {
                 current.state = StrategyState::Faulted;
-                current.last_error = Some(bounded(&failure.to_string()));
+                current.last_error = Some(bounded_message(&failure.to_string()));
             });
             if let Some(runs) = runs.upgrade() {
                 runs.lock().await.record_finish(started);
@@ -917,7 +912,7 @@ async fn supervise_async(
     };
 
     let mut logs = VecDeque::new();
-    publish(status, &mut logs, startup_logs, |current| {
+    publish_strategy_status(status, &mut logs, startup_logs, |current| {
         current.state = StrategyState::Running;
     });
 
@@ -967,7 +962,7 @@ async fn supervise_async(
                 _ = std::future::ready(()), if rejected_trade.is_some() => {
                     let (id, err) = host.pop_rejected_trade(rejected_trade.unwrap());
                     let output = host.trade_result(id, StrategyTradeResult::Error { error: err }, running).await?;
-                    publish(status, &mut logs, output, |_| {});
+                    publish_strategy_status(status, &mut logs, output, |_| {});
                 }
                 _ = std::future::ready(()), if ready_trade => {
                     host.dispatch_ready(strategy_id, &in_flight);
@@ -975,7 +970,7 @@ async fn supervise_async(
                 Some(result) = in_flight.next(), if !in_flight.is_empty() => {
                     let (id, res) = result.map_err(io::Error::other)?;
                     let output = host.trade_result(id, res, running).await?;
-                    publish(status, &mut logs, output, |_| {});
+                    publish_strategy_status(status, &mut logs, output, |_| {});
                 }
                 exec_ev = async { exec_rx.as_mut().unwrap().recv().await }, if exec_rx.is_some() => {
                     if let Some(ev) = exec_ev && running {
@@ -984,7 +979,7 @@ async fn supervise_async(
                                 execution: Box::new(ev),
                             })
                             .await?;
-                        publish(status, &mut logs, output, |_| {});
+                        publish_strategy_status(status, &mut logs, output, |_| {});
                     }
                 }
                 mkt_ev = feed.next_market(), if running => {
@@ -1001,7 +996,7 @@ async fn supervise_async(
                         BridgeMarketEvent::Bar(b) => StrategyHostRequest::Bar { bar: *b },
                     };
                     let output = host.callback(req).await?;
-                    publish(status, &mut logs, output, |current| {
+                    publish_strategy_status(status, &mut logs, output, |current| {
                         current.last_error = None;
                         match event {
                             BridgeMarketEvent::Quote(_) => current.quotes_processed += 1,
@@ -1027,7 +1022,7 @@ async fn supervise_async(
 
     let (stop_logs, stopped) = host.stop(strategy_id, in_flight).await;
     detach_live(&backend, attached_live_strategy, strategy_id);
-    publish(status, &mut logs, stop_logs, |_| {});
+    publish_strategy_status(status, &mut logs, stop_logs, |_| {});
     stop_outcome(reply, stopped)
 }
 
@@ -1181,9 +1176,7 @@ impl AsyncHost {
                 StrategyHostReply::Completed { logs } => return Ok(logs),
                 StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
                 StrategyHostReply::Trade { id, trade, after } => {
-                    if id <= self.last_trade_id
-                        || after.is_some_and(|dep| dep >= id || dep == 0)
-                    {
+                    if id <= self.last_trade_id || after.is_some_and(|dep| dep >= id || dep == 0) {
                         return Err(io::Error::other("Invalid strategy trade request ID"));
                     }
                     self.last_trade_id = id;
@@ -1408,7 +1401,10 @@ impl AsyncHost {
         while let Some(QueuedTrade { id, trade, .. }) = self.pending_trades.pop_front() {
             let result = StrategyTradeResult::Error {
                 error: trade.err().unwrap_or_else(|| {
-                    error("strategy_stopping", "Strategy stopped before trade dispatch")
+                    error(
+                        "strategy_stopping",
+                        "Strategy stopped before trade dispatch",
+                    )
                 }),
             };
             logs.extend(
@@ -1466,91 +1462,74 @@ impl AsyncHost {
     }
 }
 
-const MAX_BACKTEST_SETTLED_TRADE_HISTORY: usize = 4_096;
-
-/// Bounded FIFO map of settled historical trade outcomes that never evicts entries still
-/// referenced by active `after` dependencies.
-#[derive(Debug)]
-struct BoundedTradeOutcomeHistory {
-    outcomes: HashMap<u32, bool>,
-    order: VecDeque<u32>,
-    max_entries: usize,
+struct SyncHostPipe {
+    child: SyncChild,
+    input: SyncStdin,
+    output: SyncStdout,
+    instrument: InstrumentAny,
 }
 
-impl BoundedTradeOutcomeHistory {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            outcomes: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries: max_entries.max(1),
-        }
-    }
-
-    fn insert(&mut self, id: u32, ok: bool, pinned: &HashSet<u32>) {
-        if self.outcomes.insert(id, ok).is_none() {
-            self.order.push_back(id);
-        }
-        let mut attempts = 0;
-        let max_attempts = self.order.len();
-        while self.outcomes.len() > self.max_entries && attempts < max_attempts {
-            attempts += 1;
-            let Some(candidate) = self.order.pop_front() else {
-                break;
-            };
-            if pinned.contains(&candidate) {
-                self.order.push_back(candidate);
-            } else {
-                self.outcomes.remove(&candidate);
+impl SyncHostPipe {
+    fn exchange_frame(
+        &mut self,
+        request: StrategyHostRequest,
+        cache: Option<&Cache>,
+    ) -> io::Result<BacktestCallbackOutcome> {
+        write_frame_sync(&mut self.input, &request).map_err(io::Error::other)?;
+        let mut queued_trades = Vec::new();
+        loop {
+            let reply: StrategyHostReply = read_frame_sync(&mut self.output)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
+            match reply {
+                StrategyHostReply::Completed { logs } => {
+                    return Ok(BacktestCallbackOutcome {
+                        logs,
+                        queued_trades,
+                    });
+                }
+                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
+                StrategyHostReply::Trade { id, trade, after } => {
+                    queued_trades.push((id, after, trade));
+                }
+                StrategyHostReply::Query { id, query } => {
+                    let result = match answer_backtest_query(&self.instrument, query, cache) {
+                        Ok(data) => StrategyQueryResult::Ok { data },
+                        Err(error) => StrategyQueryResult::Error { error },
+                    };
+                    write_frame_sync(
+                        &mut self.input,
+                        &StrategyHostRequest::QueryResult { id, result },
+                    )
+                    .map_err(io::Error::other)?;
+                }
+                StrategyHostReply::Ready { .. } => {
+                    return Err(io::Error::other("Unexpected Ready during callback"));
+                }
             }
         }
     }
-
-    fn get(&self, id: u32) -> Option<bool> {
-        self.outcomes.get(&id).copied()
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.outcomes.len()
-    }
 }
 
-#[derive(Clone, Debug)]
-enum BacktestLegOutcome {
-    Accepted,
-    Filled,
-    Canceled,
-    Denied(String),
-    Rejected(String),
-}
-
-#[derive(Debug)]
-struct InFlightBacktestTrade {
-    id: u32,
-    is_batch: bool,
-    tracked_orders: Vec<OrderAny>,
-    outcomes: HashMap<ClientOrderId, BacktestLegOutcome>,
-    preflight_rejection: Option<CommandError>,
+impl Drop for SyncHostPipe {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 /// Synchronous TS strategy runner mounted inside `VeloStrategyBridge (BridgeMode::Backtest)`
 /// on `BacktestEngine`'s dedicated OS thread.
 pub struct TsBacktestStepHandler {
     _staged: StagedStrategy,
-    child: SyncChild,
-    input: SyncStdin,
-    output: SyncStdout,
-    strategy_id: StrategyId,
-    instrument: InstrumentAny,
+    pipe: SyncHostPipe,
+    core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
     execution_callbacks: bool,
     status_tx: watch::Sender<StrategyStatus>,
     paused: Arc<AtomicBool>,
-    recent_logs: VecDeque<String>,
-    settled_trade_ok: BoundedTradeOutcomeHistory,
-    queued_trades: VecDeque<(u32, Option<u32>, StrategyTrade)>,
-    in_flight_trades: Vec<InFlightBacktestTrade>,
-    pending_startup_commands: Vec<BufferedStrategyCommand>,
     finished: bool,
 }
 
@@ -1564,7 +1543,6 @@ impl TsBacktestStepHandler {
         pending_limit: usize,
         status_tx: watch::Sender<StrategyStatus>,
         paused: Arc<AtomicBool>,
-        jobs: Arc<BacktestJobManager>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
         let mut command = std::process::Command::new(executable);
         command
@@ -1591,9 +1569,15 @@ impl TsBacktestStepHandler {
         }
         let mut child = command.spawn()?;
         let input = child.stdin.take().expect("sync host stdin");
-        let mut output = child.stdout.take().expect("sync host stdout");
+        let output = child.stdout.take().expect("sync host stdout");
+        let mut pipe = SyncHostPipe {
+            child,
+            input,
+            output,
+            instrument: instrument.clone(),
+        };
 
-        let ready: StrategyHostReply = read_frame_sync(&mut output)
+        let ready: StrategyHostReply = read_frame_sync(&mut pipe.output)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("Strategy host exited during startup"))?;
         let (callbacks, indicators, execution_callbacks) = match ready {
@@ -1616,20 +1600,12 @@ impl TsBacktestStepHandler {
 
         let mut handler = Self {
             _staged: staged,
-            child,
-            input,
-            output,
-            strategy_id,
-            instrument: instrument.clone(),
+            pipe,
+            core: BacktestStrategyCore::new(strategy_id, instrument),
             callbacks: subscribed,
             execution_callbacks,
             status_tx,
             paused,
-            recent_logs: VecDeque::new(),
-            settled_trade_ok: BoundedTradeOutcomeHistory::new(MAX_BACKTEST_SETTLED_TRADE_HISTORY),
-            queued_trades: VecDeque::new(),
-            in_flight_trades: Vec::new(),
-            pending_startup_commands: Vec::new(),
             finished: false,
         };
 
@@ -1642,14 +1618,15 @@ impl TsBacktestStepHandler {
                 indicator_bars: BTreeMap::new(),
             },
             None,
-            Some(&jobs),
             0,
         )?;
-        handler.pending_startup_commands = start_cmds;
-        publish(&handler.status_tx, &mut handler.recent_logs, start_logs, |s| {
-            s.state = StrategyState::Running;
-            s.candle_interval = None;
-        });
+        handler.core.set_startup_commands(start_cmds);
+        handler
+            .core
+            .publish_status(&handler.status_tx, start_logs, |s| {
+                s.state = StrategyState::Running;
+                s.candle_interval = None;
+            });
 
         let subscriptions = BridgeSubscriptions {
             instrument_id,
@@ -1661,360 +1638,23 @@ impl TsBacktestStepHandler {
         Ok((handler, subscriptions))
     }
 
-    fn pinned_dependencies(&self) -> HashSet<u32> {
-        self.queued_trades
-            .iter()
-            .filter_map(|(_, after, _)| *after)
-            .collect()
-    }
-
-    fn record_settled(&mut self, id: u32, ok: bool) {
-        let pinned = self.pinned_dependencies();
-        self.settled_trade_ok.insert(id, ok, &pinned);
-    }
-
-    fn is_trade_pending(&self, id: u32) -> bool {
-        self.in_flight_trades.iter().any(|t| t.id == id)
-            || self.queued_trades.iter().any(|(qid, _, _)| *qid == id)
-    }
-
-    fn observe_outcomes(
-        &mut self,
-        rejected_commands: &[BacktestCommandRejection],
-        execution_events: &[StrategyExecutionEvent],
-    ) {
-        for rej in rejected_commands {
-            for trade in &mut self.in_flight_trades {
-                if trade.preflight_rejection.is_none()
-                    && trade
-                        .tracked_orders
-                        .iter()
-                        .any(|o| rej.client_order_ids.contains(&o.client_order_id()))
-                {
-                    trade.preflight_rejection = Some(rej.error.clone());
-                }
-            }
-        }
-
-        for ev in execution_events {
-            let (cid, outcome) = match ev {
-                StrategyExecutionEvent::OrderAccepted(e) => {
-                    (e.client_order_id, BacktestLegOutcome::Accepted)
-                }
-                StrategyExecutionEvent::OrderFilled(e) => {
-                    (e.client_order_id, BacktestLegOutcome::Filled)
-                }
-                StrategyExecutionEvent::OrderCanceled(e) => {
-                    (e.client_order_id, BacktestLegOutcome::Canceled)
-                }
-                StrategyExecutionEvent::OrderDenied(e) => {
-                    (e.client_order_id, BacktestLegOutcome::Denied(e.reason.to_string()))
-                }
-                StrategyExecutionEvent::OrderRejected(e) => (
-                    e.client_order_id,
-                    BacktestLegOutcome::Rejected(e.reason.to_string()),
-                ),
-                _ => continue,
-            };
-            for trade in &mut self.in_flight_trades {
-                if trade
-                    .tracked_orders
-                    .iter()
-                    .any(|o| o.client_order_id() == cid)
-                {
-                    match (trade.outcomes.get(&cid), &outcome) {
-                        (None, _)
-                        | (
-                            Some(BacktestLegOutcome::Accepted),
-                            BacktestLegOutcome::Filled | BacktestLegOutcome::Canceled,
-                        )
-                        | (Some(BacktestLegOutcome::Filled), BacktestLegOutcome::Canceled) => {
-                            trade.outcomes.insert(cid, outcome.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    fn settle_completed_in_flight(
-        &mut self,
-        cache: Option<&Cache>,
-        jobs: Option<&BacktestJobManager>,
-        ts_event_ns: u64,
-    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut completed = Vec::new();
-        let mut remaining = Vec::with_capacity(self.in_flight_trades.len());
-        for trade in self.in_flight_trades.drain(..) {
-            let done = trade.preflight_rejection.is_some()
-                || trade.tracked_orders.iter().all(|o| {
-                    let cid = o.client_order_id();
-                    let is_immediate_tif = matches!(
-                        o.time_in_force(),
-                        nautilus_model::enums::TimeInForce::Ioc
-                            | nautilus_model::enums::TimeInForce::Fok
-                    );
-                    match trade.outcomes.get(&cid) {
-                        None => false,
-                        Some(BacktestLegOutcome::Accepted) if is_immediate_tif => {
-                            cache
-                                .and_then(|c| c.order(&cid))
-                                .is_some_and(|o| o.is_closed())
-                        }
-                        Some(BacktestLegOutcome::Filled) if is_immediate_tif => {
-                            cache
-                                .and_then(|c| c.order(&cid))
-                                .is_none_or(|o| o.is_closed())
-                        }
-                        Some(_) => true,
-                    }
-                });
-            if done {
-                completed.push(trade);
-            } else {
-                remaining.push(trade);
-            }
-        }
-        self.in_flight_trades = remaining;
-
-        let mut logs = Vec::new();
-        for trade in completed {
-            let (trade_result, ok) =
-                build_settled_backtest_trade_result(&self.instrument, &trade, cache)?;
-            self.record_settled(trade.id, ok);
-            let follow_logs = self.exchange_sync_frame(
-                StrategyHostRequest::TradeResult {
-                    id: trade.id,
-                    result: trade_result,
-                },
-                cache,
-                jobs,
-            )?;
-            logs.extend(follow_logs);
-        }
-
-        let (drain_logs, commands) = self.drain_queued_trades(cache, jobs, ts_event_ns)?;
-        logs.extend(drain_logs);
-        Ok((logs, commands))
-    }
-
-    fn drain_queued_trades(
-        &mut self,
-        cache: Option<&Cache>,
-        jobs: Option<&BacktestJobManager>,
-        ts_event_ns: u64,
-    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut logs = Vec::new();
-        let mut commands = Vec::new();
-
-        while let Some(ready_idx) = self
-            .queued_trades
-            .iter()
-            .position(|(_, after, _)| after.is_none_or(|dep| !self.is_trade_pending(dep)))
-        {
-            let (id, after, trade) = self
-                .queued_trades
-                .remove(ready_idx)
-                .expect("ready_idx must be in bounds");
-
-            let dep_failed = after
-                .is_some_and(|dep| self.settled_trade_ok.get(dep) != Some(true));
-            if dep_failed {
-                self.record_settled(id, false);
-                let follow_logs = self.exchange_sync_frame(
-                    StrategyHostRequest::TradeResult {
-                        id,
-                        result: StrategyTradeResult::Error {
-                            error: error(
-                                "trade_dependency_failed",
-                                "Dependent trade was canceled because the prerequisite trade did not succeed",
-                            ),
-                        },
-                    },
-                    cache,
-                    jobs,
-                )?;
-                logs.extend(follow_logs);
-                continue;
-            }
-
-            let is_batch = matches!(&trade, StrategyTrade::Batch { .. });
-            match plan_backtest_trade(
-                self.strategy_id,
-                &self.instrument,
-                trade,
-                cache,
-                ts_event_ns,
-            ) {
-                Ok(cmd) => {
-                    let tracked_orders = match &cmd {
-                        BufferedStrategyCommand::SubmitOrder { order, .. } => {
-                            Some(vec![order.clone()])
-                        }
-                        BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
-                            if !is_batch
-                                && orders.first().and_then(Order::contingency_type)
-                                    == Some(ContingencyType::Oto)
-                            {
-                                Some(vec![orders[0].clone()])
-                            } else {
-                                Some(orders.clone())
-                            }
-                        }
-                        _ => None,
-                    };
-                    commands.push(cmd);
-
-                    if let Some(tracked_orders) = tracked_orders {
-                        // Defer Promise settlement and `after`-dependency resolution until real
-                        // `RiskAdmissionGate` + `SimulatedExchange` outcomes arrive on the next frame.
-                        self.in_flight_trades.push(InFlightBacktestTrade {
-                            id,
-                            is_batch,
-                            tracked_orders,
-                            outcomes: HashMap::new(),
-                            preflight_rejection: None,
-                        });
-                    } else {
-                        self.record_settled(id, true);
-                        let follow_logs = self.exchange_sync_frame(
-                            StrategyHostRequest::TradeResult {
-                                id,
-                                result: StrategyTradeResult::Ok {
-                                    data: json!({"simulated": true}),
-                                    dependency_succeeded: true,
-                                },
-                            },
-                            cache,
-                            jobs,
-                        )?;
-                        logs.extend(follow_logs);
-                    }
-                }
-                Err(error) => {
-                    self.record_settled(id, false);
-                    let follow_logs = self.exchange_sync_frame(
-                        StrategyHostRequest::TradeResult {
-                            id,
-                            result: StrategyTradeResult::Error { error },
-                        },
-                        cache,
-                        jobs,
-                    )?;
-                    logs.extend(follow_logs);
-                }
-            }
-        }
-
-        Ok((logs, commands))
-    }
-
-    /// Explicitly fails any remaining unsubmitted in-flight or queued trades at historical run end
-    /// (e.g. final-frame commands intentionally left in `next_frame_buffer` or `on_start` commands
-    /// on a 0-frame run) so no Promise, `after` dependency, or pending-trade quota is left hanging.
-    fn fail_unsettled_on_finish(&mut self) -> io::Result<Vec<String>> {
-        let mut logs = Vec::new();
-        for _round in 0..64 {
-            if self.in_flight_trades.is_empty() && self.queued_trades.is_empty() {
-                break;
-            }
-            let remaining_in_flight = std::mem::take(&mut self.in_flight_trades);
-            for trade in remaining_in_flight {
-                self.record_settled(trade.id, false);
-                let result = if let Some(err) = trade.preflight_rejection {
-                    StrategyTradeResult::Error { error: err }
-                } else {
-                    StrategyTradeResult::Error {
-                        error: error(
-                            "backtest_ended_unsubmitted",
-                            "Historical run ended before the buffered order could be submitted",
-                        ),
-                    }
-                };
-                let follow_logs = self.exchange_sync_frame(
-                    StrategyHostRequest::TradeResult {
-                        id: trade.id,
-                        result,
-                    },
-                    None,
-                    None,
-                )?;
-                logs.extend(follow_logs);
-            }
-            while let Some((id, after, _trade)) = self.queued_trades.pop_front() {
-                self.record_settled(id, false);
-                let err = if after.is_some() {
-                    error(
-                        "trade_dependency_failed",
-                        "Dependent trade was canceled because the prerequisite trade did not succeed",
-                    )
-                } else {
-                    error(
-                        "backtest_ended_unsubmitted",
-                        "Historical run ended before the queued order could be submitted",
-                    )
-                };
-                let follow_logs = self.exchange_sync_frame(
-                    StrategyHostRequest::TradeResult {
-                        id,
-                        result: StrategyTradeResult::Error { error: err },
-                    },
-                    None,
-                    None,
-                )?;
-                logs.extend(follow_logs);
-            }
-        }
-        Ok(logs)
-    }
-
     fn run_callback_sync(
         &mut self,
         request: StrategyHostRequest,
         cache: Option<&Cache>,
-        jobs: Option<&BacktestJobManager>,
         ts_event_ns: u64,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut logs = self.exchange_sync_frame(request, cache, jobs)?;
-        let (drain_logs, commands) = self.drain_queued_trades(cache, jobs, ts_event_ns)?;
+        let outcome = self.pipe.exchange_frame(request, cache)?;
+        let mut logs = outcome.logs;
+        self.core.extend_queued_trades(outcome.queued_trades);
+        let pipe = &mut self.pipe;
+        let (drain_logs, commands) =
+            self.core
+                .drain_queued_trades(cache, ts_event_ns, &mut |id, result| {
+                    pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, cache)
+                })?;
         logs.extend(drain_logs);
         Ok((logs, commands))
-    }
-
-    fn exchange_sync_frame(
-        &mut self,
-        request: StrategyHostRequest,
-        cache: Option<&Cache>,
-        jobs: Option<&BacktestJobManager>,
-    ) -> io::Result<Vec<String>> {
-        write_frame_sync(&mut self.input, &request).map_err(io::Error::other)?;
-        loop {
-            let reply: StrategyHostReply = read_frame_sync(&mut self.output)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
-            match reply {
-                StrategyHostReply::Completed { logs } => return Ok(logs),
-                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                StrategyHostReply::Trade { id, trade, after } => {
-                    self.queued_trades.push_back((id, after, trade));
-                }
-                StrategyHostReply::Query { id, query } => {
-                    let result = match answer_backtest_query(&self.instrument, query, cache, jobs) {
-                        Ok(data) => StrategyQueryResult::Ok { data },
-                        Err(error) => StrategyQueryResult::Error { error },
-                    };
-                    write_frame_sync(
-                        &mut self.input,
-                        &StrategyHostRequest::QueryResult { id, result },
-                    )
-                    .map_err(io::Error::other)?;
-                }
-                StrategyHostReply::Ready { .. } => {
-                    return Err(io::Error::other("Unexpected Ready during callback"));
-                }
-            }
-        }
     }
 }
 
@@ -2024,7 +1664,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
     }
 
     fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
-        std::mem::take(&mut self.pending_startup_commands)
+        self.core.take_startup_commands()
     }
 
     fn on_step_with_cache(
@@ -2038,18 +1678,26 @@ impl BacktestStepHandler for TsBacktestStepHandler {
         // Always record execution outcomes and preflight rejections even while paused so
         // receipts drained from `VeloStrategyBridge` during pause are never lost and settle
         // cleanly as soon as the strategy resumes (or finishes).
-        self.observe_outcomes(&input.rejected_commands, &input.execution_events);
+        self.core
+            .observe_outcomes(&input.rejected_commands, &input.execution_events);
         if self.paused.load(Ordering::Acquire) {
             return BacktestStepOutput::default();
         }
-        let mut all_commands = std::mem::take(&mut self.pending_startup_commands);
+        let mut all_commands = self.core.take_startup_commands();
 
         // 0. Settle any in-flight historical trades from REAL risk + simulated matching outcomes
         //    (including outcomes observed during pause) BEFORE delivering new market events or
         //    unblocking `after`-dependent trades.
-        match self.settle_completed_in_flight(Some(cache), None, input.ts_event_ns) {
+        let pipe = &mut self.pipe;
+        match self.core.settle_completed_in_flight(
+            Some(cache),
+            input.ts_event_ns,
+            &mut |id, result| {
+                pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, Some(cache))
+            },
+        ) {
             Ok((logs, cmds)) => {
-                publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
+                self.core.publish_status(&self.status_tx, logs, |_| {});
                 all_commands.extend(cmds);
             }
             Err(e) => {
@@ -2057,7 +1705,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
                 let msg = e.to_string();
                 self.status_tx.send_modify(|s| {
                     s.state = StrategyState::Faulted;
-                    s.last_error = Some(bounded(&msg));
+                    s.last_error = Some(bounded_message(&msg));
                 });
                 return BacktestStepOutput {
                     commands: all_commands,
@@ -2074,11 +1722,10 @@ impl BacktestStepHandler for TsBacktestStepHandler {
                         execution: Box::new(ev),
                     },
                     Some(cache),
-                    None,
                     input.ts_event_ns,
                 ) {
                     Ok((logs, cmds)) => {
-                        publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
+                        self.core.publish_status(&self.status_tx, logs, |_| {});
                         all_commands.extend(cmds);
                     }
                     Err(e) => {
@@ -2086,7 +1733,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
                         let msg = e.to_string();
                         self.status_tx.send_modify(|s| {
                             s.state = StrategyState::Faulted;
-                            s.last_error = Some(bounded(&msg));
+                            s.last_error = Some(bounded_message(&msg));
                         });
                         return BacktestStepOutput {
                             commands: all_commands,
@@ -2104,11 +1751,10 @@ impl BacktestStepHandler for TsBacktestStepHandler {
             match self.run_callback_sync(
                 StrategyHostRequest::BookDeltas { deltas },
                 Some(cache),
-                None,
                 input.ts_event_ns,
             ) {
                 Ok((logs, cmds)) => {
-                    publish(&self.status_tx, &mut self.recent_logs, logs, |s| {
+                    self.core.publish_status(&self.status_tx, logs, |s| {
                         s.book_updates_processed += 1;
                     });
                     all_commands.extend(cmds);
@@ -2118,7 +1764,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
                     let msg = e.to_string();
                     self.status_tx.send_modify(|s| {
                         s.state = StrategyState::Faulted;
-                        s.last_error = Some(bounded(&msg));
+                        s.last_error = Some(bounded_message(&msg));
                     });
                     return BacktestStepOutput {
                         commands: all_commands,
@@ -2135,11 +1781,10 @@ impl BacktestStepHandler for TsBacktestStepHandler {
             match self.run_callback_sync(
                 StrategyHostRequest::Quote { quote },
                 Some(cache),
-                None,
                 input.ts_event_ns,
             ) {
                 Ok((logs, cmds)) => {
-                    publish(&self.status_tx, &mut self.recent_logs, logs, |s| {
+                    self.core.publish_status(&self.status_tx, logs, |s| {
                         s.quotes_processed += 1;
                     });
                     all_commands.extend(cmds);
@@ -2149,7 +1794,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
                     let msg = e.to_string();
                     self.status_tx.send_modify(|s| {
                         s.state = StrategyState::Faulted;
-                        s.last_error = Some(bounded(&msg));
+                        s.last_error = Some(bounded_message(&msg));
                     });
                     return BacktestStepOutput {
                         commands: all_commands,
@@ -2178,13 +1823,27 @@ impl BacktestStepHandler for TsBacktestStepHandler {
             return;
         }
         self.finished = true;
-        self.pending_startup_commands.clear();
-        self.observe_outcomes(&trailing_rejections, &trailing_exec_events);
-        if let Ok((logs, _)) = self.settle_completed_in_flight(None, None, 0) {
-            publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
+        self.core.clear_startup_commands();
+        self.core
+            .observe_outcomes(&trailing_rejections, &trailing_exec_events);
+        {
+            let pipe = &mut self.pipe;
+            if let Ok((logs, _)) =
+                self.core
+                    .settle_completed_in_flight(None, 0, &mut |id, result| {
+                        pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, None)
+                    })
+            {
+                self.core.publish_status(&self.status_tx, logs, |_| {});
+            }
         }
-        if let Ok(logs) = self.fail_unsettled_on_finish() {
-            publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
+        {
+            let pipe = &mut self.pipe;
+            if let Ok(logs) = self.core.fail_unsettled_on_finish(&mut |id, result| {
+                pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, None)
+            }) {
+                self.core.publish_status(&self.status_tx, logs, |_| {});
+            }
         }
         if self.execution_callbacks {
             for ev in trailing_exec_events {
@@ -2193,409 +1852,28 @@ impl BacktestStepHandler for TsBacktestStepHandler {
                         execution: Box::new(ev),
                     },
                     None,
-                    None,
                     0,
                 ) {
-                    publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
+                    self.core.publish_status(&self.status_tx, logs, |_| {});
                 }
             }
         }
-        if let Ok((stop_logs, _)) =
-            self.run_callback_sync(StrategyHostRequest::Stop, None, None, 0)
-        {
-            publish(&self.status_tx, &mut self.recent_logs, stop_logs, |_| {});
+        if let Ok((stop_logs, _)) = self.run_callback_sync(StrategyHostRequest::Stop, None, 0) {
+            self.core.publish_status(&self.status_tx, stop_logs, |_| {});
         }
         if let Ok((finish_logs, _)) =
-            self.run_callback_sync(StrategyHostRequest::FinishStop, None, None, 0)
+            self.run_callback_sync(StrategyHostRequest::FinishStop, None, 0)
         {
-            publish(&self.status_tx, &mut self.recent_logs, finish_logs, |_| {});
+            self.core
+                .publish_status(&self.status_tx, finish_logs, |_| {});
         }
-        let _ = self.child.wait();
+        let _ = self.pipe.child.wait();
         self.status_tx.send_modify(|s| {
             if is_active(s.state) {
                 s.state = StrategyState::Stopped;
             }
         });
     }
-}
-
-impl Drop for TsBacktestStepHandler {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn plan_backtest_trade(
-    strategy_id: StrategyId,
-    instrument: &InstrumentAny,
-    trade: StrategyTrade,
-    cache: Option<&Cache>,
-    ts_event_ns: u64,
-) -> Result<BufferedStrategyCommand, CommandError> {
-    match &trade {
-        StrategyTrade::Cancel { order_id } => {
-            return Ok(BufferedStrategyCommand::CancelOrder {
-                client_order_id: ClientOrderId::from(order_id.as_str()),
-            });
-        }
-        StrategyTrade::CancelAll {} => {
-            return Ok(BufferedStrategyCommand::CancelAllOrders {
-                instrument_id: instrument.id(),
-            });
-        }
-        StrategyTrade::Amend {
-            order_id,
-            price,
-            amount,
-        } => {
-            let new_px = price
-                .as_deref()
-                .map(|s| s.parse::<Price>().map_err(|e| error("invalid_input", e.to_string())))
-                .transpose()?;
-            let new_qty = amount
-                .as_deref()
-                .map(|s| s.parse::<Quantity>().map_err(|e| error("invalid_input", e.to_string())))
-                .transpose()?;
-            return Ok(BufferedStrategyCommand::ModifyOrder {
-                client_order_id: ClientOrderId::from(order_id.as_str()),
-                quantity: new_qty,
-                price: new_px,
-                trigger_price: None,
-            });
-        }
-        StrategyTrade::Batch { orders } => {
-            let quote = cache.and_then(|c| c.quote(&instrument.id()).copied());
-            let (avail_balance, open_pos, position_id) = cache
-                .map(|c| {
-                    let balance = c
-                        .account_for_venue(&instrument.id().venue)
-                        .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                        .map(|m| m.as_decimal());
-                    let pos = c
-                        .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
-                        .into_iter()
-                        .find(|p| !p.quantity.is_zero())
-                        .map(|p| {
-                            let side = match p.side {
-                                nautilus_model::enums::PositionSide::Short => OrderSide::Sell,
-                                _ => OrderSide::Buy,
-                            };
-                            ((side, p.quantity.as_decimal().abs()), p.id)
-                        });
-                    match pos {
-                        Some((qty, pid)) => (balance, Some(qty), Some(pid)),
-                        None => (balance, None, None),
-                    }
-                })
-                .unwrap_or((None, None, None));
-            let planned = OrderPlanner::plan_batch(
-                orders,
-                &PlanContext {
-                    trader_id: TraderId::from("TRADER-BT"),
-                    strategy_id,
-                    instrument,
-                    quote,
-                    mark_price: None,
-                    available_quote_balance: avail_balance,
-                    open_position_qty: open_pos,
-                    ts_init: ts_event_ns.into(),
-                },
-            )?;
-            let PlannedSubmission::List {
-                orders,
-                params,
-                risk,
-            } = planned
-            else {
-                return Err(error(
-                    "internal",
-                    "Batch planner produced unexpected single submission",
-                ));
-            };
-            let pos_id = if orders.iter().all(Order::is_reduce_only) {
-                position_id
-            } else {
-                None
-            };
-            return Ok(BufferedStrategyCommand::SubmitOrderList {
-                orders,
-                position_id: pos_id,
-                params,
-                risk,
-            });
-        }
-        _ => {}
-    }
-
-    let (_, expression) = trade_expression(trade)?;
-    let compiled = crate::command::compile_result(&expression)?.command;
-    let quote = cache.and_then(|c| c.quote(&instrument.id()).copied());
-    let (avail_balance, open_pos, position_id) = cache
-        .map(|c| {
-            let balance = c
-                .account_for_venue(&instrument.id().venue)
-                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = c
-                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        nautilus_model::enums::PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    ((side, p.quantity.as_decimal().abs()), p.id)
-                });
-            match pos {
-                Some((qty, pid)) => (balance, Some(qty), Some(pid)),
-                None => (balance, None, None),
-            }
-        })
-        .unwrap_or((None, None, None));
-
-    let planned = OrderPlanner::plan(
-        &compiled,
-        &PlanContext {
-            trader_id: TraderId::from("TRADER-BT"),
-            strategy_id,
-            instrument,
-            quote,
-            mark_price: None,
-            available_quote_balance: avail_balance,
-            open_position_qty: open_pos,
-            ts_init: ts_event_ns.into(),
-        },
-    )?;
-
-    match planned {
-        PlannedSubmission::Single {
-            order,
-            params,
-            risk,
-        } => {
-            let pos_id = order.is_reduce_only().then_some(position_id).flatten();
-            Ok(BufferedStrategyCommand::SubmitOrder {
-                order,
-                position_id: pos_id,
-                params,
-                risk,
-            })
-        }
-        PlannedSubmission::List {
-            orders,
-            params,
-            risk,
-        } => Ok(BufferedStrategyCommand::SubmitOrderList {
-            orders,
-            position_id: None,
-            params,
-            risk,
-        }),
-    }
-}
-
-fn answer_backtest_query(
-    instrument: &InstrumentAny,
-    query: StrategyQuery,
-    cache: Option<&Cache>,
-    _jobs: Option<&BacktestJobManager>,
-) -> Result<Value, CommandError> {
-    let selector = match &query {
-        StrategyQuery::Quote { instrument }
-        | StrategyQuery::Instrument { instrument }
-        | StrategyQuery::Balance { instrument }
-        | StrategyQuery::Positions { instrument }
-        | StrategyQuery::Orders { instrument }
-        | StrategyQuery::Order { instrument, .. }
-        | StrategyQuery::History { instrument }
-        | StrategyQuery::Fills { instrument, .. } => instrument.as_deref(),
-        _ => None,
-    };
-    if let Some(selector) = selector {
-        validate_historical_instrument(instrument, selector)?;
-    }
-
-    let mut data = match query {
-        StrategyQuery::Instrument { .. } => serde_json::to_value(instrument_to_info(instrument)),
-        StrategyQuery::Instruments { .. } => serde_json::to_value(InstrumentPage {
-            page: 1,
-            page_size: 50,
-            total: 1,
-            instruments: vec![instrument_to_info(instrument)],
-        }),
-        StrategyQuery::Quote { .. } => {
-            let q = cache
-                .and_then(|c| c.quote(&instrument.id()).copied())
-                .ok_or_else(|| {
-                    error(
-                        "market_data_unavailable",
-                        "No historical quote available yet",
-                    )
-                })?;
-            serde_json::to_value(q)
-        }
-        StrategyQuery::Balance { .. } => {
-            let account = cache
-                .and_then(|c| c.account_for_venue(&instrument.id().venue))
-                .ok_or_else(|| {
-                    error(
-                        "account_not_configured",
-                        "Backtest account is not initialized yet",
-                    )
-                })?;
-            let state = account.last_event().unwrap_or_else(|| {
-                AccountState::new(
-                    account.id(),
-                    account.account_type(),
-                    account.balances().values().copied().collect(),
-                    vec![],
-                    true,
-                    nautilus_core::UUID4::new(),
-                    0.into(),
-                    0.into(),
-                    account.base_currency(),
-                )
-            });
-            serde_json::to_value(state)
-        }
-        StrategyQuery::Positions { .. } => {
-            let positions: Vec<PositionStatusReport> = cache
-                .map(|c| {
-                    c.positions_open(None, Some(&instrument.id()), None, None, None)
-                        .into_iter()
-                        .map(|p| {
-                            PositionStatusReport::new(
-                                p.account_id,
-                                p.instrument_id,
-                                p.side,
-                                p.quantity,
-                                0.into(),
-                                0.into(),
-                                None,
-                                Some(p.id),
-                                Some(Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO)),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            serde_json::to_value(positions)
-        }
-        StrategyQuery::Orders { .. } => {
-            let account_id = cache
-                .and_then(|c| c.account_for_venue(&instrument.id().venue).map(|a| a.id()))
-                .unwrap_or_else(|| nautilus_model::identifiers::AccountId::from("SIM-001"));
-            let orders: Vec<OrderStatusReport> = cache
-                .map(|c| {
-                    c.orders_open(None, Some(&instrument.id()), None, None, None)
-                        .into_iter()
-                        .filter_map(|o| order_to_status_report(&o, account_id))
-                        .collect()
-                })
-                .unwrap_or_default();
-            serde_json::to_value(orders)
-        }
-        StrategyQuery::Order { id, .. } => {
-            let account_id = cache
-                .and_then(|c| c.account_for_venue(&instrument.id().venue).map(|a| a.id()))
-                .unwrap_or_else(|| nautilus_model::identifiers::AccountId::from("SIM-001"));
-            let found = cache.and_then(|c| {
-                let cid = ClientOrderId::from(id.as_str());
-                if let Some(o) = c.order(&cid) {
-                    return order_to_status_report(&o, account_id);
-                }
-                let vid = VenueOrderId::from(id.as_str());
-                c.orders(None, None, None, None, None)
-                    .into_iter()
-                    .find(|o| o.venue_order_id() == Some(vid))
-                    .and_then(|o| order_to_status_report(&o, account_id))
-            });
-            serde_json::to_value(found)
-        }
-        StrategyQuery::History { .. } => {
-            let account_id = cache
-                .and_then(|c| c.account_for_venue(&instrument.id().venue).map(|a| a.id()))
-                .unwrap_or_else(|| nautilus_model::identifiers::AccountId::from("SIM-001"));
-            let orders: Vec<OrderStatusReport> = cache
-                .map(|c| {
-                    c.orders(None, Some(&instrument.id()), None, None, None)
-                        .into_iter()
-                        .filter_map(|o| order_to_status_report(&o, account_id))
-                        .collect()
-                })
-                .unwrap_or_default();
-            serde_json::to_value(orders)
-        }
-        StrategyQuery::Fills {
-            from_ms, to_ms, ..
-        } => {
-            validate_query_range(from_ms, to_ms)?;
-            let mut fills = Vec::new();
-            if let Some(c) = cache {
-                for order in c.orders(None, Some(&instrument.id()), None, None, None) {
-                    for event in order.events() {
-                        if let nautilus_model::events::OrderEventAny::Filled(f) = event {
-                            let ms = f.ts_event.as_millis();
-                            if from_ms.is_some_and(|s| ms < s) || to_ms.is_some_and(|e| ms > e) {
-                                continue;
-                            }
-                            let comm = f
-                                .commission
-                                .unwrap_or_else(|| Money::new(0.0, f.currency));
-                            fills.push(FillReport::new(
-                                f.account_id,
-                                f.instrument_id,
-                                f.venue_order_id,
-                                f.trade_id,
-                                f.order_side,
-                                f.last_qty,
-                                f.last_px,
-                                comm,
-                                f.liquidity_side,
-                                Some(f.client_order_id),
-                                None,
-                                f.ts_event,
-                                f.ts_init,
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
-            serde_json::to_value(fills)
-        }
-        StrategyQuery::Status => serde_json::to_value(RecoveryStatus {
-            state: RecoveryState::Ready,
-            pending_count: 0,
-            native_unconfirmed_count: 0,
-            account_configured: true,
-            execution_connected: true,
-            last_error: None,
-        }),
-        StrategyQuery::Pending => serde_json::to_value(PendingOrders {
-            total: 0,
-            orders: vec![],
-        }),
-        StrategyQuery::Risk => serde_json::to_value(velo_command::protocol::RiskStatus {
-            paused: false,
-            max_order_notional: None,
-            max_market_exposure: None,
-        }),
-        _ => {
-            return Err(error(
-                "unsupported_query",
-                "Query is unavailable during historical backtest/replay",
-            ));
-        }
-    }
-    .map_err(|e| error("strategy_query_serialization_failed", e.to_string()))?;
-
-    normalize_strategy_data(&mut data, None);
-    Ok(data)
 }
 
 async fn execute_strategy_query(
@@ -2684,7 +1962,8 @@ async fn execute_strategy_query(
         }
     };
 
-    let ser_err = |e: serde_json::Error| error("strategy_query_serialization_failed", e.to_string());
+    let ser_err =
+        |e: serde_json::Error| error("strategy_query_serialization_failed", e.to_string());
     let mut data = if let Some(exchange) = result.exchange {
         serde_json::to_value(exchange)
             .map_err(ser_err)?
@@ -2764,11 +2043,13 @@ fn evaluate_offline_paper_query(
             }));
         }
         "risk" => {
-            result.exchange = Some(ExchangeResult::RiskStatus(velo_command::protocol::RiskStatus {
-                paused: false,
-                max_order_notional: None,
-                max_market_exposure: None,
-            }));
+            result.exchange = Some(ExchangeResult::RiskStatus(
+                velo_command::protocol::RiskStatus {
+                    paused: false,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                },
+            ));
         }
         _ => {
             return Err(crate::command::unconfigured_account(
@@ -2780,7 +2061,9 @@ fn evaluate_offline_paper_query(
     Ok(result)
 }
 
-fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -> nautilus_model::data::QuoteTick {
+fn offline_paper_fixture_default_quote(
+    instrument_id: InstrumentId,
+) -> nautilus_model::data::QuoteTick {
     nautilus_model::data::QuoteTick::new(
         instrument_id,
         Price::from("50000.0"),
@@ -2790,194 +2073,6 @@ fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -> nautilus_
         1_700_000_000_000_000_000u64.into(),
         1_700_000_000_000_001_000u64.into(),
     )
-}
-
-fn build_settled_backtest_trade_result(
-    instrument: &InstrumentAny,
-    trade: &InFlightBacktestTrade,
-    cache: Option<&Cache>,
-) -> io::Result<(StrategyTradeResult, bool)> {
-    if let Some(err) = &trade.preflight_rejection {
-        return Ok((StrategyTradeResult::Error { error: err.clone() }, false));
-    }
-
-    if trade.is_batch {
-        let account_id = cache
-            .and_then(|c| c.account_for_venue(&instrument.id().venue).map(|a| a.id()))
-            .unwrap_or_else(|| nautilus_model::identifiers::AccountId::from("SIM-001"));
-        let mut accepted = 0usize;
-        let mut filled = 0usize;
-        let mut canceled = 0usize;
-        let mut denied = 0usize;
-        let mut rejected = 0usize;
-        let mut unknown = 0usize;
-        let mut items = Vec::with_capacity(trade.tracked_orders.len());
-
-        for planned in &trade.tracked_orders {
-            let cid = planned.client_order_id();
-            let cached_order = cache.and_then(|c| c.order(&cid));
-            let live_order: &OrderAny = cached_order.as_deref().unwrap_or(planned);
-            let outcome = match trade.outcomes.get(&cid) {
-                Some(BacktestLegOutcome::Accepted) => {
-                    match order_to_status_report(live_order, account_id) {
-                        Some(report)
-                            if matches!(
-                                report.order_status,
-                                OrderStatus::Canceled | OrderStatus::Expired
-                            ) =>
-                        {
-                            canceled += 1;
-                            OrderBatchOutcome::Canceled(report)
-                        }
-                        Some(report) if report.order_status == OrderStatus::Filled => {
-                            filled += 1;
-                            OrderBatchOutcome::Filled(report)
-                        }
-                        Some(report) => {
-                            accepted += 1;
-                            OrderBatchOutcome::Accepted(report)
-                        }
-                        None => {
-                            unknown += 1;
-                            OrderBatchOutcome::Unknown(error(
-                                "order_outcome_unknown",
-                                "Accepted order could not be converted to status report",
-                            ))
-                        }
-                    }
-                }
-                Some(BacktestLegOutcome::Filled) => {
-                    match order_to_status_report(live_order, account_id) {
-                        Some(report) if report.order_status == OrderStatus::Filled => {
-                            filled += 1;
-                            OrderBatchOutcome::Filled(report)
-                        }
-                        Some(report)
-                            if matches!(
-                                report.order_status,
-                                OrderStatus::Canceled | OrderStatus::Expired
-                            ) =>
-                        {
-                            canceled += 1;
-                            OrderBatchOutcome::Canceled(report)
-                        }
-                        Some(report) => {
-                            accepted += 1;
-                            OrderBatchOutcome::Accepted(report)
-                        }
-                        None => {
-                            unknown += 1;
-                            OrderBatchOutcome::Unknown(error(
-                                "order_outcome_unknown",
-                                "Filled order could not be converted to status report",
-                            ))
-                        }
-                    }
-                }
-                Some(BacktestLegOutcome::Canceled) => {
-                    match order_to_status_report(live_order, account_id) {
-                        Some(report) => {
-                            canceled += 1;
-                            OrderBatchOutcome::Canceled(report)
-                        }
-                        None => {
-                            unknown += 1;
-                            OrderBatchOutcome::Unknown(error(
-                                "order_outcome_unknown",
-                                "Canceled order could not be converted to status report",
-                            ))
-                        }
-                    }
-                }
-                Some(BacktestLegOutcome::Denied(reason)) => {
-                    denied += 1;
-                    OrderBatchOutcome::Denied(error("order_denied", reason.clone()))
-                }
-                Some(BacktestLegOutcome::Rejected(reason)) => {
-                    rejected += 1;
-                    OrderBatchOutcome::Rejected(error("order_rejected", reason.clone()))
-                }
-                None => {
-                    unknown += 1;
-                    OrderBatchOutcome::Unknown(error(
-                        "order_outcome_unknown",
-                        "Order did not reach a terminal or accepted outcome",
-                    ))
-                }
-            };
-            items.push(OrderBatchItem {
-                client_order_id: cid.to_string(),
-                outcome,
-            });
-        }
-
-        let exchange = ExchangeResult::OrderBatch(OrderBatchResult {
-            instrument: instrument.id(),
-            accepted,
-            filled,
-            canceled,
-            denied,
-            rejected,
-            unknown,
-            orders: items,
-        });
-        let dependency_succeeded = confirmed_trade(&exchange);
-
-        #[derive(serde::Serialize)]
-        struct TradeResultPayload {
-            simulated: bool,
-            exchange: Option<ExchangeResult>,
-            limit: Option<LimitResult>,
-            market_estimate: Option<MarketEstimate>,
-        }
-
-        let mut data = serde_json::to_value(TradeResultPayload {
-            simulated: true,
-            exchange: Some(exchange),
-            limit: None,
-            market_estimate: None,
-        })
-        .map_err(io::Error::other)?;
-        normalize_strategy_data(&mut data, None);
-        return Ok((
-            StrategyTradeResult::Ok {
-                data,
-                dependency_succeeded,
-            },
-            dependency_succeeded,
-        ));
-    }
-
-    for planned in &trade.tracked_orders {
-        let cid = planned.client_order_id();
-        match trade.outcomes.get(&cid) {
-            Some(BacktestLegOutcome::Denied(reason)) => {
-                return Ok((
-                    StrategyTradeResult::Error {
-                        error: error("order_denied", reason.clone()),
-                    },
-                    false,
-                ));
-            }
-            Some(BacktestLegOutcome::Rejected(reason)) => {
-                return Ok((
-                    StrategyTradeResult::Error {
-                        error: error("order_rejected", reason.clone()),
-                    },
-                    false,
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    Ok((
-        StrategyTradeResult::Ok {
-            data: json!({"simulated": true}),
-            dependency_succeeded: true,
-        },
-        true,
-    ))
 }
 
 async fn execute_strategy_trade(
@@ -3003,8 +2098,8 @@ async fn execute_strategy_trade(
                 (*environment == Environment::Paper, batch)
             }
             SupervisorBackend::OfflinePaperFixture => {
-                let quote = last_quote
-                    .or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
+                let quote =
+                    last_quote.or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
                 let planned = OrderPlanner::plan_batch(
                     &orders,
                     &PlanContext {
@@ -3154,354 +2249,6 @@ async fn execute_strategy_trade(
     Ok((data, dependency_succeeded))
 }
 
-fn confirmed_trade(exchange: &ExchangeResult) -> bool {
-    fn accepted(status: OrderStatus) -> bool {
-        !matches!(
-            status,
-            OrderStatus::Denied | OrderStatus::Rejected | OrderStatus::Voided
-        )
-    }
-    match exchange {
-        ExchangeResult::Order(order) => accepted(order.order_status),
-        ExchangeResult::OrderBatch(batch) => {
-            batch.denied == 0
-                && batch.rejected == 0
-                && batch.unknown == 0
-                && batch.canceled == 0
-                && batch.orders.iter().all(|item| match &item.outcome {
-                    OrderBatchOutcome::Accepted(o) => accepted(o.order_status),
-                    OrderBatchOutcome::Filled(o) => o.order_status == OrderStatus::Filled,
-                    OrderBatchOutcome::Canceled(_)
-                    | OrderBatchOutcome::Denied(_)
-                    | OrderBatchOutcome::Rejected(_)
-                    | OrderBatchOutcome::Unknown(_) => false,
-                })
-        }
-        ExchangeResult::Orders(orders) => orders.iter().all(|o| accepted(o.order_status)),
-        ExchangeResult::CancelBatch(batch) => {
-            batch.rejected == 0 && batch.unknown == 0 && batch.not_sent == 0
-        }
-        ExchangeResult::Scale(scale) => scale.orders.iter().all(|leg| {
-            matches!(&leg.outcome, ScaleOrderOutcome::Accepted(o) if accepted(o.order_status))
-        }),
-        ExchangeResult::Protection(legs) => legs.iter().all(|leg| {
-            leg.error.is_none() && leg.order.as_ref().is_some_and(|o| accepted(o.order_status))
-        }),
-        ExchangeResult::ProtectedEntry(entry) => {
-            entry.entry_error.is_none()
-                && entry
-                    .entry
-                    .as_ref()
-                    .is_some_and(|o| accepted(o.order_status))
-                && entry.legs.iter().all(|leg| {
-                    matches!(
-                        leg.state,
-                        AttachedProtectionState::WaitingForFill
-                            | AttachedProtectionState::Working
-                            | AttachedProtectionState::Finished
-                    ) && leg.error.is_none()
-                })
-        }
-        ExchangeResult::CloseBatch(batch) => {
-            batch.omitted == 0 && batch.items.iter().all(|item| !item.outcome.is_incomplete())
-        }
-        _ => true,
-    }
-}
-
-fn trade_expression(trade: StrategyTrade) -> Result<(ActionKind, String), CommandError> {
-    let side_text = |side| match side {
-        OrderSide::Buy => "buy",
-        OrderSide::Sell => "sell",
-    };
-    let (kind, mut expression, reduce_only) = match trade {
-        StrategyTrade::Market {
-            side,
-            amount,
-            slippage_bps,
-            sl,
-            tp,
-            reduce_only,
-        } => {
-            let mut expression = format!("market {} {}", side_text(side), trade_number(&amount)?);
-            let slippage = slippage_bps.map(|bps| format!("{bps}bps"));
-            append_trade_options(
-                &mut expression,
-                &[
-                    ("slippage", slippage.as_deref()),
-                    ("sl", sl.as_deref()),
-                    ("tp", tp.as_deref()),
-                ],
-            )?;
-            (ActionKind::Market, expression, reduce_only)
-        }
-        StrategyTrade::Limit {
-            side,
-            amount,
-            price,
-            tif,
-            sl,
-            tp,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "limit {} {} at {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&price)?
-            );
-            if let Some(tif) = tif {
-                expression.push_str(" tif ");
-                expression.push_str(tif.as_str());
-            }
-            append_trade_options(
-                &mut expression,
-                &[("sl", sl.as_deref()), ("tp", tp.as_deref())],
-            )?;
-            (ActionKind::Limit, expression, reduce_only)
-        }
-        StrategyTrade::Stop {
-            side,
-            amount,
-            trigger,
-            limit_price,
-            reduce_only,
-        } => {
-            let mut expression = format!("stop {}", side_text(side));
-            append_trade_options(
-                &mut expression,
-                &[
-                    ("", amount.as_deref()),
-                    ("at", Some(&trigger)),
-                    ("limit", limit_price.as_deref()),
-                ],
-            )?;
-            (ActionKind::Stop, expression, reduce_only)
-        }
-        StrategyTrade::Take {
-            side,
-            amount,
-            trigger,
-            limit_price,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "take {} {} at {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&trigger)?
-            );
-            append_trade_options(&mut expression, &[("limit", limit_price.as_deref())])?;
-            (ActionKind::Take, expression, reduce_only)
-        }
-        StrategyTrade::Scale {
-            side,
-            amount,
-            slices,
-            from,
-            to,
-            cubic,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "scale {} {} into {slices} from {} to {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&from)?,
-                trade_number(&to)?
-            );
-            append_trade_options(&mut expression, &[("cubic", cubic.as_deref())])?;
-            (ActionKind::Scale, expression, reduce_only)
-        }
-        StrategyTrade::Twap {
-            side,
-            amount,
-            minutes,
-            randomize,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "twap {} {} over {minutes}",
-                side_text(side),
-                trade_number(&amount)?
-            );
-            if randomize {
-                expression.push_str(" randomize");
-            }
-            (ActionKind::Twap, expression, reduce_only)
-        }
-        StrategyTrade::Trailing {
-            side,
-            amount,
-            distance,
-            activation_price,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "trailing {} {} by {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&distance)?
-            );
-            append_trade_options(
-                &mut expression,
-                &[("activate", activation_price.as_deref())],
-            )?;
-            (ActionKind::Trailing, expression, reduce_only)
-        }
-        StrategyTrade::Cancel { order_id } => {
-            validate_order_id(&order_id)?;
-            (ActionKind::Cancel, format!("cancel {order_id}"), false)
-        }
-        StrategyTrade::Amend {
-            order_id,
-            price,
-            amount,
-        } => {
-            validate_order_id(&order_id)?;
-            let mut expression = format!("amend {order_id}");
-            append_trade_options(
-                &mut expression,
-                &[("at", price.as_deref()), ("size", amount.as_deref())],
-            )?;
-            (ActionKind::Amend, expression, false)
-        }
-        StrategyTrade::CancelAll {} => (ActionKind::Cancel, "cancel all".to_owned(), false),
-        StrategyTrade::CancelTwap { twap_id } => {
-            if twap_id.len() > 20
-                || !twap_id.bytes().all(|b| b.is_ascii_digit())
-                || !twap_id.parse::<u64>().is_ok_and(|id| id > 0)
-            {
-                return Err(error("invalid_argument", "Expected a positive TWAP ID"));
-            }
-            (ActionKind::Cancel, format!("cancel twap {twap_id}"), false)
-        }
-        StrategyTrade::Close { amount } => {
-            let mut expression = "close".to_owned();
-            append_trade_options(&mut expression, &[("", amount.as_deref())])?;
-            (ActionKind::Close, expression, false)
-        }
-        StrategyTrade::Protect { amount, sl, tp } => {
-            let mut expression = "protect".to_owned();
-            append_trade_options(
-                &mut expression,
-                &[
-                    ("", amount.as_deref()),
-                    ("sl", Some(&sl)),
-                    ("tp", Some(&tp)),
-                ],
-            )?;
-            (ActionKind::Protect, expression, false)
-        }
-        StrategyTrade::Batch { .. } => {
-            return Err(error(
-                "internal",
-                "Batch trades are planned directly without DSL text round-tripping",
-            ));
-        }
-    };
-    if reduce_only {
-        expression.push_str(" reduce");
-    }
-    Ok((kind, expression))
-}
-
-fn append_trade_options(
-    expression: &mut String,
-    options: &[(&str, Option<&str>)],
-) -> Result<(), CommandError> {
-    for &(name, value) in options {
-        if let Some(value) = value {
-            expression.push(' ');
-            if !name.is_empty() {
-                expression.push_str(name);
-                expression.push(' ');
-            }
-            expression.push_str(trade_number(value)?);
-        }
-    }
-    Ok(())
-}
-
-fn trade_number(value: &str) -> Result<&str, CommandError> {
-    let decimal = value
-        .strip_suffix(['$', '%'])
-        .or_else(|| value.strip_suffix("bps"))
-        .unwrap_or(value);
-    if value.len() > 40
-        || !decimal.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || Decimal::from_str_exact(decimal).is_err()
-    {
-        return Err(error(
-            "invalid_argument",
-            "Expected a single decimal trade argument",
-        ));
-    }
-    Ok(value)
-}
-
-fn validate_order_id(id: &str) -> Result<(), CommandError> {
-    if id.is_empty() || id.len() > 64 {
-        return Err(error(
-            "invalid_argument",
-            "Expected a valid venue or client order ID",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_query_range(start_ms: Option<u64>, end_ms: Option<u64>) -> Result<(), CommandError> {
-    let message = match (start_ms, end_ms) {
-        (Some(0), _) | (_, Some(0)) => "Expected a positive Unix timestamp in milliseconds",
-        (None, Some(_)) => "Specify from_ms before to_ms",
-        (Some(start), Some(end)) if start > end => {
-            "The end timestamp must be at or after the start timestamp"
-        }
-        _ => return Ok(()),
-    };
-    Err(error("invalid_argument", message))
-}
-
-fn normalize_strategy_data(value: &mut Value, field: Option<&str>) {
-    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                normalize_strategy_data(item, None);
-            }
-        }
-        Value::Object(fields) => {
-            for (field, value) in fields {
-                normalize_strategy_data(value, Some(field));
-            }
-        }
-        Value::Number(number)
-            if matches!(
-                field,
-                Some(
-                    "ts_event"
-                        | "ts_init"
-                        | "ts_last"
-                        | "ts_accepted"
-                        | "ts_triggered"
-                        | "expire_time"
-                        | "oid"
-                        | "twap_id"
-                        | "order_id"
-                )
-            ) || number
-                .as_u64()
-                .is_some_and(|v| v > MAX_SAFE_INTEGER)
-                || number
-                    .as_i64()
-                    .is_some_and(|v| v.unsigned_abs() > MAX_SAFE_INTEGER) =>
-        {
-            *value = Value::String(number.to_string());
-        }
-        _ => {}
-    }
-}
-
 fn select_run<'a>(
     entries: &'a VecDeque<ManagedRun>,
     target: &str,
@@ -3528,7 +2275,12 @@ fn select_run<'a>(
     }
     selected
         .or_else(|| entries.iter().find(|run| run.status.borrow().name == name))
-        .ok_or_else(|| error("strategy_not_found", format!("No strategy run matches {target}")))
+        .ok_or_else(|| {
+            error(
+                "strategy_not_found",
+                format!("No strategy run matches {target}"),
+            )
+        })
 }
 
 async fn send_control(
@@ -3617,71 +2369,6 @@ fn strategy_host_executable(daemon: &Path) -> Result<PathBuf, CommandError> {
     ))
 }
 
-struct StagedStrategy {
-    source: NamedTempFile,
-    indicators: Option<TempDir>,
-}
-
-fn resolve_start_workdir(workdir: &Path) -> Result<PathBuf, CommandError> {
-    if !workdir.is_absolute() {
-        return Err(error(
-            "invalid_workdir",
-            "Expected an absolute workspace path",
-        ));
-    }
-    resolve_workdir(workdir).map_err(|failure| {
-        error(
-            "invalid_workdir",
-            format!("Could not open workspace {}: {failure}", workdir.display()),
-        )
-    })
-}
-
-fn stage_source(name: &str, workdir: Option<&Path>) -> io::Result<(StagedStrategy, String)> {
-    let directory = match workdir {
-        Some(workdir) => workspace_subdirectory(workdir, "strategies")?,
-        None => default_strategy_directory().canonicalize()?,
-    };
-    let path = directory.join(format!("{name}.ts")).canonicalize()?;
-    if !path.starts_with(&directory) || !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Strategy source must be a local file inside the strategy directory",
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_SOURCE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Strategy source exceeds 256 KiB",
-        ));
-    }
-    let mut source = tempfile::Builder::new()
-        .prefix("velo-strategy-")
-        .suffix(".ts")
-        .tempfile()?;
-    source.write_all(&bytes)?;
-    source.flush()?;
-    let modules = indicator_registry::available_modules(workdir)?;
-    let indicators = if modules.is_empty() {
-        None
-    } else {
-        let snapshot = tempfile::Builder::new()
-            .prefix("velo-indicators-")
-            .tempdir()?;
-        for (name, path) in modules {
-            let module = indicator_registry::read_module(&path)?;
-            fs::write(snapshot.path().join(format!("{name}.ts")), module)?;
-        }
-        Some(snapshot)
-    };
-    let staged = StagedStrategy { source, indicators };
-    Ok((staged, format!("{:x}", Sha256::digest(bytes))))
-}
-
 fn stop_outcome(
     reply: Option<ControlReply>,
     result: io::Result<()>,
@@ -3690,38 +2377,12 @@ fn stop_outcome(
         if let Some(reply) = reply {
             let _ = reply.send(Err(error(
                 "strategy_stop_failed",
-                bounded(&failure.to_string()),
+                bounded_message(&failure.to_string()),
             )));
         }
         return Err(failure);
     }
     Ok(reply)
-}
-
-fn publish(
-    status: &watch::Sender<StrategyStatus>,
-    recent: &mut VecDeque<String>,
-    logs: Vec<String>,
-    update: impl FnOnce(&mut StrategyStatus),
-) {
-    for message in logs {
-        if recent.len() == MAX_LOGS {
-            recent.pop_front();
-        }
-        recent.push_back(bounded(&message));
-    }
-    status.send_modify(|current| {
-        current.recent_logs = recent.iter().cloned().collect();
-        update(current);
-    });
-}
-
-fn bounded(message: &str) -> String {
-    message
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(MAX_MESSAGE_CHARS)
-        .collect()
 }
 
 fn callback_timed_out(_: tokio::time::error::Elapsed) -> io::Error {
@@ -3743,42 +2404,4 @@ fn instrument_required() -> CommandError {
 
 fn error(code: &'static str, message: impl Into<String>) -> CommandError {
     CommandError::new(code, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounded_trade_outcome_history_evicts_oldest_while_preserving_active_deps() {
-        let mut history = BoundedTradeOutcomeHistory::new(4);
-        let mut pinned = HashSet::new();
-        pinned.insert(1); // Trade 1 is still referenced by an active `after` dependency
-
-        for id in 1..=100 {
-            history.insert(id, id % 2 == 1, &pinned);
-            assert!(
-                history.len() <= 4,
-                "history grew past bound at id {id}: len={}",
-                history.len()
-            );
-        }
-
-        // Pinned active dependency (1) MUST survive eviction, and newest entries (98..=100) remain.
-        assert_eq!(history.get(1), Some(true));
-        assert_eq!(history.get(98), Some(false));
-        assert_eq!(history.get(99), Some(true));
-        assert_eq!(history.get(100), Some(false));
-        // Unpinned old entries were evicted.
-        assert_eq!(history.get(2), None);
-        assert_eq!(history.get(50), None);
-
-        // Once trade 1 is no longer pinned, subsequent inserts evict it cleanly.
-        pinned.clear();
-        for id in 101..=110 {
-            history.insert(id, true, &pinned);
-        }
-        assert_eq!(history.len(), 4);
-        assert_eq!(history.get(1), None);
-    }
 }

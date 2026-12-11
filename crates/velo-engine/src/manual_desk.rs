@@ -100,21 +100,39 @@ impl ManualDeskWaiters {
         Self::default()
     }
 
-    pub fn register_order(&self, client_order_id: ClientOrderId) -> oneshot::Receiver<ManualOrderAck> {
+    pub fn register_order(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> oneshot::Receiver<ManualOrderAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner.borrow_mut().order_acks.insert(client_order_id, tx);
+        self.inner
+            .borrow_mut()
+            .order_acks
+            .insert(client_order_id, tx);
         rx
     }
 
-    pub fn register_cancel(&self, client_order_id: ClientOrderId) -> oneshot::Receiver<ManualActionAck> {
+    pub fn register_cancel(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> oneshot::Receiver<ManualActionAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner.borrow_mut().cancel_acks.insert(client_order_id, tx);
+        self.inner
+            .borrow_mut()
+            .cancel_acks
+            .insert(client_order_id, tx);
         rx
     }
 
-    pub fn register_modify(&self, client_order_id: ClientOrderId) -> oneshot::Receiver<ManualActionAck> {
+    pub fn register_modify(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> oneshot::Receiver<ManualActionAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner.borrow_mut().modify_acks.insert(client_order_id, tx);
+        self.inner
+            .borrow_mut()
+            .modify_acks
+            .insert(client_order_id, tx);
         rx
     }
 
@@ -177,7 +195,7 @@ impl VeloManualDesk {
         }
     }
 
-    pub(crate) fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
+    pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
         if self.paper_quote_instruments.insert(instrument_id) {
             self.subscribe_quotes(instrument_id, None, None);
         }
@@ -234,7 +252,8 @@ impl VeloManualDesk {
                 .and_then(Order::order_list_id)
                 .map(|list_id| db.stage_order_list(list_id, orders.len()))
         });
-        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
+        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
+        {
             for cid in &cids {
                 self.waiters.resolve_order(
                     cid,
