@@ -14,7 +14,8 @@ use nautilus_model::{
     data::{Data, QuoteTick},
     enums::{OrderSide, OrderStatus, TimeInForce},
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
-    orders::{MarketOrder, OrderAny},
+    instruments::Instrument,
+    orders::{MarketOrder, Order, OrderAny},
     types::{Currency, Money, Price, Quantity},
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -29,7 +30,7 @@ use velod::{
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
         VeloStrategyBridge,
     },
-    live_host::LiveNodeHost,
+    live_host::{LiveNodeContext, LiveNodeHost},
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
 
@@ -192,23 +193,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     .await
                     .expect("Paper stopped receiving quotes after removing the strategy");
 
-                    ctx.controller
-                        .borrow()
-                        .stop_strategy(&StrategyId::from(MANUAL_DESK_STRATEGY_ID))
-                        .unwrap();
-                    assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 0);
-                    timeout(Duration::from_secs(3), async {
-                        while ctx
-                            .data_engine
-                            .borrow()
-                            .subscribed_quotes()
-                            .contains(&btc_id)
-                        {
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                        }
-                    })
-                    .await
-                    .expect("Stopping the final owner did not release the market stream");
+                    check_paper_batch_quote_lifetime(&ctx, btc_id).await;
                     Ok(())
                 })
                 .await
@@ -225,6 +210,134 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
     if let Err(msg) = rx.blocking_recv().unwrap() {
         panic!("Paper LiveNode test panicked: {msg}");
     }
+}
+
+async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: InstrumentId) {
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+
+    let eth = ctx.resolve_instrument("ETH").unwrap();
+    let eth_id = eth.id();
+    let eth_topic = get_quotes_topic(eth_id);
+    let make_bridge = |strategy_id, quotes| {
+        let (market_tx, market_rx) = mpsc::channel(32);
+        let (exec_tx, _) = mpsc::unbounded_channel();
+        let bridge = VeloStrategyBridge::new_live(
+            strategy_id,
+            BridgeSubscriptions {
+                instrument_id: eth_id,
+                quotes,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![],
+            },
+            market_tx,
+            exec_tx,
+            BridgeLiveWaiters::new(),
+            ctx.risk_gate(),
+            None,
+            BridgeTelemetry::default(),
+        );
+        (bridge, market_rx)
+    };
+
+    let batch_id = StrategyId::from("VELO-PAPER-BATCH");
+    let (bridge, mut market_rx) = make_bridge(batch_id, false);
+    ctx.attach_strategy(bridge).unwrap();
+    assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 0);
+    assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [btc_id]);
+
+    let legs = ["2900", "2800"].map(|price| StrategyBatchOrder::Limit {
+        side: OrderSide::Buy,
+        amount: "0.0200".into(),
+        price: price.into(),
+        tif: Some(StrategyTimeInForce::Gtc),
+        reduce_only: false,
+    });
+    let receipt = ctx.execute_strategy_batch(batch_id, &legs, &eth).await.unwrap();
+    assert_eq!(receipt.accepted, 2, "{receipt:?}");
+    assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
+    let first_id = ClientOrderId::from(receipt.orders[0].client_order_id.as_str());
+    let second_id = ClientOrderId::from(receipt.orders[1].client_order_id.as_str());
+    assert!(matches!(
+        market_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    ctx.remove_strategy(&batch_id).unwrap();
+    assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
+    {
+        let cache = ctx.cache.borrow();
+        assert!(cache.order(&first_id).unwrap().is_open());
+        assert!(cache.order(&second_id).unwrap().is_open());
+    }
+    let previous = ctx.cache.borrow().quote(&eth_id).unwrap().ts_init;
+    let quote = timeout(Duration::from_secs(3), async {
+        loop {
+            let quote = *ctx.cache.borrow().quote(&eth_id).unwrap();
+            if quote.ts_init > previous {
+                break quote;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("The ETH stream stopped with strategy orders still resting");
+
+    // Cross the first leg using a fresh quote after its strategy has been removed.
+    let cross = QuoteTick {
+        bid_price: Price::from("2849.00"),
+        ask_price: Price::from("2850.00"),
+        ts_event: (quote.ts_event.as_u64() + 1).into(),
+        ts_init: (quote.ts_init.as_u64() + 1).into(),
+        ..quote
+    };
+    ctx.data_engine.borrow_mut().process_data(Data::Quote(cross));
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if ctx.cache.borrow().order(&first_id).unwrap().status() == OrderStatus::Filled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("The resting batch order did not fill after removing its strategy");
+    assert!(ctx.cache.borrow().order(&second_id).unwrap().is_open());
+
+    // The BTC observer was removed first. For ETH, release the desk first.
+    let observer_id = StrategyId::from("VELO-PAPER-OBSERVER");
+    let (observer, mut observer_rx) = make_bridge(observer_id, true);
+    ctx.attach_strategy(observer).unwrap();
+    assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 2);
+    ctx.controller
+        .borrow()
+        .stop_strategy(&StrategyId::from(MANUAL_DESK_STRATEGY_ID))
+        .unwrap();
+    assert_eq!(
+        msgbus::exact_subscriber_count_quotes(get_quotes_topic(btc_id)),
+        0
+    );
+    assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
+    let update = timeout(Duration::from_secs(3), observer_rx.recv())
+        .await
+        .expect("Desk cleanup stopped the ETH observer");
+    assert!(matches!(update, Some(BridgeMarketEvent::Quote(q)) if q.instrument_id == eth_id));
+    timeout(Duration::from_secs(3), async {
+        while ctx.data_engine.borrow().subscribed_quotes() != [eth_id] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Desk cleanup did not release BTC while preserving ETH");
+    ctx.remove_strategy(&observer_id).unwrap();
+    assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 0);
+    timeout(Duration::from_secs(3), async {
+        while !ctx.data_engine.borrow().subscribed_quotes().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Stopping the final owner did not release the market stream");
 }
 
 #[test]

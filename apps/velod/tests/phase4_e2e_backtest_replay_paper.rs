@@ -1057,6 +1057,101 @@ fn e2e_paper_manual_order_receives_fresh_quotes_without_a_strategy() {
 }
 
 #[test]
+fn e2e_paper_startup_trades_keep_the_execution_quote_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("consume_ask.ts"),
+        r#"
+export default {
+  on_start(ctx) {
+    void ctx.trade.market({ side: "BUY", amount: "5" }).then((reply) => {
+      const order = reply.exchange?.data;
+      ctx.log(`initial status=${order?.order_status} filled=${order?.filled_qty}`);
+    });
+  },
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("follow_up.ts"),
+        r#"
+export default {
+  on_start(ctx) {
+    const buy = ctx.trade.market({ side: "BUY", amount: "0.01" });
+    void buy.then((reply) => {
+      const order = reply.exchange?.data;
+      ctx.log(`follow_up status=${order?.order_status} filled=${order?.filled_qty}`);
+    });
+    void ctx.trade.limit({ side: "BUY", amount: "0.02", price: "3001", tif: "gtc", after: buy })
+      .then((reply) => ctx.log(`dependent_order=${reply.exchange?.data?.venue_order_id}`))
+      .catch((err) => ctx.log(`dependent_error=${err?.code}`));
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(dir.path()),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, first) = daemon.cli("strat start consume_ask for eth");
+    let first_id = first["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    let first_run = daemon.strategy_until(first_id, |run| {
+        run["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter().any(|log| log == "initial status=FILLED filled=5.0000")
+        })
+    });
+    assert_eq!(first_run["quotes_processed"], 0, "{first_run}");
+
+    // Let the fixture cycle through all five prices without attaching an observer.
+    std::thread::sleep(Duration::from_millis(600));
+    let (_, second) = daemon.cli("strat start follow_up for eth");
+    let second_id = second["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    let second_run = daemon.strategy_until(second_id, |run| {
+        run["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter().filter_map(Value::as_str).any(|log| {
+                log.starts_with("dependent_order=") || log.starts_with("dependent_error=")
+            })
+        })
+    });
+    let logs: Vec<_> = second_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs.contains(&"follow_up status=FILLED filled=0.0100"),
+        "The startup IOC did not fill from a fresh quote: {second_run}"
+    );
+    assert_eq!(second_run["quotes_processed"], 0, "{second_run}");
+    let order_id = logs
+        .iter()
+        .find_map(|log| log.strip_prefix("dependent_order="))
+        .expect("The market order should release its dependent limit");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, readback) = daemon.cli(&format!("query order {order_id} for eth"));
+        let order = &readback["result"]["exchange"]["data"];
+        if order["order_status"] == "FILLED" {
+            assert_eq!(order["filled_qty"], "0.0200", "{order}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "Dependent limit did not fill: {order}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
     for (amendment, price, total, remaining) in [
         ("size 9", "3001.00", "14.0000", "9.0000"),

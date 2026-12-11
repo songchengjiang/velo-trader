@@ -29,9 +29,11 @@ use nautilus_backtest::{
     execution_client::BacktestExecutionClient,
 };
 use nautilus_common::{
+    actor::registry::try_get_actor_unchecked,
     cache::{Cache, CacheView},
     clients::{DataClient, ExecutionClient},
     clock::{Clock, VirtualClock},
+    component::Component,
     factories::{ClientConfig, DataClientFactory, SimulatedExecutionClientFactory},
     live::runner::{get_data_event_sender, get_exec_event_sender},
     messages::{
@@ -57,7 +59,10 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
+use ustr::Ustr;
 use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
+
+use crate::manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk};
 
 /// Configuration passed into [`VeloPaperExecClientFactory`].
 #[derive(Clone, Debug)]
@@ -237,6 +242,18 @@ impl LiveSimulatedPaperClient {
         }
         last_quotes.insert(quote.instrument_id, quote);
         Ok(())
+    }
+
+    fn schedule_submission_flush(&self, instrument_id: InstrumentId) {
+        // Paper orders can outlive their originating strategy. Keep the routed
+        // quote stream with the permanent desk for both manual and strategy orders.
+        let desk_id = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+        if let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&desk_id)
+            && desk.is_running()
+        {
+            desk.pin_paper_quotes(instrument_id);
+        }
+        self.schedule_flush(Some(instrument_id));
     }
 
     fn schedule_flush(&self, instrument_id: Option<InstrumentId>) {
@@ -419,14 +436,14 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let inst = cmd.instrument_id;
         self.inner.submit_order(cmd)?;
-        self.schedule_flush(Some(inst));
+        self.schedule_submission_flush(inst);
         Ok(())
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let inst = cmd.instrument_id;
         self.inner.submit_order_list(cmd)?;
-        self.schedule_flush(Some(inst));
+        self.schedule_submission_flush(inst);
         Ok(())
     }
 
