@@ -1431,3 +1431,159 @@ fn batch_order_list_sends_single_ws_action_with_persistence_and_partial_rejectio
         ws_task.abort();
     });
 }
+
+#[test]
+fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
+    use tokio::sync::mpsc;
+    use velo_command::{
+        protocol::OrderBatchOutcome,
+        strategy::{StrategyBatchOrder, StrategyTimeInForce},
+    };
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            // Seed deterministic exact bid=50000.00 / ask=50000.00 quote in LiveNode Cache
+            // so each market leg's outbound Hyperliquid IOC limit price is exact.
+            ctx.cache
+                .borrow_mut()
+                .add_quote(QuoteTick::new(
+                    btc.id(),
+                    Price::from("50000.00"),
+                    Price::from("50000.00"),
+                    Quantity::from("1.0000"),
+                    Quantity::from("1.0000"),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                ))
+                .unwrap();
+
+            let sid = StrategyId::from("VELO-STRAT-BATCH-SLIPPAGE");
+            let (market_tx, _market_rx) = mpsc::channel(64);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            // Batch containing 4 market legs with DIFFERENT slippage settings + 1 limit leg:
+            //   leg 0: BUY market 10 bps  -> 50000 * (1 + 0.001) = 50050
+            //   leg 1: BUY market 200 bps -> 50000 * (1 + 0.020) = 51000
+            //   leg 2: BUY market default (50 bps)  -> 50000 * (1 + 0.005) = 50250
+            //   leg 3: SELL market 20 bps -> 50000 * (1 - 0.002) = 49900
+            //   leg 4: BUY limit @ 48000  -> 48000 (unaffected by slippage)
+            let legs = vec![
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(10),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(200),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: None,
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(20),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48000".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+
+            let batch = ctx.execute_strategy_batch(sid, &legs, &btc).await.unwrap();
+            assert_eq!(batch.orders.len(), 5);
+            assert_eq!(batch.accepted, 5, "all 5 legs should be accepted: {batch:?}");
+            assert!(
+                batch
+                    .orders
+                    .iter()
+                    .all(|o| matches!(o.outcome, OrderBatchOutcome::Accepted(_)))
+            );
+
+            let order_actions: Vec<Value> = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .collect();
+            assert_eq!(order_actions.len(), 1, "Must pack into 1 WS order action");
+            let wire_orders = order_actions[0]["orders"].as_array().unwrap();
+            assert_eq!(wire_orders.len(), 5);
+
+            let wire_prices: Vec<&str> = wire_orders
+                .iter()
+                .map(|o| o["p"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                wire_prices,
+                vec!["50050", "51000", "50250", "49900", "48000"],
+                "Each market leg must derive its outbound IOC limit price from its own slippage_bps cap"
+            );
+            for idx in 0..4 {
+                assert_eq!(
+                    wire_orders[idx]["t"]["limit"]["tif"].as_str(),
+                    Some("Ioc"),
+                    "Market leg {idx} must be IOC"
+                );
+            }
+            assert_eq!(
+                wire_orders[4]["t"]["limit"]["tif"].as_str(),
+                Some("Gtc"),
+                "Limit leg must retain GTC"
+            );
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}

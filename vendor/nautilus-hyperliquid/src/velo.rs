@@ -76,6 +76,9 @@ pub const PARAMS_CLOSE_POSITION: &str = "close_position";
 /// Optional explicit order-list grouping override (`"na"`, `"normalTpsl"`, `"positionTpsl"`).
 pub const PARAMS_GROUPING: &str = "grouping";
 
+/// Optional per-order market slippage map (`{ "<client_order_id>": <bps> }`) for `SubmitOrderList`.
+pub const PARAMS_ORDER_SLIPPAGE_BPS: &str = "market_order_slippage_bps_by_client_order_id";
+
 /// Optional exact decimal percentage override for trailing stop retracement (e.g. `"1.25"`).
 pub const PARAMS_TRAILING_RETRACEMENT_PCT: &str = "trailing_retracement_pct";
 

@@ -190,6 +190,20 @@ impl HyperliquidExecutionClient {
             .map_or(self.config.market_order_slippage_bps, |v| v as u32)
     }
 
+    fn resolve_order_slippage_bps(
+        &self,
+        params: Option<&Params>,
+        client_order_id: ClientOrderId,
+        fallback_bps: u32,
+    ) -> u32 {
+        params
+            .and_then(|p| p.get(crate::velo::PARAMS_ORDER_SLIPPAGE_BPS))
+            .and_then(|v| v.as_object())
+            .and_then(|map| map.get(client_order_id.as_str()))
+            .and_then(|v| v.as_u64())
+            .map_or(fallback_bps, |v| v as u32)
+    }
+
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         validate_order_for_hyperliquid(order)?;
         anyhow::ensure!(
@@ -1460,7 +1474,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let mut hyperliquid_orders = Vec::new();
 
         for order in &orders {
-            match self.order_request(order, slippage_bps) {
+            let order_slippage_bps = self.resolve_order_slippage_bps(
+                cmd.params.as_ref(),
+                order.client_order_id(),
+                slippage_bps,
+            );
+            match self.order_request(order, order_slippage_bps) {
                 Ok(mut request) => {
                     if close_position
                         && let Err(e) = apply_close_position_semantics(order, &mut request)

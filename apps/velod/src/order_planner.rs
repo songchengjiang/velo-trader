@@ -25,8 +25,8 @@ use velo_command::{
     strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce},
 };
 use velo_venues::{
-    PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_TRAILING_RETRACEMENT_PCT,
-    PARAMS_TRAILING_RETRACEMENT_PX,
+    PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_ORDER_SLIPPAGE_BPS,
+    PARAMS_TRAILING_RETRACEMENT_PCT, PARAMS_TRAILING_RETRACEMENT_PX,
 };
 
 use crate::risk_gate::ProposedRiskOrder;
@@ -221,7 +221,7 @@ impl OrderPlanner {
         let order_list_id = OrderListId::from(format!("OL-BATCH-{}", UUID4::new()).as_str());
         let mut orders = Vec::with_capacity(legs.len());
         let mut risk = Vec::with_capacity(legs.len());
-        let mut slippage_bps: Option<u32> = None;
+        let mut slippage_by_cid = serde_json::Map::new();
 
         for leg in legs {
             match leg {
@@ -288,7 +288,7 @@ impl OrderPlanner {
                     let qty = resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?;
                     let cid = next_client_order_id("BMK");
                     if let Some(bps) = leg_slippage {
-                        slippage_bps = Some(slippage_bps.map_or(*bps, |prev| prev.max(*bps)));
+                        slippage_by_cid.insert(cid.to_string(), json!(*bps));
                     }
                     orders.push(OrderAny::Market(MarketOrder::new(
                         ctx.trader_id,
@@ -515,17 +515,15 @@ impl OrderPlanner {
             }
         }
 
-        let params: Params = match slippage_bps {
-            Some(bps) => serde_json::from_value(json!({
-                PARAMS_GROUPING: "na",
-                "market_order_slippage_bps": bps,
-            }))
-            .unwrap(),
-            None => serde_json::from_value(json!({
-                PARAMS_GROUPING: "na",
-            }))
-            .unwrap(),
-        };
+        let mut params_obj = serde_json::Map::new();
+        params_obj.insert(PARAMS_GROUPING.to_owned(), json!("na"));
+        if !slippage_by_cid.is_empty() {
+            params_obj.insert(
+                PARAMS_ORDER_SLIPPAGE_BPS.to_owned(),
+                serde_json::Value::Object(slippage_by_cid),
+            );
+        }
+        let params: Params = serde_json::from_value(serde_json::Value::Object(params_obj)).unwrap();
 
         Ok(PlannedSubmission::List {
             orders,
@@ -1691,6 +1689,18 @@ mod tests {
                 slippage_bps: Some(15),
                 reduce_only: false,
             },
+            StrategyBatchOrder::Market {
+                side: OrderSide::Sell,
+                amount: "0.01".into(),
+                slippage_bps: Some(80),
+                reduce_only: false,
+            },
+            StrategyBatchOrder::Market {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                slippage_bps: None,
+                reduce_only: false,
+            },
         ];
         let PlannedSubmission::List {
             orders,
@@ -1700,15 +1710,40 @@ mod tests {
         else {
             panic!("expected PlannedSubmission::List");
         };
-        assert_eq!(orders.len(), 3);
-        assert_eq!(risk.len(), 3);
+        assert_eq!(orders.len(), 5);
+        assert_eq!(risk.len(), 5);
         let list_id = orders[0].order_list_id().expect("shared order_list_id");
         assert!(orders.iter().all(|o| o.order_list_id() == Some(list_id)));
         assert!(orders[0].is_post_only());
         assert!(!orders[1].is_post_only());
         let p = params.expect("batch params");
         assert_eq!(p.get_str(PARAMS_GROUPING), Some("na"));
-        assert_eq!(p.get_u64("market_order_slippage_bps"), Some(15));
+        assert_eq!(
+            p.get_u64("market_order_slippage_bps"),
+            None,
+            "Batch params must not collapse per-leg market slippage into a single batch-wide cap"
+        );
+        let per_leg = p
+            .get(PARAMS_ORDER_SLIPPAGE_BPS)
+            .and_then(|v| v.as_object())
+            .expect("per-leg slippage map must be present");
+        assert_eq!(
+            per_leg
+                .get(orders[2].client_order_id().as_str())
+                .and_then(|v| v.as_u64()),
+            Some(15)
+        );
+        assert_eq!(
+            per_leg
+                .get(orders[3].client_order_id().as_str())
+                .and_then(|v| v.as_u64()),
+            Some(80)
+        );
+        assert_eq!(
+            per_leg.get(orders[4].client_order_id().as_str()),
+            None,
+            "Market leg without explicit slippage must fall back to client default"
+        );
     }
 
     #[test]
