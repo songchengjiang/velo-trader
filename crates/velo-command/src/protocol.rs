@@ -118,8 +118,8 @@ pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
         .filter(|amount| *amount > Decimal::ZERO)
 }
 
-/// Validates a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) with a positive limit,
-/// valid minutes/seconds (`00..59`), and positive total interval duration.
+/// Validates a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) with a positive limit
+/// and positive total interval duration (matching `velod::live_host::validate_order_rate_limit`).
 pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     let invalid = || {
@@ -145,7 +145,7 @@ pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
         .next()
         .and_then(|p| p.parse::<u64>().ok())
         .ok_or_else(invalid)?;
-    if parts.next().is_some() || minutes >= 60 || seconds >= 60 {
+    if parts.next().is_some() {
         return Err(invalid());
     }
     let interval_secs = hours
@@ -852,12 +852,18 @@ mod tests {
             validate_order_rate_limit(" 400/00:01:30 ").unwrap(),
             "400/00:01:30"
         );
+        assert_eq!(
+            validate_order_rate_limit("100/00:00:60").unwrap(),
+            "100/00:00:60"
+        );
+        assert_eq!(
+            validate_order_rate_limit("100/00:60:00").unwrap(),
+            "100/00:60:00"
+        );
         for bad in [
             "bogus",
             "0/00:00:01",
             "100/00:00:00",
-            "100/00:60:00",
-            "100/00:00:60",
             "100/00:01",
             "100/00:00:01:00",
         ] {

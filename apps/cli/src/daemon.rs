@@ -708,8 +708,8 @@ async fn acquire_launch_lock_until(
 }
 
 /// RAII Windows Job Object (WITHOUT `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) tracking the entire
-/// process tree spawned during `velod` startup so pre-bind timeouts terminate every descendant
-/// while healthy startups simply close the handle leaving `velod` completely alive.
+/// process tree spawned during `velod` startup so pre-bind and post-bind timeouts terminate every
+/// descendant while healthy startups simply close the handle leaving `velod` completely alive.
 #[cfg(windows)]
 struct ChildJob {
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -717,7 +717,7 @@ struct ChildJob {
 
 #[cfg(windows)]
 impl ChildJob {
-    fn try_create_and_assign(child: &Child) -> Option<Self> {
+    fn create_and_assign(child: &Child) -> io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
 
@@ -726,15 +726,86 @@ impl ChildJob {
         // SAFETY: null security attributes and null name create a private anonymous job object.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         let job = Self { handle };
-        // SAFETY: `job.handle` is a valid job handle and `child.as_raw_handle()` is a process handle.
-        let assigned = unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) };
-        if assigned == 0 {
-            return None;
+        // SAFETY: `job.handle` is a valid job handle and `child.as_raw_handle()` is a live
+        // suspended process handle owned by `child`.
+        if unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        Some(job)
+        Ok(job)
+    }
+
+    fn has_active_processes(&self) -> io::Result<bool> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+
+        // SAFETY: POD struct safe to zero-initialize.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        // SAFETY: `info` matches `JobObjectBasicAccountingInformation` size and alignment.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses > 0)
+    }
+
+    fn contains_pid(&self, pid: u32) -> bool {
+        use windows_sys::Win32::{
+            Foundation::ERROR_MORE_DATA,
+            System::JobObjects::{
+                JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+                QueryInformationJobObject,
+            },
+        };
+
+        let mut words = 64usize;
+        loop {
+            let mut buffer = vec![0usize; words];
+            let byte_len = (buffer.len() * std::mem::size_of::<usize>()) as u32;
+            let mut returned = 0u32;
+            // SAFETY: `buffer` is `usize`-aligned (>= align of `JOBOBJECT_BASIC_PROCESS_ID_LIST`)
+            // and `byte_len` is its exact capacity in bytes.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicProcessIdList,
+                    buffer.as_mut_ptr().cast(),
+                    byte_len,
+                    &mut returned,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) && words < 4096 {
+                    words *= 2;
+                    continue;
+                }
+                return false;
+            }
+            // SAFETY: `QueryInformationJobObject` succeeded and initialized the header + entries.
+            let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+            let count = list.NumberOfProcessIdsInList as usize;
+            let list_ptr = std::ptr::addr_of!(list.ProcessIdList) as *const usize;
+            let header_words =
+                (list_ptr as usize - buffer.as_ptr() as usize) / std::mem::size_of::<usize>();
+            let valid_count = count.min(buffer.len().saturating_sub(header_words));
+            // SAFETY: `valid_count` entries fit within `buffer` starting at `ProcessIdList`.
+            let pids = unsafe { std::slice::from_raw_parts(list_ptr, valid_count) };
+            return pids.contains(&(pid as usize));
+        }
     }
 
     fn terminate(&self) {
@@ -746,30 +817,12 @@ impl ChildJob {
     }
 
     fn wait_until_empty(&self, max_wait: Duration) {
-        use windows_sys::Win32::System::JobObjects::{
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
-            QueryInformationJobObject,
-        };
-
         let deadline = std::time::Instant::now() + max_wait;
         while std::time::Instant::now() < deadline {
-            // SAFETY: POD struct safe to zero-initialize.
-            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-            let mut returned = 0u32;
-            // SAFETY: `info` matches `JobObjectBasicAccountingInformation` size and alignment.
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    self.handle,
-                    JobObjectBasicAccountingInformation,
-                    (&raw mut info).cast(),
-                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    &mut returned,
-                )
-            };
-            if ok == 0 || info.ActiveProcesses == 0 {
-                break;
+            match self.has_active_processes() {
+                Ok(false) | Err(_) => break,
+                Ok(true) => std::thread::sleep(Duration::from_millis(10)),
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -784,8 +837,128 @@ impl Drop for ChildJob {
     }
 }
 
+#[cfg(windows)]
+fn resume_suspended_process_threads(pid: u32) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        },
+    };
+
+    // SAFETY: `TH32CS_SNAPTHREAD` snapshots system threads and returns a handle or `INVALID_HANDLE_VALUE`.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+
+    let result = (|| {
+        // SAFETY: POD struct safe to zero-initialize; `dwSize` must be set before `Thread32First`.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+        if unsafe { Thread32First(snapshot, &mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut resumed = 0usize;
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: opening a thread belonging to our freshly spawned suspended child.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `thread` is a valid handle opened with `THREAD_SUSPEND_RESUME`.
+                let prev_count = unsafe { ResumeThread(thread) };
+                // SAFETY: closing our owned thread handle.
+                unsafe {
+                    CloseHandle(thread);
+                }
+                if prev_count == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                resumed += 1;
+            }
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+            if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+
+        if resumed == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no suspended thread found for spawned velod process (pid {pid})"),
+            ));
+        }
+        Ok(())
+    })();
+
+    // SAFETY: closing our owned snapshot handle.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    result
+}
+
 #[cfg(not(windows))]
 struct ChildJob;
+
+fn tree_has_active_processes(child: &Child, child_job: Option<&ChildJob>) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = child;
+        child_job
+            .and_then(|job| job.has_active_processes().ok())
+            .unwrap_or(false)
+    }
+    #[cfg(unix)]
+    {
+        let _ = child_job;
+        if let Ok(pid) = libc::pid_t::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: `kill(-pid, 0)` probes process-group liveness without delivering a signal;
+            // POSIX preserves PGID `pid` while any descendant remains in the group.
+            let rc = unsafe { libc::kill(-pid, 0) };
+            if rc == 0 {
+                return true;
+            }
+            return io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        }
+        false
+    }
+}
+
+fn tree_contains_pid(spawned_pid: u32, child_job: Option<&ChildJob>, candidate_pid: u32) -> bool {
+    if candidate_pid == spawned_pid {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        child_job.is_some_and(|job| job.contains_pid(candidate_pid))
+    }
+    #[cfg(unix)]
+    {
+        let _ = child_job;
+        if let (Ok(pgid), Ok(cpid)) = (
+            libc::pid_t::try_from(spawned_pid),
+            libc::pid_t::try_from(candidate_pid),
+        ) && pgid > 0
+            && cpid > 0
+        {
+            // SAFETY: `getpgid` is a safe read-only syscall returning the process group ID or -1.
+            return unsafe { libc::getpgid(cpid) == pgid };
+        }
+        false
+    }
+}
 
 fn terminate_and_reap_child(child: &mut Child, child_job: Option<&ChildJob>) {
     #[cfg(windows)]
@@ -795,12 +968,12 @@ fn terminate_and_reap_child(child: &mut Child, child_job: Option<&ChildJob>) {
     #[cfg(unix)]
     {
         let _ = child_job;
-        if child.try_wait().ok().flatten().is_none()
+        if tree_has_active_processes(child, child_job)
             && let Ok(pid) = libc::pid_t::try_from(child.id())
             && pid > 0
         {
-            // SAFETY: `child` has not been reaped yet and `detach_child` placed it in its own
-            // process group (`pgid == pid`), so signaling `-pid` terminates it and any helper child.
+            // SAFETY: `detach_child` placed `child` in its own process group (`pgid == pid`) and
+            // `tree_has_active_processes` confirmed members remain in that group.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
@@ -848,9 +1021,8 @@ async fn spawn_or_converge_with_timeout(
             spawn_detached_velod_in(spec, data_dir, namespace, velod_bin_override)?;
         let spawned_pid = child.id();
 
-        // Keep holding the launch lock until the child binds its IPC endpoint, exits early, or
-        // the unified startup deadline expires so slow pre-bind children never let a concurrent
-        // launcher spawn a duplicate daemon or double-rotate logs.
+        // Keep holding BOTH `child_job` and `lock` until either the IPC endpoint is bound, the
+        // entire launched process tree has exited, or the unified startup deadline expires.
         let mut bound = false;
         let mut exited = None;
         loop {
@@ -858,8 +1030,18 @@ async fn spawn_or_converge_with_timeout(
                 bound = true;
                 break;
             }
-            if let Some(status) = child.try_wait()? {
-                exited = Some(status);
+            if exited.is_none() {
+                match child.try_wait() {
+                    Ok(status) => exited = status,
+                    Err(error) => {
+                        terminate_and_reap_child(&mut child, child_job.as_ref());
+                        drop(child_job);
+                        drop(lock);
+                        return Err(error);
+                    }
+                }
+            }
+            if exited.is_some() && !tree_has_active_processes(&child, child_job.as_ref()) {
                 break;
             }
             let remaining_poll = deadline.saturating_duration_since(Instant::now());
@@ -869,8 +1051,10 @@ async fn spawn_or_converge_with_timeout(
             sleep(BIND_POLL_INTERVAL.min(remaining_poll)).await;
         }
 
-        if !bound && exited.is_none() && Instant::now() >= deadline {
-            // Perform one final boundary check in case the child bound right at the deadline.
+        let tree_alive = exited.is_none() || tree_has_active_processes(&child, child_job.as_ref());
+        if !bound && tree_alive && Instant::now() >= deadline {
+            // Perform one final boundary check in case the child or its descendant bound right
+            // at the deadline.
             if endpoint_in_use(endpoint).await.unwrap_or(false) {
                 bound = true;
             } else {
@@ -887,8 +1071,8 @@ async fn spawn_or_converge_with_timeout(
                 ));
             }
         }
-        // Normal startup (bound or exited early): close the job handle without killing `velod`.
-        drop(child_job);
+        // Release the launch lock once bound (or the entire tree exited), while keeping
+        // `child_job` alive through readiness verification so post-bind timeouts also clean up.
         drop(lock);
 
         let _ = bound;
@@ -896,6 +1080,7 @@ async fn spawn_or_converge_with_timeout(
         let info = wait_for_daemon_ready_with_timeout(
             endpoint,
             Some(&mut child),
+            child_job.as_ref(),
             exited,
             Some(&log_path),
             log_start_offset,
@@ -904,7 +1089,18 @@ async fn spawn_or_converge_with_timeout(
             ready_timeout,
         )
         .await?;
-        return Ok((info, Some(spawned_pid)));
+        let resolved_spawned_pid = match &info {
+            DaemonProbe::Ready(daemon)
+                if tree_contains_pid(spawned_pid, child_job.as_ref(), daemon.pid) =>
+            {
+                Some(daemon.pid)
+            }
+            _ => Some(spawned_pid),
+        };
+        // Healthy startup: close the Job Object handle (without KILL_ON_JOB_CLOSE) leaving
+        // `velod` completely alive.
+        drop(child_job);
+        return Ok((info, resolved_spawned_pid));
     }
 
     Err(io::Error::other(format!(
@@ -1313,6 +1509,7 @@ async fn wait_for_endpoint_release(
 async fn wait_for_daemon_ready_with_timeout(
     endpoint: &Endpoint,
     mut child: Option<&mut Child>,
+    child_job: Option<&ChildJob>,
     mut exited: Option<ExitStatus>,
     log_path: Option<&Path>,
     log_start_offset: u64,
@@ -1352,9 +1549,14 @@ async fn wait_for_daemon_ready_with_timeout(
             exited = Some(status);
         }
 
-        if let Some(status) = exited {
-            // If another velod won the concurrent cold-start bind race (or endpoint is occupied),
-            // keep polling until it is ready.
+        let tree_alive = child
+            .as_deref()
+            .is_some_and(|proc| tree_has_active_processes(proc, child_job));
+        if let Some(status) = exited
+            && !tree_alive
+        {
+            // Only treat early exit as failure once the entire launched process tree has exited
+            // AND no winning concurrent daemon is occupying the endpoint.
             if !endpoint_in_use(endpoint).await.unwrap_or(false) {
                 let tail = log_path
                     .map(|path| read_log_tail(path, log_start_offset))
@@ -1372,6 +1574,11 @@ async fn wait_for_daemon_ready_with_timeout(
 
         let now = Instant::now();
         if now >= deadline {
+            // Terminate and reap the entire launched process tree on post-bind readiness timeout
+            // so a stuck daemon or descendant cannot become ready after timeout is reported.
+            if let Some(proc) = child.as_deref_mut() {
+                terminate_and_reap_child(proc, child_job);
+            }
             return Err(startup_timeout_error(
                 environment,
                 total_budget,
@@ -1420,14 +1627,33 @@ fn spawn_detached_velod_in(
 
     detach_child(&mut command);
 
-    let child = command.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("failed to spawn {}: {error}", velod_bin.display()),
         )
     })?;
     #[cfg(windows)]
-    let child_job = ChildJob::try_create_and_assign(&child);
+    let child_job = match ChildJob::create_and_assign(&child) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("failed to assign velod child process to Windows Job Object: {error}"),
+            ));
+        }
+    };
+    #[cfg(windows)]
+    if let Err(error) = resume_suspended_process_threads(child.id()) {
+        terminate_and_reap_child(&mut child, child_job.as_ref());
+        drop(child_job);
+        return Err(io::Error::new(
+            error.kind(),
+            format!("failed to resume suspended velod child process: {error}"),
+        ));
+    }
     #[cfg(not(windows))]
     let child_job: Option<ChildJob> = None;
 
@@ -1449,6 +1675,7 @@ fn detach_child(command: &mut Command) {
     };
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
     // Prevent the detached velod child from inheriting velo's own caller-owned stdio pipes
     // when CreateProcessW runs with bInheritHandles = TRUE for the redirected log file handles.
@@ -1462,7 +1689,9 @@ fn detach_child(command: &mut Command) {
         }
     }
 
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    // Spawn suspended at instruction 0 so the child is assigned to our Windows Job Object before
+    // any user code runs or any descendant process can be spawned.
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_SUSPENDED);
 }
 
 fn resolve_velod_binary() -> io::Result<PathBuf> {
@@ -1824,10 +2053,21 @@ mod tests {
             ws_action_inflight: None,
         };
         let mut repeat_replay = auto_start_spec(Environment::Replay);
-        repeat_replay.max_order_submit_rate = Some("100/00:00:01".into());
-        repeat_replay.max_order_modify_rate = Some("100/00:00:01".into());
+        repeat_replay.max_order_submit_rate = Some("100/00:00:60".into());
+        repeat_replay.max_order_modify_rate = Some("100/00:60:00".into());
         assert!(validate_start_args(&repeat_replay).is_ok());
         assert!(check_start_compatibility(&running_replay, &repeat_replay).is_ok());
+
+        let running_60s = DaemonInfo {
+            max_order_submit_rate: Some("100/00:00:60".into()),
+            max_order_modify_rate: Some("100/00:60:00".into()),
+            ..running.clone()
+        };
+        let mut match_60s = base.clone();
+        match_60s.max_order_submit_rate = Some("100/00:00:60".into());
+        match_60s.max_order_modify_rate = Some("100/00:60:00".into());
+        assert!(validate_start_args(&match_60s).is_ok());
+        assert!(check_start_compatibility(&running_60s, &match_60s).is_ok());
 
         let mut bogus_submit = auto_start_spec(Environment::Replay);
         bogus_submit.max_order_submit_rate = Some("bogus".into());
@@ -2654,5 +2894,255 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_exiting_wrapper_with_slow_descendant_holds_job_and_terminates_on_timeout() {
+        // Case A: wrapper sleeps ~150ms, spawns an independent background descendant that sleeps
+        // ~2s before writing a marker / binding velod, and IMMEDIATELY exits 0.
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-win-case-a-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+        let descendant_marker = dir.path().join("case-a-descendant.marker");
+        let real_velod = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
+        let has_real_velod = real_velod.is_file();
+
+        let descendant_script = dir.path().join("case-a-descendant.cmd");
+        let descendant_exec = if has_real_velod {
+            format!("\"{}\" %*\r\n", real_velod.display())
+        } else {
+            "exit /b 0\r\n".to_owned()
+        };
+        std::fs::write(
+            &descendant_script,
+            format!(
+                "@echo off\r\nping -n 3 127.0.0.1 >nul\r\necho survived>\"{}\"\r\n{descendant_exec}",
+                descendant_marker.display()
+            ),
+        )
+        .unwrap();
+
+        let wrapper_script = dir.path().join("case-a-exiting-wrapper.cmd");
+        std::fs::write(
+            &wrapper_script,
+            format!(
+                "@echo off\r\necho case-a-wrapper-exiting >&2\r\nstart \"\" /b cmd /c \"\"{}\" %*\"\r\nexit /b 0\r\n",
+                descendant_script.display()
+            ),
+        )
+        .unwrap();
+
+        let budget = Duration::from_millis(700);
+        let started = Instant::now();
+        let err = spawn_or_converge_with_timeout(
+            &endpoint,
+            &spec,
+            dir.path(),
+            Some(&ns),
+            budget,
+            Some(&wrapper_script),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "exiting wrapper with live descendant must wait through deadline and time out, not fail early: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(600) && elapsed < Duration::from_millis(2500),
+            "must hold lock/job through {budget:?} deadline and terminate promptly, took {elapsed:?}"
+        );
+
+        sleep(Duration::from_millis(2500)).await;
+        assert!(
+            !descendant_marker.exists(),
+            "slow descendant spawned by exiting wrapper must be terminated before lock release"
+        );
+        assert!(!endpoint_in_use(&endpoint).await.unwrap());
+        assert!(
+            !stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                .await
+                .unwrap()
+        );
+
+        if has_real_velod {
+            let (probe, spawned_pid) = spawn_or_converge_with_timeout(
+                &endpoint,
+                &spec,
+                dir.path(),
+                Some(&ns),
+                Duration::from_secs(10),
+                Some(&real_velod),
+            )
+            .await
+            .expect("fresh start after Case A cleanup must succeed cleanly");
+            let DaemonProbe::Ready(info) = probe else {
+                panic!("expected Ready from fresh velod, got {probe:?}");
+            };
+            assert_eq!(spawned_pid, Some(info.pid));
+            assert!(
+                stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_exiting_wrapper_with_live_velod_descendant_converges_and_recognizes_ownership()
+    {
+        // Case B: wrapper spawns real `velod` in the background and exits 0 immediately;
+        // `spawn_or_converge_with_timeout` must keep ownership via Job Object, converge to Ready,
+        // recognize the descendant PID as our spawned daemon, and leave `velod` alive after drop.
+        let real_velod = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
+        if !real_velod.is_file() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-win-case-b-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+
+        let wrapper_script = dir.path().join("case-b-exiting-wrapper.cmd");
+        std::fs::write(
+            &wrapper_script,
+            format!(
+                "@echo off\r\nstart \"\" /b \"{}\" %*\r\nexit /b 0\r\n",
+                real_velod.display()
+            ),
+        )
+        .unwrap();
+
+        let (probe, spawned_pid) = spawn_or_converge_with_timeout(
+            &endpoint,
+            &spec,
+            dir.path(),
+            Some(&ns),
+            Duration::from_secs(10),
+            Some(&wrapper_script),
+        )
+        .await
+        .expect("exiting wrapper spawning real velod must converge to Ready");
+        let DaemonProbe::Ready(info) = probe else {
+            panic!("expected Ready from descendant velod, got {probe:?}");
+        };
+        assert_eq!(
+            spawned_pid,
+            Some(info.pid),
+            "descendant velod PID must be recognized via Job Object PID list as our spawned daemon"
+        );
+
+        // Dropping `child_job` after healthy startup must leave `velod` completely alive.
+        let DaemonProbe::Ready(still_alive) =
+            query_daemon_info(&endpoint, CONTROL_TIMEOUT).await.unwrap()
+        else {
+            panic!("descendant velod must remain alive after child_job handle closes");
+        };
+        assert_eq!(still_alive.pid, info.pid);
+
+        assert!(
+            stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess helper invoked by Case C post-bind readiness timeout test"]
+    fn helper_bind_endpoint_without_serving_daemon_info() {
+        let Ok(ns) = std::env::var("VELO_IPC_NAMESPACE") else {
+            return;
+        };
+        let marker = std::env::var_os("VELO_CASE_C_MARKER").map(PathBuf::from);
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut listener = velo_command::ipc::LocalListener::bind(&endpoint).unwrap();
+            // Sleep past the 700ms readiness timeout before attempting to become ready.
+            sleep(Duration::from_millis(1800)).await;
+            if let Some(path) = marker {
+                let _ = std::fs::write(path, b"became-ready");
+            }
+            if let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), listener.accept()).await {
+                let _ = read_frame::<_, IpcRequest>(&mut stream).await;
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_post_bind_readiness_timeout_terminates_bound_process_tree() {
+        // Case C: child binds the real IPC endpoint immediately, then hangs without answering
+        // `DaemonInfo`. On readiness timeout, the Job Object must kill & reap the bound child so
+        // `endpoint_in_use` becomes false and the process can never become ready afterward.
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-win-case-c-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+        let became_ready_marker = dir.path().join("case-c-became-ready.marker");
+        let test_exe = std::env::current_exe().unwrap();
+
+        let wrapper_script = dir.path().join("case-c-bound-hang.cmd");
+        std::fs::write(
+            &wrapper_script,
+            format!(
+                "@echo off\r\nset \"VELO_CASE_C_MARKER={}\"\r\n\"{}\" --exact daemon::tests::helper_bind_endpoint_without_serving_daemon_info --ignored --nocapture\r\n",
+                became_ready_marker.display(),
+                test_exe.display()
+            ),
+        )
+        .unwrap();
+
+        let budget = Duration::from_millis(700);
+        let started = Instant::now();
+        let err = spawn_or_converge_with_timeout(
+            &endpoint,
+            &spec,
+            dir.path(),
+            Some(&ns),
+            budget,
+            Some(&wrapper_script),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            elapsed >= Duration::from_millis(600) && elapsed < Duration::from_millis(2500),
+            "post-bind timeout should respect {budget:?} budget and clean up promptly, took {elapsed:?}"
+        );
+
+        // Wait past the helper's 1.8s delay: endpoint must be free and marker never written.
+        sleep(Duration::from_millis(2200)).await;
+        assert!(
+            !became_ready_marker.exists(),
+            "post-bind timed-out process tree must be terminated before it can become ready"
+        );
+        assert!(
+            !endpoint_in_use(&endpoint).await.unwrap(),
+            "endpoint must be released after post-bind timeout terminates the Job Object"
+        );
+        assert!(
+            !stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                .await
+                .unwrap()
+        );
+        let listener = velo_command::ipc::LocalListener::bind(&endpoint).unwrap();
+        assert!(endpoint_in_use(&endpoint).await.unwrap());
+        drop(listener);
     }
 }

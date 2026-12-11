@@ -748,6 +748,19 @@ mod tests {
             validate_order_rate_limit(DEFAULT_ORDER_RATE_LIMIT).unwrap(),
             DEFAULT_ORDER_RATE_LIMIT
         );
+        // Preserve baseline acceptance of 60s/60m intervals whose summed duration is > 0.
+        let args = Args::try_parse_from([
+            "velod",
+            "--environment",
+            "testnet",
+            "--max-order-submit-rate",
+            "100/00:00:60",
+            "--max-order-modify-rate",
+            "100/00:60:00",
+        ])
+        .unwrap();
+        assert_eq!(args.max_order_submit_rate.as_deref(), Some("100/00:00:60"));
+        assert_eq!(args.max_order_modify_rate.as_deref(), Some("100/00:60:00"));
     }
 
     #[test]
