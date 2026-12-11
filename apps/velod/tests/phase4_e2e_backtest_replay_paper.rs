@@ -645,8 +645,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        bt_logs.contains(&"batch_reply kind=order_batch accepted=2 filled=0 total=2"),
-        "Historical BacktestEngine batch Promise must return full order_batch details: {bt_logs:?}"
+        bt_logs.contains(&"batch_reply kind=order_batch accepted=0 filled=2 total=2"),
+        "Historical BacktestEngine batch Promise must return real simulated order_batch outcome: {bt_logs:?}"
     );
     assert!(
         bt_logs.contains(&"batch_filled BUY 0.01000") && bt_logs.contains(&"batch_filled BUY 0.02000"),
@@ -811,7 +811,7 @@ export default VeloStrategy({
     goodBatch.then((reply) => {
       const ex = reply.exchange;
       const firstCid = ex?.data?.orders?.[0]?.client_order_id || "";
-      ctx.log(`hist_good_batch kind=${ex?.kind} accepted=${ex?.data?.accepted} has_cid=${firstCid.length > 0}`);
+      ctx.log(`hist_good_batch kind=${ex?.kind} filled=${ex?.data?.filled} accepted=${ex?.data?.accepted} has_cid=${firstCid.length > 0}`);
     });
     ctx.trade
       .market({ side: "BUY", amount: "0.03000", after: goodBatch })
@@ -880,8 +880,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        bt_logs.contains(&"hist_good_batch kind=order_batch accepted=2 has_cid=true"),
-        "Backtest batch Promise must include full order_batch receipt: {bt_logs:?}"
+        bt_logs.contains(&"hist_good_batch kind=order_batch filled=2 accepted=0 has_cid=true"),
+        "Backtest batch Promise must include real order_batch receipt: {bt_logs:?}"
     );
     assert!(bt_logs.contains(&"hist_good_dep_ok"), "{bt_logs:?}");
     assert!(
@@ -925,8 +925,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        rp_logs.contains(&"hist_good_batch kind=order_batch accepted=2 has_cid=true"),
-        "Replay batch Promise must include full order_batch receipt: {rp_logs:?}"
+        rp_logs.contains(&"hist_good_batch kind=order_batch filled=2 accepted=0 has_cid=true"),
+        "Replay batch Promise must include real order_batch receipt: {rp_logs:?}"
     );
     assert!(rp_logs.contains(&"hist_good_dep_ok"), "{rp_logs:?}");
     assert!(
@@ -935,4 +935,189 @@ export default VeloStrategy({
     );
     assert!(!rp_logs.contains(&"hist_bad_dep_unexpected_ok"), "{rp_logs:?}");
     rp.stop();
+}
+
+#[test]
+fn e2e_backtest_and_replay_settle_batches_from_real_risk_and_post_only_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // Strategy A: Planning succeeds, but leg 1 is a crossing `alo` (post-only) limit order
+    // rejected by `SimulatedExchange` -> receipt MUST report rejected=1 (not accepted) and
+    // dependent `after` order MUST be blocked!
+    fs::write(
+        strat_dir.join("hist_post_only_dep.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const batch = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.01000" },
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "105", tif: "alo" },
+      ],
+    });
+    batch
+      .then((reply) => {
+        const d = reply.exchange?.data;
+        ctx.log(`post_only_batch accepted=${d?.accepted} filled=${d?.filled} rejected=${d?.rejected}`);
+      })
+      .catch((err) => ctx.log(`post_only_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.05000", after: batch })
+      .then(() => ctx.log("post_only_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`post_only_dep_blocked code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Strategy B: Planning succeeds, but batch notional ($10.05) exceeds `--max-order-notional 5`
+    // in `RiskAdmissionGate` -> batch Promise MUST reject (not resolve accepted) and tiny
+    // dependent `after` order ($1.00, which would pass risk alone) MUST be blocked!
+    fs::write(
+        strat_dir.join("hist_risk_denied_dep.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const batch = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.10000" },
+      ],
+    });
+    batch
+      .then(() => ctx.log("risk_batch_unexpected_ok"))
+      .catch((err) => ctx.log(`risk_batch_denied code=${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.01000", after: batch })
+      .then(() => ctx.log("risk_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`risk_dep_blocked code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("hist_real_settlement.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+            (T0 + 150, "100.0", "103.0"),
+        ],
+    );
+
+    for (env, prefix, done_event, extra_input) in [
+        (Environment::Backtest, "bt", "backtest_finished", ""),
+        (Environment::Replay, "replay", "replay_finished", " speed 10"),
+    ] {
+        // Case A: post-only rejection in SimulatedExchange
+        let d_po = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        d_po.cli(&format!("{prefix} account balance 10000"));
+        d_po.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_path.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_po) = d_po.cli("strat start hist_post_only_dep for btc");
+        let run_id_po = start_po["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d_po.cli(&format!("{prefix} start"));
+        let done_po = d_po.event(done_event);
+        assert_eq!(done_po["status"]["state"], "completed", "{done_po}");
+        assert_eq!(
+            done_po["summary"]["fills_count"], 1,
+            "{prefix}: only leg 0 (market) may fill; crossing post-only rejected & dependent blocked"
+        );
+        let run_po = d_po.strategy_until(&run_id_po, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "post_only_dep_blocked code=trade_dependency_failed")
+            })
+        });
+        let logs_po: Vec<&str> = run_po["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs_po.contains(&"post_only_batch accepted=0 filled=1 rejected=1"),
+            "{prefix}: batch receipt must reflect actual post-only rejection: {logs_po:?}"
+        );
+        assert!(
+            !logs_po.contains(&"post_only_dep_unexpected_ok"),
+            "{prefix}: dependent order must not run after post-only batch rejection: {logs_po:?}"
+        );
+        d_po.stop();
+
+        // Case B: RiskAdmissionGate denial (`--max-order-notional 5`)
+        let d_risk = E2eDaemon::spawn(
+            env,
+            &["--execute", "--max-order-notional", "5"],
+            Some(&strat_dir),
+            &[],
+        );
+        d_risk.cli(&format!("{prefix} account balance 10000"));
+        d_risk.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_path.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_risk) = d_risk.cli("strat start hist_risk_denied_dep for btc");
+        let run_id_risk = start_risk["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d_risk.cli(&format!("{prefix} start"));
+        let done_risk = d_risk.event(done_event);
+        assert_eq!(done_risk["status"]["state"], "completed", "{done_risk}");
+        assert_eq!(
+            done_risk["summary"]["fills_count"], 0,
+            "{prefix}: risk-denied batch AND its dependent order must produce 0 fills"
+        );
+        let run_risk = d_risk.strategy_until(&run_id_risk, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "risk_dep_blocked code=trade_dependency_failed")
+            })
+        });
+        let logs_risk: Vec<&str> = run_risk["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs_risk.iter().any(|l| l.starts_with("risk_batch_denied code=")),
+            "{prefix}: risk-denied batch Promise must reject: {logs_risk:?}"
+        );
+        assert!(
+            !logs_risk.contains(&"risk_batch_unexpected_ok"),
+            "{prefix}: risk-denied batch must NOT resolve accepted: {logs_risk:?}"
+        );
+        assert!(
+            !logs_risk.contains(&"risk_dep_unexpected_ok"),
+            "{prefix}: dependent order must NOT execute after risk-denied batch: {logs_risk:?}"
+        );
+        d_risk.stop();
+    }
 }

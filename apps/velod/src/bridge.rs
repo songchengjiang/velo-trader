@@ -54,7 +54,7 @@ use nautilus_trading::{
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
 use tokio::sync::{mpsc, oneshot};
-use velo_command::strategy::StrategyExecutionEvent;
+use velo_command::{protocol::CommandError, strategy::StrategyExecutionEvent};
 
 use crate::{
     intent_db::VeloIntentDatabase,
@@ -81,11 +81,20 @@ pub enum BridgeMarketEvent {
     Bar(Bar),
 }
 
+/// Command rejected in backtest/replay before reaching `SimulatedExchange`
+/// (e.g. `RiskAdmissionGate` denial or `Strategy::submit_order*` failure).
+#[derive(Clone, Debug)]
+pub struct BacktestCommandRejection {
+    pub client_order_ids: Vec<ClientOrderId>,
+    pub error: CommandError,
+}
+
 /// Synchronous step frame delivered from `VeloStrategyBridge (Backtest)` to the TS runner.
 #[derive(Clone, Debug)]
 pub struct BacktestStepInput {
     pub ts_event_ns: u64,
     pub execution_events: Vec<StrategyExecutionEvent>,
+    pub rejected_commands: Vec<BacktestCommandRejection>,
     pub book_deltas: Option<Box<OrderBookDeltas>>,
     pub quote: Option<QuoteTick>,
     pub trade: Option<TradeTick>,
@@ -147,6 +156,15 @@ pub trait BacktestStepHandler: Send + 'static {
     /// Invoked when the backtest/replay stops so TS strategies can process any trailing events
     /// and run their `on_stop` lifecycle callback.
     fn on_finish(&mut self, _trailing_exec_events: Vec<StrategyExecutionEvent>) {}
+
+    /// Extended finish callback also delivering any trailing pre-submission command rejections.
+    fn on_finish_with_context(
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        _trailing_rejections: Vec<BacktestCommandRejection>,
+    ) {
+        self.on_finish(trailing_exec_events);
+    }
 }
 
 /// Shared metrics/inspection handle for a `VeloStrategyBridge` instance.
@@ -279,6 +297,8 @@ pub enum BridgeMode {
         pending_deltas: Option<Box<OrderBookDeltas>>,
         /// Execution events emitted during Phase A (or resting fills) awaiting Phase B delivery.
         pending_exec_events: Vec<StrategyExecutionEvent>,
+        /// Commands denied by `RiskAdmissionGate` or local submit failures awaiting Phase B delivery.
+        pending_command_rejections: Vec<BacktestCommandRejection>,
         /// Whether this strategy has faulted and should stop processing further frames.
         faulted: bool,
     },
@@ -363,6 +383,7 @@ impl VeloStrategyBridge {
                 next_frame_buffer: VecDeque::new(),
                 pending_deltas: None,
                 pending_exec_events: Vec::new(),
+                pending_command_rejections: Vec::new(),
                 faulted: false,
             },
             risk_gate,
@@ -611,6 +632,16 @@ impl VeloStrategyBridge {
                     if let Err(err) = Strategy::submit_order(self, order, position_id, None, params) {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
                         self.risk_gate.release(&cid);
+                        if let BridgeMode::Backtest {
+                            pending_command_rejections,
+                            ..
+                        } = &mut self.mode
+                        {
+                            pending_command_rejections.push(BacktestCommandRejection {
+                                client_order_ids: vec![cid],
+                                error: CommandError::new("order_submit_failed", err.to_string()),
+                            });
+                        }
                     }
                 }
                 BufferedStrategyCommand::SubmitOrderList {
@@ -627,6 +658,16 @@ impl VeloStrategyBridge {
                         eprintln!("velod bridge: backtest submit_order_list failed: {err}");
                         for cid in &cids {
                             self.risk_gate.release(cid);
+                        }
+                        if let BridgeMode::Backtest {
+                            pending_command_rejections,
+                            ..
+                        } = &mut self.mode
+                        {
+                            pending_command_rejections.push(BacktestCommandRejection {
+                                client_order_ids: cids,
+                                error: CommandError::new("order_submit_failed", err.to_string()),
+                            });
                         }
                     }
                 }
@@ -691,13 +732,23 @@ impl VeloStrategyBridge {
 
         for cmd in output.commands {
             // Check & reserve risk for order-creating commands BEFORE buffering into next_frame_buffer
-            let risk_check = match &cmd {
-                BufferedStrategyCommand::SubmitOrder { risk, .. }
-                | BufferedStrategyCommand::SubmitOrderList { risk, .. } => {
+            let (risk_check, cmd_cids) = match &cmd {
+                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
                     let cache = cache_rc.borrow();
-                    self.risk_gate.admit(&cache, risk)
+                    (
+                        self.risk_gate.admit_with_leg_count(&cache, risk, 1),
+                        vec![order.client_order_id()],
+                    )
                 }
-                _ => Ok(()),
+                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
+                    let cache = cache_rc.borrow();
+                    (
+                        self.risk_gate
+                            .admit_with_leg_count(&cache, risk, orders.len()),
+                        orders.iter().map(Order::client_order_id).collect(),
+                    )
+                }
+                _ => (Ok(()), Vec::new()),
             };
             if let Err(err) = risk_check {
                 eprintln!(
@@ -705,6 +756,16 @@ impl VeloStrategyBridge {
                     self.strategy_id,
                     err.message
                 );
+                if let BridgeMode::Backtest {
+                    pending_command_rejections,
+                    ..
+                } = &mut self.mode
+                {
+                    pending_command_rejections.push(BacktestCommandRejection {
+                        client_order_ids: cmd_cids,
+                        error: err,
+                    });
+                }
                 continue;
             }
             if let BridgeMode::Backtest {
@@ -774,11 +835,13 @@ impl DataActor for VeloStrategyBridge {
         if let BridgeMode::Backtest {
             handler,
             pending_exec_events,
+            pending_command_rejections,
             ..
         } = &mut self.mode
         {
             let trailing = std::mem::take(pending_exec_events);
-            handler.on_finish(trailing);
+            let trailing_rejections = std::mem::take(pending_command_rejections);
+            handler.on_finish_with_context(trailing, trailing_rejections);
         }
         Ok(())
     }
@@ -857,6 +920,7 @@ impl DataActor for VeloStrategyBridge {
                         handler,
                         pending_deltas,
                         pending_exec_events,
+                        pending_command_rejections,
                         faulted,
                         ..
                     } => {
@@ -865,9 +929,11 @@ impl DataActor for VeloStrategyBridge {
                         }
                         let deltas_for_ts = pending_deltas.take().filter(|_| wants_deltas);
                         let exec_events = std::mem::take(pending_exec_events);
+                        let rejected_commands = std::mem::take(pending_command_rejections);
                         let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
+                            rejected_commands,
                             book_deltas: deltas_for_ts,
                             quote: wants_quotes.then_some(*quote),
                             trade: None,
@@ -912,6 +978,7 @@ impl DataActor for VeloStrategyBridge {
                     BridgeMode::Backtest {
                         handler,
                         pending_exec_events,
+                        pending_command_rejections,
                         faulted,
                         ..
                     } => {
@@ -919,9 +986,11 @@ impl DataActor for VeloStrategyBridge {
                             return Ok(());
                         }
                         let exec_events = std::mem::take(pending_exec_events);
+                        let rejected_commands = std::mem::take(pending_command_rejections);
                         handler.on_step(BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
+                            rejected_commands,
                             book_deltas: None,
                             quote: None,
                             trade: Some(*tick),
@@ -956,6 +1025,7 @@ impl DataActor for VeloStrategyBridge {
                     BridgeMode::Backtest {
                         handler,
                         pending_exec_events,
+                        pending_command_rejections,
                         faulted,
                         ..
                     } => {
@@ -963,9 +1033,11 @@ impl DataActor for VeloStrategyBridge {
                             return Ok(());
                         }
                         let exec_events = std::mem::take(pending_exec_events);
+                        let rejected_commands = std::mem::take(pending_command_rejections);
                         handler.on_step(BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
+                            rejected_commands,
                             book_deltas: None,
                             quote: None,
                             trade: None,
