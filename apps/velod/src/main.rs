@@ -21,7 +21,9 @@ use velo_venues::{
 };
 use velod::{
     Environment, Service, ServiceError,
-    live_host::{LiveNodeHost, LiveNodeHostConfig},
+    live_host::{
+        DEFAULT_ORDER_RATE_LIMIT, LiveNodeHost, LiveNodeHostConfig, validate_order_rate_limit,
+    },
 };
 
 use crate::{
@@ -45,9 +47,17 @@ struct Args {
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
 
-    /// Shared in-flight WebSocket action POSTs for live or testnet execution (default 24).
+    /// Shared in-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT). For 20ms+ live RTT, raising to ~64 slots avoids window saturation while staying below the venue 100-inflight cap.
     #[arg(long, requires = "execute", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
+
+    /// Maximum Nautilus RiskEngine order submission rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).
+    #[arg(long, value_parser = validate_order_rate_limit)]
+    max_order_submit_rate: Option<String>,
+
+    /// Maximum Nautilus RiskEngine order modification rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_MODIFY_RATE).
+    #[arg(long, value_parser = validate_order_rate_limit)]
+    max_order_modify_rate: Option<String>,
 
     /// Order book L2 feed mode (`l2Book` snapshots or compact `l2`).
     #[arg(long, default_value = "l2Book")]
@@ -87,6 +97,8 @@ enum RunError {
     ReplayClearRiskLimits,
     #[error("--ws-action-inflight requires live or testnet execution")]
     WsActionEnvironment,
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     #[error("could not start {0} execution: {1}")]
     Execution(
         Environment,
@@ -110,7 +122,8 @@ impl RunError {
             Self::Historical(_) => "replay_failed",
             Self::ExecutionEnvironment
             | Self::ReplayClearRiskLimits
-            | Self::WsActionEnvironment => "invalid_execution_environment",
+            | Self::WsActionEnvironment
+            | Self::InvalidConfig(_) => "invalid_execution_environment",
             Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(Environment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Execution(_, _) => "execution_init_failed",
@@ -129,6 +142,43 @@ fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
         Environment::Mainnet => Some(VenueEnvironment::Mainnet),
         Environment::Paper | Environment::Replay | Environment::Backtest => None,
     }
+}
+
+fn resolve_ws_action_inflight(cli_value: Option<u16>) -> Result<usize, RunError> {
+    if let Some(value) = cli_value {
+        return Ok(usize::from(value));
+    }
+    let Some(raw) = std::env::var("VELO_WS_ACTION_INFLIGHT")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(DEFAULT_WS_ACTION_LIMIT);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        RunError::InvalidConfig(format!(
+            "VELO_WS_ACTION_INFLIGHT must be an integer in 1..={MAX_WS_ACTION_LIMIT}, got {raw:?}"
+        ))
+    })?;
+    if !(1..=MAX_WS_ACTION_LIMIT).contains(&parsed) {
+        return Err(RunError::InvalidConfig(format!(
+            "VELO_WS_ACTION_INFLIGHT must be in 1..={MAX_WS_ACTION_LIMIT}, got {parsed}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn resolve_rate_limit(cli_value: Option<String>, env_var: &str) -> Result<String, RunError> {
+    if let Some(value) = cli_value {
+        return Ok(value);
+    }
+    if let Ok(raw) = std::env::var(env_var)
+        && !raw.trim().is_empty()
+    {
+        return validate_order_rate_limit(&raw)
+            .map_err(|e| RunError::InvalidConfig(format!("{env_var}: {e}")));
+    }
+    Ok(DEFAULT_ORDER_RATE_LIMIT.to_owned())
 }
 
 fn intent_db_path(environment: Environment) -> Option<PathBuf> {
@@ -165,6 +215,15 @@ fn run(args: Args) -> Result<(), RunError> {
     if args.ws_action_inflight.is_some() && live_env.is_none() {
         return Err(RunError::WsActionEnvironment);
     }
+    let ws_action_limit = if live_env.is_some() && args.execute {
+        resolve_ws_action_inflight(args.ws_action_inflight)?
+    } else {
+        DEFAULT_WS_ACTION_LIMIT
+    };
+    let max_order_submit_rate =
+        resolve_rate_limit(args.max_order_submit_rate, "VELO_MAX_ORDER_SUBMIT_RATE")?;
+    let max_order_modify_rate =
+        resolve_rate_limit(args.max_order_modify_rate, "VELO_MAX_ORDER_MODIFY_RATE")?;
 
     let credentials = if args.execute
         && !matches!(
@@ -254,7 +313,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     book_feed: args.book_feed,
                     ..VenueLiveOptions::default()
                 });
-                let host = LiveNodeHost::build_paper(
+                let host = LiveNodeHost::build_paper_with_rates(
                     &registry,
                     TraderId::from("TRADER-PAPER"),
                     primary_venue,
@@ -263,6 +322,8 @@ fn run(args: Args) -> Result<(), RunError> {
                     live_opts,
                     args.max_order_notional,
                     args.max_market_exposure,
+                    Some(&max_order_submit_rate),
+                    Some(&max_order_modify_rate),
                 )
                 .map_err(|e| RunError::Execution(args.environment, e.into()))?;
 
@@ -301,9 +362,7 @@ fn run(args: Args) -> Result<(), RunError> {
                         environment: env,
                         account_id: Some(account_id),
                         connect_execution: args.execute,
-                        ws_action_limit: args
-                            .ws_action_inflight
-                            .map_or(DEFAULT_WS_ACTION_LIMIT, usize::from),
+                        ws_action_limit,
                         book_feed: args.book_feed,
                         ..VenueLiveOptions::default()
                     },
@@ -311,6 +370,8 @@ fn run(args: Args) -> Result<(), RunError> {
                     max_order_notional: args.max_order_notional,
                     max_market_exposure: args.max_market_exposure,
                     clear_risk_limits: args.clear_risk_limits,
+                    max_order_submit_rate: Some(max_order_submit_rate),
+                    max_order_modify_rate: Some(max_order_modify_rate),
                 };
                 let host = LiveNodeHost::build(&registry, cfg)
                     .map_err(|e| RunError::Execution(args.environment, e.into()))?;
@@ -476,4 +537,72 @@ impl Signals {
 
 fn received_signal(event: Option<()>) -> io::Result<()> {
     event.ok_or_else(|| io::Error::other("shutdown signal listener closed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_ws_action_inflight_and_risk_rate_limits() {
+        let args = Args::try_parse_from([
+            "velod",
+            "--environment",
+            "testnet",
+            "--execute",
+            "--ws-action-inflight",
+            "64",
+            "--max-order-submit-rate",
+            "500/00:00:01",
+            "--max-order-modify-rate",
+            "250/00:00:01",
+        ])
+        .unwrap();
+        assert_eq!(args.ws_action_inflight, Some(64));
+        assert_eq!(args.max_order_submit_rate.as_deref(), Some("500/00:00:01"));
+        assert_eq!(args.max_order_modify_rate.as_deref(), Some("250/00:00:01"));
+    }
+
+    #[test]
+    fn cli_rejects_invalid_rate_limit_or_out_of_range_inflight() {
+        assert!(
+            Args::try_parse_from([
+                "velod",
+                "--environment",
+                "testnet",
+                "--execute",
+                "--ws-action-inflight",
+                "101",
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "velod",
+                "--environment",
+                "testnet",
+                "--max-order-submit-rate",
+                "not-a-rate",
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "velod",
+                "--environment",
+                "testnet",
+                "--max-order-modify-rate",
+                "0/00:00:00",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn default_rate_limit_validates_cleanly() {
+        assert_eq!(
+            validate_order_rate_limit(DEFAULT_ORDER_RATE_LIMIT).unwrap(),
+            DEFAULT_ORDER_RATE_LIMIT
+        );
+    }
 }

@@ -660,6 +660,8 @@ fn make_live_config(
         max_order_notional,
         max_market_exposure,
         clear_risk_limits: false,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
     }
 }
 

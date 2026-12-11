@@ -73,6 +73,52 @@ use crate::{
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default Nautilus `RiskEngine` order submit / modify rate limit (`limit/HH:MM:SS`).
+pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
+
+/// Validates a Nautilus `RiskEngine` rate limit string formatted as `<limit>/<HH:MM:SS>`.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if the rate limit syntax or values are invalid.
+pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let invalid = || {
+        format!(
+            "Invalid rate limit '{trimmed}' (expected <limit>/<HH:MM:SS> with positive limit and interval, e.g. {DEFAULT_ORDER_RATE_LIMIT})"
+        )
+    };
+    let (limit_str, interval) = trimmed.split_once('/').ok_or_else(invalid)?;
+    let limit = limit_str.parse::<usize>().map_err(|_| invalid())?;
+    if limit == 0 {
+        return Err(invalid());
+    }
+    let mut parts = interval.split(':');
+    let hours = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let minutes = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let seconds = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let interval_secs = hours
+        .checked_mul(3_600)
+        .and_then(|h| minutes.checked_mul(60).and_then(|m| h.checked_add(m)))
+        .and_then(|hm| hm.checked_add(seconds))
+        .filter(|&total| total > 0)
+        .ok_or_else(invalid)?;
+    let _ = interval_secs;
+    Ok(trimmed.to_owned())
+}
+
 /// Configuration for building a [`LiveNodeHost`].
 #[derive(Clone, Debug)]
 pub struct LiveNodeHostConfig {
@@ -86,6 +132,8 @@ pub struct LiveNodeHostConfig {
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
     pub clear_risk_limits: bool,
+    pub max_order_submit_rate: Option<String>,
+    pub max_order_modify_rate: Option<String>,
 }
 
 /// Same-thread handle bundle cloned from [`LiveNode`] BEFORE `run_with_mode(NodeRunMode::Hosted)`.
@@ -161,6 +209,14 @@ impl LiveNodeHost {
             },
             ..LiveNodeConfig::default()
         };
+        if let Some(rate) = cfg.max_order_submit_rate.as_deref() {
+            node_config.risk_engine.max_order_submit_rate =
+                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        if let Some(rate) = cfg.max_order_modify_rate.as_deref() {
+            node_config.risk_engine.max_order_modify_rate =
+                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
+        }
         node_config.timeout_connection = Duration::from_secs(20);
         node_config.timeout_reconciliation = Duration::from_secs(15);
         node_config.timeout_disconnection = Duration::from_secs(5);
@@ -249,6 +305,39 @@ impl LiveNodeHost {
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<Self> {
+        Self::build_paper_with_rates(
+            registry,
+            trader_id,
+            venue,
+            initial_balance,
+            offline,
+            live_data_options,
+            max_order_notional,
+            max_market_exposure,
+            None,
+            None,
+        )
+    }
+
+    /// Builds a `--environment paper` [`LiveNode`] with optional custom `RiskEngine` order
+    /// submit/modify rate limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if venue lookup, rate validation, client registration, or `LiveNodeBuilder::build()` fails.
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_paper_with_rates(
+        registry: &VenueRegistry,
+        trader_id: TraderId,
+        venue: Venue,
+        initial_balance: nautilus_model::types::Money,
+        offline: bool,
+        live_data_options: Option<VenueLiveOptions>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+        max_order_submit_rate: Option<&str>,
+        max_order_modify_rate: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let account_id = AccountId::from(format!("{venue}-PAPER-001").as_str());
         let risk_gate = RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure);
 
@@ -264,6 +353,14 @@ impl LiveNodeHost {
             },
             ..LiveNodeConfig::default()
         };
+        if let Some(rate) = max_order_submit_rate {
+            node_config.risk_engine.max_order_submit_rate =
+                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        if let Some(rate) = max_order_modify_rate {
+            node_config.risk_engine.max_order_modify_rate =
+                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
+        }
         node_config.timeout_connection = Duration::from_secs(15);
         node_config.timeout_reconciliation = Duration::from_secs(5);
         node_config.timeout_disconnection = Duration::from_secs(5);
