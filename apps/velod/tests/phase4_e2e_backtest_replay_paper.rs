@@ -299,7 +299,7 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
 }
 
 #[test]
-fn e2e_historical_equal_bounds_select_zero_frames() {
+fn e2e_historical_input_rejects_equal_and_reversed_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let parquet = dir.path().join("l2.parquet");
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
@@ -309,15 +309,20 @@ fn e2e_historical_equal_bounds_select_zero_frames() {
         (Environment::Backtest, "backtest", ""),
     ] {
         let daemon = E2eDaemon::spawn(environment, &["--execute"], None, &[]);
-        daemon.cli(&format!(
-            "{verb} input \"{}\" from 1000 to 1000{suffix}",
-            parquet.display()
-        ));
-        let output = daemon.run_cli(&format!("{verb} start"));
-        assert!(output.status.success(), "{output:?}");
-        let finished = daemon.event(&format!("{verb}_finished"));
-        assert_eq!(finished["status"]["state"], "completed", "{finished}");
-        assert_eq!(finished["status"]["frames"], 0, "{finished}");
+        daemon.cli_error(
+            &format!(
+                "{verb} input \"{}\" from 1000 to 999{suffix}",
+                parquet.display()
+            ),
+            "invalid_argument",
+        );
+        daemon.cli_error(
+            &format!(
+                "{verb} input \"{}\" from 1000 to 1000{suffix}",
+                parquet.display()
+            ),
+            "invalid_time_range",
+        );
         daemon.stop();
     }
 }
