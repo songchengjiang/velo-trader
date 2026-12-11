@@ -9,6 +9,7 @@ use velo_command::{
         StrategyHostReply, StrategyHostRequest, StrategyQuery, StrategyQueryResult, StrategyTrade,
     },
 };
+use velo_ts_runtime::StrategyHostChannel;
 
 pub(crate) type Connection = Rc<RefCell<Pipes>>;
 
@@ -25,7 +26,7 @@ pub(crate) struct Pipes {
     input: Stdin,
     output: Stdout,
     next_id: u32,
-    pub(crate) pending_trade_limit: usize,
+    pending_trade_limit: usize,
 }
 
 impl Pipes {
@@ -37,7 +38,21 @@ impl Pipes {
         write_frame_sync(&mut self.output, reply)
     }
 
-    pub(crate) fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
+    fn allocate_id(&mut self) -> io::Result<u32> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Strategy request ID exhausted"))?;
+        Ok(id)
+    }
+}
+
+impl StrategyHostChannel for Pipes {
+    fn pending_trade_limit(&self) -> usize {
+        self.pending_trade_limit
+    }
+
+    fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         let id = self.allocate_id()?;
         self.send(&StrategyHostReply::Query { id, query })
             .map_err(io::Error::other)?;
@@ -57,18 +72,10 @@ impl Pipes {
         }
     }
 
-    pub(crate) fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
+    fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
         let id = self.allocate_id()?;
         self.send(&StrategyHostReply::Trade { id, trade, after })
             .map_err(io::Error::other)?;
-        Ok(id)
-    }
-
-    fn allocate_id(&mut self) -> io::Result<u32> {
-        let id = self.next_id;
-        self.next_id = id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("Strategy request ID exhausted"))?;
         Ok(id)
     }
 }

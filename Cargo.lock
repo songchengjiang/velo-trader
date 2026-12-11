@@ -6852,17 +6852,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "ts-strategy-host"
 version = "0.1.0"
 dependencies = [
- "deno_core",
- "deno_error",
- "icu_calendar",
- "nautilus-indicators",
- "nautilus-model",
- "oxc",
- "serde",
- "serde_json",
- "tempfile",
  "tokio",
  "velo-command",
+ "velo-ts-runtime",
 ]
 
 [[package]]
@@ -7086,6 +7078,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "velo-engine"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "nautilus-backtest",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-execution",
+ "nautilus-model",
+ "nautilus-risk",
+ "nautilus-trading",
+ "rusqlite",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "ustr",
+ "velo-command",
+ "velo-replay",
+ "velo-venues",
+]
+
+[[package]]
 name = "velo-replay"
 version = "0.1.0"
 dependencies = [
@@ -7098,6 +7118,23 @@ dependencies = [
  "rust_decimal",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "velo-ts-runtime"
+version = "0.1.0"
+dependencies = [
+ "deno_core",
+ "deno_error",
+ "icu_calendar",
+ "nautilus-indicators",
+ "nautilus-model",
+ "oxc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "velo-command",
 ]
 
 [[package]]
@@ -7153,13 +7190,13 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite",
  "ustr",
  "velo-command",
+ "velo-engine",
  "velo-replay",
  "velo-venues",
 ]

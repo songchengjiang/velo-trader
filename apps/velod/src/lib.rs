@@ -1,11 +1,7 @@
-pub mod backtest_host;
-pub mod bridge;
-pub mod intent_db;
 pub mod live_host;
-pub mod manual_desk;
-pub mod order_planner;
 pub mod paper_sim;
-pub mod risk_gate;
+
+pub use velo_engine::*;
 
 use nautilus_core::consts::NAUTILUS_VERSION;
 use nautilus_model::types::fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD};

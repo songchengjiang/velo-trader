@@ -1,6 +1,4 @@
 mod connection;
-mod indicators;
-mod runtime;
 
 use std::{error::Error, ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -8,9 +6,9 @@ use velo_command::strategy::{
     LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyHostReply,
     StrategyHostRequest,
 };
+use velo_ts_runtime::{MarketEvent, SharedChannel, StrategyRuntime, read_source};
 
 use connection::connect;
-use runtime::{MarketEvent, StrategyRuntime, read_source};
 
 const MAX_ERROR_CHARS: usize = 2048;
 
@@ -37,9 +35,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     };
     let connection = connect(pending_trade_limit);
+    let channel: SharedChannel = connection.clone();
     let initialized = async {
         let source = read_source(&path)?;
-        StrategyRuntime::new(&path, &source, Some(connection.clone()), indicator_dir).await
+        StrategyRuntime::new(&path, &source, Some(channel), indicator_dir).await
     };
     let (mut runtime, callbacks, indicators) = match initialized.await {
         Ok(prepared) => prepared,

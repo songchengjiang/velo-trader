@@ -1,0 +1,21 @@
+[package]
+name = "velo-ts-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+deno_core = "=0.371.0"
+deno_error = "=0.7.3"
+# V8's temporal_rs 0.1.2 depends on ICU 2.1's unstable calendar API.
+icu_calendar = "=2.1.1"
+nautilus-indicators = { version = "=0.69.0", default-features = false }
+nautilus-model.workspace = true
+oxc = { version = "=0.101.0", default-features = false, features = ["semantic", "transformer", "codegen"] }
+serde.workspace = true
+serde_json.workspace = true
+velo-command.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

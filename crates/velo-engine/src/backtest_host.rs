@@ -58,7 +58,9 @@ use velo_replay::{
     DEFAULT_CHUNK_FRAMES, HistoricalDataDecoder, ReplayReader, StreamingDataBatcher,
     frame_to_nautilus_data,
 };
-use velo_venues::{SimulatedVenueConfig as VeloSimulatedVenueConfig, SimulatedVenueOptions, VenueRegistry};
+use velo_venues::{
+    SimulatedVenueConfig as VeloSimulatedVenueConfig, SimulatedVenueOptions, VenueRegistry,
+};
 
 use crate::{
     bridge::{BacktestStepHandler, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
@@ -160,13 +162,14 @@ impl BacktestHostHandle {
         decoder: D,
         cfg: BacktestRunConfig,
     ) -> anyhow::Result<Self> {
-        let venue_cfg = registry
-            .get(&cfg.venue)?
-            .build_simulated_venue(&SimulatedVenueOptions {
-                starting_balances: vec![cfg.initial_balance],
-                default_leverage: Decimal::ONE,
-                book_type: BookType::L2_MBP,
-            })?;
+        let venue_cfg =
+            registry
+                .get(&cfg.venue)?
+                .build_simulated_venue(&SimulatedVenueOptions {
+                    starting_balances: vec![cfg.initial_balance],
+                    default_leverage: Decimal::ONE,
+                    book_type: BookType::L2_MBP,
+                })?;
 
         let initial_status = BacktestStatus {
             state: ReplayState::Running,
@@ -278,7 +281,10 @@ impl BacktestHostHandle {
     pub async fn stop(&self) -> Result<BacktestStatus, CommandError> {
         self.stop_flag.store(true, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        if self.control_tx.send(BacktestControl::Stop { reply: tx }).is_ok()
+        if self
+            .control_tx
+            .send(BacktestControl::Stop { reply: tx })
+            .is_ok()
             && let Ok(res) = rx.await
         {
             return res;
@@ -515,9 +521,9 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                 cfg.risk_gate.clone(),
                                 telemetry.clone(),
                             );
-                            let res = engine
-                                .add_strategy(bridge)
-                                .map_err(|e| CommandError::new("strategy_attach_failed", e.to_string()));
+                            let res = engine.add_strategy(bridge).map_err(|e| {
+                                CommandError::new("strategy_attach_failed", e.to_string())
+                            });
                             if res.is_ok() {
                                 telemetries.push(telemetry);
                                 mounted_strategy_ids.push(id);
@@ -841,7 +847,8 @@ fn capture_snapshot(
                     f.order_side,
                     f.last_qty,
                     f.last_px,
-                    f.commission.unwrap_or_else(|| Money::new(0.0, Currency::USDC())),
+                    f.commission
+                        .unwrap_or_else(|| Money::new(0.0, Currency::USDC())),
                     f.liquidity_side,
                     Some(f.client_order_id),
                     f.position_id,
@@ -991,7 +998,10 @@ fn execute_backtest_manual_command(
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-                CommandError::new("internal", "VeloManualDesk is not registered in BacktestEngine")
+                CommandError::new(
+                    "internal",
+                    "VeloManualDesk is not registered in BacktestEngine",
+                )
             })?;
             let _ = desk
                 .cancel_manual_order(&order, None)
@@ -1012,7 +1022,10 @@ fn execute_backtest_manual_command(
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-                CommandError::new("internal", "VeloManualDesk is not registered in BacktestEngine")
+                CommandError::new(
+                    "internal",
+                    "VeloManualDesk is not registered in BacktestEngine",
+                )
             })?;
             desk.cancel_all_manual_orders(instrument.id(), None)
                 .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
@@ -1083,7 +1096,10 @@ fn execute_backtest_manual_command(
             }
             let cid = order.client_order_id();
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-                CommandError::new("internal", "VeloManualDesk is not registered in BacktestEngine")
+                CommandError::new(
+                    "internal",
+                    "VeloManualDesk is not registered in BacktestEngine",
+                )
             })?;
             let _ = desk
                 .submit_manual_order(order, None, None, params)
@@ -1128,7 +1144,10 @@ fn execute_backtest_manual_command(
             }
             let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-                CommandError::new("internal", "VeloManualDesk is not registered in BacktestEngine")
+                CommandError::new(
+                    "internal",
+                    "VeloManualDesk is not registered in BacktestEngine",
+                )
             })?;
             let _ = desk
                 .submit_manual_order_list(orders, None, None, params)
