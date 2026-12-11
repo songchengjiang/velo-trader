@@ -5,13 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ahash.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
 clap.workspace = true
-engine-dylib.workspace = true
+futures.workspace = true
 futures-util = "0.3"
-nautilus-common.workspace = true
+nautilus-analysis.workspace = true
+nautilus-backtest.workspace = true
+nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core.workspace = true
+nautilus-data.workspace = true
+nautilus-execution = { workspace = true, features = ["simulation"] }
+nautilus-live.workspace = true
 nautilus-model.workspace = true
 nautilus-portfolio.workspace = true
+nautilus-risk.workspace = true
+nautilus-system.workspace = true
+nautilus-trading.workspace = true
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 rust_decimal.workspace = true
 serde.workspace = true
@@ -20,13 +32,14 @@ sha2 = "0.10"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "signal", "macros", "sync", "time", "process"] }
+ustr.workspace = true
 velo-command.workspace = true
 velo-replay.workspace = true
+velo-venues.workspace = true
 
 [dev-dependencies]
 arrow-array = "60.2"
 arrow-schema = "60.2"
-engine-dylib = { workspace = true, features = ["recovery-fixture"] }
 futures-util = { version = "0.3", features = ["sink"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow"] }
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }

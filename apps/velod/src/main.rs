@@ -1,36 +1,39 @@
+mod backtest_manager;
 mod command;
-mod credentials;
-mod execution;
-mod journal;
-mod live;
 mod local;
-mod market_data;
-mod replay;
 mod reporting;
-mod risk;
-mod strategy;
+mod strategy_supervisor;
 
-use std::{io, path::Path, process::ExitCode, sync::Arc};
+use std::{io, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::Parser;
-use engine_dylib::hyperliquid::{
-    DEFAULT_WS_ACTION_LIMIT, HyperliquidBookFeed, HyperliquidEnvironment, MAX_WS_ACTION_LIMIT,
-    TestnetExecution, TestnetMarketCatalog,
+use nautilus_model::{
+    identifiers::TraderId,
+    types::Money,
 };
-use nautilus_model::instruments::InstrumentAny;
 use rust_decimal::Decimal;
 use thiserror::Error;
-use tokio::runtime::Builder;
-use tokio::sync::oneshot;
+use tokio::{runtime::Builder, sync::oneshot, task::LocalSet};
 use velo_command::ipc::{Endpoint, LocalListener};
-use velod::{Environment, Service, ServiceError};
+use velo_venues::{
+    AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT,
+    VenueEnvironment, VenueLiveOptions, VenueRegistry,
+};
+use velod::{
+    Environment, Service, ServiceError,
+    live_host::{LiveNodeHost, LiveNodeHostConfig},
+};
 
-use reporting::{Reporter, report};
+use crate::{
+    backtest_manager::BacktestJobManager,
+    local::LocalBackend,
+    reporting::{Reporter, report},
+};
 
 #[derive(Parser)]
 #[command(version, about = "Run the local Velo trading service")]
 struct Args {
-    /// Select the isolated environment (paper, testnet, mainnet, or replay).
+    /// Select the isolated environment (paper, testnet, mainnet, replay, or backtest).
     #[arg(long, default_value_t)]
     environment: Environment,
 
@@ -38,17 +41,17 @@ struct Args {
     #[arg(long)]
     offline: bool,
 
-    /// Enable exchange execution in testnet/mainnet or job submission in replay.
+    /// Enable exchange execution in testnet/mainnet or job submission in replay/backtest.
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
 
     /// Shared in-flight WebSocket action POSTs for live or testnet execution (default 24).
-    #[arg(long, requires = "execute", value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_WS_ACTION_LIMIT)))]
+    #[arg(long, requires = "execute", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
 
-    /// Hyperliquid L2 feed (l2Book snapshots or compact l2).
+    /// Order book L2 feed mode (`l2Book` snapshots or compact `l2`).
     #[arg(long, default_value = "l2Book")]
-    book_feed: HyperliquidBookFeed,
+    book_feed: BookFeedMode,
 
     /// Limit opening orders in the market's quote currency (persisted for live accounts).
     #[arg(long, requires = "execute", value_parser = positive_decimal)]
@@ -76,21 +79,19 @@ fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
 
 #[derive(Debug, Error)]
 enum RunError {
-    #[error("could not initialize replay: {0}")]
-    Replay(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("--execute requires --environment testnet, mainnet, or replay")]
+    #[error("could not initialize historical engine: {0}")]
+    Historical(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("--execute requires --environment testnet, mainnet, replay, or backtest")]
     ExecutionEnvironment,
     #[error("--clear-risk-limits requires a live account with persisted limits")]
     ReplayClearRiskLimits,
     #[error("--ws-action-inflight requires live or testnet execution")]
     WsActionEnvironment,
-    #[error("could not start Hyperliquid {0} execution: {1}")]
+    #[error("could not start {0} execution: {1}")]
     Execution(
-        HyperliquidEnvironment,
+        Environment,
         #[source] Box<dyn std::error::Error + Send + Sync>,
     ),
-    #[error("could not open the Hyperliquid {0} order journal: {1}")]
-    Journal(HyperliquidEnvironment, #[source] journal::JournalError),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error("could not register shutdown listeners: {0}")]
@@ -106,14 +107,13 @@ enum RunError {
 impl RunError {
     const fn code(&self) -> &'static str {
         match self {
-            Self::Replay(_) => "replay_failed",
+            Self::Historical(_) => "replay_failed",
             Self::ExecutionEnvironment
             | Self::ReplayClearRiskLimits
             | Self::WsActionEnvironment => "invalid_execution_environment",
-            Self::Execution(HyperliquidEnvironment::Testnet, _) => "testnet_execution_init_failed",
-            Self::Execution(HyperliquidEnvironment::Mainnet, _) => "mainnet_execution_init_failed",
-            Self::Journal(HyperliquidEnvironment::Testnet, _) => "testnet_journal_init_failed",
-            Self::Journal(HyperliquidEnvironment::Mainnet, _) => "mainnet_journal_init_failed",
+            Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
+            Self::Execution(Environment::Mainnet, _) => "mainnet_execution_init_failed",
+            Self::Execution(_, _) => "execution_init_failed",
             Self::Service(_) => "engine_init_failed",
             Self::ShutdownSetup(_) => "shutdown_setup_failed",
             Self::IpcSetup(_) => "ipc_setup_failed",
@@ -123,19 +123,20 @@ impl RunError {
     }
 }
 
-fn hyperliquid_network(environment: Environment) -> Option<HyperliquidEnvironment> {
+fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
     match environment {
-        Environment::Paper | Environment::Replay => None,
-        Environment::Testnet => Some(HyperliquidEnvironment::Testnet),
-        Environment::Mainnet => Some(HyperliquidEnvironment::Mainnet),
+        Environment::Testnet => Some(VenueEnvironment::Testnet),
+        Environment::Mainnet => Some(VenueEnvironment::Mainnet),
+        Environment::Paper | Environment::Replay | Environment::Backtest => None,
     }
 }
 
-fn journal_path(network: HyperliquidEnvironment) -> &'static Path {
-    Path::new(match network {
-        HyperliquidEnvironment::Testnet => ".velo-testnet.sqlite3",
-        HyperliquidEnvironment::Mainnet => ".velo-mainnet.sqlite3",
-    })
+fn intent_db_path(environment: Environment) -> Option<PathBuf> {
+    match environment {
+        Environment::Testnet => Some(PathBuf::from(".velo-testnet.sqlite3")),
+        Environment::Mainnet => Some(PathBuf::from(".velo-mainnet.sqlite3")),
+        Environment::Paper | Environment::Replay | Environment::Backtest => None,
+    }
 }
 
 fn main() -> ExitCode {
@@ -149,34 +150,47 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), RunError> {
-    if args.environment == Environment::Replay && args.clear_risk_limits {
+    let registry = Arc::new(VenueRegistry::with_defaults());
+    let primary_venue = registry.default_venue();
+
+    if matches!(
+        args.environment,
+        Environment::Replay | Environment::Backtest
+    ) && args.clear_risk_limits
+    {
         return Err(RunError::ReplayClearRiskLimits);
     }
-    let limits = journal::RiskLimits {
-        max_order_notional: args.max_order_notional,
-        max_market_exposure: args.max_market_exposure,
-    };
-    let network = hyperliquid_network(args.environment);
-    if args.ws_action_inflight.is_some() && network.is_none() {
+
+    let live_env = venue_env(args.environment);
+    if args.ws_action_inflight.is_some() && live_env.is_none() {
         return Err(RunError::WsActionEnvironment);
     }
-    let credentials = if args.execute && args.environment != Environment::Replay {
-        let network = network.ok_or(RunError::ExecutionEnvironment)?;
-        let credentials = credentials::load(network)
-            .map_err(|error| RunError::Execution(network, error.into()))?;
-        Some((network, credentials))
+
+    let credentials = if args.execute
+        && !matches!(
+            args.environment,
+            Environment::Replay | Environment::Backtest
+        ) {
+        let env = live_env.ok_or(RunError::ExecutionEnvironment)?;
+        let creds = CredentialsStore::new()
+            .load(primary_venue, env, &AccountProfile::default())
+            .map_err(|e| RunError::Execution(args.environment, e.into()))?;
+        Some(creds)
     } else {
         None
     };
+
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RunError::ShutdownSetup)?;
+
     let listener = {
         let _guard = runtime.enter();
         let endpoint = Endpoint::for_environment(args.environment).map_err(RunError::IpcSetup)?;
         LocalListener::bind(&endpoint).map_err(RunError::IpcSetup)?
     };
+
     let service = Service::start(args.environment)?;
     let stdin_eof = args
         .shutdown_on_stdin_eof
@@ -184,112 +198,215 @@ fn run(args: Args) -> Result<(), RunError> {
         .transpose()
         .map_err(RunError::ShutdownSetup)?;
     let reporter = Reporter::start().map_err(RunError::Status)?;
+    let reports = reporter.sender();
 
-    let result = runtime.block_on(async {
+    let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let local_set = LocalSet::new();
+    let result = runtime.block_on(local_set.run_until(async {
         let signals = Signals::register().map_err(RunError::ShutdownSetup)?;
         let shutdown = wait_for_shutdown(signals, stdin_eof);
-        tokio::pin!(shutdown);
-        let reports = reporter.sender();
-        if args.environment == Environment::Replay {
-            let jobs = Arc::new(replay::ReplayJobs::new(args.execute, reports.clone(), limits).map_err(RunError::Replay)?);
-            report(service.status()).map_err(RunError::Status)?;
-            return local::run(listener, args.environment, shutdown, None, None, None, reports, Some(jobs))
-                .await
-                .map_err(RunError::Ipc);
-        }
-        let (execution, markets) = if let Some((network, credentials)) = credentials {
-            let connect = TestnetExecution::connect_with_action_limit(
-                network,
-                credentials.private_key,
-                credentials.account_address,
-                args.ws_action_inflight.unwrap_or(DEFAULT_WS_ACTION_LIMIT),
-            );
-            let (execution, events, catalog) = tokio::select! {
-                result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
-                result = connect => result.map_err(|error| RunError::Execution(network, error))?,
-            };
-            let catalog = Arc::new(catalog);
-            let journal = journal::Journal::open(journal_path(network), execution.account_address())
-                .map_err(|error| RunError::Journal(network, error))?;
-            if args.clear_risk_limits {
-                journal
-                    .clear_risk_limits()
-                    .await
-                    .map_err(|error| RunError::Journal(network, error))?;
-            } else if args.max_order_notional.is_some() || args.max_market_exposure.is_some() {
-                journal
-                    .configure_risk_limits(limits)
-                    .await
-                    .map_err(|error| RunError::Journal(network, error))?;
-            }
-            let live = live::LiveExecution::start(
-                execution,
-                events,
-                journal,
-                reports.clone(),
-                catalog.clone(),
-            );
-            (Some(live), Some(catalog))
-        } else if let Some(network) = network.filter(|_| !args.offline) {
-            let catalog = tokio::select! {
-                result = &mut shutdown => return result.map_err(RunError::ShutdownSetup),
-                catalog = TestnetMarketCatalog::load_for(network) => catalog.map_err(|error| RunError::Execution(network, error))?,
-            };
-            (None, Some(Arc::new(catalog)))
-        } else {
-            (None, None)
-        };
-        report(service.status()).map_err(RunError::Status)?;
-        if let Some(live) = &execution {
-            let event = match live.execution.network() {
-                HyperliquidEnvironment::Mainnet => "mainnet_execution_ready",
-                HyperliquidEnvironment::Testnet => "testnet_execution_ready",
-            };
-            report(&serde_json::json!({"event": event}))
-                .map_err(RunError::Status)?;
-        }
-        if let Some(network) = network.filter(|_| !args.offline) {
-            let instrument =
-                markets
-                    .as_ref()
-                    .and_then(|catalog| match catalog.resolve("BTC").ok()? {
-                        instrument @ InstrumentAny::CryptoPerpetual(_) => Some(Arc::new(instrument.clone())),
-                        _ => None,
-                    });
-            let (quotes, market_data) = market_data::configured_channel(args.book_feed);
-            let (stop_feed, feed_shutdown) = oneshot::channel();
-            let market_reports = reports.clone();
-            let commands = async {
-                let result = local::run(
+
+        match args.environment {
+            Environment::Backtest | Environment::Replay => {
+                let jobs = Arc::new(
+                    BacktestJobManager::new(
+                        args.environment,
+                        Arc::clone(&registry),
+                        args.execute,
+                        reports.clone(),
+                        args.max_order_notional,
+                        args.max_market_exposure,
+                    )
+                    .map_err(|e| RunError::Historical(e.into()))?,
+                );
+                report(service.status()).map_err(RunError::Status)?;
+                local::run(
                     listener,
                     args.environment,
                     shutdown,
-                    Some(market_data),
-                    execution,
-                    markets,
+                    LocalBackend::Historical(jobs),
                     reports,
-                    None,
                 )
-                .await;
-                let _ = stop_feed.send(());
-                result
-            };
-            let (result, ()) = tokio::join!(
-                commands,
-                market_data::run_for(network, quotes, feed_shutdown, Some(market_reports), instrument)
-            );
-            result.map_err(RunError::Ipc)
-        } else {
-            local::run(listener, args.environment, shutdown, None, None, markets, reports, None)
                 .await
                 .map_err(RunError::Ipc)
+            }
+            Environment::Paper => {
+                if args.offline && !paper_fixture_sim {
+                    // Offline dry-run + deterministic 3-tick fixture mode (preserves step_01/step_02)
+                    report(service.status()).map_err(RunError::Status)?;
+                    return local::run(
+                        listener,
+                        args.environment,
+                        shutdown,
+                        LocalBackend::OfflinePaperFixture,
+                        reports,
+                    )
+                    .await
+                    .map_err(RunError::Ipc);
+                }
+
+                // Architecture Decision D5: LiveNode + real (or fixture) DataClient + add_simulated_exec_client
+                let live_opts = (!args.offline).then(|| VenueLiveOptions {
+                    environment: VenueEnvironment::Paper,
+                    connect_execution: false,
+                    book_feed: args.book_feed,
+                    ..VenueLiveOptions::default()
+                });
+                let host = LiveNodeHost::build_paper(
+                    &registry,
+                    TraderId::from("TRADER-PAPER"),
+                    primary_venue,
+                    Money::from("100000 USDC"),
+                    args.offline,
+                    live_opts,
+                    args.max_order_notional,
+                    args.max_market_exposure,
+                )
+                .map_err(|e| RunError::Execution(args.environment, e.into()))?;
+
+                run_hosted_live_node(host, listener, args.environment, true, shutdown, &service, reports)
+                    .await
+            }
+            Environment::Testnet | Environment::Mainnet => {
+                if args.offline {
+                    report(service.status()).map_err(RunError::Status)?;
+                    return local::run(
+                        listener,
+                        args.environment,
+                        shutdown,
+                        LocalBackend::OfflineUnavailable,
+                        reports,
+                    )
+                    .await
+                    .map_err(RunError::Ipc);
+                }
+
+                let env = live_env.expect("live environment");
+                let trader_id = TraderId::from(match args.environment {
+                    Environment::Mainnet => "TRADER-MAINNET",
+                    _ => "TRADER-TESTNET",
+                });
+                let account_id = nautilus_model::identifiers::AccountId::from(
+                    format!("{primary_venue}-001").as_str(),
+                );
+                let cfg = LiveNodeHostConfig {
+                    trader_id,
+                    venue: primary_venue,
+                    venue_env: env,
+                    account_id,
+                    credentials,
+                    live_options: VenueLiveOptions {
+                        environment: env,
+                        account_id: Some(account_id),
+                        connect_execution: args.execute,
+                        ws_action_limit: args
+                            .ws_action_inflight
+                            .map_or(DEFAULT_WS_ACTION_LIMIT, usize::from),
+                        book_feed: args.book_feed,
+                        ..VenueLiveOptions::default()
+                    },
+                    intent_db_path: args.execute.then(|| intent_db_path(args.environment)).flatten(),
+                    max_order_notional: args.max_order_notional,
+                    max_market_exposure: args.max_market_exposure,
+                    clear_risk_limits: args.clear_risk_limits,
+                };
+                let host = LiveNodeHost::build(&registry, cfg)
+                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
+
+                run_hosted_live_node(
+                    host,
+                    listener,
+                    args.environment,
+                    args.execute,
+                    shutdown,
+                    &service,
+                    reports,
+                )
+                .await
+            }
         }
-    });
+    }));
 
     drop(service);
     drop(runtime);
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
     result.and(output)
+}
+
+/// Architecture Doc Section 3.1: single-threaded `LocalSet` coexistence of:
+/// - Task A: `LiveNode::run_with_mode(NodeRunMode::Hosted)`
+/// - Task B: `LocalListener` IPC + `VeloStrategySupervisor`
+/// - Task C: Graceful shutdown coordinator (stop strategies -> close IPC -> `LiveNodeHandle::stop()`)
+async fn run_hosted_live_node(
+    host: LiveNodeHost,
+    listener: LocalListener,
+    environment: Environment,
+    execute_enabled: bool,
+    shutdown: impl std::future::Future<Output = io::Result<()>>,
+    service: &Service,
+    reports: crate::reporting::Reports,
+) -> Result<(), RunError> {
+    let status = service.status();
+    let captured_err: std::cell::RefCell<Option<RunError>> = std::cell::RefCell::new(None);
+    let err_slot = &captured_err;
+
+    let host_res = host
+        .run_hosted(|ctx| async move {
+            tokio::pin!(shutdown);
+            let ready_res = tokio::select! {
+                res = &mut shutdown => {
+                    if let Err(err) = res {
+                        *err_slot.borrow_mut() = Some(RunError::ShutdownSetup(err));
+                    }
+                    return Ok(());
+                }
+                res = ctx.wait_until_running(std::time::Duration::from_secs(20)) => res,
+            };
+            if let Err(err) = ready_res {
+                *err_slot.borrow_mut() = Some(RunError::Execution(environment, err.into()));
+                return Ok(());
+            }
+
+            if let Err(err) = report(status) {
+                *err_slot.borrow_mut() = Some(RunError::Status(err));
+                return Ok(());
+            }
+            if execute_enabled && matches!(environment, Environment::Testnet | Environment::Mainnet)
+            {
+                let event = match environment {
+                    Environment::Mainnet => "mainnet_execution_ready",
+                    _ => "testnet_execution_ready",
+                };
+                if let Err(err) = report(&serde_json::json!({"event": event})) {
+                    *err_slot.borrow_mut() = Some(RunError::Status(err));
+                    return Ok(());
+                }
+            }
+
+            if let Err(err) = local::run(
+                listener,
+                environment,
+                shutdown,
+                LocalBackend::Live {
+                    ctx,
+                    execute_enabled,
+                },
+                reports,
+            )
+            .await
+            {
+                *err_slot.borrow_mut() = Some(RunError::Ipc(err));
+            }
+            Ok(())
+        })
+        .await;
+
+    if let Some(err) = captured_err.into_inner() {
+        return Err(err);
+    }
+    host_res.map_err(|err| RunError::Execution(environment, err.into()))
 }
 
 fn watch_stdin_eof() -> io::Result<oneshot::Receiver<io::Result<()>>> {

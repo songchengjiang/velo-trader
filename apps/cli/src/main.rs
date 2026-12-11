@@ -18,8 +18,8 @@ use nautilus_model::enums::OrderStatus;
 use tokio::{sync::oneshot, time::timeout};
 use velo_command::{
     dsl::{
-        Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand, compile,
-        help_for_expression,
+        Action, BacktestCommand, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand,
+        compile, help_for_expression,
     },
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
@@ -322,6 +322,18 @@ async fn execute(
     {
         return Ok(Some(WatchCommand::Replay));
     }
+    if matches!(verb, Some("backtest" | "bt"))
+        && compile(expression).is_ok_and(|command| {
+            matches!(
+                command.action,
+                Action::Backtest {
+                    command: BacktestCommand::Status { watch: true }
+                }
+            )
+        })
+    {
+        return Ok(Some(WatchCommand::Backtest));
+    }
     let reply = match send_command(
         environment,
         expression,
@@ -389,6 +401,7 @@ async fn execute(
 enum WatchCommand {
     Strategy(String),
     Replay,
+    Backtest,
 }
 
 async fn run_watch(
@@ -416,6 +429,12 @@ async fn run_watch(
             _ = interrupt.recv() => Ok(()),
             result = strategy_watch::quit_from_line_input(input) => Ok(result?),
             result = watch_replay(environment, workdir) => result,
+        },
+        WatchCommand::Backtest => tokio::select! {
+            biased;
+            _ = interrupt.recv() => Ok(()),
+            result = strategy_watch::quit_from_line_input(input) => Ok(result?),
+            result = watch_backtest(environment, workdir) => result,
         },
     }
 }
@@ -461,6 +480,56 @@ async fn watch_replay(
             let mut stdout = io::stdout().lock();
             writeln!(stdout, "velo: ok | replay status --watch")?;
             output::write_replay_status(&mut stdout, &status)?;
+            stdout.flush()?;
+        }
+        if !status.state.is_active() {
+            return Ok(());
+        }
+        previous = Some(status);
+    }
+}
+
+async fn watch_backtest(
+    environment: Environment,
+    workdir: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    const EXPRESSION: &str = "backtest status";
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut previous: Option<velo_command::protocol::BacktestStatus> = None;
+    loop {
+        interval.tick().await;
+        let reply = send_command(
+            environment,
+            EXPRESSION,
+            None,
+            workdir,
+            command_timeout(environment, EXPRESSION),
+        )
+        .await?;
+        let status = match reply {
+            Reply::CommandResult { result, .. } => match result.exchange {
+                Some(ExchangeResult::BacktestStatus(status)) => status,
+                _ => return Err(io::Error::other("velod did not return backtest status").into()),
+            },
+            Reply::CommandError { error } => {
+                return Err(terminal_command_error(environment, error).into());
+            }
+        };
+        if previous
+            .as_ref()
+            .is_some_and(|last| last.job_id != status.job_id)
+        {
+            writeln!(
+                io::stdout(),
+                "velo: backtest job changed. Run backtest status for the latest job."
+            )?;
+            return Ok(());
+        }
+        if previous.as_ref() != Some(&status) {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "velo: ok | backtest status --watch")?;
+            output::write_backtest_status(&mut stdout, &status)?;
             stdout.flush()?;
         }
         if !status.state.is_active() {

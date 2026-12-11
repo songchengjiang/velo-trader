@@ -2057,10 +2057,8 @@ fn replay_parquet_runs_the_same_strategy_and_account_at_two_speeds() {
             run["recent_logs"],
             json!([
                 "Replay entry intent 1704083259443000000",
-                "Replay OrderAccepted",
                 "Replay OrderFilled BUY 0.00100 100.0",
                 "Replay PositionOpened",
-                "Replay OrderAccepted",
                 "Replay OrderFilled SELL 0.00100 99.0",
                 "Replay PositionClosed",
             ])

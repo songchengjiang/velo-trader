@@ -1,0 +1,27 @@
+[package]
+name = "velo-venues"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+nautilus-common = { workspace = true, features = ["live"] }
+nautilus-core.workspace = true
+nautilus-hyperliquid.workspace = true
+nautilus-live.workspace = true
+nautilus-model.workspace = true
+nautilus-network.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+ustr.workspace = true
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio-tungstenite = "0.30"

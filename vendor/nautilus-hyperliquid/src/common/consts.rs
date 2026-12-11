@@ -88,12 +88,13 @@ pub const HYPERLIQUID_BUILDER_FEE_NOT_APPROVED: &str = "Builder fee has not been
 /// yet serialize the trailing offset parameters. Add them once HyperliquidExchangeTriggerParams
 /// is extended with trailing offset fields.
 pub const HYPERLIQUID_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
-    OrderType::Market,          // IOC limit order
-    OrderType::Limit,           // Standard limit with GTC/IOC/ALO
-    OrderType::StopMarket,      // Protective stop with market execution
-    OrderType::StopLimit,       // Protective stop with limit price
-    OrderType::MarketIfTouched, // Profit-taking/entry with market execution
-    OrderType::LimitIfTouched,  // Profit-taking/entry with limit price
+    OrderType::Market,             // IOC limit order
+    OrderType::Limit,              // Standard limit with GTC/IOC/ALO
+    OrderType::StopMarket,         // Protective stop with market execution
+    OrderType::StopLimit,          // Protective stop with limit price
+    OrderType::MarketIfTouched,    // Profit-taking/entry with market execution
+    OrderType::LimitIfTouched,     // Profit-taking/entry with limit price
+    OrderType::TrailingStopMarket, // Venue-managed trailing stop
 ];
 
 /// Conditional order types that use trigger orders on Hyperliquid.

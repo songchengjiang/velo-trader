@@ -2,10 +2,10 @@
 members = [
     "apps/cli",
     "apps/velod",
-    "crates/engine-dylib",
     "crates/replay",
     "crates/ts-strategy-host",
     "crates/velo-command",
+    "crates/velo-venues",
 ]
 exclude = ["vendor/nautilus-hyperliquid"]
 resolver = "3"
@@ -16,20 +16,36 @@ edition = "2024"
 rust-version = "1.100.1"
 
 [workspace.dependencies]
+ahash = "0.8"
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
-engine-dylib = { path = "crates/engine-dylib" }
+futures = "0.3"
+nautilus-analysis = { version = "=0.69.0", default-features = false }
+nautilus-backtest = { version = "=0.69.0", default-features = false }
 nautilus-common = { version = "=0.69.0", default-features = false }
 nautilus-core = { version = "=0.69.0", default-features = false }
+nautilus-data = { version = "=0.69.0", default-features = false }
+nautilus-execution = { version = "=0.69.0", default-features = false }
+nautilus-hyperliquid = { version = "=0.69.0", default-features = false, features = ["high-precision"] }
+nautilus-live = { version = "=0.69.0", default-features = false, features = ["node", "simulation"] }
 nautilus-model = { version = "=0.69.0", default-features = false, features = ["high-precision"] }
+nautilus-network = { version = "=0.69.0", default-features = false }
 nautilus-portfolio = { version = "=0.69.0", default-features = false }
+nautilus-risk = { version = "=0.69.0", default-features = false }
+nautilus-system = { version = "=0.69.0", default-features = false }
+nautilus-trading = { version = "=0.69.0", default-features = false }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+ustr = "1"
 velo-command = { path = "crates/velo-command" }
 velo-replay = { path = "crates/replay" }
+velo-venues = { path = "crates/velo-venues" }
 
 [patch.crates-io]
 nautilus-hyperliquid = { path = "vendor/nautilus-hyperliquid" }
