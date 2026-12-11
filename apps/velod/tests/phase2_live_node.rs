@@ -73,6 +73,9 @@ struct MockOpenOrder {
 
 #[derive(Default)]
 struct MockVenueState {
+    hold_cancel_reply: AtomicBool,
+    cancel_reply_ready: Notify,
+    send_cancel_reply: Notify,
     reject_cancel_oid: AtomicU64,
     omit_cancel_update_oid: AtomicU64,
     next_oid: AtomicU64,
@@ -87,6 +90,9 @@ struct MockVenueState {
 impl MockVenueState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            hold_cancel_reply: AtomicBool::new(false),
+            cancel_reply_ready: Notify::new(),
+            send_cancel_reply: Notify::new(),
             reject_cancel_oid: AtomicU64::new(0),
             omit_cancel_update_oid: AtomicU64::new(0),
             next_oid: AtomicU64::new(90_000),
@@ -613,6 +619,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                     }
                                 }
                             });
+                            if matches!(action_type, "cancel" | "cancelByCloid")
+                                && state.hold_cancel_reply.load(Ordering::Relaxed)
+                            {
+                                state.cancel_reply_ready.notify_one();
+                                state.send_cancel_reply.notified().await;
+                            }
                             let _ = ws.send(Message::Text(post_resp.to_string().into())).await;
                             for push in ws_pushes {
                                 let _ = ws.send(Message::Text(push.to_string().into())).await;
@@ -875,8 +887,47 @@ fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
             assert_eq!(open_orders.len(), 1, "{open_orders:?}");
             assert_eq!(open_orders[0].venue_order_id, rejected.venue_order_id);
 
+            state.hold_cancel_reply.store(true, Ordering::Relaxed);
+            let (result, ()) = tokio::join!(ctx.execute_manual_command(&cancel, Some("BTC")), async {
+                timeout(Duration::from_secs(3), state.cancel_reply_ready.notified()).await.unwrap();
+                let now = get_atomic_clock_realtime().get_time_ns();
+                ctx.exec_engine.borrow_mut().reconcile_fill_report(&FillReport::new(
+                    rejected.account_id,
+                    rejected.instrument_id,
+                    rejected.venue_order_id,
+                    TradeId::from("cancel-race-full-fill"),
+                    OrderSide::Buy,
+                    rejected.quantity,
+                    Price::from("49000.00"),
+                    Money::new(0.0, Currency::USDC()),
+                    LiquiditySide::Maker,
+                    rejected.client_order_id,
+                    None,
+                    now,
+                    now,
+                    None,
+                ));
+                let status = parse_command(&format!("query order {}", rejected.venue_order_id)).unwrap();
+                let result = ctx.execute_manual_command(&status, Some("BTC")).await.unwrap();
+                assert!(matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(report))) if report.order_status == OrderStatus::Filled));
+                state.open_orders.lock().unwrap().retain(|order| order.oid != state.reject_cancel_oid.load(Ordering::Relaxed));
+                state.hold_cancel_reply.store(false, Ordering::Relaxed);
+                state.send_cancel_reply.notify_one();
+            });
+            let Some(ExchangeResult::CancelBatch(batch)) = result.unwrap().exchange else {
+                panic!("expected cancel batch after a concurrent fill");
+            };
+            assert_eq!((batch.canceled, batch.rejected, batch.unknown, batch.not_sent), (0, 1, 0, 0), "{batch:?}");
+            assert!(batch.items[0].message.as_deref().is_some_and(|reason| reason.contains("filled")), "{batch:?}");
+
+            let result = ctx.execute_manual_command(&order, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::Order(placed)) = result.exchange else {
+                panic!("expected another accepted limit order");
+            };
+            state.reject_cancel_oid.store(0, Ordering::Relaxed);
+
             state.omit_cancel_update_oid.store(
-                state.reject_cancel_oid.swap(0, Ordering::Relaxed),
+                placed.venue_order_id.as_str().parse().unwrap(),
                 Ordering::Relaxed,
             );
             let result = ctx

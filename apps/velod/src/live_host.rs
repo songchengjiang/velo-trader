@@ -30,7 +30,7 @@ use nautilus_live::node::{
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
-    enums::{OrderSide, PositionSide},
+    enums::{OrderSide, OrderStatus, PositionSide},
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -47,7 +47,8 @@ use ustr::Ustr;
 use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
-        CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchResult,
+        CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
+        CancelResult, CloseBatchResult,
         CommandError, CommandResult, ExchangeResult, FundingPayment, InstrumentInfo,
         InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange, MarketProduct,
         PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
@@ -1769,6 +1770,7 @@ impl LiveNodeContext {
             by_inst
         };
         let pending = RefCell::new(pending);
+        let cache = Rc::clone(&self.cache);
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
             let cid = event.client_order_id();
             let mut pending = pending.borrow_mut();
@@ -1777,6 +1779,23 @@ impl LiveNodeContext {
             };
             let outcome = match event {
                 OrderEventAny::Canceled(_) => (CancelBatchStatus::Canceled, None),
+                // The engine applies a fill before publishing it and drops subsequent
+                // cancel rejections that cannot be applied to the terminal order.
+                OrderEventAny::Filled(_)
+                    if cache
+                        .borrow()
+                        .order(&cid)
+                        .is_some_and(|order| order.status() == OrderStatus::Filled) =>
+                {
+                    (
+                        CancelBatchStatus::Rejected,
+                        Some("Order filled before cancellation was confirmed".to_owned()),
+                    )
+                }
+                OrderEventAny::Expired(_) => (
+                    CancelBatchStatus::Rejected,
+                    Some("Order expired before cancellation was confirmed".to_owned()),
+                ),
                 OrderEventAny::CancelRejected(event) if event.causation_id == Some(*command_id) => {
                     (CancelBatchStatus::Rejected, Some(event.reason.to_string()))
                 }
@@ -1791,7 +1810,7 @@ impl LiveNodeContext {
         });
         msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
         let _subscription = CancelBatchSubscription(handler);
-        let deadline = tokio::time::Instant::now() + ORDER_ACK_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT;
         for (inst_id, cancels) in cancels_by_instrument {
             let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
                 self.trader_id,

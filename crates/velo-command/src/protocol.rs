@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr, time::Duration};
 
 use nautilus_model::{
     data::QuoteTick,
@@ -410,6 +410,8 @@ pub struct TrailingStopPlacedResult {
     pub activation_price: Option<Price>,
     pub reduce_only: bool,
 }
+
+pub const CANCEL_BATCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CancelBatchResult {

@@ -22,9 +22,9 @@ use velo_command::{
     dsl::{COMMAND_HELP, MarginMode, compile},
     ipc::{self, Endpoint, FRAME_VERSION, FrameError, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        CancelResult, CommandError, CommandResult, Environment, ExchangeResult, FundingPayment,
-        InstrumentInfo, MarginSettings, MarketEstimate, MarketProduct, PositionDetails, Reply,
-        Request,
+        CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CommandError,
+        CommandResult, Environment, ExchangeResult, FundingPayment, InstrumentInfo, MarginSettings,
+        MarketEstimate, MarketProduct, PositionDetails, Reply, Request,
     },
 };
 
@@ -93,6 +93,65 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
         let output = cli_command(&namespace).arg(expression).output().unwrap();
         assert_incomplete_help(&output, topic);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paper_cli_waits_past_five_seconds_for_cancel_batch_status() {
+    const EXPRESSION: &str = "cancel all for BTC";
+    let namespace = format!("step02-cancel-budget-{}", std::process::id());
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+    let mut listener = ipc::LocalListener::bind(&endpoint).unwrap();
+    let cli = cli_command(&namespace)
+        .args(["--environment", "paper", EXPRESSION])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stream = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
+    assert_eq!(request.expression, EXPRESSION);
+    tokio::time::sleep(Duration::from_millis(5250)).await;
+    let served = write_frame(
+        &mut stream,
+        &Reply::CommandResult {
+            simulated: true,
+            result: CommandResult {
+                command: compile(EXPRESSION).unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CancelBatch(CancelBatchResult {
+                    canceled: 0,
+                    rejected: 0,
+                    unknown: 1,
+                    not_sent: 0,
+                    items: vec![CancelBatchItem {
+                        order_id: "VELO-TEST-001".into(),
+                        status: CancelBatchStatus::Unknown,
+                        message: Some("Cancel confirmation timed out".into()),
+                    }],
+                })),
+            },
+        },
+    )
+    .await;
+    let output = cli.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        served.is_ok(),
+        "{served:?}, stdout={stdout}, stderr={stderr}"
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout.contains("Cancel Summary") && stdout.contains("VELO-TEST-001"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("Some cancellations did not complete"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
