@@ -79,6 +79,11 @@ pub const PARAMS_GROUPING: &str = "grouping";
 /// Optional per-order market slippage map (`{ "<client_order_id>": <bps> }`) for `SubmitOrderList`.
 pub const PARAMS_ORDER_SLIPPAGE_BPS: &str = "market_order_slippage_bps_by_client_order_id";
 
+/// Optional per-order maximum outbound BUY limit price cap (`{ "<client_order_id>": "<decimal>" }`)
+/// approved by the risk gate so signed wire prices for market / stop-market / take-profit-market
+/// orders can never exceed their risk-approved exposure budget even if quotes move before signing.
+pub const PARAMS_ORDER_LIMIT_PRICE_CAP: &str = "velo_order_limit_price_cap";
+
 /// Optional exact decimal percentage override for trailing stop retracement (e.g. `"1.25"`).
 pub const PARAMS_TRAILING_RETRACEMENT_PCT: &str = "trailing_retracement_pct";
 

@@ -205,6 +205,19 @@ impl HyperliquidExecutionClient {
             .map_or(fallback_bps, |v| v as u32)
     }
 
+    fn resolve_order_limit_price_cap(
+        params: Option<&Params>,
+        client_order_id: ClientOrderId,
+    ) -> Option<Decimal> {
+        params
+            .and_then(|p| p.get(crate::velo::PARAMS_ORDER_LIMIT_PRICE_CAP))
+            .and_then(|v| v.as_object())
+            .and_then(|map| map.get(client_order_id.as_str()))
+            .and_then(|v| v.as_str())
+            .and_then(|s| Decimal::from_str_exact(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+    }
+
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         validate_order_for_hyperliquid(order)?;
         anyhow::ensure!(
@@ -218,6 +231,7 @@ impl HyperliquidExecutionClient {
         &self,
         order: &OrderAny,
         slippage_bps: u32,
+        limit_price_cap: Option<Decimal>,
     ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
         self.validate_order_submission(order)?;
 
@@ -263,6 +277,20 @@ impl HyperliquidExecutionClient {
                     slippage_bps,
                 );
             }
+        }
+
+        // Enforce risk-approved BUY outbound limit price ceiling so quote drift or slippage
+        // widening never signs a price above the exposure budget approved by RiskAdmissionGate.
+        if let Some(cap) = limit_price_cap
+            && order.order_side() == OrderSide::Buy
+            && matches!(
+                order.order_type(),
+                OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+            )
+            && !request.price.is_zero()
+            && request.price > cap
+        {
+            request.price = cap.normalize();
         }
 
         Ok(request)
@@ -343,7 +371,9 @@ impl HyperliquidExecutionClient {
 
             let (mut orders, mut requests) = match orders
                 .iter()
-                .map(|order| self.order_request(order, self.config.market_order_slippage_bps))
+                .map(|order| {
+                    self.order_request(order, self.config.market_order_slippage_bps, None)
+                })
                 .collect::<anyhow::Result<Vec<_>>>()
             {
                 Ok(requests) => order_normal_tpsl_submission(
@@ -1380,7 +1410,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
         }
 
-        log::debug!(
+            if let Some(cap) =
+                Self::resolve_order_limit_price_cap(cmd.params.as_ref(), order.client_order_id())
+                && order.order_side() == OrderSide::Buy
+                && matches!(
+                    order.order_type(),
+                    OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+                )
+                && !hyperliquid_order.price.is_zero()
+                && hyperliquid_order.price > cap
+            {
+                hyperliquid_order.price = cap.normalize();
+            }
+
+            log::debug!(
             "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}, grouping={:?}",
             order.client_order_id(),
             order.order_type(),
@@ -1496,7 +1539,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 order.client_order_id(),
                 slippage_bps,
             );
-            match self.order_request(order, order_slippage_bps) {
+            let limit_price_cap =
+                Self::resolve_order_limit_price_cap(cmd.params.as_ref(), order.client_order_id());
+            match self.order_request(order, order_slippage_bps, limit_price_cap) {
                 Ok(mut request) => {
                     if close_position
                         && let Err(e) = apply_close_position_semantics(order, &mut request)

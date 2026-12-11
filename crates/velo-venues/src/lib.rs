@@ -16,7 +16,8 @@ pub use error::{VenueError, VenueResult};
 pub use extension::{
     VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode,
     VenueMarginSettings, VenuePositionDetails, VenuePositionProtectionKind,
-    VenuePositionProtectionOrder, VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
+    VenuePositionProtectionOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams,
+    VenueTwapStatus,
 };
 pub use hyperliquid::{HyperliquidExtension, HyperliquidPlugin};
 pub use nautilus_hyperliquid::{
@@ -25,8 +26,8 @@ pub use nautilus_hyperliquid::{
     velo::{
         DEFAULT_WS_ACTION_LIMIT, IntentPersistenceFence, IntentPersistenceWriter,
         MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT, PARAMS_CLOSE_POSITION, PARAMS_GROUPING,
-        PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT, PARAMS_TRAILING_RETRACEMENT_PX,
-        PersistenceWatermark,
+        PARAMS_ORDER_LIMIT_PRICE_CAP, PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT,
+        PARAMS_TRAILING_RETRACEMENT_PX, PersistenceWatermark,
     },
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };

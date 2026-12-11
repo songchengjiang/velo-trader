@@ -120,6 +120,16 @@ pub struct VenuePositionDetails {
     pub mode: Option<VenueMarginMode>,
 }
 
+/// Account-wide position snapshot across all supported clearinghouses (default perpetuals +
+/// HIP-3 dexes) with explicit per-instrument coverage tracking so failed or missing
+/// clearinghouse snapshots are NEVER mistaken for flat positions.
+#[derive(Clone, Debug, Default)]
+pub struct VenuePositionSnapshot {
+    pub positions: Vec<VenuePositionDetails>,
+    pub covered_instruments: HashSet<InstrumentId>,
+    pub failed_clearinghouses: Vec<String>,
+}
+
 /// Venue-specific extension operations outside standard Nautilus `TradingCommand`s.
 ///
 /// Every asynchronous method defaults to [`VenueError::unsupported_on_venue`] so new
@@ -283,6 +293,19 @@ pub trait VenueExtension: Debug + Send + Sync {
         Err(VenueError::unsupported_on_venue(
             self.venue(),
             "query_position_details",
+        ))
+    }
+
+    /// Queries authoritative account-wide position snapshots across ALL supported clearinghouses
+    /// (e.g. Hyperliquid default perpetuals + every HIP-3 dex present in `instruments`),
+    /// reporting exact instrument coverage and any failed clearinghouses.
+    async fn query_all_position_snapshots(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<VenuePositionSnapshot> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_all_position_snapshots",
         ))
     }
 

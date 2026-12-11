@@ -696,10 +696,11 @@ impl LiveNodeContext {
         }
     }
 
-    /// Returns persisted pending order intents from `VeloIntentDatabase`.
+    /// Returns persisted pending order intents and unconfirmed `OutcomeUnknown` native attempts
+    /// from `VeloIntentDatabase` (displayed by `query pending`).
     #[must_use]
     pub fn pending_orders(&self) -> PendingOrders {
-        let orders = self
+        let mut orders = self
             .intent_db
             .as_ref()
             .and_then(|db| db.list_order_intents().ok())
@@ -712,10 +713,102 @@ impl LiveNodeContext {
                 intent: format!("{} {} {}", row.order_type, row.side, row.qty),
             })
             .collect::<Vec<_>>();
+        if let Some(db) = &self.intent_db
+            && let Ok(native_rows) = db.pending_native_attempts()
+        {
+            for row in native_rows {
+                orders.push(PendingOrder {
+                    request_id: format!("TWAP-UNKNOWN-{}", row.sequence),
+                    cloid: None,
+                    instrument: Some(row.instrument_id),
+                    intent: row.intent,
+                });
+            }
+        }
         PendingOrders {
             total: orders.len() as u32,
             orders,
         }
+    }
+
+    /// Explicitly resolves an unconfirmed `OutcomeUnknown` native TWAP attempt after operator
+    /// verification against venue `twapHistory`:
+    ///
+    /// - `Some(venue_twap_id)`: persists `venue_order_id` to SQLite, promotes the unknown
+    ///   reservation into a tracked `ActiveNativeTwap::Running` entry under `venue_twap_id`, and
+    ///   runs authoritative `twapHistory` + quiescent post-terminal position-sync reconciliation.
+    /// - `None`: persists `"operator_confirmed_not_accepted"` to SQLite and clears the unknown
+    ///   reservation.
+    pub async fn resolve_unknown_native_twap(
+        &self,
+        attempt_seq: i64,
+        twap_id: Option<u64>,
+        instrument_hint: Option<&str>,
+    ) -> Result<RecoveryStatus, CommandError> {
+        let Some(db) = &self.intent_db else {
+            return Err(CommandError::new(
+                "unsupported_command",
+                "Intent database is not configured in this mode",
+            ));
+        };
+        let pending = db
+            .pending_native_attempts()
+            .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+        let attempt = pending
+            .into_iter()
+            .find(|a| a.sequence == attempt_seq)
+            .ok_or_else(|| {
+                CommandError::new(
+                    "not_found",
+                    format!("No pending OutcomeUnknown native attempt found for sequence {attempt_seq}"),
+                )
+            })?;
+        if !attempt.intent.starts_with("twap ") {
+            return Err(CommandError::new(
+                "invalid_input",
+                format!("Pending attempt {attempt_seq} is not a native TWAP attempt"),
+            ));
+        }
+        let cid = ClientOrderId::from(format!("TWAP-UNKNOWN-{attempt_seq}").as_str());
+
+        match twap_id {
+            Some(tid) => {
+                let known_ids = db
+                    .known_native_venue_order_ids()
+                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                if known_ids.contains(&tid.to_string()) {
+                    return Err(CommandError::new(
+                        "invalid_input",
+                        format!("Venue TWAP id {tid} is already bound to another attempt"),
+                    ));
+                }
+                let inst = if let Ok(inst_id) = attempt.instrument_id.parse::<InstrumentId>() {
+                    self.cache
+                        .borrow()
+                        .instrument(&inst_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            CommandError::new(
+                                "unknown_instrument",
+                                format!("Instrument {inst_id} not loaded in cache"),
+                            )
+                        })?
+                } else {
+                    self.resolve_instrument(instrument_hint.unwrap_or("BTC"))?
+                };
+                db.resolve_native_accepted(attempt_seq, &tid.to_string())
+                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                self.risk_gate.bind_unknown_native_twap(&cid, tid);
+                self.reconcile_active_native_twaps(&inst).await;
+            }
+            None => {
+                db.resolve_native_rejected(attempt_seq, "operator_confirmed_not_accepted")
+                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                self.risk_gate.dismiss_unknown_native_twap(&cid);
+            }
+        }
+
+        Ok(self.recovery_status())
     }
 
     /// Resolves an instrument by exact `InstrumentId` or symbol (e.g. `"BTC"` or `"BTC-USD-PERP"`).
@@ -971,7 +1064,6 @@ impl LiveNodeContext {
                             .await
                             .map_err(|_| CommandError::new("exchange_query_timeout", "TWAP query timed out"))?
                             .map_err(venue_err_to_cmd)?;
-                        self.correlate_and_persist_unknown_twaps(&rows);
                         self.risk_gate.apply_native_twap_history_statuses(&rows);
                         if self.risk_gate.has_position_sync_targets(inst.id()) {
                             self.sync_terminal_twap_positions(&inst).await;
@@ -1210,8 +1302,8 @@ impl LiveNodeContext {
                         if matches!(err, velo_venues::VenueError::OutcomeUnknown { .. }) {
                             if !command.reduce_only {
                                 // Fail-closed: preserve unknown-receipt opening TWAP exposure
-                                // with structured correlation metadata across live calls and
-                                // restarts until matched against `twapHistory` and settled.
+                                // across live calls and restarts until an operator explicitly
+                                // resolves it via `resolve twap <seq> <twap-id|none>`.
                                 let unknown_cid = attempt_seq
                                     .map(|seq| {
                                         ClientOrderId::from(
@@ -1222,19 +1314,12 @@ impl LiveNodeContext {
                                 if unknown_cid != twap_cid {
                                     self.risk_gate.release(&twap_cid);
                                 }
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .ok();
                                 self.risk_gate.mark_native_twap_unknown(
                                     crate::risk_gate::UnknownNativeTwapInput {
                                         cid: unknown_cid,
                                         attempt_seq,
                                         instrument_id: inst.id(),
-                                        side: Some(*side),
                                         qty: Some(qty.as_decimal()),
-                                        minutes: Some(*minutes),
-                                        created_at_ms: now_ms,
                                         fallback_ref_px: ref_px.as_decimal(),
                                     },
                                 );
@@ -1262,6 +1347,16 @@ impl LiveNodeContext {
                 result.exchange = Some(ExchangeResult::TwapCancel(TwapCancelResult {
                     twap_id: *twap_id,
                 }));
+                return Ok(result);
+            }
+            Action::ResolveTwap {
+                attempt_seq,
+                twap_id,
+            } => {
+                let status = self
+                    .resolve_unknown_native_twap(*attempt_seq, *twap_id, instrument_query)
+                    .await?;
+                result.exchange = Some(ExchangeResult::RecoveryStatus(status));
                 return Ok(result);
             }
             Action::CloseAll => {
@@ -2294,29 +2389,6 @@ impl LiveNodeContext {
             .await;
     }
 
-    fn correlate_and_persist_unknown_twaps(&self, rows: &[velo_venues::VenueTwapHistoryEntry]) {
-        let claimed_twap_ids: std::collections::HashSet<u64> = self
-            .intent_db
-            .as_ref()
-            .and_then(|db| db.known_native_venue_order_ids().ok())
-            .map(|ids| {
-                ids.into_iter()
-                    .filter_map(|s| s.parse::<u64>().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let resolved = self
-            .risk_gate
-            .correlate_unknown_native_twaps_with_history(rows, &claimed_twap_ids);
-        if let Some(db) = &self.intent_db {
-            for (attempt_seq, twap_id) in resolved {
-                if let Some(seq) = attempt_seq {
-                    let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
-                }
-            }
-        }
-    }
-
     async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
         if !self.live_execution_enabled || !self.risk_gate.has_active_native_twaps(inst.id()) {
             return;
@@ -2327,7 +2399,6 @@ impl LiveNodeContext {
         if let Ok(Ok(rows)) =
             timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(inst, None)).await
         {
-            self.correlate_and_persist_unknown_twaps(&rows);
             self.risk_gate.apply_native_twap_history_statuses(&rows);
             if self.risk_gate.has_position_sync_targets(inst.id()) {
                 self.sync_terminal_twap_positions(inst).await;
@@ -2375,9 +2446,11 @@ impl LiveNodeContext {
     }
 
     /// Startup (and account-wide retry) reconciliation restoring ALL active opening native TWAPs
-    /// across all venue instruments from `twapHistory`, correlating unconfirmed `OutcomeUnknown`
-    /// SQLite attempts, and verifying a post-`twapHistory` authoritative `clearinghouseState`
-    /// position snapshot BEFORE clearing `twap_reconcile_required` or opening `recovery_gate`.
+    /// across all venue clearinghouses (default perpetuals + HIP-3) from `twapHistory`, loading
+    /// unconfirmed `OutcomeUnknown` SQLite attempts conservatively (NEVER heuristically claiming
+    /// them), and verifying a complete post-`twapHistory` authoritative position snapshot across
+    /// ALL supported clearinghouses BEFORE clearing `twap_reconcile_required` or opening
+    /// `recovery_gate`.
     async fn reconcile_startup_native_twaps(&self, instrument_ids: &[InstrumentId]) {
         if !self.live_execution_enabled {
             return;
@@ -2392,9 +2465,9 @@ impl LiveNodeContext {
             return;
         }
 
-        // 1. Load any unconfirmed `OutcomeUnknown` opening TWAP attempts from SQLite fail-closed
-        //    first so Step 2 can uniquely correlate and settle any that already appear in venue
-        //    `twapHistory`.
+        // 1. Load any unconfirmed `OutcomeUnknown` opening TWAP attempts from SQLite fail-closed.
+        //    These are NEVER heuristically auto-claimed from `twapHistory`; operators explicitly
+        //    resolve them via `resolve twap <seq> <twap-id|none>`.
         for attempt in pending_attempts {
             if !attempt.intent.starts_with("twap ") || attempt.intent.ends_with(" reduce") {
                 continue;
@@ -2402,17 +2475,14 @@ impl LiveNodeContext {
             let Ok(inst_id) = attempt.instrument_id.parse::<InstrumentId>() else {
                 continue;
             };
-            let parsed = parse_native_twap_intent(&attempt.intent);
+            let parsed_qty = parse_native_twap_intent_qty(&attempt.intent);
             let ref_px = self.resolve_twap_startup_ref_px(inst_id, None).await;
             self.risk_gate
                 .mark_native_twap_unknown(crate::risk_gate::UnknownNativeTwapInput {
                     cid: ClientOrderId::from(format!("TWAP-UNKNOWN-{}", attempt.sequence).as_str()),
                     attempt_seq: Some(attempt.sequence),
                     instrument_id: inst_id,
-                    side: parsed.as_ref().map(|p| p.side),
-                    qty: parsed.as_ref().map(|p| p.qty),
-                    minutes: parsed.as_ref().map(|p| p.minutes),
-                    created_at_ms: attempt.created_at_ms,
+                    qty: parsed_qty,
                     fallback_ref_px: ref_px,
                 });
         }
@@ -2425,7 +2495,7 @@ impl LiveNodeContext {
                 .collect()
         };
 
-        // 2. Fetch account-wide `twapHistory` across ALL instruments in one request.
+        // 2. Fetch account-wide `twapHistory` across ALL supported clearinghouses (default + HIP-3).
         let Ok(ext) = self.require_extension(self.primary_venue) else {
             if has_exposure_limit {
                 self.risk_gate.set_twap_reconcile_required(true);
@@ -2440,9 +2510,6 @@ impl LiveNodeContext {
             }
             return;
         };
-
-        // Correlate any `OutcomeUnknown` attempts with `twapHistory` and persist resolved IDs.
-        self.correlate_and_persist_unknown_twaps(&rows);
 
         let mut terminal_ids = std::collections::HashSet::new();
         for row in &rows {
@@ -2495,9 +2562,8 @@ impl LiveNodeContext {
         // the post-`twapHistory` authoritative position snapshot causally covers them.
         self.risk_gate.stage_account_twap_history(&restored, &rows);
 
-        // 3. Post-`twapHistory` authoritative position snapshot (STRICTLY AFTER `twapHistory`!):
-        //    covers any TWAP that filled its final slice and turned terminal strictly between
-        //    startup position bootstrap and `twapHistory`.
+        // 3. Post-`twapHistory` authoritative position snapshot across ALL supported clearinghouses
+        //    (default perpetuals + every HIP-3 dex) STRICTLY AFTER `twapHistory`!
         for _attempt in 0..2 {
             let mut captured_by_inst = HashMap::with_capacity(instruments.len());
             let mut cache_before_by_inst = HashMap::with_capacity(instruments.len());
@@ -2511,9 +2577,9 @@ impl LiveNodeContext {
                 }
             }
 
-            let Ok(Ok(details)) = timeout(
+            let Ok(Ok(snapshot)) = timeout(
                 VENUE_QUERY_TIMEOUT,
-                ext.query_position_details(None, &instruments),
+                ext.query_all_position_snapshots(&instruments),
             )
             .await
             else {
@@ -2523,7 +2589,7 @@ impl LiveNodeContext {
 
             let mut venue_by_inst: HashMap<InstrumentId, (Decimal, Option<Decimal>)> =
                 HashMap::new();
-            for d in details {
+            for d in snapshot.positions {
                 let id = d.position.instrument_id;
                 let px = d
                     .mark_price
@@ -2537,11 +2603,25 @@ impl LiveNodeContext {
                 }
             }
 
+            // Completeness check: ONLY treat an instrument as flat if its clearinghouse snapshot
+            // actually succeeded (`covered_instruments.contains(&id)`), and ONLY clear the
+            // account-level `twap_reconcile_required` gate if EVERY clearinghouse succeeded and
+            // EVERY perpetual instrument is covered!
+            let complete_coverage = snapshot.failed_clearinghouses.is_empty()
+                && instruments
+                    .iter()
+                    .filter(|i| matches!(i, InstrumentAny::CryptoPerpetual(_)))
+                    .all(|i| snapshot.covered_instruments.contains(&i.id()));
+
             let mut synced_captured_by_inst = HashMap::new();
             let mut position_lags = Vec::new();
             let cache = self.cache.borrow();
             for inst in &instruments {
                 let id = inst.id();
+                if !snapshot.covered_instruments.contains(&id) {
+                    // Uncovered clearinghouse -> NEVER treat as flat or release pre-captured targets!
+                    continue;
+                }
                 let before_qty = cache_before_by_inst
                     .get(&id)
                     .copied()
@@ -2576,7 +2656,13 @@ impl LiveNodeContext {
                 &cache_before_by_inst,
                 &synced_captured_by_inst,
                 &position_lags,
+                complete_coverage,
             ) {
+                if !complete_coverage {
+                    // Partial/incomplete clearinghouse coverage: keep account-level reconciliation
+                    // required fail-closed while retaining any lags discovered above.
+                    self.risk_gate.set_twap_reconcile_required(true);
+                }
                 return;
             }
         }
@@ -2865,29 +2951,17 @@ pub fn instrument_to_info(inst: &InstrumentAny) -> InstrumentInfo {
     }
 }
 
-struct ParsedNativeTwapIntent {
-    side: OrderSide,
-    qty: Decimal,
-    minutes: u32,
-}
-
-/// Parses `(side, qty, minutes)` from a persisted native TWAP intent (`"twap <SIDE> <QTY> <MIN>m[ reduce]"`).
-fn parse_native_twap_intent(intent: &str) -> Option<ParsedNativeTwapIntent> {
+/// Parses contract quantity from a persisted native TWAP intent (`"twap <SIDE> <QTY> <MIN>m[ reduce]"`).
+fn parse_native_twap_intent_qty(intent: &str) -> Option<Decimal> {
     let mut parts = intent.split_whitespace();
     if parts.next()? != "twap" {
         return None;
     }
-    let side = match parts.next()?.to_ascii_uppercase().as_str() {
-        "BUY" => OrderSide::Buy,
-        "SELL" => OrderSide::Sell,
-        _ => return None,
-    };
-    let qty = Decimal::from_str_exact(parts.next()?)
+    let _side = parts.next()?;
+    let qty_str = parts.next()?;
+    Decimal::from_str_exact(qty_str)
         .ok()
-        .filter(|q| *q > Decimal::ZERO)?;
-    let minutes_token = parts.next()?.strip_suffix('m')?;
-    let minutes = minutes_token.parse::<u32>().ok()?;
-    Some(ParsedNativeTwapIntent { side, qty, minutes })
+        .filter(|q| *q > Decimal::ZERO)
 }
 
 /// Helper loading credentials for a `(venue, environment)` via [`CredentialsStore`].

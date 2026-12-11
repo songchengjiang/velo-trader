@@ -20,7 +20,7 @@ use std::{
 
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    enums::{OrderSide, TradingState},
+    enums::TradingState,
     identifiers::{ClientOrderId, InstrumentId},
     orders::Order,
 };
@@ -132,30 +132,19 @@ pub struct UnknownNativeTwapInput {
     pub cid: ClientOrderId,
     pub attempt_seq: Option<i64>,
     pub instrument_id: InstrumentId,
-    pub side: Option<OrderSide>,
     pub qty: Option<Decimal>,
-    pub minutes: Option<u32>,
-    pub created_at_ms: Option<u64>,
     pub fallback_ref_px: Decimal,
 }
 
 /// Opening native TWAP whose submission returned `OutcomeUnknown` (transport timeout/disconnect)
 /// or was loaded as an unconfirmed SQLite attempt across restart; stays conservatively reserved
-/// until uniquely correlated with venue `twapHistory` and settled.
+/// fail-closed until explicitly bound to a verified venue `twap_id` or dismissed by an operator.
 #[derive(Clone, Debug)]
 struct UnknownNativeTwap {
-    attempt_seq: Option<i64>,
     instrument_id: InstrumentId,
-    side: Option<OrderSide>,
     qty: Option<Decimal>,
-    minutes: Option<u32>,
-    created_at_ms: Option<u64>,
     fallback_ref_px: Decimal,
 }
-
-/// Maximum timestamp delta (5 minutes) allowed when uniquely correlating an `OutcomeUnknown`
-/// native TWAP attempt against a venue `twapHistory` row.
-const UNKNOWN_TWAP_CORRELATION_WINDOW_MS: u64 = 300_000;
 
 #[derive(Debug, Default)]
 struct RiskGateState {
@@ -566,13 +555,15 @@ impl RiskAdmissionGate {
     ///   executed its final slice and turned terminal between position bootstrap and `twapHistory`),
     ///   installs/updates a versioned `StartupPositionLag` reservation so opening orders cannot
     ///   exceed `max_market_exposure` before `Cache` catches up.
-    /// - Clears `twap_reconcile_required = false` atomically once all lags are installed.
+    /// - Clears `twap_reconcile_required = false` atomically ONLY when `clear_reconcile_required`
+    ///   is `true` (i.e. all supported clearinghouses—including HIP-3—returned complete coverage).
     pub fn complete_account_twap_position_reconciliation(
         &self,
         cache: &Cache,
         cache_before_by_inst: &HashMap<InstrumentId, Decimal>,
         synced_captured_by_inst: &HashMap<InstrumentId, Vec<PositionSyncTarget>>,
         position_lags: &[StartupPositionLagInput],
+        clear_reconcile_required: bool,
     ) -> bool {
         for (&inst_id, &before_qty) in cache_before_by_inst {
             let after_qty = observed_signed_position_qty(cache, inst_id);
@@ -605,150 +596,71 @@ impl RiskAdmissionGate {
             );
         }
 
-        guard.twap_reconcile_required = false;
+        if clear_reconcile_required {
+            guard.twap_reconcile_required = false;
+        }
         true
     }
 
     /// Converts an opening native TWAP whose submission returned `OutcomeUnknown` (or was loaded
-    /// as an unconfirmed SQLite attempt on restart) into a conservative fail-closed reservation
-    /// with structured correlation metadata so subsequent `twapHistory` reconciliation can match
-    /// and settle it cleanly.
+    /// as an unconfirmed SQLite attempt on restart) into a conservative fail-closed reservation.
+    ///
+    /// Automatic `twapHistory` reconciliation NEVER heuristically claims or releases this entry;
+    /// it remains reserved until an operator explicitly binds a verified `twap_id` via
+    /// [`Self::bind_unknown_native_twap`] or confirms non-acceptance via
+    /// [`Self::dismiss_unknown_native_twap`].
     pub fn mark_native_twap_unknown(&self, input: UnknownNativeTwapInput) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         guard.reservations.remove(&input.cid);
+        let _ = input.attempt_seq;
         guard.unknown_twaps.insert(
             input.cid,
             UnknownNativeTwap {
-                attempt_seq: input.attempt_seq,
                 instrument_id: input.instrument_id,
-                side: input.side,
                 qty: input.qty,
-                minutes: input.minutes,
-                created_at_ms: input.created_at_ms,
                 fallback_ref_px: input.fallback_ref_px,
             },
         );
     }
 
-    /// Attempts unique 1-to-1 correlation of pending `OutcomeUnknown` opening native TWAPs against
-    /// venue `twapHistory` rows (`(instrument, side, qty, minutes, reduce_only=false, created_at ±5m)`),
-    /// excluding any `twap_id` already tracked in `active_twaps` or already claimed in
-    /// `claimed_twap_ids` (previously resolved SQLite attempts).
+    /// Explicitly promotes an `OutcomeUnknown` opening native TWAP reservation into a tracked
+    /// `ActiveNativeTwap::Running` entry under an operator-verified `venue_twap_id`.
     ///
-    /// Every uniquely correlated unknown attempt is atomically promoted into `active_twaps` and
-    /// immediately evaluated against terminal `entries` (releasing immediately if zero-fill
-    /// terminal, or entering `TerminalAwaitingPositionSync` if `executed_qty > 0`).
-    ///
-    /// Returns `(attempt_seq, matched_twap_id)` pairs so the caller can persist resolution to SQLite.
-    pub fn correlate_unknown_native_twaps_with_history(
+    /// Never releases exposure directly: the promoted entry remains conservatively reserved until
+    /// subsequent authoritative `twapHistory` confirms terminal status (and quiescent post-terminal
+    /// `clearinghouseState` position sync if `executed_qty > 0`).
+    pub fn bind_unknown_native_twap(
         &self,
-        entries: &[velo_venues::VenueTwapHistoryEntry],
-        claimed_twap_ids: &HashSet<u64>,
-    ) -> Vec<(Option<i64>, u64)> {
+        cid: &ClientOrderId,
+        venue_twap_id: u64,
+    ) -> Option<InstrumentId> {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.unknown_twaps.is_empty() {
-            return Vec::new();
+        let unknown = guard.unknown_twaps.remove(cid)?;
+        let inst_id = unknown.instrument_id;
+        if let Some(qty) = unknown.qty
+            && qty > Decimal::ZERO
+            && !guard.active_twaps.contains_key(&venue_twap_id)
+        {
+            let state_version = guard.next_state_version();
+            guard.active_twaps.insert(
+                venue_twap_id,
+                ActiveNativeTwap {
+                    instrument_id: inst_id,
+                    reserved_qty: qty,
+                    fallback_ref_px: unknown.fallback_ref_px,
+                    lifecycle: NativeTwapLifecycle::Running,
+                    state_version,
+                },
+            );
         }
+        Some(inst_id)
+    }
 
-        // Deduplicate venue TWAP metadata by `twap_id`.
-        #[derive(Clone, Copy)]
-        struct CandidateTwap {
-            instrument_id: InstrumentId,
-            side: OrderSide,
-            qty: Decimal,
-            minutes: u32,
-            created_at_ms: u64,
-        }
-        let mut candidates_by_id: HashMap<u64, CandidateTwap> = HashMap::new();
-        for row in entries {
-            let Some(twap_id) = row.twap_id else {
-                continue;
-            };
-            if row.reduce_only
-                || guard.active_twaps.contains_key(&twap_id)
-                || claimed_twap_ids.contains(&twap_id)
-            {
-                continue;
-            }
-            candidates_by_id.entry(twap_id).or_insert(CandidateTwap {
-                instrument_id: row.instrument_id,
-                side: row.side,
-                qty: row.quantity.as_decimal(),
-                minutes: row.minutes,
-                created_at_ms: row.ts_created.as_millis(),
-            });
-        }
-        if candidates_by_id.is_empty() {
-            return Vec::new();
-        }
-
-        // Compute candidate sets per unknown TWAP and enforce strict unique 1-to-1 matching.
-        let mut matches_for_unknown: Vec<(ClientOrderId, u64)> = Vec::new();
-        let mut twap_id_hit_count: HashMap<u64, usize> = HashMap::new();
-
-        for (&cid, unknown) in &guard.unknown_twaps {
-            let (Some(side), Some(qty), Some(minutes)) =
-                (unknown.side, unknown.qty, unknown.minutes)
-            else {
-                continue;
-            };
-            let matched: Vec<u64> = candidates_by_id
-                .iter()
-                .filter_map(|(&twap_id, cand)| {
-                    if cand.instrument_id != unknown.instrument_id
-                        || cand.side != side
-                        || cand.qty != qty
-                        || cand.minutes != minutes
-                    {
-                        return None;
-                    }
-                    if let Some(created_ms) = unknown.created_at_ms
-                        && cand.created_at_ms > 0
-                        && created_ms.abs_diff(cand.created_at_ms)
-                            > UNKNOWN_TWAP_CORRELATION_WINDOW_MS
-                    {
-                        return None;
-                    }
-                    Some(twap_id)
-                })
-                .collect();
-            if matched.len() == 1 {
-                let twap_id = matched[0];
-                *twap_id_hit_count.entry(twap_id).or_insert(0) += 1;
-                matches_for_unknown.push((cid, twap_id));
-            }
-        }
-
-        let mut resolved = Vec::new();
-        for (cid, twap_id) in matches_for_unknown {
-            if twap_id_hit_count.get(&twap_id).copied().unwrap_or(0) != 1 {
-                // Ambiguous: multiple unknown attempts matched the same twap_id -> fail-closed.
-                continue;
-            }
-            if let Some(unknown) = guard.unknown_twaps.remove(&cid) {
-                let qty = unknown.qty.unwrap_or(Decimal::ZERO);
-                if qty > Decimal::ZERO {
-                    let state_version = guard.next_state_version();
-                    guard.active_twaps.insert(
-                        twap_id,
-                        ActiveNativeTwap {
-                            instrument_id: unknown.instrument_id,
-                            reserved_qty: qty,
-                            fallback_ref_px: unknown.fallback_ref_px,
-                            lifecycle: NativeTwapLifecycle::Running,
-                            state_version,
-                        },
-                    );
-                }
-                resolved.push((unknown.attempt_seq, twap_id));
-            }
-        }
-
-        if !resolved.is_empty() {
-            apply_terminal_history_locked(&mut guard, entries);
-        }
-
-        resolved
+    /// Explicitly dismisses an `OutcomeUnknown` opening native TWAP reservation after operator
+    /// verification confirms the venue never accepted or created the TWAP.
+    pub fn dismiss_unknown_native_twap(&self, cid: &ClientOrderId) -> bool {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        guard.unknown_twaps.remove(cid).is_some()
     }
 
     /// Marks whether full account-wide TWAP reconciliation is still required (fail-closed for all
@@ -785,18 +697,18 @@ impl RiskAdmissionGate {
         }
     }
 
-    /// Returns `true` if any active, unknown-receipt, or awaiting-sync native TWAP / startup
-    /// position-lag reservation exists for `instrument_id`, or if account-wide TWAP reconciliation
-    /// is still required.
+    /// Returns `true` if any tracked active or awaiting-sync native TWAP / startup position-lag
+    /// reservation exists for `instrument_id`, or if account-wide TWAP reconciliation is still
+    /// required.
+    ///
+    /// Intentionally excludes `unknown_twaps`: `OutcomeUnknown` reservations are NEVER
+    /// auto-claimed or auto-released by `twapHistory` polling and require explicit operator
+    /// verification (`resolve twap <seq> <twap-id|none>`).
     #[must_use]
     pub fn has_active_native_twaps(&self, instrument_id: InstrumentId) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
         guard.twap_reconcile_required
             || guard.startup_position_lags.contains_key(&instrument_id)
-            || guard
-                .unknown_twaps
-                .values()
-                .any(|u| u.instrument_id == instrument_id)
             || guard
                 .active_twaps
                 .values()

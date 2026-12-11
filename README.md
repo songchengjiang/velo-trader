@@ -436,7 +436,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 测试网下单模式在启动目录的 `.velo-testnet.sqlite3` 按账户保存订单意图与成交。普通成功回执由独立写入器保存到 `.velo-testnet.sqlite3-receipts`。主网使用同样的文件布局，文件名前缀为 `.velo-mainnet`。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
-`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求，最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 和追踪止损在场所返回 ID 前使用本地请求编号，可在所列市场用 `query twap` 或 `query history for <symbol>` 核对。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
+`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求（含普通 CLOID 委托与 `TWAP-UNKNOWN-<seq>` 未确认原生 TWAP 尝试），最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 在场所线缆上不携带 `cloid`，丢失回执（`OutcomeUnknown`）后服务会保守保留未知敞口而绝不启发式自动认领或篡改 SQLite；操作者在所列市场用 `query twap`（或 `query history for <symbol>`）人工核对场所结果后，使用 `resolve twap <seq> <venue-twap-id>` 绑定已确认的真实 TWAP ID（随后按正常终态 + 静默权威仓位同步释放），或使用 `resolve twap <seq> none` 显式确认场所未受理后核销未知预留并标记 SQLite 终态。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
 
 ### 开仓限额与账户暂停
 
