@@ -1980,4 +1980,24 @@ mod tests {
         // Earlier failed seq must still report failure if queried directly.
         assert!(rt.block_on(fence.wait_persisted(fail_seq)).is_err());
     }
+
+    #[test]
+    fn bundled_sqlite_includes_wal_reset_bug_fix() {
+        let conn = Connection::open_in_memory().unwrap();
+        let version: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let parts: Vec<u32> = version
+            .split('.')
+            .take(3)
+            .map(|p| p.parse::<u32>().expect("numeric SQLite version component"))
+            .collect();
+        assert_eq!(parts.len(), 3, "unexpected sqlite_version(): {version}");
+        let ver = (parts[0], parts[1], parts[2]);
+        eprintln!("Linked bundled SQLite version: {version}");
+        assert!(
+            ver >= (3, 51, 3),
+            "Bundled SQLite {version} is vulnerable to WAL-reset concurrent checkpoint bug (requires >= 3.51.3)"
+        );
+    }
 }
