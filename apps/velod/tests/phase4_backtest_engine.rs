@@ -24,8 +24,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Fields, Schema};
 use nautilus_core::{UUID4, UnixNanos};
+use nautilus_live::node::LiveNodeBuilder;
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce},
+    enums::{AccountType, OmsType, OrderSide, TimeInForce},
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::Instrument,
     orders::{MarketOrder, OrderAny},
@@ -36,11 +37,14 @@ use rust_decimal::Decimal;
 use tempfile::TempDir;
 use velo_command::{
     dsl::compile as parse_command,
-    protocol::{ExchangeResult, ReplayState},
+    protocol::{BacktestSummary, ExchangeResult, ReplayState},
     strategy::StrategyExecutionEvent,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-use velo_venues::VenueRegistry;
+use velo_venues::{
+    HyperliquidPlugin, SimulatedVenueConfig, SimulatedVenueOptions, VenueCredentials,
+    VenueLiveOptions, VenueLiveRegistration, VenuePlugin, VenueRegistry, VenueResult,
+};
 use velod::{
     backtest_host::{
         BacktestHostHandle, BacktestRunConfig, BacktestRunMode, MountedBacktestStrategy,
@@ -405,6 +409,94 @@ fn backtest_drawdown_counts_intrachunk_price_changes() {
             (2500, "50000.0", "50001.0"),
         ],
     );
+    let summary = run_drawdown_fixture(
+        &VenueRegistry::with_defaults(),
+        parquet,
+        vec![(
+            0,
+            "ORD-DD".to_owned(),
+            "0.1".to_owned(),
+            Decimal::from(5001),
+        )],
+    );
+    assert_eq!(summary.fill_count, 1);
+    assert_eq!(summary.max_drawdown, Decimal::from(2000));
+}
+
+#[derive(Debug)]
+struct ZeroFeeFixtureVenue;
+
+impl VenuePlugin for ZeroFeeFixtureVenue {
+    fn venue(&self) -> Venue {
+        Venue::from("HYPERLIQUID")
+    }
+
+    fn default_oms_type(&self) -> OmsType {
+        OmsType::Netting
+    }
+
+    fn default_account_type(&self) -> AccountType {
+        AccountType::Margin
+    }
+
+    fn register_live_clients(
+        &self,
+        _builder: LiveNodeBuilder,
+        _creds: Option<&VenueCredentials>,
+        _opts: &VenueLiveOptions,
+    ) -> VenueResult<VenueLiveRegistration> {
+        unreachable!("drawdown fixture only runs in backtest")
+    }
+
+    fn build_simulated_venue(
+        &self,
+        opts: &SimulatedVenueOptions,
+    ) -> VenueResult<SimulatedVenueConfig> {
+        let mut config = HyperliquidPlugin::new().build_simulated_venue(opts)?;
+        config.maker_fee = Decimal::ZERO;
+        config.taker_fee = Decimal::ZERO;
+        Ok(config)
+    }
+}
+
+#[test]
+fn backtest_drawdown_revalues_after_fills_at_the_same_quote() {
+    let dir = TempDir::new().unwrap();
+    let parquet = write_l2_parquet(
+        dir.path(),
+        "drawdown-unchanged-mark.parquet",
+        &[(1000, "50000.0", "50001.0"); 3],
+    );
+    let mut registry = VenueRegistry::new();
+    registry.register(Arc::new(ZeroFeeFixtureVenue));
+    let summary = run_drawdown_fixture(
+        &registry,
+        parquet,
+        vec![
+            (
+                0,
+                "ORD-DD-1".to_owned(),
+                "0.1".to_owned(),
+                Decimal::from(5001),
+            ),
+            (
+                1,
+                "ORD-DD-2".to_owned(),
+                "0.1".to_owned(),
+                Decimal::from(5001),
+            ),
+        ],
+    );
+    assert_eq!(summary.fill_count, 2);
+    assert_eq!(summary.final_balance, summary.initial_balance);
+    assert_eq!(summary.max_drawdown, Decimal::new(2, 1));
+}
+
+fn run_drawdown_fixture(
+    registry: &VenueRegistry,
+    parquet: PathBuf,
+    orders_on_frame: Vec<(usize, String, String, Decimal)>,
+) -> BacktestSummary {
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument_id = decoder.instrument().id();
     let trader_id = TraderId::from("TRADER-001");
@@ -415,16 +507,11 @@ fn backtest_drawdown_counts_intrachunk_price_changes() {
         instrument_id,
         seen_frames: Arc::default(),
         seen_fills: Arc::default(),
-        orders_on_frame: vec![(
-            0,
-            "ORD-DD".to_owned(),
-            "0.1".to_owned(),
-            Decimal::from(5001),
-        )],
+        orders_on_frame,
         frame_idx: 0,
     };
     let mut handle = BacktestHostHandle::spawn(
-        &VenueRegistry::with_defaults(),
+        registry,
         decoder,
         BacktestRunConfig {
             job_id: 3,
@@ -454,9 +541,7 @@ fn backtest_drawdown_counts_intrachunk_price_changes() {
     .unwrap();
     let status = handle.wait_blocking();
     assert_eq!(status.state, ReplayState::Completed, "{status:?}");
-    let summary = status.summary.unwrap();
-    assert_eq!(summary.fill_count, 1);
-    assert_eq!(summary.max_drawdown, Decimal::from(2000));
+    status.summary.unwrap()
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -35,7 +35,7 @@ use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
     enums::{BookType, OrderSide, PositionSide},
-    events::AccountState,
+    events::{AccountState, PositionEvent},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
     },
@@ -669,21 +669,60 @@ fn track_drawdown(
     let peak_equity = Cell::new(initial_equity);
     let max_drawdown = Rc::new(Cell::new(Decimal::ZERO));
     let drawdown = max_drawdown.clone();
+    let last_sample = Rc::new(Cell::new(None));
     let venue = instrument_id.venue;
     let currency = Currency::USDC();
-    let handler = TypedHandler::from(move |_: &QuoteTick| {
-        let Some(total) = cache.borrow().account_for_venue(&venue).map(|account| {
-            account
-                .balance_total(Some(currency))
-                .map_or(Decimal::ZERO, |m| m.as_decimal())
-        }) else {
-            return;
+    let position_sample = last_sample.clone();
+    msgbus::subscribe_position_events(
+        "events.position.*".into(),
+        TypedHandler::from(move |event: &PositionEvent| {
+            if event.instrument_id() == instrument_id {
+                position_sample.set(None);
+            }
+        }),
+        None,
+    );
+    let handler = TypedHandler::from(move |quote: &QuoteTick| {
+        // The historical engine has one simulated account and one instrument. Only its
+        // current quote prices, position changes and total cash can change its equity.
+        let (account_id, balance, has_positions) = {
+            let cache = cache.borrow();
+            let Some(account) = cache.account_for_venue(&venue) else {
+                return;
+            };
+            (
+                account.id(),
+                account.balance_total(Some(currency)),
+                cache.positions_open_count(None, None, None, None, None) > 0,
+            )
         };
-        let unreal = portfolio
-            .borrow_mut()
-            .unrealized_pnls(&venue, None, None)
-            .and_then(|map| map.get(&currency).copied())
-            .map_or(Decimal::ZERO, |m| m.as_decimal());
+        let mark = has_positions.then_some((
+            quote.bid_price,
+            quote.ask_price,
+            quote.bid_size.is_positive(),
+            quote.ask_size.is_positive(),
+        ));
+        let sample = (balance, mark);
+        if last_sample.get() == Some(sample) {
+            return;
+        }
+
+        let unreal = if has_positions {
+            portfolio.borrow_mut().unrealized_pnl_for_account(
+                &instrument_id,
+                None,
+                Some(&account_id),
+                None,
+            )
+        } else {
+            Some(Money::zero(currency))
+        };
+        // Recheck valuation on the next quote when the portfolio could not price the position.
+        last_sample.set(unreal.map(|_| sample));
+        let unreal = unreal
+            .filter(|pnl| pnl.currency == currency)
+            .map_or(Decimal::ZERO, |pnl| pnl.as_decimal());
+        let total = balance.map_or(Decimal::ZERO, |cash| cash.as_decimal());
         let equity = total + unreal;
         let peak = peak_equity.get().max(equity);
         peak_equity.set(peak);
