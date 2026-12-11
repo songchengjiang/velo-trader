@@ -11,6 +11,8 @@ use velo_command::dsl::{COMMAND_HELP, compile};
 
 type Aliases = BTreeMap<String, String>;
 
+const BACKTEST_SHORTHAND: &str = "bt";
+
 pub fn execute_local(expression: &str, output: &mut impl Write) -> io::Result<bool> {
     let (verb, args) = split_head(expression);
     if !matches!(verb, "alias" | "unalias") {
@@ -22,7 +24,7 @@ pub fn execute_local(expression: &str, output: &mut impl Write) -> io::Result<bo
 
 pub fn expand(expression: &str) -> io::Result<Option<String>> {
     let (name, args) = split_head(expression);
-    if !valid_name(name) || reserved_name(name) {
+    if !valid_name(name) || reserved_name(name) || name.eq_ignore_ascii_case(BACKTEST_SHORTHAND) {
         return Ok(None);
     }
     AliasStore::user()?.expand(name, args)
@@ -61,6 +63,10 @@ impl AliasStore {
                     return Err(invalid("Usage: alias <name> <command>"));
                 }
                 let name = checked_name(name)?;
+                // Keep legacy aliases named `bt` readable and removable.
+                if name == BACKTEST_SHORTHAND {
+                    return Err(invalid(format!("Alias name '{name}' is reserved")));
+                }
                 let command = unquote(rest);
                 validate_command(command)?;
                 self.update(|aliases| {
