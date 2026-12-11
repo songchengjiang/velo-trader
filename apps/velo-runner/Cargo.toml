@@ -1,0 +1,16 @@
+[package]
+name = "velo-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt"] }
+velo-command.workspace = true
+velo-ts-runtime.workspace = true
+
+[dev-dependencies]
+nautilus-model.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }

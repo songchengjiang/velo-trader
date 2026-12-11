@@ -1,4 +1,4 @@
-//! Real end-to-end tests exercising `velod` + `velo` CLI + `ts-strategy-host` child processes
+//! Real end-to-end tests exercising `velod` + `velo` CLI + `velo-runner` child processes
 //! across `--environment backtest`, `--environment replay`, and `--environment paper` (`LiveNode`
 //! + `add_simulated_exec_client`).
 

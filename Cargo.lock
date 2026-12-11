@@ -6849,15 +6849,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "ts-strategy-host"
-version = "0.1.0"
-dependencies = [
- "tokio",
- "velo-command",
- "velo-ts-runtime",
-]
-
-[[package]]
 name = "tungstenite"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7068,6 +7059,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nautilus-model",
+ "rmp-serde",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -7118,6 +7110,18 @@ dependencies = [
  "rust_decimal",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "velo-runner"
+version = "0.1.0"
+dependencies = [
+ "nautilus-model",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "velo-command",
+ "velo-ts-runtime",
 ]
 
 [[package]]
