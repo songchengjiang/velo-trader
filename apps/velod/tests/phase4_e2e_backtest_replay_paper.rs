@@ -1,6 +1,6 @@
 //! Real end-to-end tests exercising `velod` + `velo` CLI + `velo-runner` child processes
-//! across `--environment backtest`, `--environment replay`, and `--environment paper` (`LiveNode`
-//! + `add_simulated_exec_client`).
+//! across headless backtest (`velo-runner run` / `velo backtest run`), `--environment replay`,
+//! and `--environment paper` (`LiveNode` + `add_simulated_exec_client`).
 
 use std::{
     fs,
@@ -76,6 +76,58 @@ fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
     writer.close().unwrap();
 }
 
+fn velo_cli_bin() -> PathBuf {
+    let cli_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        cli_bin.is_file(),
+        "build velo-cli before running phase4 e2e tests"
+    );
+    cli_bin
+}
+
+fn velo_runner_bin() -> PathBuf {
+    let runner_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        runner_bin.is_file(),
+        "build velo-runner before running phase4 e2e tests"
+    );
+    runner_bin
+}
+
+fn run_headless_backtest_json(args: &[&str]) -> Value {
+    let out = Command::new(velo_runner_bin())
+        .arg("run")
+        .args(args)
+        .arg("--json")
+        .output()
+        .expect("spawn velo-runner run");
+    assert!(
+        out.status.success(),
+        "velo-runner run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo-runner run --json")
+}
+
+fn run_cli_bt_json(prefix: &str, args: &[&str]) -> Value {
+    let out = Command::new(velo_cli_bin())
+        .args([prefix, "run"])
+        .args(args)
+        .arg("--json")
+        .output()
+        .expect("spawn velo backtest run");
+    assert!(
+        out.status.success(),
+        "velo {prefix} run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo backtest run --json")
+}
+
 struct E2eDaemon {
     child: Child,
     namespace: String,
@@ -98,7 +150,11 @@ impl E2eDaemon {
         );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_velod"));
         cmd.env("VELO_IPC_NAMESPACE", &namespace)
-            .args(["--environment", environment.as_str(), "--shutdown-on-stdin-eof"])
+            .args([
+                "--environment",
+                environment.as_str(),
+                "--shutdown-on-stdin-eof",
+            ])
             .args(extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -186,7 +242,9 @@ impl E2eDaemon {
                 }
                 Err(err) => {
                     let stderr: Vec<_> = self.stderr.try_iter().collect();
-                    panic!("timed out waiting for `{expected}` ({err}); stdout={seen:?}; stderr={stderr:?}");
+                    panic!(
+                        "timed out waiting for `{expected}` ({err}); stdout={seen:?}; stderr={stderr:?}"
+                    );
                 }
             }
         }
@@ -263,52 +321,127 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    for (environment, verb, suffix) in [
-        (Environment::Replay, "replay", " speed 1000"),
-        (Environment::Backtest, "backtest", ""),
-    ] {
-        let daemon = E2eDaemon::spawn(environment, &["--execute"], None, &[]);
-        let configure = |path: &Path| {
-            format!(
-                "{verb} input \"{}\" from 1000 to 1001{suffix}",
-                path.display()
-            )
-        };
-        let (_, configured) = daemon.cli(&configure(&valid));
-        daemon.cli_error(&configure(&invalid), "invalid_replay_input");
-        daemon.cli_error(&configure(&wrong_schema), "invalid_replay_input");
-        if environment == Environment::Replay {
-            assert_eq!(configured["result"]["exchange"]["data"]["state"], "ready");
-            let (_, status) = daemon.cli("replay status");
-            assert_eq!(status["result"]["exchange"]["data"]["state"], "ready");
+    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    let configure = |path: &Path| {
+        format!(
+            "replay input \"{}\" from 1000 to 1001 speed 1000",
+            path.display()
+        )
+    };
+    let (_, configured) = daemon.cli(&configure(&valid));
+    daemon.cli_error(&configure(&invalid), "invalid_replay_input");
+    daemon.cli_error(&configure(&wrong_schema), "invalid_replay_input");
+    assert_eq!(configured["result"]["exchange"]["data"]["state"], "ready");
+    let (_, status) = daemon.cli("replay status");
+    assert_eq!(status["result"]["exchange"]["data"]["state"], "ready");
+    daemon.cli("replay start");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (_, event) = daemon.cli("replay status");
+        let status = &event["result"]["exchange"]["data"];
+        if status["state"] != "running" {
+            assert_eq!(status["state"], "completed", "{status}");
+            assert_eq!(status["frames"], 1, "{status}");
+            break;
         }
-        daemon.cli(&format!("{verb} start"));
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let (_, event) = daemon.cli(&format!("{verb} status"));
-            let status = &event["result"]["exchange"]["data"];
-            if status["state"] != "running" {
-                assert_eq!(status["state"], "completed", "{status}");
-                assert_eq!(status["frames"], 1, "{status}");
-                break;
-            }
-            assert!(Instant::now() < deadline, "{verb} did not finish");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if environment == Environment::Replay {
-            daemon.cli(&configure(&valid));
-            let (_, event) = daemon.cli("replay status");
-            let status = &event["result"]["exchange"]["data"];
-            assert_eq!(status["state"], "ready", "{status}");
-            assert_eq!(status["frames"], 0, "{status}");
-        }
-        daemon.stop();
+        assert!(Instant::now() < deadline, "replay did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    daemon.cli(&configure(&valid));
+    let (_, event) = daemon.cli("replay status");
+    let status = &event["result"]["exchange"]["data"];
+    assert_eq!(status["state"], "ready", "{status}");
+    assert_eq!(status["frames"], 0, "{status}");
+    daemon.stop();
+
+    // Headless `velo-runner run` also rejects invalid and wrong-schema Parquet files cleanly.
+    let noop_strat = dir.path().join("noop.ts");
+    fs::write(&noop_strat, "export default { on_quote() {} };\n").unwrap();
+    for bad in [&invalid, &wrong_schema] {
+        let out = Command::new(velo_runner_bin())
+            .args([
+                "run",
+                "--parquet",
+                bad.to_str().unwrap(),
+                "--from",
+                "1000",
+                "--to",
+                "1001",
+                "--strategy",
+                noop_strat.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "bad parquet must fail: {out:?}");
     }
 }
 
 #[test]
 fn e2e_backtest_zero_frame_strategy_stops_and_restarts() {
-    check_zero_frame_strategy_lifecycle(Environment::Backtest, "backtest", "");
+    let dir = tempfile::tempdir().unwrap();
+    let strat_path = dir.path().join("window_lifecycle.ts");
+    fs::write(
+        &strat_path,
+        r#"
+export default {
+  on_start(ctx) { ctx.log("window started"); },
+  on_quote(ctx) { ctx.log("window quote"); },
+  on_stop(ctx) { ctx.log("window stopped"); },
+};
+"#,
+    )
+    .unwrap();
+    let parquet = dir.path().join("l2.parquet");
+    write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
+
+    let bad_range = Command::new(velo_runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            "1000",
+            "--to",
+            "999",
+            "--strategy",
+            strat_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_range.status.success());
+
+    for (from, to, frames) in [(2000u64, 3000u64, 0u64), (1000, 1000, 0), (1000, 1001, 1)] {
+        let from_s = from.to_string();
+        let to_s = to.to_string();
+        let json = run_headless_backtest_json(&[
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            strat_path.to_str().unwrap(),
+        ]);
+        assert_eq!(json["status"], "completed", "{json}");
+        assert_eq!(json["summary"]["frames"], frames, "{json}");
+        let run = &json["strategies"][0];
+        assert_eq!(run["state"], "stopped", "{run}");
+        assert_eq!(run["quotes_processed"], frames, "{run}");
+        assert_eq!(run["last_error"], Value::Null, "{run}");
+        let logs: Vec<_> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| log.as_str().unwrap())
+            .collect();
+        let mut expected = vec!["window started"];
+        if frames != 0 {
+            expected.push("window quote");
+        }
+        expected.push("window stopped");
+        assert_eq!(logs, expected, "{run}");
+    }
 }
 
 #[test]
@@ -437,30 +570,47 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    for environment in [Environment::Backtest, Environment::Replay] {
-        let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
-        let (_, start) = daemon.cli("strat start selectors for btc");
-        assert_eq!(
-            start["result"]["exchange"]["data"][0]["recent_logs"],
-            serde_json::json!([
-                "BTC-USD-PERP.HYPERLIQUID",
-                "BTC-USD-PERP.HYPERLIQUID",
-                "BTC-USD-PERP.HYPERLIQUID",
-                "instrument: unknown_instrument",
-                "quote: unknown_instrument",
-                "balance: unknown_instrument",
-                "positions: unknown_instrument",
-                "orders: unknown_instrument",
-                "order: unknown_instrument",
-                "history: unknown_instrument",
-                "fills: unknown_instrument",
-            ]),
-            "{environment}: {start}",
-        );
-        daemon.cli("query orders for btc");
-        daemon.cli_error("query orders for ETH", "unknown_instrument");
-        daemon.stop();
-    }
+    let expected_logs = serde_json::json!([
+        "BTC-USD-PERP.HYPERLIQUID",
+        "BTC-USD-PERP.HYPERLIQUID",
+        "BTC-USD-PERP.HYPERLIQUID",
+        "instrument: unknown_instrument",
+        "quote: unknown_instrument",
+        "balance: unknown_instrument",
+        "positions: unknown_instrument",
+        "orders: unknown_instrument",
+        "order: unknown_instrument",
+        "history: unknown_instrument",
+        "fills: unknown_instrument",
+    ]);
+
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(dir.path()), &[]);
+    let (_, start) = daemon.cli("strat start selectors for btc");
+    assert_eq!(
+        start["result"]["exchange"]["data"][0]["recent_logs"], expected_logs,
+        "replay: {start}",
+    );
+    daemon.cli("query orders for btc");
+    daemon.cli_error("query orders for ETH", "unknown_instrument");
+    daemon.stop();
+
+    let parquet = dir.path().join("selectors.parquet");
+    write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
+    let json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        "1000",
+        "--to",
+        "1001",
+        "--strategy",
+        dir.path().join("selectors.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(json["status"], "completed", "{json}");
+    assert_eq!(
+        json["strategies"][0]["recent_logs"], expected_logs,
+        "{json}"
+    );
 }
 
 #[test]
@@ -471,12 +621,13 @@ fn e2e_backtest_premount_strict_next_frame_same_ms_final_frame_and_queries() {
     fs::create_dir(&strat_dir).unwrap();
 
     // Real TS strategy verifying:
-    // - Frame 0 consumption (pre-mounted BEFORE `backtest start`, zero missed frames)
+    // - Frame 0 consumption (pre-mounted BEFORE streaming, zero missed frames)
     // - Same-ms strict next-frame fill: Frame 0 (ask 100.0) BUY fills on Frame 1 (same ms T0, ask 101.0!)
     // - Exit order from PositionOpened fills on Frame 2 (T0+1, bid 102.0)
     // - Final-frame (Frame 3, T0+2) BUY stays buffered and NEVER phantom-fills!
+    let strat_path = strat_dir.join("bt_strict.ts");
     fs::write(
-        strat_dir.join("bt_strict.ts"),
+        &strat_path,
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
@@ -514,48 +665,40 @@ export default VeloStrategy({
     write_l2_parquet(
         &parquet_path,
         &[
-            (T0, "99.0", "100.0"),     // Frame 0: strategy submits BUY
-            (T0, "100.0", "101.0"),    // Frame 1 (same ms!): BUY fills @ 101.0; PositionOpened submits SELL
+            (T0, "99.0", "100.0"),      // Frame 0: strategy submits BUY
+            (T0, "100.0", "101.0"), // Frame 1 (same ms!): BUY fills @ 101.0; PositionOpened submits SELL
             (T0 + 1, "102.0", "103.0"), // Frame 2: SELL fills @ 102.0 (+0.01 gross profit!)
             (T0 + 2, "104.0", "105.0"), // Frame 3 (final): strategy submits BUY -> never submitted!
         ],
     );
 
-    let daemon = E2eDaemon::spawn(
-        Environment::Backtest,
-        &["--execute"],
-        Some(&strat_dir),
-        &[],
+    let from_s = T0.to_string();
+    let to_s = (T0 + 10).to_string();
+    let json = run_cli_bt_json(
+        "bt",
+        &[
+            "--parquet",
+            parquet_path.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--balance",
+            "5000",
+            "--strategy",
+            strat_path.to_str().unwrap(),
+        ],
     );
-
-    // 1. Pre-mount TS strategy BEFORE `backtest start` (zero missed frames)
-    let (_, start_ev) = daemon.cli("strat start bt_strict for btc");
-    let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // 2. Configure backtest input & balance, then run full-speed batch backtest via `bt` alias
-    daemon.cli("bt account balance 5000");
-    daemon.cli(&format!(
-        "bt input \"{}\" from {} to {}",
-        parquet_path.display(),
-        T0,
-        T0 + 10
-    ));
-    daemon.cli("bt start");
-
-    let finished = daemon.event("backtest_finished");
-    assert_eq!(finished["backtest_status"]["state"], "completed", "{finished}");
-    assert_eq!(finished["backtest_status"]["frames"], 4, "{finished}");
-    assert_eq!(finished["summary"]["fills_count"], 2, "{finished}");
+    assert_eq!(json["status"], "completed", "{json}");
+    assert_eq!(json["summary"]["frames"], 4, "{json}");
+    assert_eq!(json["summary"]["fill_count"], 2, "{json}");
     assert_eq!(
-        finished["summary"]["pending_unsubmitted_commands"], 1,
-        "Final-frame command must remain unsubmitted with zero phantom fill: {finished}"
+        json["summary"]["pending_unsubmitted_commands"], 1,
+        "Final-frame command must remain unsubmitted with zero phantom fill: {json}"
     );
 
-    // 3. Verify TS logs prove Frame 0 consumption + strict next-frame fill @ 101.0 + exit @ 102.0
-    let run = daemon.strategy_until(&run_id, |r| r["state"] == "stopped");
+    let run = &json["strategies"][0];
+    assert_eq!(run["state"], "stopped", "{run}");
     let logs = run["recent_logs"].as_array().unwrap();
     let log_strs: Vec<&str> = logs.iter().filter_map(Value::as_str).collect();
     assert!(
@@ -574,31 +717,6 @@ export default VeloStrategy({
         log_strs.contains(&"quote#4 ask=105.0 bid=104.0"),
         "Final frame must be delivered: {log_strs:?}"
     );
-
-    // 4. Verify post-completion CLI `bt status` + `query balance/positions/fills/order`
-    let (status_out, status_ev) = daemon.cli("bt status");
-    let printed = String::from_utf8(status_out.stdout).unwrap();
-    assert!(printed.contains("Backtest completed"), "{printed}");
-    assert!(printed.contains("Pending unsubmitted 1"), "{printed}");
-    assert_eq!(
-        status_ev["result"]["exchange"]["data"]["summary"]["fill_count"],
-        2
-    );
-
-    let (_, balance_ev) = daemon.cli("query balance");
-    assert_eq!(balance_ev["result"]["exchange"]["kind"], "account");
-
-    let (_, pos_ev) = daemon.cli("query positions");
-    assert_eq!(pos_ev["result"]["exchange"]["data"], serde_json::json!([]));
-
-    let (_, fills_ev) = daemon.cli("query fills");
-    let fills = fills_ev["result"]["exchange"]["data"].as_array().unwrap();
-    assert_eq!(fills.len(), 2, "Only 2 fills (final frame did NOT fill)");
-    let vid = fills[0]["venue_order_id"].as_str().unwrap();
-    let (_, order_ev) = daemon.cli(&format!("query order {vid}"));
-    assert_eq!(order_ev["result"]["exchange"]["data"]["order_status"], "FILLED");
-
-    daemon.stop();
 }
 
 #[test]
@@ -633,24 +751,41 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    for environment in [Environment::Backtest, Environment::Replay] {
-        let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
-        let (_, start) = daemon.cli("strat start fill_ranges for btc");
-        assert_eq!(
-            start["result"]["exchange"]["data"][0]["recent_logs"],
-            serde_json::json!([
-                "invalid_argument",
-                "invalid_argument",
-                "invalid_argument",
-                "invalid_argument",
-                "[]",
-                "[]",
-                "[]",
-            ]),
-            "{environment}: {start}",
-        );
-        daemon.stop();
-    }
+    let expected_logs = serde_json::json!([
+        "invalid_argument",
+        "invalid_argument",
+        "invalid_argument",
+        "invalid_argument",
+        "[]",
+        "[]",
+        "[]",
+    ]);
+
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(dir.path()), &[]);
+    let (_, start) = daemon.cli("strat start fill_ranges for btc");
+    assert_eq!(
+        start["result"]["exchange"]["data"][0]["recent_logs"], expected_logs,
+        "replay: {start}",
+    );
+    daemon.stop();
+
+    let parquet = dir.path().join("fill_ranges.parquet");
+    write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
+    let json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        "1000",
+        "--to",
+        "1001",
+        "--strategy",
+        dir.path().join("fill_ranges.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(json["status"], "completed", "{json}");
+    assert_eq!(
+        json["strategies"][0]["recent_logs"], expected_logs,
+        "{json}"
+    );
 }
 
 #[test]
@@ -708,7 +843,10 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "replay did not advance to Frame 0");
+        assert!(
+            Instant::now() < deadline,
+            "replay did not advance to Frame 0"
+        );
         std::thread::sleep(Duration::from_millis(15));
     }
     let (_, paused_ev) = daemon.cli("replay pause");
@@ -730,7 +868,11 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
 
     let (_, pos_ev) = daemon.cli("query positions");
     let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
-    assert_eq!(positions.len(), 1, "Manual buy must hold open position: {positions:?}");
+    assert_eq!(
+        positions.len(),
+        1,
+        "Manual buy must hold open position: {positions:?}"
+    );
     assert_eq!(positions[0]["quantity"], "0.01000");
     daemon.cli_error("query positions for eth", "unknown_instrument");
 
@@ -1104,7 +1246,8 @@ export default {
         .unwrap();
     let first_run = daemon.strategy_until(first_id, |run| {
         run["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter().any(|log| log == "initial status=FILLED filled=5.0000")
+            logs.iter()
+                .any(|log| log == "initial status=FILLED filled=5.0000")
         })
     });
     assert_eq!(first_run["quotes_processed"], 0, "{first_run}");
@@ -1145,7 +1288,10 @@ export default {
             assert_eq!(order["filled_qty"], "0.0200", "{order}");
             break;
         }
-        assert!(Instant::now() < deadline, "Dependent limit did not fill: {order}");
+        assert!(
+            Instant::now() < deadline,
+            "Dependent limit did not fill: {order}"
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     daemon.stop();
@@ -1192,9 +1338,9 @@ fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
         assert_eq!(order["filled_qty"], "5.0000", "{order}");
         let output = String::from_utf8(output.stdout).unwrap();
         assert!(
-            output.lines().any(|row| row
-                .split_once('|')
-                .is_some_and(|(field, value)| {
+            output
+                .lines()
+                .any(|row| row.split_once('|').is_some_and(|(field, value)| {
                     field.trim() == "Remaining Quantity" && value.trim() == remaining
                 })),
             "{output}"
@@ -1338,7 +1484,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        logs.iter().any(|l| l.starts_with("paper_filled BUY 0.01000")),
+        logs.iter()
+            .any(|l| l.starts_with("paper_filled BUY 0.01000")),
         "TS strategy must receive native OrderFilled callback: {logs:?}"
     );
 
@@ -1422,7 +1569,10 @@ export default VeloStrategy({
                 .any(|l| l == "batch_reply kind=order_batch accepted=0 filled=2 total=2")
                 && logs
                     .iter()
-                    .filter(|l| l.as_str().is_some_and(|s| s.starts_with("batch_filled BUY")))
+                    .filter(|l| {
+                        l.as_str()
+                            .is_some_and(|s| s.starts_with("batch_filled BUY"))
+                    })
                     .count()
                     >= 2
         })
@@ -1440,14 +1590,18 @@ export default VeloStrategy({
 
     let (_, pos_ev) = daemon.cli("query positions");
     let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
-    assert_eq!(positions.len(), 1, "Expected net 0.03 BTC position: {positions:?}");
+    assert_eq!(
+        positions.len(),
+        1,
+        "Expected net 0.03 BTC position: {positions:?}"
+    );
     assert_eq!(positions[0]["quantity"], "0.03000");
 
     let (_, stop_ev) = daemon.cli(&format!("strat stop {run_id}"));
     assert_eq!(stop_ev["result"]["exchange"]["data"][0]["state"], "stopped");
     daemon.stop();
 
-    // 2. BacktestEngine with the exact same TS strategy (`ctx.trade.batch(...)`)
+    // 2. Headless `velo-runner run` with the exact same TS strategy (`ctx.trade.batch(...)`)
     const T0: i64 = 1_704_083_260_000;
     let parquet_path = dir.path().join("batch_bt.parquet");
     write_l2_parquet(
@@ -1458,33 +1612,23 @@ export default VeloStrategy({
             (T0 + 2000, "100.0", "102.0"),
         ],
     );
-    let bt_daemon = E2eDaemon::spawn(Environment::Backtest, &["--execute"], Some(&strat_dir), &[]);
-    bt_daemon.cli("bt account balance 10000");
-    bt_daemon.cli(&format!(
-        "bt input \"{}\" from {} to {}",
-        parquet_path.display(),
-        T0,
-        T0 + 3000
-    ));
-    let (_, bt_start_ev) = bt_daemon.cli("strat start batch_trader for btc");
-    let bt_run_id = bt_start_ev["result"]["exchange"]["data"][0]["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    bt_daemon.cli("bt start");
-    let finished = bt_daemon.event("backtest_finished");
-    assert_eq!(finished["status"]["state"], "completed", "{finished}");
-    assert_eq!(finished["summary"]["fills_count"], 2, "{finished}");
-
-    let bt_run = bt_daemon.strategy_until(&bt_run_id, |r| {
-        r["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter()
-                .filter(|l| l.as_str().is_some_and(|s| s.starts_with("batch_filled BUY")))
-                .count()
-                == 2
-        })
-    });
-    let bt_logs: Vec<&str> = bt_run["recent_logs"]
+    let from_s = T0.to_string();
+    let to_s = (T0 + 3000).to_string();
+    let bt_json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        strat_dir.join("batch_trader.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(bt_json["status"], "completed", "{bt_json}");
+    assert_eq!(bt_json["summary"]["fill_count"], 2, "{bt_json}");
+    let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
         .as_array()
         .unwrap()
         .iter()
@@ -1495,10 +1639,10 @@ export default VeloStrategy({
         "Historical BacktestEngine batch Promise must return real simulated order_batch outcome: {bt_logs:?}"
     );
     assert!(
-        bt_logs.contains(&"batch_filled BUY 0.01000") && bt_logs.contains(&"batch_filled BUY 0.02000"),
+        bt_logs.contains(&"batch_filled BUY 0.01000")
+            && bt_logs.contains(&"batch_filled BUY 0.02000"),
         "Both batch legs must fill in BacktestEngine: {bt_logs:?}"
     );
-    bt_daemon.stop();
 }
 
 #[test]
@@ -1692,34 +1836,27 @@ export default VeloStrategy({
         ],
     );
 
-    // 3a. Backtest mode
-    let bt = E2eDaemon::spawn(Environment::Backtest, &["--execute"], Some(&strat_dir), &[]);
-    bt.cli("bt account balance 10000");
-    bt.cli(&format!(
-        "bt input \"{}\" from {} to {}",
-        parquet_path.display(),
-        T0,
-        T0 + 500
-    ));
-    let (_, bt_start) = bt.cli("strat start hist_batch_deps for btc");
-    let bt_run_id = bt_start["result"]["exchange"]["data"][0]["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    bt.cli("bt start");
-    let bt_done = bt.event("backtest_finished");
-    assert_eq!(bt_done["status"]["state"], "completed", "{bt_done}");
+    // 3a. Headless Backtest mode (`velo-runner run`)
+    let from_s = T0.to_string();
+    let to_s = (T0 + 500).to_string();
+    let bt_json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        strat_dir.join("hist_batch_deps.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(
-        bt_done["summary"]["fills_count"], 3,
+        bt_json["summary"]["fill_count"], 3,
         "Good batch (2 legs) + good dependent (1 leg) = 3 fills; blocked dependent must NOT fill"
     );
-    let bt_run = bt.strategy_until(&bt_run_id, |r| {
-        r["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter()
-                .any(|l| l == "hist_bad_dep_blocked code=trade_dependency_failed")
-        })
-    });
-    let bt_logs: Vec<&str> = bt_run["recent_logs"]
+    let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
         .as_array()
         .unwrap()
         .iter()
@@ -1734,8 +1871,10 @@ export default VeloStrategy({
         bt_logs.contains(&"hist_bad_dep_blocked code=trade_dependency_failed"),
         "{bt_logs:?}"
     );
-    assert!(!bt_logs.contains(&"hist_bad_dep_unexpected_ok"), "{bt_logs:?}");
-    bt.stop();
+    assert!(
+        !bt_logs.contains(&"hist_bad_dep_unexpected_ok"),
+        "{bt_logs:?}"
+    );
 
     // 3b. Replay mode
     let rp = E2eDaemon::spawn(Environment::Replay, &["--execute"], Some(&strat_dir), &[]);
@@ -1779,7 +1918,10 @@ export default VeloStrategy({
         rp_logs.contains(&"hist_bad_dep_blocked code=trade_dependency_failed"),
         "{rp_logs:?}"
     );
-    assert!(!rp_logs.contains(&"hist_bad_dep_unexpected_ok"), "{rp_logs:?}");
+    assert!(
+        !rp_logs.contains(&"hist_bad_dep_unexpected_ok"),
+        "{rp_logs:?}"
+    );
     rp.stop();
 }
 
@@ -1867,10 +2009,77 @@ export default VeloStrategy({
         ],
     );
 
-    for (env, prefix, done_event, extra_input) in [
-        (Environment::Backtest, "bt", "backtest_finished", ""),
-        (Environment::Replay, "replay", "replay_finished", " speed 10"),
-    ] {
+    // Headless Backtest (`velo-runner run`) Case A & Case B
+    let from_s = T0.to_string();
+    let to_s = (T0 + 500).to_string();
+    let bt_po = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        strat_dir.join("hist_post_only_dep.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(bt_po["status"], "completed", "{bt_po}");
+    assert_eq!(bt_po["summary"]["fill_count"], 1, "{bt_po}");
+    let bt_po_logs: Vec<&str> = bt_po["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_po_logs.contains(&"post_only_batch accepted=0 filled=1 rejected=1"),
+        "headless backtest: {bt_po_logs:?}"
+    );
+    assert!(
+        bt_po_logs.contains(&"post_only_dep_blocked code=trade_dependency_failed"),
+        "headless backtest: {bt_po_logs:?}"
+    );
+    assert!(!bt_po_logs.contains(&"post_only_dep_unexpected_ok"));
+
+    let bt_risk = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--max-order-notional",
+        "5",
+        "--strategy",
+        strat_dir.join("hist_risk_denied_dep.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(bt_risk["status"], "completed", "{bt_risk}");
+    assert_eq!(bt_risk["summary"]["fill_count"], 0, "{bt_risk}");
+    let bt_risk_logs: Vec<&str> = bt_risk["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_risk_logs
+            .iter()
+            .any(|l| l.starts_with("risk_batch_denied code=")),
+        "headless backtest: {bt_risk_logs:?}"
+    );
+    assert!(bt_risk_logs.contains(&"risk_dep_blocked code=trade_dependency_failed"));
+    assert!(!bt_risk_logs.contains(&"risk_batch_unexpected_ok"));
+    assert!(!bt_risk_logs.contains(&"risk_dep_unexpected_ok"));
+
+    for (env, prefix, done_event, extra_input) in [(
+        Environment::Replay,
+        "replay",
+        "replay_finished",
+        " speed 10",
+    )] {
         // Case A: post-only rejection in SimulatedExchange
         let d_po = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
         d_po.cli(&format!("{prefix} account balance 10000"));
@@ -1953,7 +2162,9 @@ export default VeloStrategy({
             .filter_map(Value::as_str)
             .collect();
         assert!(
-            logs_risk.iter().any(|l| l.starts_with("risk_batch_denied code=")),
+            logs_risk
+                .iter()
+                .any(|l| l.starts_with("risk_batch_denied code=")),
             "{prefix}: risk-denied batch Promise must reject: {logs_risk:?}"
         );
         assert!(
@@ -2038,10 +2249,54 @@ export default VeloStrategy({
         ],
     );
 
-    for (env, prefix, done_event, extra_input) in [
-        (Environment::Backtest, "bt", "backtest_finished", ""),
-        (Environment::Replay, "replay", "replay_finished", " speed 10"),
-    ] {
+    // Headless Backtest (`velo-runner run`) for `on_start` + final-frame settlement
+    let from_s = T0.to_string();
+    let to_s = (T0 + 500).to_string();
+    let bt_json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_start_final.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        strat_dir
+            .join("hist_on_start_and_final.ts")
+            .to_str()
+            .unwrap(),
+    ]);
+    assert_eq!(bt_json["status"], "completed", "{bt_json}");
+    assert_eq!(bt_json["summary"]["fill_count"], 3, "{bt_json}");
+    let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_logs.contains(&"on_start_batch filled=2 accepted=0"),
+        "{bt_logs:?}"
+    );
+    assert!(bt_logs.contains(&"on_start_dep_ok"), "{bt_logs:?}");
+    assert!(
+        bt_logs.contains(&"final_batch_failed code=backtest_ended_unsubmitted"),
+        "{bt_logs:?}"
+    );
+    assert!(
+        bt_logs.contains(&"final_dep_failed code=trade_dependency_failed"),
+        "{bt_logs:?}"
+    );
+    assert!(!bt_logs.contains(&"final_batch_unexpected_ok"));
+    assert!(!bt_logs.contains(&"final_dep_unexpected_ok"));
+
+    for (env, prefix, done_event, extra_input) in [(
+        Environment::Replay,
+        "replay",
+        "replay_finished",
+        " speed 10",
+    )] {
         let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
         d.cli(&format!("{prefix} account balance 10000"));
         d.cli(&format!(
@@ -2169,7 +2424,10 @@ export default VeloStrategy({
 
     // Resume strategy -> must settle `b1`'s buffered receipt and unblock `after: b1` on Frame 2/3!
     let (_, resume_ev) = rp.cli(&format!("strat resume {rp_run_id}"));
-    assert_eq!(resume_ev["result"]["exchange"]["data"][0]["state"], "running");
+    assert_eq!(
+        resume_ev["result"]["exchange"]["data"][0]["state"],
+        "running"
+    );
 
     let rp_done = rp.event("replay_finished");
     assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
@@ -2200,7 +2458,8 @@ export default VeloStrategy({
 }
 
 #[test]
-fn e2e_consecutive_backtest_runs_release_final_frame_risk_reservations_and_settle_zero_frame_on_start() {
+fn e2e_consecutive_backtest_runs_release_final_frame_risk_reservations_and_settle_zero_frame_on_start()
+ {
     let dir = tempfile::tempdir().unwrap();
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
@@ -2295,16 +2554,73 @@ export default VeloStrategy({
         ],
     );
 
-    // 1. Consecutive Backtest runs on the SAME daemon with tight `--max-market-exposure 2.5`:
+    // 1. Headless Backtest 0-frame `on_start` settlement + tight `--max-market-exposure 2.5`
+    let from_s = T0.to_string();
+    let to_s = (T0 + 500).to_string();
+    let zfrom_s = (T0 + 10_000).to_string();
+    let zto_s = (T0 + 20_000).to_string();
+    let bt1 = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--max-market-exposure",
+        "2.5",
+        "--strategy",
+        strat_dir
+            .join("final_frame_leak_check.ts")
+            .to_str()
+            .unwrap(),
+    ]);
+    assert_eq!(bt1["status"], "completed", "{bt1}");
+    assert_eq!(bt1["summary"]["fill_count"], 1, "{bt1}");
+    let bt1_logs: Vec<&str> = bt1["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(bt1_logs.contains(&"frame3_failed code=backtest_ended_unsubmitted"));
+
+    let bt_zero = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &zfrom_s,
+        "--to",
+        &zto_s,
+        "--balance",
+        "10000",
+        "--max-market-exposure",
+        "2.5",
+        "--strategy",
+        strat_dir.join("zero_frame_on_start.ts").to_str().unwrap(),
+    ]);
+    assert_eq!(bt_zero["status"], "completed", "{bt_zero}");
+    assert_eq!(bt_zero["summary"]["fill_count"], 0, "{bt_zero}");
+    let bt_zero_logs: Vec<&str> = bt_zero["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(bt_zero_logs.contains(&"zero_start_failed code=backtest_ended_unsubmitted"));
+    assert!(bt_zero_logs.contains(&"zero_dep_failed code=trade_dependency_failed"));
+
+    // 2. Consecutive Replay runs on the SAME daemon with tight `--max-market-exposure 2.5`:
     let bt = E2eDaemon::spawn(
-        Environment::Backtest,
+        Environment::Replay,
         &["--execute", "--max-market-exposure", "2.5"],
         Some(&strat_dir),
         &[],
     );
-    bt.cli("bt account balance 10000");
+    bt.cli("replay account balance 10000");
     bt.cli(&format!(
-        "bt input \"{}\" from {} to {}",
+        "replay input \"{}\" from {} to {} speed 100",
         parquet_path.display(),
         T0,
         T0 + 500
@@ -2314,21 +2630,22 @@ export default VeloStrategy({
         .as_str()
         .unwrap()
         .to_owned();
-    bt.cli("bt start");
-    let done1 = bt.event("backtest_finished");
+    bt.cli("replay start");
+    let done1 = bt.event("replay_finished");
     assert_eq!(done1["status"]["state"], "completed", "{done1}");
     assert_eq!(done1["summary"]["fills_count"], 1, "{done1}");
     let r1 = bt.strategy_until(&run1_id, |r| {
-        r["recent_logs"]
-            .as_array()
-            .is_some_and(|logs| logs.iter().any(|l| l == "frame3_failed code=backtest_ended_unsubmitted"))
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "frame3_failed code=backtest_ended_unsubmitted")
+        })
     });
     assert_eq!(r1["state"], "stopped");
 
-    // 2. Zero-frame run on the SAME daemon (time window outside Parquet range -> 0 frames!):
-    //    `on_start` batch + `after` dep MUST settle with explicit failures & leak 0 reservations!
+    // 2b. Zero-frame run on the SAME daemon (time window outside Parquet range -> 0 frames!):
+    //     `on_start` batch + `after` dep MUST settle with explicit failures & leak 0 reservations!
     bt.cli(&format!(
-        "bt input \"{}\" from {} to {}",
+        "replay input \"{}\" from {} to {} speed 100",
         parquet_path.display(),
         T0 + 10_000,
         T0 + 20_000
@@ -2338,8 +2655,8 @@ export default VeloStrategy({
         .as_str()
         .unwrap()
         .to_owned();
-    bt.cli("bt start");
-    let done_zero = bt.event("backtest_finished");
+    bt.cli("replay start");
+    let done_zero = bt.event("replay_finished");
     assert_eq!(done_zero["status"]["state"], "completed", "{done_zero}");
     assert_eq!(done_zero["summary"]["fills_count"], 0, "{done_zero}");
     let r_zero = bt.strategy_until(&zero_id, |r| {
@@ -2363,12 +2680,15 @@ export default VeloStrategy({
         zero_logs.contains(&"zero_dep_failed code=trade_dependency_failed"),
         "0-frame run must cascade failure to after-dependent trade: {zero_logs:?}"
     );
-    assert!(!zero_logs.contains(&"zero_start_unexpected_ok"), "{zero_logs:?}");
+    assert!(
+        !zero_logs.contains(&"zero_start_unexpected_ok"),
+        "{zero_logs:?}"
+    );
 
-    // 3. Second real Backtest run on the SAME daemon (`0.02 BTC = $2.01 <= $2.50`):
+    // 3. Second real Replay run on the SAME daemon (`0.02 BTC = $2.01 <= $2.50`):
     //    MUST succeed — proving ZERO leaked RiskAdmissionGate reservations from Run 1 or 0-frame run!
     bt.cli(&format!(
-        "bt input \"{}\" from {} to {}",
+        "replay input \"{}\" from {} to {} speed 100",
         parquet_path.display(),
         T0,
         T0 + 500
@@ -2378,8 +2698,8 @@ export default VeloStrategy({
         .as_str()
         .unwrap()
         .to_owned();
-    bt.cli("bt start");
-    let done2 = bt.event("backtest_finished");
+    bt.cli("replay start");
+    let done2 = bt.event("replay_finished");
     assert_eq!(done2["status"]["state"], "completed", "{done2}");
     assert_eq!(
         done2["summary"]["fills_count"], 1,
@@ -2450,10 +2770,47 @@ export default VeloStrategy({
         ],
     );
 
-    for (env, prefix, done_event, extra_input) in [
-        (Environment::Backtest, "bt", "backtest_finished", ""),
-        (Environment::Replay, "replay", "replay_finished", " speed 100"),
-    ] {
+    // Headless Backtest (`velo-runner run`) partial IOC batch leg
+    let from_s = T0.to_string();
+    let to_s = (T0 + 500).to_string();
+    let bt_ioc = run_headless_backtest_json(&[
+        "--parquet",
+        parquet_path.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "100000",
+        "--strategy",
+        strat_dir
+            .join("hist_ioc_partial_batch.ts")
+            .to_str()
+            .unwrap(),
+    ]);
+    assert_eq!(bt_ioc["status"], "completed", "{bt_ioc}");
+    assert_eq!(bt_ioc["summary"]["fill_count"], 1, "{bt_ioc}");
+    let bt_ioc_logs: Vec<&str> = bt_ioc["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_ioc_logs.iter().any(|l| l.starts_with(
+            "ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2"
+        )),
+        "headless backtest: {bt_ioc_logs:?}"
+    );
+    assert!(bt_ioc_logs.contains(&"ioc_dep_failed code=trade_dependency_failed"));
+    assert!(!bt_ioc_logs.contains(&"ioc_dep_unexpected_ok"));
+
+    for (env, prefix, done_event, extra_input) in [(
+        Environment::Replay,
+        "replay",
+        "replay_finished",
+        " speed 100",
+    )] {
         let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
         d.cli(&format!("{prefix} account balance 100000"));
         d.cli(&format!(
@@ -2486,7 +2843,9 @@ export default VeloStrategy({
             .filter_map(Value::as_str)
             .collect();
         assert!(
-            logs.iter().any(|l| l.starts_with("ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2")),
+            logs.iter().any(|l| l.starts_with(
+                "ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2"
+            )),
             "{prefix}: partial IOC batch leg must report canceled (not filled) with partial filled_qty: {logs:?}"
         );
         assert!(
@@ -2499,4 +2858,334 @@ export default VeloStrategy({
         );
         d.stop();
     }
+}
+
+/// PR 3 Requirement 5: `velod --environment replay` runs end-to-end WITHOUT `--execute`
+/// (`replay pause` -> `strat start` -> `replay resume`) over isolated `velo-runner` subprocess +
+/// `strategy_wire` v1.
+#[test]
+fn e2e_replay_runs_without_execute_flag_over_isolated_velo_runner() {
+    const T0: i64 = 1_704_083_259_443;
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+    fs::write(
+        strat_dir.join("replay_no_exec.ts"),
+        include_str!("fixtures/replay_backtest.ts"),
+    )
+    .unwrap();
+
+    let parquet = dir.path().join("replay_no_exec.parquet");
+    // Frame 0 at T0, Frame 1 at T0 + 1000, Frame 2 at T0 + 2000 so replay pause happens cleanly.
+    write_l2_parquet(
+        &parquet,
+        &[
+            (T0, "99.0", "100.0"),
+            (T0 + 1000, "99.0", "100.0"),
+            (T0 + 2000, "99.0", "100.0"),
+        ],
+    );
+
+    // Note: ZERO `--execute` flag passed to `velod --environment replay`!
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(&strat_dir), &[]);
+    daemon.cli("replay account balance 1000");
+    daemon.cli(&format!(
+        "replay input \"{}\" from {} to {} speed 1",
+        parquet.display(),
+        T0,
+        T0 + 5000
+    ));
+    daemon.cli("replay start");
+    let (_, paused) = daemon.cli("replay pause");
+    assert_eq!(paused["result"]["exchange"]["data"]["state"], "paused");
+
+    let (_, start_ev) = daemon.cli("strat start replay_no_exec for btc");
+    let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (_, resumed) = daemon.cli("replay resume");
+    assert_eq!(resumed["result"]["exchange"]["data"]["state"], "running");
+
+    let finished = daemon.event("replay_finished");
+    assert_eq!(finished["status"]["state"], "completed", "{finished}");
+    assert_eq!(finished["status"]["frames"], 3, "{finished}");
+
+    let run = daemon.strategy_until(&run_id, |r| r["state"] == "stopped");
+    assert_eq!(run["last_error"], Value::Null, "{run}");
+    daemon.stop();
+}
+
+/// PR 3 Requirement 1: Differential Parity Integration Test comparing headless in-process V8
+/// (`velo-runner run --json`) against subprocess `velo-runner` + `strategy_wire` v1
+/// (`velod --environment replay` without `--execute`) on the exact same L2 Parquet + comprehensive
+/// strategy (native & custom indicators, `ctx.query.*`, `ctx.trade.limit/market/batch`, `after`
+/// dependencies, `on_order_event`/`on_position_event`, and 0-frame `on_start` boundary).
+#[test]
+fn e2e_differential_parity_in_process_vs_subprocess_strategy_wire() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    let ind_dir = dir.path().join("indicators");
+    fs::create_dir(&strat_dir).unwrap();
+    fs::create_dir(&ind_dir).unwrap();
+
+    fs::write(
+        ind_dir.join("quote_seq.ts"),
+        r#"
+import { VeloIndicator } from "@velo/strategy-sdk";
+export default VeloIndicator({
+  input: "quote",
+  create() {
+    let seq = 0;
+    return { update(q) { return { seq: ++seq, mid: (Number(q.bid_price) + Number(q.ask_price)) / 2 }; } };
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let comprehensive_strategy = r#"
+import { Indicators, VeloStrategy } from "@velo/strategy-sdk";
+import quoteSeq from "@velo/indicators/quote_seq";
+
+export default VeloStrategy({
+  indicators: {
+    qseq: quoteSeq(),
+    ema: Indicators.ema({ period: 2, input: "quote", priceType: "MID" }),
+  },
+  on_start(ctx) {
+    ctx.log(`start:${ctx.query.instrument().instrument}`);
+  },
+  on_quote(ctx, quote) {
+    const ind = ctx.indicators.qseq.read();
+    const ema = ctx.indicators.ema.read();
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`q#${ind.seq}:${cq.bid_price}/${cq.ask_price}:ema=${ema ? ema.value.toFixed(2) : "na"}:${bal.base_currency}`);
+    if (ind.seq === 1) {
+      const batch = ctx.trade.batch({
+        orders: [
+          { kind: "market", side: "BUY", amount: "0.01000" },
+          { kind: "limit", side: "BUY", amount: "0.01000", price: "105.0", tif: "gtc" },
+        ],
+      });
+      batch.then((r) => {
+        const d = r.exchange?.data;
+        ctx.log(`batch:filled=${d?.filled}:accepted=${d?.accepted}`);
+      });
+      ctx.trade
+        .limit({ side: "SELL", amount: "0.01000", price: "102.0", tif: "gtc", after: batch })
+        .then(() => ctx.log("dep_limit:ok"))
+        .catch((e) => ctx.log(`dep_limit:err=${e?.code}`));
+    }
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      const rep = ctx.query.order(ev.venue_order_id);
+      ctx.log(`fill:${ev.order_side}:${ev.last_qty}@${ev.last_px}:${rep?.order_status}`);
+    }
+  },
+  on_position_event(ctx, ev) {
+    ctx.log(`pos:${ev.type}`);
+  },
+  on_stop(ctx) {
+    ctx.log("stop:done");
+  },
+});
+"#;
+    let strat_path = strat_dir.join("parity_comprehensive.ts");
+    fs::write(&strat_path, comprehensive_strategy).unwrap();
+
+    let parquet = dir.path().join("parity.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (T0, "99.0", "100.0"),        // Frame 0: batch emitted
+            (T0 + 50, "100.0", "101.0"), // Frame 1: batch fills (2 legs @ 101.0), after-limit emitted
+            (T0 + 100, "102.5", "103.5"), // Frame 2: after-limit SELL fills @ 102.5
+            (T0 + 150, "103.0", "104.0"), // Frame 3: trailing frame
+        ],
+    );
+
+    // 1. Run via headless in-process V8 (`velo-runner run --json`)
+    let from_s = T0.to_string();
+    let to_s = (T0 + 500).to_string();
+    let in_proc = run_headless_backtest_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--indicators",
+        ind_dir.to_str().unwrap(),
+        "--strategy",
+        strat_path.to_str().unwrap(),
+    ]);
+    assert_eq!(in_proc["status"], "completed", "{in_proc}");
+    assert_eq!(in_proc["summary"]["frames"], 4, "{in_proc}");
+    assert_eq!(in_proc["summary"]["fill_count"], 3, "{in_proc}");
+
+    // 2. Run via subprocess `velo-runner` + `strategy_wire` v1 (`velod --environment replay`, no `--execute`)
+    let rp = E2eDaemon::spawn(
+        Environment::Replay,
+        &[],
+        Some(&strat_dir),
+        &[("VELO_INDICATOR_DIR", ind_dir.to_str().unwrap())],
+    );
+    rp.cli("replay account balance 10000");
+    rp.cli(&format!(
+        "replay input \"{}\" from {} to {} speed 100",
+        parquet.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, rp_start) = rp.cli("strat start parity_comprehensive for btc");
+    let rp_run_id = rp_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rp.cli("replay start");
+    let rp_done = rp.event("replay_finished");
+    assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
+
+    let rp_run = rp.strategy_until(&rp_run_id, |r| r["state"] == "stopped");
+    let (_, rp_fills_ev) = rp.cli("query fills");
+    let (_, rp_bal_ev) = rp.cli("query balance");
+
+    // 3. Assert 100% identical fills, balances, PnL, fees, drawdown, logs, and summary!
+    assert_eq!(
+        in_proc["summary"]["fill_count"], rp_done["summary"]["fills_count"],
+        "fill count mismatch: in_proc={in_proc} rp={rp_done}"
+    );
+    assert_eq!(
+        in_proc["summary"]["fill_count"].as_u64().unwrap() as usize,
+        rp_fills_ev["result"]["exchange"]["data"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
+    assert_eq!(
+        format!(
+            "{} USDC",
+            in_proc["summary"]["realized_pnl"].as_str().unwrap()
+        ),
+        rp_done["summary"]["net_realized_pnl"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches(" USDC")
+            .parse::<rust_decimal::Decimal>()
+            .map(|d| format!("{} USDC", d.normalize()))
+            .unwrap(),
+        "realized PnL mismatch: in_proc={in_proc} rp={rp_done}"
+    );
+    assert_eq!(
+        in_proc["summary"]["unrealized_pnl"].as_str().unwrap(),
+        rp_done["summary"]["unrealized_pnl"].as_str().unwrap(),
+        "unrealized PnL mismatch"
+    );
+    assert_eq!(
+        in_proc["summary"]["max_drawdown"].as_str().unwrap(),
+        rp_done["summary"]["max_drawdown"].as_str().unwrap(),
+        "max drawdown mismatch"
+    );
+    assert_eq!(
+        in_proc["summary"]["total_fees"]
+            .as_str()
+            .unwrap()
+            .parse::<rust_decimal::Decimal>()
+            .unwrap()
+            .normalize(),
+        rp_done["summary"]["commission"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches(" USDC")
+            .parse::<rust_decimal::Decimal>()
+            .unwrap()
+            .normalize(),
+        "commission/fees mismatch"
+    );
+    assert_eq!(
+        in_proc["summary"]["final_balance"].as_str().unwrap(),
+        rp_bal_ev["result"]["exchange"]["data"]["balances"][0]["total"]
+            .as_str()
+            .unwrap(),
+        "final balance mismatch: in_proc={in_proc} rp_bal={rp_bal_ev}"
+    );
+    assert_eq!(
+        in_proc["strategies"][0]["recent_logs"], rp_run["recent_logs"],
+        "strategy recent_logs MUST match 100% identically between in-process V8 and subprocess strategy_wire!"
+    );
+    assert_eq!(
+        in_proc["strategies"][0]["quotes_processed"],
+        rp_run["quotes_processed"]
+    );
+    assert_eq!(
+        in_proc["strategies"][0]["book_updates_processed"],
+        rp_run["book_updates_processed"]
+    );
+    rp.stop();
+
+    // 4. 0-frame `on_start` boundary differential parity (empty window outside dataset)
+    let zero_strat_path = strat_dir.join("parity_zero.ts");
+    fs::write(
+        &zero_strat_path,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  on_start(ctx) {
+    const o = ctx.trade.limit({ side: "BUY", amount: "0.01000", price: "105.0", tif: "gtc" });
+    o.catch((e) => ctx.log(`zero_start_err=${e?.code}`));
+    ctx.trade.market({ side: "BUY", amount: "0.01000", after: o })
+      .catch((e) => ctx.log(`zero_dep_err=${e?.code}`));
+  },
+  on_stop(ctx) { ctx.log("zero_stop"); },
+});
+"#,
+    )
+    .unwrap();
+    let zfrom_s = (T0 + 10_000).to_string();
+    let zto_s = (T0 + 20_000).to_string();
+    let in_proc_zero = run_headless_backtest_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        &zfrom_s,
+        "--to",
+        &zto_s,
+        "--balance",
+        "10000",
+        "--strategy",
+        zero_strat_path.to_str().unwrap(),
+    ]);
+
+    let rp_zero = E2eDaemon::spawn(Environment::Replay, &[], Some(&strat_dir), &[]);
+    rp_zero.cli("replay account balance 10000");
+    rp_zero.cli(&format!(
+        "replay input \"{}\" from {} to {} speed 100",
+        parquet.display(),
+        T0 + 10_000,
+        T0 + 20_000
+    ));
+    let (_, z_start) = rp_zero.cli("strat start parity_zero for btc");
+    let z_run_id = z_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rp_zero.cli("replay start");
+    let z_done = rp_zero.event("replay_finished");
+    assert_eq!(z_done["status"]["state"], "completed");
+    let z_run = rp_zero.strategy_until(&z_run_id, |r| r["state"] == "stopped");
+
+    assert_eq!(in_proc_zero["summary"]["frames"], 0);
+    assert_eq!(in_proc_zero["summary"]["fill_count"], 0);
+    assert_eq!(
+        in_proc_zero["strategies"][0]["recent_logs"], z_run["recent_logs"],
+        "0-frame on_start boundary logs must match 100% identically!"
+    );
+    rp_zero.stop();
 }

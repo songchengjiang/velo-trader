@@ -196,9 +196,6 @@ pub enum Action {
     Replay {
         command: ReplayCommand,
     },
-    Backtest {
-        command: BacktestCommand,
-    },
     Handover {
         instrument: String,
         strategy: String,
@@ -226,25 +223,6 @@ pub struct ReplayInput {
     pub from: u64,
     pub to: u64,
     pub speed: Decimal,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub enum BacktestCommand {
-    Input { spec: BacktestInput },
-    Start,
-    Stop,
-    Status { watch: bool },
-    Account { balance_usdc: Decimal },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct BacktestInput {
-    pub path: std::path::PathBuf,
-    pub from: u64,
-    pub to: u64,
-    #[serde(default)]
-    pub latency_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -304,7 +282,6 @@ pub enum ActionKind {
     Trailing,
     Strategy,
     Replay,
-    Backtest,
     Handover,
     Nuke,
 }
@@ -379,7 +356,6 @@ impl Action {
             Self::TrailingStop { .. } => ActionKind::Trailing,
             Self::Strategy { .. } => ActionKind::Strategy,
             Self::Replay { .. } => ActionKind::Replay,
-            Self::Backtest { .. } => ActionKind::Backtest,
             Self::Handover { .. } => ActionKind::Handover,
             Self::Nuke { .. } => ActionKind::Nuke,
         }
@@ -418,7 +394,6 @@ impl ActionKind {
             Self::Trailing => "trailing",
             Self::Strategy => "strat",
             Self::Replay => "replay",
-            Self::Backtest => "backtest",
             Self::Handover => "handover",
             Self::Nuke => "nuke",
         }
@@ -428,7 +403,7 @@ impl ActionKind {
         use RequiredCapability::{Algorithms, Emergency, Read, Strategy, Trade};
 
         match self {
-            Self::Use | Self::Query | Self::Replay | Self::Backtest => &[Read],
+            Self::Use | Self::Query | Self::Replay => &[Read],
             Self::Limit
             | Self::Cancel
             | Self::Resolve
@@ -474,7 +449,6 @@ pub const BUILTIN_ACTIONS: &[ActionKind] = &[
     ActionKind::Trailing,
     ActionKind::Strategy,
     ActionKind::Replay,
-    ActionKind::Backtest,
     ActionKind::Handover,
     ActionKind::Nuke,
 ];

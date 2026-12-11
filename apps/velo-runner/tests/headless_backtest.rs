@@ -1,0 +1,2106 @@
+//! Integration tests for PR 3 headless parallel backtest (`velo-runner run` & `velo backtest run`),
+//! multi-strategy risk sharing, `--json` contract, OOM/Watchdog/stop_flag isolation, 4-way
+//! concurrent parallel execution, and unified `&Cache` `on_quote`/`on_trade`/`on_bar` parity.
+
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use nautilus_backtest::{
+    config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
+    engine::BacktestEngine,
+};
+use nautilus_common::cache::Cache;
+use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
+use nautilus_model::{
+    data::{Bar, BarType, BookOrder, Data, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
+    identifiers::{StrategyId, TradeId, TraderId},
+    instruments::Instrument,
+    types::{Currency, Money, Price, Quantity},
+};
+use parquet::arrow::ArrowWriter;
+use rust_decimal::Decimal;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt as _, ReadHalf, WriteHalf},
+    process::{Child, Command as TokioCommand},
+    sync::watch,
+    time::timeout,
+};
+use velo_command::{
+    ipc::{Endpoint, LocalConnection, LocalListener},
+    protocol::{Environment, ReplayState},
+    strategy::{
+        SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyExecutionEvent,
+        StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus,
+    },
+    strategy_wire::{
+        AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
+        STRATEGY_ENDPOINT_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV, WIRE_TOKEN_BYTES,
+        WireReply, WireRequest, build_bar_type_table, encode_token_hex,
+    },
+};
+use velo_engine::{
+    backtest_host::{
+        BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
+        MountedBacktestStrategy, MountedHandler,
+    },
+    backtest_strategy_core::answer_backtest_query,
+    bridge::{
+        BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
+        BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BridgeTelemetry,
+        VeloStrategyBridge,
+    },
+    risk_gate::RiskAdmissionGate,
+    strategy_staging::stage_strategy_file,
+};
+use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
+use velo_runner::in_process_ts::InProcessBacktestStepHandlerFactory;
+use velo_ts_runtime::RuntimeGuardConfig;
+use velo_venues::{SimulatedVenueOptions, VenueRegistry};
+
+fn runner_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
+}
+
+fn cli_bin() -> PathBuf {
+    let bin = runner_bin().with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        bin.is_file(),
+        "Expected {} next to velo-runner; run `cargo build --locked --workspace --bins`",
+        bin.display()
+    );
+    bin
+}
+
+fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
+    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        rows.len() * 2,
+    )));
+    for &(_, bid, ask) in rows {
+        for px in [bid, ask] {
+            let sides = levels.values();
+            let level = sides.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(px);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("2.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+#[test]
+fn multi_strategy_risk_json_contract_and_cli_passthrough() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("multi.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "101.0"),
+            (T0 + 200, "101.5", "102.0"),
+            (T0 + 300, "102.0", "102.5"),
+        ],
+    );
+
+    let indicators_dir = dir.path().join("indicators");
+    fs::create_dir(&indicators_dir).unwrap();
+    fs::write(
+        indicators_dir.join("spread_flag.ts"),
+        r#"
+import { VeloIndicator } from "@velo/strategy-sdk";
+export default VeloIndicator({
+  input: "quote",
+  create() {
+    let n = 0;
+    return { update(_input, q) { return ++n; } };
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Strategy A opens 0.02 BTC (~$2.01 notional) on Frame 0 (fits within max-market-exposure 2.50).
+    let strat_a = dir.path().join("alpha.ts");
+    fs::write(
+        &strat_a,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+import spreadFlag from "@velo/indicators/spread_flag";
+
+let sent = false;
+export default VeloStrategy({
+  indicators: { tick: spreadFlag() },
+  on_quote(ctx, _q) {
+    if (sent) return;
+    sent = true;
+    ctx.log(`alpha_tick=${ctx.indicators.tick.read()}`);
+    ctx.trade
+      .market({ side: "BUY", amount: "0.02000" })
+      .then(() => ctx.log("alpha_buy_ok"))
+      .catch((e) => ctx.log(`alpha_buy_err=${e?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Strategy B attempts 0.02 BTC (~$2.02 notional) on Frame 1 -> shared RiskAdmissionGate
+    // (`--max-market-exposure 2.50`) MUST deny Strategy B because Strategy A already holds 0.02 BTC!
+    let strat_b = dir.path().join("beta.ts");
+    fs::write(
+        &strat_b,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx, _q) {
+    seen += 1;
+    if (seen !== 2) return;
+    ctx.trade
+      .market({ side: "BUY", amount: "0.02000" })
+      .then(() => ctx.log("beta_buy_unexpected_ok"))
+      .catch((e) => ctx.log(`beta_buy_denied=${e?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let from_s = T0.to_string();
+    let to_s = (T0 + 1000).to_string();
+    let base_args = [
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--balance",
+        "10000",
+        "--symbol",
+        "BTC",
+        "--indicators",
+        indicators_dir.to_str().unwrap(),
+        "--max-order-notional",
+        "5",
+        "--max-market-exposure",
+        "2.5",
+        "--strategy",
+        strat_a.to_str().unwrap(),
+        "--strategy",
+        strat_b.to_str().unwrap(),
+    ];
+
+    // 1. Direct `velo-runner run --json`
+    let direct = Command::new(runner_bin())
+        .arg("run")
+        .args(base_args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        direct.status.success(),
+        "direct failed: stderr={}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let direct_json: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    let obj = direct_json.as_object().unwrap();
+    assert_eq!(obj.len(), 3, "fixed top-level JSON schema keys: {obj:?}");
+    assert_eq!(direct_json["status"], "completed");
+    assert_eq!(direct_json["summary"]["frames"], 4);
+    assert_eq!(direct_json["summary"]["fill_count"], 1);
+    assert_eq!(direct_json["strategies"].as_array().unwrap().len(), 2);
+
+    let a_logs: Vec<&str> = direct_json["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let b_logs: Vec<&str> = direct_json["strategies"][1]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(a_logs.contains(&"alpha_tick=1"), "{a_logs:?}");
+    assert!(a_logs.contains(&"alpha_buy_ok"), "{a_logs:?}");
+    assert!(
+        b_logs.iter().any(|l| l.starts_with("beta_buy_denied=")),
+        "shared RiskAdmissionGate must block Strategy B: {b_logs:?}"
+    );
+    assert!(!b_logs.contains(&"beta_buy_unexpected_ok"), "{b_logs:?}");
+
+    // 2. Human-readable output (non-`--json`)
+    let human = Command::new(runner_bin())
+        .arg("run")
+        .args(base_args)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human_stdout.contains("Backtest Summary (completed)"),
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("alpha") && human_stdout.contains("beta"),
+        "{human_stdout}"
+    );
+
+    // 3. `velo backtest run` and `velo bt run` CLI passthrough produce identical summary & logs
+    for prefix in ["backtest", "bt"] {
+        let cli_out = Command::new(cli_bin())
+            .env("VELO_RUNNER", runner_bin())
+            .args([prefix, "run"])
+            .args(base_args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            cli_out.status.success(),
+            "velo {prefix} run failed: stderr={}",
+            String::from_utf8_lossy(&cli_out.stderr)
+        );
+        let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+        assert_eq!(cli_json["status"], direct_json["status"]);
+        assert_eq!(cli_json["summary"], direct_json["summary"]);
+        assert_eq!(
+            cli_json["strategies"][0]["recent_logs"],
+            direct_json["strategies"][0]["recent_logs"]
+        );
+        assert_eq!(
+            cli_json["strategies"][1]["recent_logs"],
+            direct_json["strategies"][1]["recent_logs"]
+        );
+    }
+}
+
+#[test]
+fn oom_strategy_faults_cleanly_and_skips_on_stop() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("oom.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(T0, "100.0", "101.0"), (T0 + 100, "100.0", "101.0")],
+    );
+    let strat = dir.path().join("oom_bomb.ts");
+    fs::write(
+        &strat,
+        r#"
+const sink: any[] = [];
+export default {
+  on_quote(ctx) {
+    ctx.log("before_oom");
+    while (true) {
+      sink.push(new Array(262144).fill("velo-oom-test-payload"));
+    }
+  },
+  on_stop(ctx) {
+    ctx.log("on_stop_must_be_skipped");
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 500).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "OOM run must exit non-zero without aborting the process"
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected valid JSON on OOM fault ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(json["status"], "failed", "{json}");
+    let st = &json["strategies"][0];
+    assert_eq!(st["state"], "faulted", "{st}");
+    let err = st["last_error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("OOM") || err.contains("heap"),
+        "expected OOM diagnostic in last_error: {st}"
+    );
+    let logs: Vec<&str> = st["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !logs.contains(&"on_stop_must_be_skipped"),
+        "on_stop MUST be skipped after OOM: {logs:?}"
+    );
+}
+
+#[test]
+fn infinite_loop_strategy_triggers_watchdog_timeout_and_faults_cleanly() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("loop.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(T0, "100.0", "101.0"), (T0 + 100, "100.0", "101.0")],
+    );
+    let strat = dir.path().join("infinite_loop.ts");
+    fs::write(
+        &strat,
+        r#"
+export default {
+  on_quote() {
+    while (true) {}
+  },
+  on_stop(ctx) {
+    ctx.log("on_stop_must_be_skipped");
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 500).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(!out.status.success(), "infinite loop must exit non-zero");
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "watchdog took too long to terminate infinite loop: {elapsed:?}"
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "failed", "{json}");
+    let st = &json["strategies"][0];
+    assert_eq!(st["state"], "faulted", "{st}");
+    assert!(
+        st["last_error"]
+            .as_str()
+            .is_some_and(|m| m.contains("time limit")),
+        "{st}"
+    );
+}
+
+#[test]
+fn on_start_error_records_faulted_status_and_exits_nonzero() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("start_err.parquet");
+    write_l2_parquet(&parquet, &[(T0, "100.0", "101.0")]);
+    let strat = dir.path().join("bad_start.ts");
+    fs::write(
+        &strat,
+        r#"
+export default {
+  on_start() {
+    throw new Error("boom_in_on_start");
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 500).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "failed", "{json}");
+    let st = &json["strategies"][0];
+    assert_eq!(st["state"], "faulted", "{st}");
+    assert!(
+        st["last_error"]
+            .as_str()
+            .is_some_and(|m| m.contains("boom_in_on_start")),
+        "{st}"
+    );
+}
+
+#[test]
+fn stop_flag_cancels_in_process_strategy_loop_within_200ms() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("cancel.parquet");
+    write_l2_parquet(&parquet, &[(T0, "100.0", "101.0")]);
+    let strat = dir.path().join("slow_loop.ts");
+    fs::write(
+        &strat,
+        r#"
+export default {
+  on_quote() {
+    while (true) {}
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let registry = VenueRegistry::with_defaults();
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        name: "slow_loop".into(),
+        instrument_id: Some(instrument.id()),
+        run_id: "bt-cancel-1".into(),
+        version: hash,
+        state: StrategyState::Starting,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+    });
+
+    let guard_cfg = RuntimeGuardConfig {
+        callback_timeout: Duration::from_secs(30),
+        poll_interval: Duration::from_millis(25),
+        stop_flag: Some(Arc::clone(&stop_flag)),
+        ..RuntimeGuardConfig::default()
+    };
+    let factory = InProcessBacktestStepHandlerFactory::new(
+        staged,
+        StrategyId::from("VELO-BT-CANCEL"),
+        instrument,
+        None,
+        BTreeMap::new(),
+        guard_cfg,
+        status_tx,
+    );
+
+    let mut handle = BacktestHostHandle::spawn_with_stop_flag(
+        &registry,
+        decoder,
+        BacktestRunConfig {
+            job_id: 1,
+            trader_id: TraderId::from("TRADER-BT"),
+            venue: registry.default_venue(),
+            parquet_path: parquet,
+            from_ms: T0 as u64,
+            to_ms: (T0 + 500) as u64,
+            initial_balance: Money::new(10_000.0, Currency::USDC()),
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch {
+                chunk_frames: BACKTEST_CHUNK_FRAMES,
+            },
+            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            strategies: vec![MountedBacktestStrategy {
+                strategy_id: StrategyId::from("VELO-BT-CANCEL"),
+                handler: MountedHandler::Factory(Box::new(factory)),
+                telemetry: BridgeTelemetry::default(),
+            }],
+        },
+        Arc::clone(&stop_flag),
+    )
+    .unwrap();
+
+    // Wait until `on_start` has completed so `on_quote`'s infinite loop is running, then cancel.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while status_rx.borrow().state == StrategyState::Starting && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(40));
+    let cancel_at = Instant::now();
+    stop_flag.store(true, Ordering::SeqCst);
+
+    let final_status = handle.wait_blocking();
+    let cancel_elapsed = cancel_at.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(600),
+        "stop_flag cancellation took too long: {cancel_elapsed:?}"
+    );
+    assert!(
+        matches!(
+            final_status.state,
+            ReplayState::Completed | ReplayState::Stopped | ReplayState::Failed
+        ),
+        "{final_status:?}"
+    );
+    let st = status_rx.borrow().clone();
+    assert_eq!(st.state, StrategyState::Faulted, "{st:?}");
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("cancelled")),
+        "{st:?}"
+    );
+}
+
+#[test]
+fn four_way_parallel_headless_backtests_are_isolated_and_deterministic() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("parallel.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (T0, "100.0", "101.0"),
+            (T0 + 100, "102.0", "103.0"),
+            (T0 + 200, "104.0", "105.0"),
+            (T0 + 300, "106.0", "107.0"),
+            (T0 + 400, "108.0", "109.0"),
+        ],
+    );
+
+    let strat_buy = dir.path().join("buy_hold.ts");
+    fs::write(
+        &strat_buy,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let n = 0;
+export default VeloStrategy({
+  on_quote(ctx, _q) {
+    n++;
+    if (n === 1) void ctx.trade.market({ side: "BUY", amount: "0.01000" });
+    if (n === 3) void ctx.trade.market({ side: "SELL", amount: "0.01000", reduce_only: true });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let strat_short = dir.path().join("short_scalp.ts");
+    fs::write(
+        &strat_short,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let n = 0;
+export default VeloStrategy({
+  on_quote(ctx, _q) {
+    n++;
+    if (n === 1) void ctx.trade.market({ side: "SELL", amount: "0.02000" });
+    if (n === 2) void ctx.trade.market({ side: "BUY", amount: "0.02000", reduce_only: true });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Launch 4 concurrent processes: 2 via `velo backtest run`, 2 via `velo-runner run`
+    let configs = [
+        (true, T0, T0 + 500, strat_buy.clone(), "10000"),
+        (false, T0, T0 + 500, strat_buy.clone(), "10000"),
+        (true, T0 + 100, T0 + 500, strat_short.clone(), "20000"),
+        (false, T0 + 100, T0 + 500, strat_short.clone(), "20000"),
+    ];
+
+    let handles: Vec<_> = configs
+        .into_iter()
+        .map(|(via_cli, from, to, strat, balance)| {
+            let parquet = parquet.clone();
+            thread::spawn(move || {
+                let from_s = from.to_string();
+                let to_s = to.to_string();
+                let mut cmd = if via_cli {
+                    let mut c = Command::new(cli_bin());
+                    c.env("VELO_RUNNER", runner_bin());
+                    c.args(["backtest", "run"]);
+                    c
+                } else {
+                    let mut c = Command::new(runner_bin());
+                    c.arg("run");
+                    c
+                };
+                let out = cmd
+                    .args([
+                        "--parquet",
+                        parquet.to_str().unwrap(),
+                        "--from",
+                        &from_s,
+                        "--to",
+                        &to_s,
+                        "--balance",
+                        balance,
+                        "--strategy",
+                        strat.to_str().unwrap(),
+                        "--json",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "parallel run failed: stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()
+            })
+        })
+        .collect();
+
+    let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for r in &results {
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["summary"]["fill_count"], 2, "{r}");
+    }
+    // Identical pairs must produce 100% deterministic identical summaries!
+    assert_eq!(results[0]["summary"], results[1]["summary"]);
+    assert_eq!(results[2]["summary"], results[3]["summary"]);
+    // Different strategies/windows must not cross-contaminate!
+    assert_ne!(results[0]["summary"], results[2]["summary"]);
+    assert_eq!(results[0]["summary"]["frames"], 5);
+    assert_eq!(results[2]["summary"]["frames"], 4);
+}
+
+#[test]
+fn in_process_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat = dir.path().join("all_callbacks_query.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx, q) {
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`quote:${q.bid_price}/${cq.ask_price}/${bal.base_currency}`);
+  },
+  on_trade(ctx, t) {
+    const cq = ctx.query.quote();
+    ctx.log(`trade:${t.price}/qbid=${cq.bid_price}`);
+  },
+  on_bar(ctx, b) {
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`bar:${b.close}/qask=${cq.ask_price}/${bal.base_currency}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+    let bar_type: BarType = format!("{inst_id}-1-MINUTE-LAST-EXTERNAL").into();
+
+    let sim_cfg = registry
+        .get(&venue)
+        .unwrap()
+        .build_simulated_venue(&SimulatedVenueOptions {
+            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
+            default_leverage: Decimal::ONE,
+            book_type: BookType::L1_MBP,
+        })
+        .unwrap();
+
+    let engine_cfg = BacktestEngineConfig::builder()
+        .trader_id(TraderId::from("TRADER-BT"))
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
+    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
+        sim_cfg.maker_fee,
+        sim_cfg.taker_fee,
+    ));
+    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
+        .venue(sim_cfg.venue)
+        .oms_type(sim_cfg.oms_type)
+        .account_type(sim_cfg.account_type)
+        .book_type(sim_cfg.book_type)
+        .starting_balances(sim_cfg.starting_balances)
+        .maybe_base_currency(sim_cfg.base_currency)
+        .default_leverage(sim_cfg.default_leverage)
+        .fee_model(fee_model)
+        .build()
+        .unwrap();
+    engine.add_venue(nautilus_venue).unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        name: "all_callbacks_query".into(),
+        instrument_id: Some(inst_id),
+        run_id: "bt-all-cb".into(),
+        version: hash,
+        state: StrategyState::Starting,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+    });
+    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+        staged,
+        StrategyId::from("VELO-BT-ALLCB"),
+        instrument,
+        Some(bar_type),
+        BTreeMap::new(),
+        RuntimeGuardConfig::default(),
+        status_tx,
+    ));
+    let (handler, subscriptions) = factory
+        .build_on_engine_thread(engine.kernel().cache.clone())
+        .unwrap();
+    assert!(subscriptions.quotes);
+    assert!(subscriptions.trades);
+    assert_eq!(subscriptions.bar_types, vec![bar_type]);
+
+    let bridge = VeloStrategyBridge::new_backtest(
+        StrategyId::from("VELO-BT-ALLCB"),
+        subscriptions,
+        handler,
+        0,
+        RiskAdmissionGate::in_memory(None, None),
+        BridgeTelemetry::default(),
+    );
+    engine.add_strategy(bridge).unwrap();
+
+    let quote = QuoteTick::new(
+        inst_id,
+        Price::from("50000.0"),
+        Price::from("50001.0"),
+        Quantity::from("1.00000"),
+        Quantity::from("1.00000"),
+        1_000_000_000u64.into(),
+        1_000_000_000u64.into(),
+    );
+    let trade = TradeTick::new(
+        inst_id,
+        Price::from("50000.5"),
+        Quantity::from("0.50000"),
+        AggressorSide::Buy,
+        TradeId::new("T-1"),
+        2_000_000_000u64.into(),
+        2_000_000_000u64.into(),
+    );
+    let bar = Bar::new(
+        bar_type,
+        Price::from("50000.0"),
+        Price::from("50010.0"),
+        Price::from("49990.0"),
+        Price::from("50005.0"),
+        Quantity::from("10.00000"),
+        3_000_000_000u64.into(),
+        3_000_000_000u64.into(),
+    );
+    engine
+        .add_data(
+            vec![Data::Quote(quote), Data::Trade(trade), Data::Bar(bar)],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+    engine.dispose();
+
+    let st = status_rx.borrow().clone();
+    assert_eq!(st.state, StrategyState::Stopped, "{st:?}");
+    assert_eq!(st.quotes_processed, 1);
+    assert_eq!(st.trades_processed, 1);
+    assert_eq!(st.bars_processed, 1);
+    assert_eq!(
+        st.recent_logs,
+        vec![
+            "quote:50000.0/50001.0/USDC",
+            "trade:50000.5/qbid=50000.0",
+            "bar:50005.0/qask=50001.0/USDC",
+        ]
+    );
+}
+
+#[test]
+fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
+    struct SubprocessWireStepHandler {
+        child: Option<Child>,
+        reader: AsyncWireReader<ReadHalf<LocalConnection>>,
+        writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+        runtime: tokio::runtime::Runtime,
+        instrument: nautilus_model::instruments::InstrumentAny,
+        callbacks: StrategyMarketCallbacks,
+        logs: Vec<String>,
+        quotes_processed: u64,
+        trades_processed: u64,
+        bars_processed: u64,
+        finished: bool,
+        status_tx: watch::Sender<StrategyStatus>,
+    }
+
+    impl SubprocessWireStepHandler {
+        fn exchange_frame(&mut self, request: WireRequest, cache: Option<&Cache>) -> Vec<String> {
+            let instrument = self.instrument.clone();
+            let reader = &mut self.reader;
+            let writer = &mut self.writer;
+            self.runtime.block_on(async move {
+                writer.write_request(&request).await.unwrap();
+                loop {
+                    match reader.read_reply().await.unwrap().expect("wire reply") {
+                        WireReply::Query { id, query } => {
+                            let result = match answer_backtest_query(&instrument, query, cache) {
+                                Ok(data) => StrategyQueryResult::Ok { data },
+                                Err(error) => StrategyQueryResult::Error { error },
+                            };
+                            writer
+                                .write_request(&WireRequest::QueryResult { id, result })
+                                .await
+                                .unwrap();
+                        }
+                        WireReply::Completed { logs } => return logs,
+                        other => panic!("unexpected wire reply: {other:?}"),
+                    }
+                }
+            })
+        }
+    }
+
+    impl Drop for SubprocessWireStepHandler {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = self.runtime.block_on(async {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+
+    impl BacktestStepHandler for SubprocessWireStepHandler {
+        fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+            panic!("VeloStrategyBridge must call on_step_with_cache for quote/trade/bar")
+        }
+
+        fn on_step_with_cache(
+            &mut self,
+            input: BacktestStepInput,
+            cache: &Cache,
+        ) -> BacktestStepOutput {
+            if self.callbacks.quote
+                && let Some(quote) = input.quote
+            {
+                let logs = self.exchange_frame(WireRequest::Quote(quote), Some(cache));
+                self.logs.extend(logs);
+                self.quotes_processed += 1;
+            }
+            if self.callbacks.trade
+                && let Some(trade) = input.trade
+            {
+                let logs = self.exchange_frame(WireRequest::TradeTick(trade), Some(cache));
+                self.logs.extend(logs);
+                self.trades_processed += 1;
+            }
+            if self.callbacks.bar
+                && let Some(bar) = input.bar
+            {
+                let logs = self.exchange_frame(WireRequest::Bar(bar), Some(cache));
+                self.logs.extend(logs);
+                self.bars_processed += 1;
+            }
+            let logs_snapshot = self.logs.clone();
+            let quotes = self.quotes_processed;
+            let trades = self.trades_processed;
+            let bars = self.bars_processed;
+            self.status_tx.send_modify(|s| {
+                s.quotes_processed = quotes;
+                s.trades_processed = trades;
+                s.bars_processed = bars;
+                s.recent_logs = logs_snapshot;
+            });
+            BacktestStepOutput::default()
+        }
+
+        fn on_finish(&mut self, trailing_exec_events: Vec<StrategyExecutionEvent>) {
+            self.on_finish_with_context(trailing_exec_events, Vec::new());
+        }
+
+        fn on_finish_with_context(
+            &mut self,
+            _trailing_exec_events: Vec<StrategyExecutionEvent>,
+            _trailing_rejections: Vec<BacktestCommandRejection>,
+        ) {
+            if self.finished {
+                return;
+            }
+            self.finished = true;
+            let stop_logs = self.exchange_frame(WireRequest::Stop, None);
+            self.logs.extend(stop_logs);
+            let logs_snapshot = self.logs.clone();
+            self.status_tx.send_modify(|s| {
+                s.state = StrategyState::Stopped;
+                s.recent_logs = logs_snapshot;
+            });
+            if let Some(mut child) = self.child.take() {
+                let _ = self.runtime.block_on(async {
+                    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let strat = dir.path().join("all_callbacks_query.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx, q) {
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`quote:${q.bid_price}/${cq.ask_price}/${bal.base_currency}`);
+  },
+  on_trade(ctx, t) {
+    const cq = ctx.query.quote();
+    ctx.log(`trade:${t.price}/qbid=${cq.bid_price}`);
+  },
+  on_bar(ctx, b) {
+    const cq = ctx.query.quote();
+    const bal = ctx.query.balance();
+    ctx.log(`bar:${b.close}/qask=${cq.ask_price}/${bal.base_currency}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+    let bar_type: BarType = format!("{inst_id}-1-MINUTE-LAST-EXTERNAL").into();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (child, reader, writer, callbacks) = runtime.block_on(async {
+        let ep_ns = format!("sub-allcb-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ep_ns).unwrap();
+        let token = [0x5Au8; WIRE_TOKEN_BYTES];
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let mut cmd = TokioCommand::new(runner_bin());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_clear()
+            .env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
+            .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
+            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+            .env(STRATEGY_SOURCE_ENV, staged.source.path())
+            .env(
+                STRATEGY_PENDING_TRADES_ENV,
+                SIMULATED_PENDING_TRADES.to_string(),
+            )
+            .kill_on_drop(true);
+        for name in [
+            "PATH",
+            "SystemRoot",
+            "WINDIR",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            #[cfg(unix)]
+            "XDG_RUNTIME_DIR",
+        ] {
+            if let Some(val) = env::var_os(name) {
+                cmd.env(name, val);
+            }
+        }
+        let child = cmd.spawn().unwrap();
+        let mut conn = timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("host accept timeout")
+            .unwrap();
+        let mut received_token = [0u8; WIRE_TOKEN_BYTES];
+        timeout(Duration::from_secs(5), conn.read_exact(&mut received_token))
+            .await
+            .expect("host token timeout")
+            .unwrap();
+        assert_eq!(received_token, token);
+
+        let (read_half, write_half) = tokio::io::split(conn);
+        let mut reader = AsyncWireReader::new(read_half);
+        let writer = AsyncWireWriter::new(write_half);
+        let callbacks = match timeout(Duration::from_secs(10), reader.read_reply())
+            .await
+            .expect("host Ready timeout")
+            .unwrap()
+            .expect("Ready reply")
+        {
+            WireReply::Ready { callbacks, .. } => callbacks,
+            other => panic!("expected WireReply::Ready, got {other:?}"),
+        };
+        (child, reader, writer, callbacks)
+    });
+
+    let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        name: "all_callbacks_query".into(),
+        instrument_id: Some(inst_id),
+        run_id: "sub-all-cb".into(),
+        version: hash,
+        state: StrategyState::Running,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+    });
+
+    let mut handler = SubprocessWireStepHandler {
+        child: Some(child),
+        reader,
+        writer,
+        runtime,
+        instrument: instrument.clone(),
+        callbacks,
+        logs: Vec::new(),
+        quotes_processed: 0,
+        trades_processed: 0,
+        bars_processed: 0,
+        finished: false,
+        status_tx,
+    };
+    let bar_type_table = build_bar_type_table(Some(bar_type), &BTreeMap::new());
+    let start_logs = handler.exchange_frame(
+        WireRequest::Start {
+            instrument_id: inst_id,
+            bar_type: Some(bar_type),
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: bar_type_table.clone(),
+        },
+        None,
+    );
+    assert!(start_logs.is_empty());
+
+    let subscriptions = BridgeSubscriptions {
+        instrument_id: inst_id,
+        quotes: callbacks.quote,
+        trades: callbacks.trade,
+        book_deltas: true,
+        bar_types: bar_type_table,
+    };
+    assert!(subscriptions.quotes);
+    assert!(subscriptions.trades);
+    assert_eq!(subscriptions.bar_types, vec![bar_type]);
+
+    let sim_cfg = registry
+        .get(&venue)
+        .unwrap()
+        .build_simulated_venue(&SimulatedVenueOptions {
+            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
+            default_leverage: Decimal::ONE,
+            book_type: BookType::L1_MBP,
+        })
+        .unwrap();
+    let engine_cfg = BacktestEngineConfig::builder()
+        .trader_id(TraderId::from("TRADER-BT"))
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
+    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
+        sim_cfg.maker_fee,
+        sim_cfg.taker_fee,
+    ));
+    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
+        .venue(sim_cfg.venue)
+        .oms_type(sim_cfg.oms_type)
+        .account_type(sim_cfg.account_type)
+        .book_type(sim_cfg.book_type)
+        .starting_balances(sim_cfg.starting_balances)
+        .maybe_base_currency(sim_cfg.base_currency)
+        .default_leverage(sim_cfg.default_leverage)
+        .fee_model(fee_model)
+        .build()
+        .unwrap();
+    engine.add_venue(nautilus_venue).unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let bridge = VeloStrategyBridge::new_backtest(
+        StrategyId::from("VELO-SUB-ALLCB"),
+        subscriptions,
+        Box::new(handler),
+        0,
+        RiskAdmissionGate::in_memory(None, None),
+        BridgeTelemetry::default(),
+    );
+    engine.add_strategy(bridge).unwrap();
+
+    let quote = QuoteTick::new(
+        inst_id,
+        Price::from("50000.0"),
+        Price::from("50001.0"),
+        Quantity::from("1.00000"),
+        Quantity::from("1.00000"),
+        1_000_000_000u64.into(),
+        1_000_000_000u64.into(),
+    );
+    let trade = TradeTick::new(
+        inst_id,
+        Price::from("50000.5"),
+        Quantity::from("0.50000"),
+        AggressorSide::Buy,
+        TradeId::new("T-1"),
+        2_000_000_000u64.into(),
+        2_000_000_000u64.into(),
+    );
+    let bar = Bar::new(
+        bar_type,
+        Price::from("50000.0"),
+        Price::from("50010.0"),
+        Price::from("49990.0"),
+        Price::from("50005.0"),
+        Quantity::from("10.00000"),
+        3_000_000_000u64.into(),
+        3_000_000_000u64.into(),
+    );
+    engine
+        .add_data(
+            vec![Data::Quote(quote), Data::Trade(trade), Data::Bar(bar)],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+    engine.dispose();
+
+    let st = status_rx.borrow().clone();
+    assert_eq!(st.state, StrategyState::Stopped, "{st:?}");
+    assert_eq!(st.quotes_processed, 1);
+    assert_eq!(st.trades_processed, 1);
+    assert_eq!(st.bars_processed, 1);
+    assert_eq!(
+        st.recent_logs,
+        vec![
+            "quote:50000.0/50001.0/USDC",
+            "trade:50000.5/qbid=50000.0",
+            "bar:50005.0/qask=50001.0/USDC",
+        ]
+    );
+    drop(staged);
+}
+
+#[test]
+fn finish_trade_settlement_exception_marks_faulted_and_skips_on_stop() {
+    // Case 1 (`settle_completed_in_flight` during `on_finish_with_context`):
+    // Frame 0 submits a market buy (buffered for next frame); Frame 1 delivers ONLY L2 deltas
+    // (no QuoteTick) so Phase A flushes and fills the order into `trailing_exec_events`, then
+    // `on_finish_with_context` settles the trade Promise whose `.then(...)` throws a JS error.
+    let dir = tempfile::tempdir().unwrap();
+    let settled_strat = dir.path().join("finish_settled_throw.ts");
+    fs::write(
+        &settled_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let submitted = false;
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (!submitted) {
+      submitted = true;
+      ctx.trade.market({ side: "BUY", amount: "0.01000" }).then(() => {
+        throw new Error("boom_in_finish_settlement");
+      });
+    }
+  },
+  on_stop(ctx) {
+    ctx.log("on_stop_must_be_skipped");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let (staged, hash) = stage_strategy_file(&settled_strat, None).unwrap();
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+
+    let sim_cfg = registry
+        .get(&venue)
+        .unwrap()
+        .build_simulated_venue(&SimulatedVenueOptions {
+            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
+            default_leverage: Decimal::ONE,
+            book_type: BookType::L2_MBP,
+        })
+        .unwrap();
+    let engine_cfg = BacktestEngineConfig::builder()
+        .trader_id(TraderId::from("TRADER-BT"))
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
+    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
+        sim_cfg.maker_fee,
+        sim_cfg.taker_fee,
+    ));
+    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
+        .venue(sim_cfg.venue)
+        .oms_type(sim_cfg.oms_type)
+        .account_type(sim_cfg.account_type)
+        .book_type(sim_cfg.book_type)
+        .starting_balances(sim_cfg.starting_balances)
+        .maybe_base_currency(sim_cfg.base_currency)
+        .default_leverage(sim_cfg.default_leverage)
+        .fee_model(fee_model)
+        .build()
+        .unwrap();
+    engine.add_venue(nautilus_venue).unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let (status_tx, status_rx) = watch::channel(StrategyStatus {
+        name: "finish_settled_throw".into(),
+        instrument_id: Some(inst_id),
+        run_id: "bt-finish-settled".into(),
+        version: hash,
+        state: StrategyState::Starting,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+    });
+    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+        staged,
+        StrategyId::from("VELO-BT-FINISH-SETTLE"),
+        instrument,
+        None,
+        BTreeMap::new(),
+        RuntimeGuardConfig::default(),
+        status_tx,
+    ));
+    let (handler, subscriptions) = factory
+        .build_on_engine_thread(engine.kernel().cache.clone())
+        .unwrap();
+    let bridge = VeloStrategyBridge::new_backtest(
+        StrategyId::from("VELO-BT-FINISH-SETTLE"),
+        subscriptions,
+        handler,
+        0,
+        RiskAdmissionGate::in_memory(None, None),
+        BridgeTelemetry::default(),
+    );
+    engine.add_strategy(bridge).unwrap();
+
+    let make_deltas = |ts: u64, seq: u64| -> Data {
+        let clear = OrderBookDelta::clear(inst_id, seq, ts.into(), ts.into());
+        let bid = OrderBookDelta::new(
+            inst_id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("100.0"),
+                Quantity::from("2.00000"),
+                1,
+            ),
+            0,
+            seq + 1,
+            ts.into(),
+            ts.into(),
+        );
+        let ask = OrderBookDelta::new(
+            inst_id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("100.5"),
+                Quantity::from("2.00000"),
+                2,
+            ),
+            RecordFlag::F_LAST as u8,
+            seq + 2,
+            ts.into(),
+            ts.into(),
+        );
+        Data::BookDeltas(Box::new(OrderBookDeltas::new(
+            inst_id,
+            vec![clear, bid, ask],
+        )))
+    };
+    let q0 = QuoteTick::new(
+        inst_id,
+        Price::from("100.0"),
+        Price::from("100.5"),
+        Quantity::from("2.00000"),
+        Quantity::from("2.00000"),
+        1_000_000_000u64.into(),
+        1_000_000_000u64.into(),
+    );
+    engine
+        .add_data(
+            vec![
+                make_deltas(1_000_000_000, 1),
+                Data::Quote(q0),
+                make_deltas(2_000_000_000, 10),
+            ],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+    engine.dispose();
+
+    let st = status_rx.borrow().clone();
+    assert_eq!(st.state, StrategyState::Faulted, "{st:?}");
+    let err = st
+        .last_error
+        .as_deref()
+        .expect("last_error must be populated on finish settlement exception");
+    assert!(
+        err.contains("boom_in_finish_settlement"),
+        "unexpected last_error: {err}"
+    );
+    assert!(
+        !st.recent_logs
+            .iter()
+            .any(|l| l.contains("on_stop_must_be_skipped")),
+        "on_stop must be skipped after finish settlement fault: {:?}",
+        st.recent_logs
+    );
+
+    // Case 2 (`fail_unsettled_on_finish` via `velo-runner run --json`):
+    // Strategy submits a market buy on the final frame so it remains unsettled at finish, and
+    // its rejection handler throws a normal JS exception.
+    const T0: i64 = 1_704_083_260_000;
+    let parquet = dir.path().join("single_frame.parquet");
+    write_l2_parquet(&parquet, &[(T0, "100.0", "100.5")]);
+
+    let unsettled_strat = dir.path().join("finish_unsettled_throw.ts");
+    fs::write(
+        &unsettled_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx) {
+    ctx.trade.market({ side: "BUY", amount: "0.01000" }).catch(() => {
+      throw new Error("boom_in_unsettled_finish");
+    });
+  },
+  on_stop(ctx) {
+    ctx.log("on_stop_must_be_skipped");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 100).to_string(),
+            "--strategy",
+            unsettled_strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "unsettled finish settlement exception must fail exit status: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON stdout ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(json["status"], "failed");
+    let strat_json = &json["strategies"][0];
+    assert_eq!(strat_json["state"], "faulted");
+    let last_err = strat_json["last_error"]
+        .as_str()
+        .expect("last_error must be present");
+    assert!(
+        last_err.contains("boom_in_unsettled_finish"),
+        "unexpected last_error: {last_err}"
+    );
+    let logs = strat_json["recent_logs"].as_array().unwrap();
+    assert!(
+        !logs.iter().any(|l| l
+            .as_str()
+            .is_some_and(|s| s.contains("on_stop_must_be_skipped"))),
+        "on_stop must be skipped after unsettled finish fault: {logs:?}"
+    );
+}
+
+#[test]
+fn faulted_strategy_discards_buffered_orders_and_releases_risk_reservations() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1 (exact Reviewer repro): 4 L2 frames 100 ms apart, --latency-ms 250.
+    // Strategy queues a market order on quote 1 (eligible at T0+250ms => frame 4 at T0+300ms)
+    // and throws on quote 2 (T0+100ms). Frame 4 MUST NOT fill the faulted strategy's order.
+    let parquet_4 = dir.path().join("four_frames.parquet");
+    write_l2_parquet(
+        &parquet_4,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "100.5"),
+            (T0 + 200, "100.0", "100.5"),
+            (T0 + 300, "100.0", "100.5"),
+        ],
+    );
+
+    let faulty_strat = dir.path().join("faulty_latency.ts");
+    fs::write(
+        &faulty_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx) {
+    seen += 1;
+    if (seen === 1) {
+      ctx.trade.market({ side: "BUY", amount: "0.02000" });
+    } else if (seen === 2) {
+      throw new Error("boom_on_quote_2");
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_solo = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_4.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 400).to_string(),
+            "--strategy",
+            faulty_strat.to_str().unwrap(),
+            "--latency-ms",
+            "250",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_solo.status.success());
+    let solo_json: Value = serde_json::from_slice(&out_solo.stdout).unwrap();
+    assert_eq!(solo_json["status"], "failed");
+    assert_eq!(solo_json["summary"]["fill_count"], 0, "{solo_json}");
+    assert_eq!(
+        solo_json["summary"]["pending_unsubmitted_commands"], 0,
+        "{solo_json}"
+    );
+    assert_eq!(solo_json["strategies"][0]["state"], "faulted");
+    assert!(
+        solo_json["strategies"][0]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_on_quote_2")
+    );
+
+    // Case 2: Co-mounted healthy strategy sharing RiskAdmissionGate (--max-market-exposure 2.50).
+    // Faulting strategy reserves ~$2.01 on frame 1 and faults on frame 2 -> its buffered order and
+    // risk reservation must be discarded immediately so the healthy peer can submit ~$2.01 on
+    // frame 3 and fill on frame 6 (T0+500ms) with exactly 1 fill total.
+    let parquet_6 = dir.path().join("six_frames.parquet");
+    write_l2_parquet(
+        &parquet_6,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "100.5"),
+            (T0 + 200, "100.0", "100.5"),
+            (T0 + 300, "100.0", "100.5"),
+            (T0 + 400, "100.0", "100.5"),
+            (T0 + 500, "100.0", "100.5"),
+        ],
+    );
+
+    let healthy_strat = dir.path().join("healthy_peer.ts");
+    fs::write(
+        &healthy_strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx) {
+    seen += 1;
+    if (seen === 3) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.02000" })
+        .then(() => ctx.log("healthy_buy_ok"))
+        .catch((e) => ctx.log(`healthy_buy_err=${e?.code}`));
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_pair = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_6.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 600).to_string(),
+            "--strategy",
+            faulty_strat.to_str().unwrap(),
+            "--strategy",
+            healthy_strat.to_str().unwrap(),
+            "--latency-ms",
+            "250",
+            "--max-market-exposure",
+            "2.50",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_pair.status.success());
+    let pair_json: Value = serde_json::from_slice(&out_pair.stdout).unwrap();
+    assert_eq!(pair_json["status"], "failed");
+    assert_eq!(pair_json["summary"]["fill_count"], 1, "{pair_json}");
+    assert_eq!(pair_json["strategies"][0]["state"], "faulted");
+    assert_eq!(pair_json["strategies"][1]["state"], "stopped");
+    let healthy_logs: Vec<&str> = pair_json["strategies"][1]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        healthy_logs.contains(&"healthy_buy_ok"),
+        "expected healthy peer order to succeed after faulted peer released reservation: {healthy_logs:?}"
+    );
+}
+
+#[test]
+fn failed_startup_finalizes_mounted_and_unstarted_strategies_in_both_orders() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("startup_fail.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(T0, "100.0", "100.5"), (T0 + 100, "100.0", "100.5")],
+    );
+
+    let healthy = dir.path().join("healthy.ts");
+    fs::write(
+        &healthy,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log("healthy_started");
+  },
+  on_stop(ctx) {
+    ctx.log("healthy_stopped");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let bad_start = dir.path().join("bad_start.ts");
+    fs::write(
+        &bad_start,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start() {
+    throw new Error("boom_in_on_start");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Order A: [healthy, bad_start] -> [stopped, faulted], healthy ran on_stop cleanly.
+    let out_a = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            healthy.to_str().unwrap(),
+            "--strategy",
+            bad_start.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_a.status.success());
+    let json_a: Value = serde_json::from_slice(&out_a.stdout).unwrap();
+    assert_eq!(json_a["status"], "failed", "{json_a}");
+    assert_eq!(json_a["strategies"][0]["state"], "stopped", "{json_a}");
+    assert_eq!(json_a["strategies"][1]["state"], "faulted", "{json_a}");
+    assert!(
+        json_a["strategies"][1]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_in_on_start")
+    );
+    let logs_a0: Vec<&str> = json_a["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_a0.contains(&"healthy_started") && logs_a0.contains(&"healthy_stopped"),
+        "already-started healthy strategy must run on_stop during startup abort: {logs_a0:?}"
+    );
+
+    // Order B: [bad_start, healthy] -> [faulted, stopped], zero strategies left starting/running.
+    let out_b = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            bad_start.to_str().unwrap(),
+            "--strategy",
+            healthy.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_b.status.success());
+    let json_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    assert_eq!(json_b["status"], "failed", "{json_b}");
+    assert_eq!(json_b["strategies"][0]["state"], "faulted", "{json_b}");
+    assert!(
+        json_b["strategies"][0]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_in_on_start")
+    );
+    assert_eq!(json_b["strategies"][1]["state"], "stopped", "{json_b}");
+    assert!(json_b["strategies"][1]["last_error"].is_null());
+}
+
+#[test]
+fn on_stop_cancellation_receives_receipt_and_propagates_settlement_faults() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("on_stop_cancel.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(T0, "100.0", "100.5"), (T0 + 100, "100.0", "100.5")],
+    );
+
+    // Case A: valid ctx.trade.cancel() inside on_stop gets its finish settlement receipt cleanly
+    // without submitting any venue order past the final frame.
+    let cancel_ok = dir.path().join("on_stop_cancel_ok.ts");
+    fs::write(
+        &cancel_ok,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_quote(ctx) {
+    ctx.log("quote_seen");
+  },
+  on_stop(ctx) {
+    ctx.log("entering_on_stop");
+    ctx.trade
+      .cancel({ order_id: "O-STOP-1" })
+      .then(() => ctx.log("stop_cancel_resolved"))
+      .catch((e) => ctx.log(`stop_cancel_rejected=${e?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_ok = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            cancel_ok.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let json_ok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(json_ok["status"], "completed");
+    assert_eq!(json_ok["summary"]["fill_count"], 0);
+    assert_eq!(json_ok["strategies"][0]["state"], "stopped");
+    let logs_ok: Vec<&str> = json_ok["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_ok.contains(&"entering_on_stop"),
+        "missing on_stop log: {logs_ok:?}"
+    );
+    assert!(
+        logs_ok.contains(&"stop_cancel_rejected=backtest_ended_unsubmitted"),
+        "expected on_stop cancel receipt handler to fire: {logs_ok:?}"
+    );
+
+    // Case B: throwing inside on_stop cancel settlement handler marks strategy Faulted.
+    let cancel_throw = dir.path().join("on_stop_cancel_throw.ts");
+    fs::write(
+        &cancel_throw,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_stop(ctx) {
+    ctx.log("entering_faulting_on_stop");
+    ctx.trade.cancel({ order_id: "O-STOP-2" }).catch(() => {
+      throw new Error("boom_in_on_stop_cancel_receipt");
+    });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out_err = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 200).to_string(),
+            "--strategy",
+            cancel_throw.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_err.status.success());
+    let json_err: Value = serde_json::from_slice(&out_err.stdout).unwrap();
+    assert_eq!(json_err["status"], "failed");
+    assert_eq!(json_err["strategies"][0]["state"], "faulted");
+    assert!(
+        json_err["strategies"][0]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("boom_in_on_stop_cancel_receipt")
+    );
+    let logs_err: Vec<&str> = json_err["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_err.contains(&"entering_faulting_on_stop"),
+        "expected on_stop log to be preserved on settlement fault: {logs_err:?}"
+    );
+}
+
+#[test]
+fn streaming_input_error_finalizes_strategies_and_preserves_partial_summary() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+
+    let strat = dir.path().join("streaming_err_strat.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx) {
+    seen += 1;
+    if (seen === 1) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.02000" })
+        .then(() => ctx.log("buy_settled"))
+        .catch((e) => ctx.log(`buy_err=${e?.code}`));
+    }
+  },
+  on_stop(ctx) {
+    ctx.log(`on_stop_seen=${seen}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Case 1: Bad price row inside the very first batch (before any chunk runs).
+    // Strategy must still run `on_stop` and finish `stopped` (not `running`), with non-zero exit
+    // and preserved error diagnostic.
+    let parquet_first_batch = dir.path().join("bad_first_batch.parquet");
+    write_l2_parquet(
+        &parquet_first_batch,
+        &[(T0, "100.0", "100.5"), (T0 + 100, "not-a-price", "100.5")],
+    );
+
+    let out_first = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_first_batch.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 500).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_first.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_first.stderr).trim().is_empty(),
+        "expected streaming error diagnostic on stderr"
+    );
+    let json_first: Value = serde_json::from_slice(&out_first.stdout).unwrap();
+    assert_eq!(json_first["status"], "failed", "{json_first}");
+    assert_eq!(json_first["summary"]["frames"], 0, "{json_first}");
+    assert_eq!(json_first["summary"]["fill_count"], 0, "{json_first}");
+    assert_eq!(
+        json_first["strategies"][0]["state"], "stopped",
+        "{json_first}"
+    );
+    let logs_first: Vec<&str> = json_first["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_first.contains(&"on_stop_seen=0"),
+        "expected on_stop to run on first-batch streaming error: {logs_first:?}"
+    );
+
+    // Case 2: 2,048 valid L2 rows (complete chunk 1 where strategy processes all 2,048 quotes
+    // and fills its market buy) followed by a bad price row in chunk 2.
+    // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve actual partial frames & fills!
+    let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(BACKTEST_CHUNK_FRAMES + 1);
+    for i in 0..BACKTEST_CHUNK_FRAMES {
+        rows.push((T0 + i as i64, "100.0", "100.5"));
+    }
+    rows.push((T0 + BACKTEST_CHUNK_FRAMES as i64, "invalid_price", "100.5"));
+    let parquet_second_batch = dir.path().join("bad_second_batch.parquet");
+    write_l2_parquet(&parquet_second_batch, &rows);
+
+    let out_second = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_second_batch.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_second.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_second.stderr)
+            .trim()
+            .is_empty(),
+        "expected streaming error diagnostic on stderr"
+    );
+    let json_second: Value = serde_json::from_slice(&out_second.stdout).unwrap();
+    assert_eq!(json_second["status"], "failed", "{json_second}");
+    assert_eq!(
+        json_second["summary"]["frames"], BACKTEST_CHUNK_FRAMES as u64,
+        "{json_second}"
+    );
+    assert_eq!(json_second["summary"]["fill_count"], 1, "{json_second}");
+    assert_eq!(
+        json_second["strategies"][0]["state"], "stopped",
+        "{json_second}"
+    );
+    assert_eq!(
+        json_second["strategies"][0]["quotes_processed"], BACKTEST_CHUNK_FRAMES as u64,
+        "{json_second}"
+    );
+    let logs_second: Vec<&str> = json_second["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_second.contains(&"buy_settled"),
+        "expected chunk-1 fill receipt in logs: {logs_second:?}"
+    );
+    assert!(
+        logs_second.contains(&format!("on_stop_seen={BACKTEST_CHUNK_FRAMES}").as_str()),
+        "expected on_stop to run after chunk-2 streaming error: {logs_second:?}"
+    );
+
+    // Also verify human-readable output preserves both the streaming error and partial frames/fills.
+    let out_human = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_second_batch.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&out_human.stdout);
+    assert!(
+        human_stdout.contains("Backtest Summary (failed)"),
+        "human_stdout={human_stdout}"
+    );
+    assert!(
+        human_stdout.contains(&BACKTEST_CHUNK_FRAMES.to_string()),
+        "expected partial frame count in human summary: {human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Error"),
+        "expected preserved streaming error in human summary: {human_stdout}"
+    );
+}

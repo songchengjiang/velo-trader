@@ -25,7 +25,6 @@ pub enum Environment {
     Testnet,
     Mainnet,
     Replay,
-    Backtest,
 }
 
 impl Environment {
@@ -35,7 +34,6 @@ impl Environment {
             Self::Testnet => "testnet",
             Self::Mainnet => "mainnet",
             Self::Replay => "replay",
-            Self::Backtest => "backtest",
         }
     }
 }
@@ -55,15 +53,21 @@ impl FromStr for Environment {
             "testnet" => Ok(Self::Testnet),
             "mainnet" => Ok(Self::Mainnet),
             "replay" => Ok(Self::Replay),
-            "backtest" => Ok(Self::Backtest),
-            _ => Err(UnknownEnvironment(input.to_owned())),
+            "backtest" => Err(UnknownEnvironment::BacktestRemoved),
+            _ => Err(UnknownEnvironment::Unknown(input.to_owned())),
         }
     }
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
-#[error("unknown environment {0:?}. Expected paper, testnet, mainnet, replay, or backtest")]
-pub struct UnknownEnvironment(String);
+pub enum UnknownEnvironment {
+    #[error(
+        "interactive backtest environment has been removed; use `velo backtest run ...` (or `velo-runner run ...`) for headless backtests"
+    )]
+    BacktestRemoved,
+    #[error("unknown environment {0:?}. Expected paper, testnet, mainnet, or replay")]
+    Unknown(String),
+}
 
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
@@ -218,7 +222,6 @@ pub enum ExchangeResult {
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
     ReplayStatus(ReplayStatus),
-    BacktestStatus(BacktestStatus),
     Order(OrderStatusReport),
     OrderBatch(OrderBatchResult),
     Scale(ScaleResult),
@@ -302,19 +305,6 @@ pub struct BacktestSummary {
     pub fill_count: u64,
     pub max_drawdown: Decimal,
     pub pending_unsubmitted_commands: u64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct BacktestStatus {
-    pub state: ReplayState,
-    pub job_id: Option<u64>,
-    pub frames: u64,
-    pub time_ms: Option<u64>,
-    pub error: Option<String>,
-    pub configured_initial_balance: Option<Money>,
-    pub job_initial_balance: Option<Money>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<BacktestSummary>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -734,6 +724,17 @@ mod tests {
                 environment
             );
         }
+        assert_eq!(
+            "backtest".parse::<Environment>(),
+            Err(UnknownEnvironment::BacktestRemoved)
+        );
+        assert!(
+            "backtest"
+                .parse::<Environment>()
+                .unwrap_err()
+                .to_string()
+                .contains("velo backtest run")
+        );
     }
 
     #[test]

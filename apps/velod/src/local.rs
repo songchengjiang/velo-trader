@@ -23,7 +23,7 @@ use velo_command::{
 use velod::live_host::{LiveNodeContext, instrument_to_info};
 
 use crate::{
-    backtest_manager::BacktestJobManager,
+    replay_manager::ReplayJobManager,
     reporting::{Report, Reports},
     strategy_supervisor::{SupervisorBackend, VeloStrategySupervisor},
 };
@@ -45,8 +45,8 @@ pub enum LocalBackend {
         ctx: LiveNodeContext,
         execute_enabled: bool,
     },
-    /// Historical `--environment backtest` or `--environment replay` backed by `BacktestEngine`.
-    Historical(Arc<BacktestJobManager>),
+    /// Historical `--environment replay` backed by `BacktestEngine`.
+    Historical(Arc<ReplayJobManager>),
     /// Offline `--environment paper --offline` dry-run & deterministic fixture mode.
     OfflinePaperFixture,
     /// Offline `--environment testnet|mainnet --offline` mode (no live network clients).
@@ -295,26 +295,7 @@ async fn dispatch_request(
 ) -> Result<(bool, CommandResult), CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
 
-    // 1. Backtest control commands
-    if let Action::Backtest { command } = &result.command.action {
-        let LocalBackend::Historical(jobs) = backend else {
-            return Err(CommandError::new(
-                "backtest_environment_required",
-                "Connect to velod --environment backtest to use backtest commands",
-            ));
-        };
-        if environment != Environment::Backtest {
-            return Err(CommandError::new(
-                "backtest_environment_required",
-                "Connect to velod --environment backtest to use backtest commands",
-            ));
-        }
-        let status = jobs.handle_backtest(command).await?;
-        result.exchange = Some(ExchangeResult::BacktestStatus(status));
-        return Ok((false, result));
-    }
-
-    // 2. Replay control commands
+    // 1. Replay control commands
     if let Action::Replay { command } = &result.command.action {
         let LocalBackend::Historical(jobs) = backend else {
             return Err(CommandError::new(

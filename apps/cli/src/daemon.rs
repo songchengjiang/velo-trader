@@ -74,7 +74,7 @@ impl std::str::FromStr for BookFeedArg {
     about = "Start a detached singleton velod daemon for an environment"
 )]
 pub struct StartArgs {
-    /// Select the isolated environment (paper, testnet, mainnet, replay, or backtest).
+    /// Select the isolated environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     pub environment: Environment,
 
@@ -82,7 +82,7 @@ pub struct StartArgs {
     #[arg(long)]
     pub offline: bool,
 
-    /// Enable exchange execution in testnet/mainnet or job submission in replay/backtest.
+    /// Enable exchange execution in testnet/mainnet (accepted as a no-op in replay).
     #[arg(long, conflicts_with = "offline")]
     pub execute: bool,
 
@@ -1782,7 +1782,6 @@ mod tests {
             assert_eq!(args, vec!["--environment", env.as_str()]);
             assert!(!args.iter().any(|arg| arg == "--execute"));
         }
-        assert!(!supports_auto_start(Environment::Backtest));
     }
 
     #[test]

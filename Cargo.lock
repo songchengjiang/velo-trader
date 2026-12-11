@@ -7116,12 +7116,24 @@ dependencies = [
 name = "velo-runner"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "clap",
+ "nautilus-backtest",
+ "nautilus-common",
+ "nautilus-execution",
  "nautilus-model",
+ "parquet",
+ "rust_decimal",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "velo-command",
+ "velo-engine",
+ "velo-replay",
  "velo-ts-runtime",
+ "velo-venues",
 ]
 
 [[package]]

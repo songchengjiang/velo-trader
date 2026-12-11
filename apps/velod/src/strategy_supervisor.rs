@@ -5,8 +5,8 @@
 //!
 //! - **Live & Online Paper**: dynamically attaches/detaches [`VeloStrategyBridge`] (`BridgeMode::Live`)
 //!   on `LiveNode` via Nautilus `Controller::create_strategy` / `remove_strategy`.
-//! - **Backtest & Replay**: mounts [`MountedBacktestStrategy`] (`BridgeMode::Backtest`) with
-//!   synchronous [`SubprocessBacktestStepHandler`] into [`BacktestJobManager`] (supporting pre-mount
+//! - **Replay**: mounts [`MountedBacktestStrategy`] (`BridgeMode::Backtest`) with
+//!   synchronous [`SubprocessBacktestStepHandler`] into [`ReplayJobManager`] (supporting pre-mount
 //!   before `start` for zero missed frames as well as mid-replay pause-mount).
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
 //!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`) without `OfflineKernel`
@@ -76,7 +76,7 @@ use velo_engine::{
 };
 
 use velod::{
-    backtest_host::MountedBacktestStrategy,
+    backtest_host::{MountedBacktestStrategy, MountedHandler},
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput,
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
@@ -87,7 +87,7 @@ use velod::{
     paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type},
 };
 
-use crate::backtest_manager::BacktestJobManager;
+use crate::replay_manager::ReplayJobManager;
 
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
@@ -109,10 +109,10 @@ pub enum SupervisorBackend {
         ctx: LiveNodeContext,
         execute_enabled: bool,
     },
-    /// Historical `--environment backtest` or `--environment replay` hosted on Nautilus `BacktestEngine`.
+    /// Historical `--environment replay` hosted on Nautilus `BacktestEngine`.
     Backtest {
         environment: Environment,
-        jobs: Arc<BacktestJobManager>,
+        jobs: Arc<ReplayJobManager>,
     },
     /// Deterministic offline `--environment paper --offline` fixture mode (for `step_02` smoke tests).
     OfflinePaperFixture,
@@ -132,9 +132,7 @@ impl SupervisorBackend {
     fn pending_trade_limit(&self) -> usize {
         match self.environment() {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
-            Environment::Paper | Environment::Replay | Environment::Backtest => {
-                SIMULATED_PENDING_TRADES
-            }
+            Environment::Paper | Environment::Replay => SIMULATED_PENDING_TRADES,
         }
     }
 
@@ -604,7 +602,7 @@ impl VeloStrategySupervisor {
 
         match &self.backend {
             SupervisorBackend::Backtest { jobs, .. } => {
-                // Historical backtest / replay: initialize host on a helper OS thread & mount into BacktestJobManager
+                // Replay: initialize host on a helper OS thread & mount into ReplayJobManager
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let pending_limit = self.backend.pending_trade_limit();
                 let environment = self.backend.environment();
@@ -679,7 +677,7 @@ impl VeloStrategySupervisor {
     #[expect(clippy::too_many_arguments)]
     async fn start_replay_run<F>(
         &self,
-        jobs: &Arc<BacktestJobManager>,
+        jobs: &Arc<ReplayJobManager>,
         started: u128,
         initial: StrategyStatus,
         candle_interval: Option<&str>,
@@ -770,8 +768,10 @@ impl VeloStrategySupervisor {
         let telemetry = BridgeTelemetry::default();
         let mounted = MountedBacktestStrategy {
             strategy_id,
-            subscriptions,
-            handler,
+            handler: MountedHandler::Ready {
+                subscriptions,
+                handler,
+            },
             telemetry,
         };
         jobs.mount_strategy(mounted).await?;
@@ -2131,6 +2131,35 @@ impl SubprocessBacktestStepHandler {
         paused: Arc<AtomicBool>,
         cancel: Option<Arc<StartupCancel>>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
+        Self::spawn_and_start_with_bars(
+            executable,
+            environment,
+            staged,
+            strategy_id,
+            instrument,
+            None,
+            BTreeMap::new(),
+            pending_limit,
+            status_tx,
+            paused,
+            cancel,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn spawn_and_start_with_bars(
+        executable: &Path,
+        environment: Environment,
+        staged: StagedStrategy,
+        strategy_id: StrategyId,
+        instrument: InstrumentAny,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        pending_limit: usize,
+        status_tx: watch::Sender<StrategyStatus>,
+        paused: Arc<AtomicBool>,
+        cancel: Option<Arc<StartupCancel>>,
+    ) -> io::Result<(Self, BridgeSubscriptions)> {
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -2158,18 +2187,21 @@ impl SubprocessBacktestStepHandler {
             ));
         }
 
-        Self::finish_start_from_handshake(
+        Self::finish_start_from_handshake_with_bars(
             staged,
             runtime,
             handshake,
             strategy_id,
             instrument,
+            bar_type,
+            indicator_bars,
             status_tx,
             paused,
             cancel.as_deref(),
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[expect(clippy::too_many_arguments)]
     fn finish_start_from_handshake(
         staged: StagedStrategy,
@@ -2177,6 +2209,33 @@ impl SubprocessBacktestStepHandler {
         handshake: WireHostHandshake,
         strategy_id: StrategyId,
         instrument: InstrumentAny,
+        status_tx: watch::Sender<StrategyStatus>,
+        paused: Arc<AtomicBool>,
+        cancel: Option<&StartupCancel>,
+    ) -> io::Result<(Self, BridgeSubscriptions)> {
+        Self::finish_start_from_handshake_with_bars(
+            staged,
+            runtime,
+            handshake,
+            strategy_id,
+            instrument,
+            None,
+            BTreeMap::new(),
+            status_tx,
+            paused,
+            cancel,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn finish_start_from_handshake_with_bars(
+        staged: StagedStrategy,
+        runtime: tokio::runtime::Runtime,
+        handshake: WireHostHandshake,
+        strategy_id: StrategyId,
+        instrument: InstrumentAny,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
         status_tx: watch::Sender<StrategyStatus>,
         paused: Arc<AtomicBool>,
         cancel: Option<&StartupCancel>,
@@ -2189,9 +2248,10 @@ impl SubprocessBacktestStepHandler {
             quote: callbacks.quote || indicators.inputs.quote,
             trade: callbacks.trade || indicators.inputs.trade,
             book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-            bar: false,
+            bar: callbacks.bar || indicators.inputs.bar,
         };
         let instrument_id = instrument.id();
+        let bar_type_table = build_bar_type_table(bar_type, &indicator_bars);
 
         let host = SubprocessWireHost {
             inner: Some(SubprocessWireConn {
@@ -2219,9 +2279,9 @@ impl SubprocessBacktestStepHandler {
         let (start_logs, start_cmds) = handler.run_callback_sync_with_cancel(
             WireRequest::Start {
                 instrument_id,
-                bar_type: None,
-                indicator_bars: BTreeMap::new(),
-                bar_type_table: Vec::new(),
+                bar_type,
+                indicator_bars,
+                bar_type_table: bar_type_table.clone(),
             },
             None,
             0,
@@ -2246,9 +2306,9 @@ impl SubprocessBacktestStepHandler {
         let subscriptions = BridgeSubscriptions {
             instrument_id,
             quotes: subscribed.quote || execution_callbacks,
-            trades: false,
+            trades: subscribed.trade,
             book_deltas: true, // Always subscribe L2 deltas so Two-Phase Frame Boundary flushes strictly on frame k+1
-            bar_types: vec![],
+            bar_types: bar_type_table,
         };
         Ok((handler, subscriptions))
     }
@@ -2412,6 +2472,62 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                 Ok((logs, cmds)) => {
                     self.core.publish_status(&self.status_tx, logs, |s| {
                         s.quotes_processed += 1;
+                    });
+                    all_commands.extend(cmds);
+                }
+                Err(e) => {
+                    self.finished = true;
+                    let msg = e.to_string();
+                    self.status_tx.send_modify(|s| {
+                        s.state = StrategyState::Faulted;
+                        s.last_error = Some(bounded_message(&msg));
+                    });
+                    return BacktestStepOutput {
+                        commands: all_commands,
+                        faulted: Some(msg),
+                    };
+                }
+            }
+        }
+
+        // 4. Deliver TradeTick if subscribed
+        if self.callbacks.trade
+            && let Some(trade) = input.trade
+        {
+            match self.run_callback_sync(
+                WireRequest::TradeTick(trade),
+                Some(cache),
+                input.ts_event_ns,
+            ) {
+                Ok((logs, cmds)) => {
+                    self.core.publish_status(&self.status_tx, logs, |s| {
+                        s.trades_processed += 1;
+                    });
+                    all_commands.extend(cmds);
+                }
+                Err(e) => {
+                    self.finished = true;
+                    let msg = e.to_string();
+                    self.status_tx.send_modify(|s| {
+                        s.state = StrategyState::Faulted;
+                        s.last_error = Some(bounded_message(&msg));
+                    });
+                    return BacktestStepOutput {
+                        commands: all_commands,
+                        faulted: Some(msg),
+                    };
+                }
+            }
+        }
+
+        // 5. Deliver Bar if subscribed
+        if self.callbacks.bar
+            && let Some(bar) = input.bar
+        {
+            match self.run_callback_sync(WireRequest::Bar(bar), Some(cache), input.ts_event_ns) {
+                Ok((logs, cmds)) => {
+                    self.core.publish_status(&self.status_tx, logs, |s| {
+                        s.bars_processed += 1;
                     });
                     all_commands.extend(cmds);
                 }
@@ -3327,15 +3443,7 @@ mod tests {
             let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
             let reporter = crate::reporting::Reporter::start().unwrap();
             let jobs = Arc::new(
-                BacktestJobManager::new(
-                    Environment::Replay,
-                    registry,
-                    true,
-                    reporter.sender(),
-                    None,
-                    None,
-                )
-                .unwrap(),
+                ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap(),
             );
             let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
                 environment: Environment::Replay,
@@ -3480,7 +3588,7 @@ mod tests {
             assert_eq!(err_b.code, "strategy_control_unavailable");
             assert!(
                 dropped_b.load(Ordering::Acquire),
-                "returning handler after shutdown must be dropped, not mounted into BacktestJobManager"
+                "returning handler after shutdown must be dropped, not mounted into ReplayJobManager"
             );
 
             // Verify zero strategies are registered or published as Running.
@@ -3543,17 +3651,8 @@ mod tests {
         rt.block_on(local.run_until(async {
             let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
             let reporter = crate::reporting::Reporter::start().unwrap();
-            let jobs = Arc::new(
-                BacktestJobManager::new(
-                    Environment::Replay,
-                    registry,
-                    true,
-                    reporter.sender(),
-                    None,
-                    None,
-                )
-                .unwrap(),
-            );
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let instrument_id = instrument.id();
             let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
@@ -3693,17 +3792,8 @@ mod tests {
         rt.block_on(local.run_until(async {
             let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
             let reporter = crate::reporting::Reporter::start().unwrap();
-            let jobs = Arc::new(
-                BacktestJobManager::new(
-                    Environment::Replay,
-                    registry,
-                    true,
-                    reporter.sender(),
-                    None,
-                    None,
-                )
-                .unwrap(),
-            );
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
             let instrument_id = jobs.resolve_instrument("BTC").unwrap().id();
             let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
                 environment: Environment::Replay,

@@ -7,10 +7,10 @@ use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Mo
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
-        AttachedProtectionState, BacktestStatus, CancelBatchResult, CancelBatchStatus,
-        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonInfo, ExchangeResult,
-        InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind, RecoveryState,
-        ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
+        CloseBatchResult, CommandResult, DaemonInfo, ExchangeResult, InstrumentInfo, MarketProduct,
+        ProtectedEntryResult, ProtectionKind, RecoveryState, ReplayStatus, ScaleOrderOutcome,
+        ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -108,45 +108,6 @@ pub(crate) fn write_daemon_status(output: &mut impl Write, info: &DaemonInfo) ->
         rows.push(field("Max Market Exposure", limit));
     }
     table(output, "Daemon Status", ["Field", "Value"], rows, "")
-}
-
-pub(crate) fn write_backtest_status(
-    output: &mut impl Write,
-    status: &BacktestStatus,
-) -> io::Result<()> {
-    let job = status
-        .job_id
-        .map_or_else(|| "-".to_owned(), |id| id.to_string());
-    let time = status
-        .time_ms
-        .map_or_else(|| "-".to_owned(), |time| time.to_string());
-    writeln!(
-        output,
-        "  Backtest {} | Job {job} | Frames {} | Market time (ms) {time}",
-        status.state.as_str(),
-        status.frames
-    )?;
-    let configured = status.configured_initial_balance.map_or_else(
-        || "unset".to_owned(),
-        |balance| balance.as_decimal().to_string(),
-    );
-    writeln!(output, "  Configured account | Balance (USDC) {configured}")?;
-    if let Some(summary) = &status.summary {
-        writeln!(
-            output,
-            "  Summary | Fills {} | Realized PnL {} | Unrealized PnL {} | Fees {} | Max DD {} | Pending unsubmitted {}",
-            summary.fill_count,
-            summary.realized_pnl,
-            summary.unrealized_pnl,
-            summary.total_fees,
-            summary.max_drawdown,
-            summary.pending_unsubmitted_commands
-        )?;
-    }
-    if let Some(error) = &status.error {
-        writeln!(output, "  Error  {error}")?;
-    }
-    Ok(())
 }
 
 pub(crate) fn write_replay_status(
@@ -273,7 +234,6 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         }
         ExchangeResult::StrategyRuns(runs) => write_strategy_runs(output, runs),
         ExchangeResult::ReplayStatus(status) => write_replay_status(output, status),
-        ExchangeResult::BacktestStatus(status) => write_backtest_status(output, status),
         ExchangeResult::Order(report) => write_order(output, "Order Receipt", report),
         ExchangeResult::OrderBatch(batch) => table(
             output,
