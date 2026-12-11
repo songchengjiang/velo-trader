@@ -323,6 +323,7 @@ async fn build_connected_harness(
         gates: gates.clone(),
         handle_slot: handle_slot.clone(),
         auto_open_recovery_on_connect: auto_open_recovery,
+        intent_persistence_fence: None,
     };
 
     let mut client = HyperliquidExecutionClient::new_with_velo(core, config, velo).unwrap();
