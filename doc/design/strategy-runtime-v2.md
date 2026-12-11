@@ -406,7 +406,7 @@ flowchart LR
 1. **现有回测 e2e 测试迁移**：`apps/velod/tests/phase4_e2e_backtest_replay_paper.rs` 等测试当前在 `velod` 进程下跑交互式 `backtest`，PR 3 需将其回测用例对应迁移至无头 `velo backtest run` / `velo-runner run` 端到端测试，保持覆盖率不降。
 2. **跨平台链接与传输验证**：`velo-runner` 依赖 `nautilus-backtest` + `velo-engine` + `v8`，PR 2/PR 3 合入前需同时在 macOS、Linux（含 `XDG_RUNTIME_DIR`）与 Windows x64（含非重叠 `connect_sync` Named Pipe）验证编译、链接与测试通过（若希望 `velo-runner` 不链接 `rusqlite`，可在 `crates/velo-engine` 中将 `intent_db` 置于 `feature = "intent-db"` 下，仅 `velod` 启用）。
 3. **旧版实盘 Intent DB 平滑迁移**：老用户若此前在项目目录跑过 `velod --environment testnet/mainnet --execute`，当前目录可能残留 `.velo-{testnet,mainnet}.sqlite3`；PR 4 启动保护会在检测到旧库且新目录无库时显式中断并提示迁移命令，避免静默丢失未决订单恢复记录。
-4. **后续微优化预留**：若 PR 5 压测后发现 `serde_v8::to_v8` 构造 JS 对象成为进程内 `on_book_deltas` 新热点，可在不改任何架构和协议的前提下，仅在 `crates/velo-ts-runtime` 内局部优化为直接 V8 `Object::new` 构造。（**已在 PR 5 按实测热点落地**：实测 10 万帧 20 档 L2 单进程吞吐由 `12,860 frames/s` 提升至 `29,710 frames/s`，`on_book_deltas` 20 档 p50 由 `55.9 µs` 降至 `33.2 µs`。）
+4. **后续微优化预留**：若 PR 5 压测后发现 `serde_v8::to_v8` 构造 JS 对象成为进程内 `on_book_deltas` 新热点，可在不改任何架构和协议的前提下，仅在 `crates/velo-ts-runtime` 内局部优化为直接 V8 `Object::new` 构造。（**已在 PR 5 按实测热点落地**：实测 10 万帧 20 档 L2 单进程吞吐由 `12,860 frames/s` 提升至 `28,511 frames/s`，`on_book_deltas` 20 档 p50 由 `55.9 µs` 降至 `33.1 µs`。）
 
 ---
 
@@ -434,11 +434,11 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | 重构前基线 `e7faedc`（`velod` + `ts-strategy-host` JSON stdio） | `14.158 s` | `7,063.2` | `1.00×` | 单守护进程串行 |
 | PR 1–4 基线 `ec8ec96`（`velo-runner run`，未做风险 #4 优化） | `7.776 s` | `12,860.2` | `1.82×` | 热点集中于 `serde_v8::to_v8` 构 20 档盘口对象 |
-| **PR 5 单进程进程内 V8（`velo-runner run --json`）** | **`3.366 s`** | **`29,710.1`** | **`4.21×`** | 较 `ec8ec96` 提速 `2.31×`，较 `strategy_wire` v1 子进程提速 `1.82×`（单帧总计 `33.7 µs`，含 Parquet 解码 + 200 万条 L2 增量撮合 + 20 万次 V8 回调） |
-| **PR 5 4 进程完全并行（`4 × velo-runner run`，共 40 万帧）** | **`4.614 s`**（单进程均 `4.596 s`） | **`86,692.8`**（聚合） | **`12.27×`**（聚合） | 相对单进程并行扩展 **`2.92×`**，4 份 JSON 摘要 100% 比特级一致 |
-| PR 5 `strategy_wire` v1 子进程（`velo-runner` `strategy-host`） | `6.125 s` | `16,325.9` | `2.31×` | 与 `velo-runner run` 成交与计数 100% 差分一致 |
+| **PR 5 单进程进程内 V8（`velo-runner run --json`）** | **`3.507 s`** | **`28,510.7`** | **`4.04×`** | 较 `ec8ec96` 提速 `2.22×`，较 `strategy_wire` v1 子进程提速 `1.82×`（单帧总计 `35.1 µs`，含 Parquet 解码 + 200 万条 L2 增量撮合 + 20 万次 V8 回调与未处理 Promise 拒绝检查） |
+| **PR 5 4 进程完全并行（`4 × velo-runner run`，共 40 万帧）** | **`4.883 s`**（单进程均 `4.845 s`） | **`81,909.1`**（聚合） | **`11.60×`**（聚合） | 相对单进程并行扩展 **`2.87×`**，4 份 JSON 摘要 100% 比特级一致 |
+| PR 5 `strategy_wire` v1 子进程（`velo-runner` `strategy-host`） | `6.368 s` | `15,703.7` | `2.22×` | 与 `velo-runner run` 成交与计数 100% 差分一致 |
 
-> 说明：单进程 `3.366 s` 中已包含约 `1.6 s` 的 Parquet Arrow 读取与 Nautilus `BacktestEngine` 20 档盘口撮合固定开销；扣除固定引擎底噪后，V8 策略交付与执行路径提速超过 `6×`，配合无状态多进程并行在 4 进程下实现 `86,693 frames/s`（相对重构前单守护进程 `12.27×` 总吞吐）。
+> 说明：单进程 `3.507 s` 中已包含约 `1.6 s` 的 Parquet Arrow 读取与 Nautilus `BacktestEngine` 20 档盘口撮合固定开销；扣除固定引擎底噪后，V8 策略交付与执行路径提速超过 `6×`，配合无状态多进程并行在 4 进程下实现 `81,909 frames/s`（相对重构前单守护进程 `11.60×` 总吞吐）。
 
 ### 8.3 Live / Paper / Replay `strategy_wire` v1 子进程热路径延迟（Named Pipe，20,000 样本）
 
@@ -446,8 +446,8 @@ flowchart LR
 
 | 回调与帧大小 | p50 (µs) | p95 (µs) | p99 (µs) | Mean (µs) | 吞吐（callbacks/s） |
 | --- | --- | --- | --- | --- | --- |
-| `on_quote`（92B 请求 / 8B `CompletedEmpty` 回复） | **`14.1`** | **`19.6`** | **`42.6`** | `14.9` | **`66,790`**（0.299 s） |
-| `on_book_deltas` 20 档 L2（1,417B 请求 / 8B 回复） | **`33.2`** | **`50.5`** | **`75.5`** | `35.9` | **`27,807`**（0.719 s） |
+| `on_quote`（92B 请求 / 8B `CompletedEmpty` 回复） | **`14.6`** | **`22.1`** | **`40.5`** | `15.4` | **`64,870`**（0.308 s） |
+| `on_book_deltas` 20 档 L2（1,417B 请求 / 8B 回复） | **`33.1`** | **`49.3`** | **`73.9`** | `35.3` | **`28,267`**（0.708 s） |
 
 ### 8.4 线协议与 I/O 预算不变量验收（`perf_benchmarks.rs` 非忽略单测）
 

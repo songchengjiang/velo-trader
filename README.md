@@ -74,7 +74,7 @@ cargo run --locked -p velo-cli -- help
 cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 ```
 
-`velo`、`velod` 与 `velo-runner` 均默认选用 `paper` 环境（`velo start --offline` 禁用公开行情，运行离线干跑与固定夹具模式）。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket，可通过 `VELO_IPC_NAMESPACE` 隔离多实例测试端点。进程监督器可在直接启动 `velod` 时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
+`velo` 与 `velod` 均默认选用 `paper` 环境（`velo start --offline` 禁用公开行情，运行离线干跑与固定夹具模式）。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket，可通过 `VELO_IPC_NAMESPACE` 隔离多实例测试端点。进程监督器可在直接启动 `velod` 时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
 ### 统一持久化数据目录（`<velo_data_dir>`）与日志轮转
 

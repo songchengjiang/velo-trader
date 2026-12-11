@@ -310,14 +310,31 @@ fn set_prop<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &v8::Global<v8::String>,
     val: v8::Local<'s, v8::Value>,
-) {
+) -> Result<(), String> {
     let key = v8::Local::new(scope, key);
-    let _ = obj.create_data_property(scope, key.into(), val);
+    if obj
+        .create_data_property(scope, key.into(), val)
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err("Could not set V8 market object property".to_owned())
+    }
 }
 
 #[inline]
-fn freeze_obj<'s>(scope: &mut v8::PinScope<'s, '_>, obj: v8::Local<'s, v8::Object>) {
-    let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+fn freeze_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<'s, v8::Object>,
+) -> Result<(), String> {
+    if obj
+        .set_integrity_level(scope, v8::IntegrityLevel::Frozen)
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err("Could not freeze V8 market object".to_owned())
+    }
 }
 
 /// Pre-interned V8 property keys, enum literals, and bound-instrument string cache.
@@ -459,15 +476,15 @@ impl V8MarketCache {
             v8_u64_str(scope, tick.ts_init.as_u64())?
         };
         let ty = v8::Local::new(scope, &self.v_quote_tick);
-        set_prop(scope, obj, &self.k_type, ty.into());
-        set_prop(scope, obj, &self.k_instrument_id, inst.into());
-        set_prop(scope, obj, &self.k_bid_price, bid_px.into());
-        set_prop(scope, obj, &self.k_ask_price, ask_px.into());
-        set_prop(scope, obj, &self.k_bid_size, bid_sz.into());
-        set_prop(scope, obj, &self.k_ask_size, ask_sz.into());
-        set_prop(scope, obj, &self.k_ts_event, ts_ev.into());
-        set_prop(scope, obj, &self.k_ts_init, ts_in.into());
-        freeze_obj(scope, obj);
+        set_prop(scope, obj, &self.k_type, ty.into())?;
+        set_prop(scope, obj, &self.k_instrument_id, inst.into())?;
+        set_prop(scope, obj, &self.k_bid_price, bid_px.into())?;
+        set_prop(scope, obj, &self.k_ask_price, ask_px.into())?;
+        set_prop(scope, obj, &self.k_bid_size, bid_sz.into())?;
+        set_prop(scope, obj, &self.k_ask_size, ask_sz.into())?;
+        set_prop(scope, obj, &self.k_ts_event, ts_ev.into())?;
+        set_prop(scope, obj, &self.k_ts_init, ts_in.into())?;
+        freeze_obj(scope, obj)?;
         Ok(obj.into())
     }
 
@@ -493,15 +510,15 @@ impl V8MarketCache {
             v8_u64_str(scope, tick.ts_init.as_u64())?
         };
         let ty = v8::Local::new(scope, &self.v_trade_tick);
-        set_prop(scope, obj, &self.k_type, ty.into());
-        set_prop(scope, obj, &self.k_instrument_id, inst.into());
-        set_prop(scope, obj, &self.k_price, px.into());
-        set_prop(scope, obj, &self.k_size, sz.into());
-        set_prop(scope, obj, &self.k_aggressor_side, side.into());
-        set_prop(scope, obj, &self.k_trade_id, trade_id.into());
-        set_prop(scope, obj, &self.k_ts_event, ts_ev.into());
-        set_prop(scope, obj, &self.k_ts_init, ts_in.into());
-        freeze_obj(scope, obj);
+        set_prop(scope, obj, &self.k_type, ty.into())?;
+        set_prop(scope, obj, &self.k_instrument_id, inst.into())?;
+        set_prop(scope, obj, &self.k_price, px.into())?;
+        set_prop(scope, obj, &self.k_size, sz.into())?;
+        set_prop(scope, obj, &self.k_aggressor_side, side.into())?;
+        set_prop(scope, obj, &self.k_trade_id, trade_id.into())?;
+        set_prop(scope, obj, &self.k_ts_event, ts_ev.into())?;
+        set_prop(scope, obj, &self.k_ts_init, ts_in.into())?;
+        freeze_obj(scope, obj)?;
         Ok(obj.into())
     }
 
@@ -510,6 +527,8 @@ impl V8MarketCache {
         scope: &mut v8::PinScope<'s, '_>,
         batch: &OrderBookDeltas,
     ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let delta_len = i32::try_from(batch.deltas.len())
+            .map_err(|_| "OrderBookDeltas length exceeds V8 array limit".to_owned())?;
         let obj = v8::Object::new(scope);
         let batch_inst = self.instrument_str(scope, batch.instrument_id)?;
         let batch_ts_ev = v8_u64_str(scope, batch.ts_event.as_u64())?;
@@ -521,8 +540,10 @@ impl V8MarketCache {
         let batch_seq = v8_u64_str(scope, batch.sequence)?;
         let delta_ty = v8::Local::new(scope, &self.v_order_book_delta);
 
-        let arr = v8::Array::new(scope, batch.deltas.len() as i32);
+        let arr = v8::Array::new(scope, delta_len);
         for (idx, delta) in batch.deltas.iter().enumerate() {
+            let arr_idx = u32::try_from(idx)
+                .map_err(|_| "OrderBookDeltas index exceeds u32::MAX".to_owned())?;
             let d_obj = v8::Object::new(scope);
             let o_obj = v8::Object::new(scope);
 
@@ -534,11 +555,11 @@ impl V8MarketCache {
             let px = v8_display(scope, delta.order.price)?;
             let sz = v8_display(scope, delta.order.size)?;
             let oid = v8_u64_str(scope, delta.order.order_id)?;
-            set_prop(scope, o_obj, &self.k_side, side.into());
-            set_prop(scope, o_obj, &self.k_price, px.into());
-            set_prop(scope, o_obj, &self.k_size, sz.into());
-            set_prop(scope, o_obj, &self.k_order_id, oid.into());
-            freeze_obj(scope, o_obj);
+            set_prop(scope, o_obj, &self.k_side, side.into())?;
+            set_prop(scope, o_obj, &self.k_price, px.into())?;
+            set_prop(scope, o_obj, &self.k_size, sz.into())?;
+            set_prop(scope, o_obj, &self.k_order_id, oid.into())?;
+            freeze_obj(scope, o_obj)?;
 
             let d_inst = if delta.instrument_id == batch.instrument_id {
                 batch_inst
@@ -570,28 +591,30 @@ impl V8MarketCache {
                 v8_u64_str(scope, delta.ts_init.as_u64())?
             };
 
-            set_prop(scope, d_obj, &self.k_type, delta_ty.into());
-            set_prop(scope, d_obj, &self.k_instrument_id, d_inst.into());
-            set_prop(scope, d_obj, &self.k_action, action.into());
-            set_prop(scope, d_obj, &self.k_order, o_obj.into());
-            set_prop(scope, d_obj, &self.k_flags, d_flags.into());
-            set_prop(scope, d_obj, &self.k_sequence, d_seq.into());
-            set_prop(scope, d_obj, &self.k_ts_event, d_ts_ev.into());
-            set_prop(scope, d_obj, &self.k_ts_init, d_ts_in.into());
-            freeze_obj(scope, d_obj);
+            set_prop(scope, d_obj, &self.k_type, delta_ty.into())?;
+            set_prop(scope, d_obj, &self.k_instrument_id, d_inst.into())?;
+            set_prop(scope, d_obj, &self.k_action, action.into())?;
+            set_prop(scope, d_obj, &self.k_order, o_obj.into())?;
+            set_prop(scope, d_obj, &self.k_flags, d_flags.into())?;
+            set_prop(scope, d_obj, &self.k_sequence, d_seq.into())?;
+            set_prop(scope, d_obj, &self.k_ts_event, d_ts_ev.into())?;
+            set_prop(scope, d_obj, &self.k_ts_init, d_ts_in.into())?;
+            freeze_obj(scope, d_obj)?;
 
-            let _ = arr.set_index(scope, idx as u32, d_obj.into());
+            if !arr.set_index(scope, arr_idx, d_obj.into()).unwrap_or(false) {
+                return Err("Could not set V8 OrderBookDeltas array element".to_owned());
+            }
         }
-        freeze_obj(scope, arr.into());
+        freeze_obj(scope, arr.into())?;
 
         let b_flags = v8::Integer::new_from_unsigned(scope, u32::from(batch.flags));
-        set_prop(scope, obj, &self.k_instrument_id, batch_inst.into());
-        set_prop(scope, obj, &self.k_deltas, arr.into());
-        set_prop(scope, obj, &self.k_flags, b_flags.into());
-        set_prop(scope, obj, &self.k_sequence, batch_seq.into());
-        set_prop(scope, obj, &self.k_ts_event, batch_ts_ev.into());
-        set_prop(scope, obj, &self.k_ts_init, batch_ts_in.into());
-        freeze_obj(scope, obj);
+        set_prop(scope, obj, &self.k_instrument_id, batch_inst.into())?;
+        set_prop(scope, obj, &self.k_deltas, arr.into())?;
+        set_prop(scope, obj, &self.k_flags, b_flags.into())?;
+        set_prop(scope, obj, &self.k_sequence, batch_seq.into())?;
+        set_prop(scope, obj, &self.k_ts_event, batch_ts_ev.into())?;
+        set_prop(scope, obj, &self.k_ts_init, batch_ts_in.into())?;
+        freeze_obj(scope, obj)?;
         Ok(obj.into())
     }
 
@@ -614,16 +637,16 @@ impl V8MarketCache {
             v8_u64_str(scope, bar.ts_init.as_u64())?
         };
         let ty = v8::Local::new(scope, &self.v_bar);
-        set_prop(scope, obj, &self.k_type, ty.into());
-        set_prop(scope, obj, &self.k_bar_type, bar_type.into());
-        set_prop(scope, obj, &self.k_open, open.into());
-        set_prop(scope, obj, &self.k_high, high.into());
-        set_prop(scope, obj, &self.k_low, low.into());
-        set_prop(scope, obj, &self.k_close, close.into());
-        set_prop(scope, obj, &self.k_volume, volume.into());
-        set_prop(scope, obj, &self.k_ts_event, ts_ev.into());
-        set_prop(scope, obj, &self.k_ts_init, ts_in.into());
-        freeze_obj(scope, obj);
+        set_prop(scope, obj, &self.k_type, ty.into())?;
+        set_prop(scope, obj, &self.k_bar_type, bar_type.into())?;
+        set_prop(scope, obj, &self.k_open, open.into())?;
+        set_prop(scope, obj, &self.k_high, high.into())?;
+        set_prop(scope, obj, &self.k_low, low.into())?;
+        set_prop(scope, obj, &self.k_close, close.into())?;
+        set_prop(scope, obj, &self.k_volume, volume.into())?;
+        set_prop(scope, obj, &self.k_ts_event, ts_ev.into())?;
+        set_prop(scope, obj, &self.k_ts_init, ts_in.into())?;
+        freeze_obj(scope, obj)?;
         Ok(obj.into())
     }
 }
@@ -894,7 +917,7 @@ impl StrategyRuntime {
         event: Option<MarketEvent<'_>>,
     ) -> Result<Vec<String>, String> {
         if let Some(market_event) = event {
-            return self.invoke_market_fast(market_event);
+            return self.invoke_market_fast(hook, market_event).await;
         }
         self.runtime.enter();
         let res = async {
@@ -915,37 +938,45 @@ impl StrategyRuntime {
         res
     }
 
-    /// Synchronous single-scope hot path for market callbacks (`on_quote`, `on_trade`,
-    /// `on_book_deltas`, `on_bar`): builds pre-frozen V8 objects directly without `serde_v8`
-    /// reflection, calls `invoke` directly without allocating temporary `v8::Global`s or
-    /// entering `run_event_loop`, and fast-returns empty log arrays with zero allocation.
-    fn invoke_market_fast(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
+    /// Single-scope hot path for market callbacks (`on_quote`, `on_trade`, `on_book_deltas`,
+    /// `on_bar`): builds pre-frozen V8 objects directly without `serde_v8` reflection, calls
+    /// `invoke` directly without allocating temporary `v8::Global`s, fast-returns empty log
+    /// arrays with zero allocation, checks `poll_event_loop` for unhandled Promise rejections
+    /// inside the guard window, and unconditionally disarms the execution guard on every exit path.
+    async fn invoke_market_fast(
+        &mut self,
+        hook: &str,
+        event: MarketEvent<'_>,
+    ) -> Result<Vec<String>, String> {
         self.runtime.enter();
-        let res = (|| {
+        let res = async {
             self.runtime.check_preconditions()?;
-            let invoke_global = self
-                .invoke
-                .as_ref()
-                .ok_or_else(|| "Strategy dispatcher has been dropped".to_owned())?;
+            if self.invoke.is_none() {
+                return Err("Strategy dispatcher has been dropped".to_owned());
+            }
             if self.market_cache.is_none() {
                 deno_core::scope!(scope, self.runtime.js());
                 self.market_cache = Some(V8MarketCache::new(scope)?);
             }
-            let cache = self
-                .market_cache
-                .as_mut()
-                .expect("market_cache initialized");
-            let guard_token = self.runtime.enter_callback();
+            let guard_token = if hook == "on_start" {
+                self.runtime.enter_start()
+            } else {
+                self.runtime.enter_callback()
+            };
 
-            let call_res: Result<Vec<String>, String> = {
+            let scope_res = (|| -> Result<Vec<String>, String> {
+                let invoke_global = self.invoke.as_ref().expect("invoke presence checked above");
+                let cache = self
+                    .market_cache
+                    .as_mut()
+                    .expect("market_cache initialized");
                 deno_core::scope!(scope, self.runtime.js());
-                let hook_local: v8::Local<v8::Value> = match event {
-                    MarketEvent::Quote(_) => v8::Local::new(scope, &cache.hook_quote).into(),
-                    MarketEvent::Trade(_) => v8::Local::new(scope, &cache.hook_trade).into(),
-                    MarketEvent::BookDeltas(_) => {
-                        v8::Local::new(scope, &cache.hook_book_deltas).into()
-                    }
-                    MarketEvent::Bar(_) => v8::Local::new(scope, &cache.hook_bar).into(),
+                let hook_local: v8::Local<v8::Value> = match hook {
+                    "on_quote" => v8::Local::new(scope, &cache.hook_quote).into(),
+                    "on_trade" => v8::Local::new(scope, &cache.hook_trade).into(),
+                    "on_book_deltas" => v8::Local::new(scope, &cache.hook_book_deltas).into(),
+                    "on_bar" => v8::Local::new(scope, &cache.hook_bar).into(),
+                    other => v8_str_bytes(scope, other.as_bytes())?.into(),
                 };
                 let arg_local = match event {
                     MarketEvent::Quote(tick) => cache.build_quote(scope, tick)?,
@@ -968,13 +999,37 @@ impl StrategyRuntime {
                         }
                     }
                 }
+            })();
+
+            let call_res = match scope_res {
+                Ok(logs) => {
+                    let waker = std::task::Waker::noop();
+                    let mut cx = std::task::Context::from_waker(waker);
+                    let event_loop_res = match self
+                        .runtime
+                        .js()
+                        .poll_event_loop(&mut cx, PollEventLoopOptions::default())
+                    {
+                        std::task::Poll::Ready(Ok(())) => Ok(()),
+                        std::task::Poll::Ready(Err(err)) => Err(err.to_string()),
+                        std::task::Poll::Pending => self
+                            .runtime
+                            .js()
+                            .run_event_loop(PollEventLoopOptions::default())
+                            .await
+                            .map_err(|err| err.to_string()),
+                    };
+                    event_loop_res.map(|()| logs)
+                }
+                Err(err) => Err(err),
             };
 
             if let Some(fault) = self.runtime.leave(guard_token) {
                 return Err(fault.message().to_owned());
             }
             call_res
-        })();
+        }
+        .await;
         self.runtime.exit();
         res
     }
@@ -2316,5 +2371,221 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bar_log, normalize(serde_json::to_value(&bar).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn unhandled_promise_rejections_in_market_callbacks_fault_immediately() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+
+        // Case 1: direct `Promise.reject(new Error("boom"))` inside `on_quote`
+        let direct_reject = r#"
+            export default {
+                on_quote() {
+                    Promise.reject(new Error("boom"));
+                },
+            };
+        "#;
+        let (mut rt_direct, _, _) =
+            StrategyRuntime::new(Path::new("reject_direct.ts"), direct_reject, None, None)
+                .await
+                .unwrap();
+        let err_direct = rt_direct
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("Promise.reject inside on_quote must immediately fault");
+        assert!(
+            err_direct.contains("boom"),
+            "expected 'boom' in unhandled rejection error, got: {err_direct}"
+        );
+
+        // Case 2: microtask rejection `Promise.resolve().then(() => { throw new Error("microtask boom"); })`
+        let microtask_reject = r#"
+            export default {
+                on_quote() {
+                    Promise.resolve().then(() => {
+                        throw new Error("microtask boom");
+                    });
+                },
+            };
+        "#;
+        let (mut rt_micro, _, _) =
+            StrategyRuntime::new(Path::new("reject_micro.ts"), microtask_reject, None, None)
+                .await
+                .unwrap();
+        let err_micro = rt_micro
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("microtask throw inside on_quote must immediately fault");
+        assert!(
+            err_micro.contains("microtask boom"),
+            "expected 'microtask boom' in unhandled rejection error, got: {err_micro}"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_market_callbacks_are_rejected_synchronously() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let source = "export default { async on_quote(_ctx, _q) {} };";
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("async_quote.ts"), source, None, None)
+                .await
+                .unwrap();
+        let err = runtime
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("async on_quote must be rejected");
+        assert!(
+            err.contains("Strategy on_quote must complete synchronously"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn market_callback_guard_faults_classify_oom_and_timeout_and_disarm_watchdog() {
+        use std::time::Duration;
+
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let deltas = OrderBookDeltas::new(
+            inst,
+            vec![
+                OrderBookDelta::clear(inst, 1, 100u64.into(), 100u64.into()),
+                OrderBookDelta::new(
+                    inst,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("50000.0"),
+                        Quantity::from("1.00000"),
+                        1,
+                    ),
+                    RecordFlag::F_LAST as u8,
+                    2,
+                    100u64.into(),
+                    100u64.into(),
+                ),
+            ],
+        );
+
+        // Case 1: OOM during `on_book_deltas` classifies as `GuardFault::OutOfMemory` and disarms guard
+        let oom_source = r#"
+            const sink = [];
+            export default {
+                on_book_deltas() {
+                    while (true) {
+                        sink.push(new Array(262144).fill("velo-market-oom"));
+                    }
+                },
+            };
+        "#;
+        let oom_cfg = RuntimeGuardConfig {
+            heap_limit_bytes: 16 * 1024 * 1024,
+            oom_headroom_bytes: 8 * 1024 * 1024,
+            callback_timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(25),
+            ..RuntimeGuardConfig::default()
+        };
+        let (mut oom_rt, _, _) = StrategyRuntime::new_with_guard(
+            Path::new("oom_book.ts"),
+            oom_source,
+            None,
+            None,
+            Some(oom_cfg),
+        )
+        .await
+        .unwrap();
+        let oom_err = oom_rt
+            .invoke_market(MarketEvent::BookDeltas(&deltas))
+            .await
+            .expect_err("OOM inside on_book_deltas must return Err");
+        assert_eq!(oom_rt.guard_fault(), Some(GuardFault::OutOfMemory));
+        assert!(oom_rt.is_oom());
+        assert_eq!(oom_err, GuardFault::OutOfMemory.message());
+        // Wait past multiple poll intervals to verify the watchdog was cleanly disarmed and
+        // does not overwrite the OOM fault with a spurious CallbackTimeout.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(oom_rt.guard_fault(), Some(GuardFault::OutOfMemory));
+
+        // Case 2: infinite loop during `on_quote` triggers `GuardFault::CallbackTimeout` and disarms watchdog
+        let tick = QuoteTick::new(
+            inst,
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            200u64.into(),
+            200u64.into(),
+        );
+        let loop_source = "export default { on_quote() { while (true) {} } };";
+        let timeout_cfg = RuntimeGuardConfig {
+            callback_timeout: Duration::from_millis(120),
+            poll_interval: Duration::from_millis(20),
+            ..RuntimeGuardConfig::default()
+        };
+        let (mut loop_rt, _, _) = StrategyRuntime::new_with_guard(
+            Path::new("loop_quote.ts"),
+            loop_source,
+            None,
+            None,
+            Some(timeout_cfg),
+        )
+        .await
+        .unwrap();
+        let loop_err = loop_rt
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("infinite loop inside on_quote must time out");
+        assert_eq!(loop_rt.guard_fault(), Some(GuardFault::CallbackTimeout));
+        assert!(!loop_rt.is_oom());
+        assert_eq!(loop_err, GuardFault::CallbackTimeout.message());
+        // Subsequent call must immediately fail preconditions with the recorded timeout fault.
+        let follow_up = loop_rt
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .expect_err("faulted runtime must reject subsequent market calls");
+        assert_eq!(follow_up, GuardFault::CallbackTimeout.message());
+    }
+
+    #[tokio::test]
+    async fn invoke_with_non_canonical_hook_and_market_event_dispatches_requested_hook() {
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.00000"),
+            Quantity::from("1.00000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let source = r#"
+            export default {
+                on_quote(ctx) { ctx.log("called_on_quote"); },
+                on_stop(ctx, ev) { ctx.log(`called_on_stop:${ev.bid_price}`); },
+            };
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("custom_hook.ts"), source, None, None)
+                .await
+                .unwrap();
+        let logs = runtime
+            .invoke("on_stop", Some(MarketEvent::Quote(&tick)))
+            .await
+            .unwrap();
+        assert_eq!(logs, ["called_on_stop:50000.0"]);
     }
 }

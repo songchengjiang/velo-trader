@@ -37,9 +37,9 @@
 - **PR 3（PR #10，`ec8ec96`）**：实现 `crates/velo-ts-runtime/src/guard.rs`（RAII 64 MiB Near-Heap-Limit OOM 软中断 + 单线程复用代际 Watchdog 联动 `stop_flag`）、`BacktestStepHandlerFactory` 单次引擎线程 V8 初始化与零 `unsafe` `Rc<RefCell<Cache>>` 查询、无头全速并行 `velo-runner run` 与 `velo backtest run` / `velo bt run` 透传；彻底移除交互式 `Environment::Backtest` 与交互式 `backtest` DSL；将 `velod` 的 `backtest_manager.rs` 精简为 `replay_manager.rs` 并移除本地 `replay` 的 `--execute` 拦截。
 - **PR 5（`feat/pr5-benchmarks-doc-sync`）**：新增可复现 `--release` 性能压测与线协议/I/O 预算测试套件 `apps/velo-runner/tests/perf_benchmarks.rs`；按 Final v2.1 §7 风险 #4 在 `crates/velo-ts-runtime` 内局部落地直接 V8 `Object::new` 市场事件构造与单 Scope 同步调用（100% 字段级差分一致，零架构/协议变更）；完成全仓文档同步（`README.md`、`doc/design/*`、`doc/velo_v2_0.md`、`doc/implementation/*`）。
   - **Windows 11 x64 / Ryzen 5 9600X `--release` 实测摘要（10 万帧 20 档 BTC L2，200 笔成交）**：
-    - 单进程 `velo-runner run --json`：**`3.366 s`（`29,710.1 frames/s`）**，相对重构前 `e7faedc`（`14.158 s` / `7,063.2 frames/s`）提速 **`4.21×`**，较 `strategy_wire` v1 子进程（`6.125 s` / `16,325.9 frames/s`）快 **`1.82×`**；
-    - 4 进程完全并行（`4 × velo-runner run`，共 40 万帧）：**`4.614 s`（聚合 `86,692.8 frames/s`，`2.92×` 并行扩展，较重构前总吞吐 `12.27×`**）；
-    - `strategy_wire` v1 子进程延迟（Named Pipe，20,000 样本）：`on_quote`（92B/8B）**p50 `14.1 µs` / p95 `19.6 µs` / p99 `42.6 µs`（`66,790 cb/s`）**；`on_book_deltas` 20 档（1,417B/8B）**p50 `33.2 µs` / p95 `50.5 µs` / p99 `75.5 µs`（`27,807 cb/s`）**；
+    - 单进程 `velo-runner run --json`：**`3.507 s`（`28,510.7 frames/s`）**，相对重构前 `e7faedc`（`14.158 s` / `7,063.2 frames/s`）提速 **`4.04×`**，较 `strategy_wire` v1 子进程（`6.368 s` / `15,703.7 frames/s`）快 **`1.82×`**；
+    - 4 进程完全并行（`4 × velo-runner run`，共 40 万帧）：**`4.883 s`（聚合 `81,909.1 frames/s`，`2.87×` 并行扩展，较重构前总吞吐 `11.60×`**）；
+    - `strategy_wire` v1 子进程延迟（Named Pipe，20,000 样本）：`on_quote`（92B/8B）**p50 `14.6 µs` / p95 `22.1 µs` / p99 `40.5 µs`（`64,870 cb/s`）**；`on_book_deltas` 20 档（1,417B/8B）**p50 `33.1 µs` / p95 `49.3 µs` / p99 `73.9 µs`（`28,267 cb/s`）**；
     - 线协议不变量与 I/O 预算：`Quote` 92B、`OrderBookDelta` 69B、`CompletedEmpty` 8B、>160 KiB 大帧无损往返、空日志往返精确 **4 次 I/O ≤ 4**。
 
 ### PR #5 高频执行优化与严格保守对账
