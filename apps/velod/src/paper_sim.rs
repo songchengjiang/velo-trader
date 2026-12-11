@@ -48,8 +48,8 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::AccountAny,
-    data::{Data, QuoteTick},
-    enums::{AccountType, BookType, OmsType},
+    data::{BookOrder, Data, OrderBookDelta, OrderBookDeltas, QuoteTick},
+    enums::{AccountType, BookAction, BookType, OmsType, OrderSide, RecordFlag},
     events::AccountState,
     identifiers::{AccountId, ClientId, InstrumentId, Symbol, TraderId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
@@ -99,7 +99,8 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             .venue(cfg.sim_venue.venue)
             .oms_type(cfg.sim_venue.oms_type)
             .account_type(cfg.sim_venue.account_type)
-            .book_type(BookType::L1_MBP)
+            .book_type(BookType::L2_MBP)
+            .liquidity_consumption(true)
             .starting_balances(cfg.sim_venue.starting_balances.clone())
             .maybe_base_currency(cfg.sim_venue.base_currency)
             .default_leverage(cfg.sim_venue.default_leverage)
@@ -136,6 +137,7 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             exchange,
             inner,
             registered_instruments: Rc::new(RefCell::new(HashSet::new())),
+            last_quotes: Rc::new(RefCell::new(HashMap::new())),
             connected: AtomicBool::new(false),
             quote_subscription_active: false,
         }))
@@ -162,6 +164,7 @@ struct LiveSimulatedPaperClient {
     exchange: Rc<RefCell<SimulatedExchange>>,
     inner: BacktestExecutionClient,
     registered_instruments: Rc<RefCell<HashSet<InstrumentId>>>,
+    last_quotes: Rc<RefCell<HashMap<InstrumentId, QuoteTick>>>,
     connected: AtomicBool,
     quote_subscription_active: bool,
 }
@@ -183,12 +186,60 @@ impl LiveSimulatedPaperClient {
         next
     }
 
+    fn update_quote(
+        exchange: &mut SimulatedExchange,
+        last_quotes: &mut HashMap<InstrumentId, QuoteTick>,
+        quote: QuoteTick,
+    ) -> anyhow::Result<()> {
+        let previous = last_quotes.get(&quote.instrument_id);
+        if previous.is_some_and(|previous| {
+            quote == *previous
+                || (quote.ts_event, quote.ts_init) < (previous.ts_event, previous.ts_init)
+        }) {
+            return Ok(());
+        }
+
+        // Model each quote as one level per side. Deleting the previous levels clears
+        // Nautilus's consumption records even when a fresh quote has the same price and size.
+        let mut deltas = Vec::with_capacity(4);
+        let mut push_levels = |action, tick: &QuoteTick| {
+            for (side, price, size) in [
+                (OrderSide::Buy, tick.bid_price, tick.bid_size),
+                (OrderSide::Sell, tick.ask_price, tick.ask_size),
+            ] {
+                if size.is_positive() {
+                    deltas.push(OrderBookDelta::new(
+                        quote.instrument_id,
+                        action,
+                        BookOrder::new(side, price, size, 0),
+                        0,
+                        0,
+                        quote.ts_event,
+                        quote.ts_init,
+                    ));
+                }
+            }
+        };
+        if let Some(previous) = previous {
+            push_levels(BookAction::Delete, previous);
+        }
+        push_levels(BookAction::Add, &quote);
+        if let Some(last) = deltas.last_mut() {
+            last.flags = RecordFlag::F_LAST as u8;
+            exchange
+                .process_order_book_deltas(&OrderBookDeltas::new(quote.instrument_id, deltas))?;
+        }
+        last_quotes.insert(quote.instrument_id, quote);
+        Ok(())
+    }
+
     fn schedule_flush(&self, instrument_id: Option<InstrumentId>) {
         let cache = self.cache.clone();
         let virtual_clock = self.virtual_clock.clone();
         let exchange = self.exchange.clone();
         let inner = self.inner.clone();
         let registered = self.registered_instruments.clone();
+        let last_quotes = self.last_quotes.clone();
         tokio::task::spawn_local(async move {
             let now = get_atomic_clock_realtime().get_time_ns();
             if let Some(inst_id) = instrument_id {
@@ -197,18 +248,14 @@ impl LiveSimulatedPaperClient {
                     (c.instrument(&inst_id).cloned(), c.quote(&inst_id).copied())
                 };
                 if let Some(inst) = inst {
-                    let ts = Self::advance_clock(
-                        &virtual_clock,
-                        quote.map_or(now, |q| q.ts_init.max(now)),
-                    );
+                    Self::advance_clock(&virtual_clock, quote.map_or(now, |q| q.ts_init.max(now)));
                     let mut ex = exchange.borrow_mut();
                     if registered.borrow_mut().insert(inst.id()) {
                         let _ = ex.add_instrument(inst);
                     }
                     if let Some(q) = quote {
-                        let _ = ex.process_quote_tick(&q);
+                        let _ = Self::update_quote(&mut ex, &mut last_quotes.borrow_mut(), q);
                     }
-                    let _ = ts;
                 }
             }
             // Drain queued OrderSubmitted events BEFORE exchange.process() emits OrderAccepted/OrderFilled!
@@ -309,6 +356,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
             let exchange = self.exchange.clone();
             let inner = self.inner.clone();
             let registered = self.registered_instruments.clone();
+            let last_quotes = self.last_quotes.clone();
             let pattern = MStr::<Pattern>::from(format!("data.quotes.{}.*", self.venue));
             let handler = TypedHandler::from(move |quote: &QuoteTick| {
                 let q = *quote;
@@ -317,6 +365,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                 let exchange = exchange.clone();
                 let inner = inner.clone();
                 let registered = registered.clone();
+                let last_quotes = last_quotes.clone();
                 tokio::task::spawn_local(async move {
                     let inst_opt = if !registered.borrow().contains(&q.instrument_id) {
                         cache.borrow().instrument(&q.instrument_id).cloned()
@@ -335,7 +384,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                                 let _ = ex.add_instrument(inst);
                             }
                         }
-                        let _ = ex.process_quote_tick(&q);
+                        let _ = Self::update_quote(&mut ex, &mut last_quotes.borrow_mut(), q);
                         ex.process(ts);
                     }
                     inner.drain_queued_events();

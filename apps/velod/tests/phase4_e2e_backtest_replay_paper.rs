@@ -821,18 +821,18 @@ fn check_paper_cancel_all_bounded_details(count: usize) {
 }
 
 #[test]
-fn e2e_paper_amend_does_not_match_the_old_order_against_a_cached_quote() {
-    let daemon = E2eDaemon::spawn(
-        Environment::Paper,
-        &["--offline"],
-        None,
-        &[("VELO_PAPER_SIM", "1")],
-    );
-
-    for (amendment, total, remaining) in [
-        ("at 2900 size 9", "14.0000", "9.0000"),
-        ("at 2900", "15.0000", "10.0000"),
+fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
+    for (amendment, price, total, remaining) in [
+        ("size 9", "3001.00", "14.0000", "9.0000"),
+        ("at 2900 size 9", "2900.00", "14.0000", "9.0000"),
+        ("at 2900", "2900.00", "15.0000", "10.0000"),
     ] {
+        let daemon = E2eDaemon::spawn(
+            Environment::Paper,
+            &["--offline"],
+            None,
+            &[("VELO_PAPER_SIM", "1")],
+        );
         let (_, submitted) = daemon.cli("limit buy 15 at 3001 tif gtc for eth");
         let order_id = submitted["result"]["exchange"]["data"]["venue_order_id"]
             .as_str()
@@ -853,7 +853,7 @@ fn e2e_paper_amend_does_not_match_the_old_order_against_a_cached_quote() {
         let order = &after["result"]["exchange"]["data"];
         assert_eq!(order["venue_order_id"], order_id, "{order}");
         assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
-        assert_eq!(order["price"], "2900.00", "{order}");
+        assert_eq!(order["price"], price, "{order}");
         assert_eq!(order["quantity"], total, "{order}");
         assert_eq!(order["filled_qty"], "5.0000", "{order}");
         let output = String::from_utf8(output.stdout).unwrap();
@@ -865,9 +865,8 @@ fn e2e_paper_amend_does_not_match_the_old_order_against_a_cached_quote() {
                 })),
             "{output}"
         );
+        daemon.stop();
     }
-
-    daemon.stop();
 }
 
 #[test]
@@ -896,12 +895,37 @@ fn e2e_paper_amend_can_match_at_the_touch_and_on_new_quotes() {
         "{before}"
     );
 
+    let (_, competing) = daemon.cli("limit buy 4 at 2900 tif gtc for eth");
+    let competing_id = competing["result"]["exchange"]["data"]["venue_order_id"]
+        .as_str()
+        .unwrap();
+    let competing_query = format!("query order {competing_id} for eth");
+
     daemon.cli(&format!("amend {order_id} at 3001 for eth"));
     let (_, after_amend) = daemon.cli(&query);
     let order = &after_amend["result"]["exchange"]["data"];
     assert_eq!(order["price"], "3001.00", "{order}");
     assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
     assert_eq!(order["filled_qty"], "5.0000", "{order}");
+
+    daemon.cli(&format!("amend {competing_id} at 3001 for eth"));
+    let (_, after_competing_amend) = daemon.cli(&competing_query);
+    let competing = &after_competing_amend["result"]["exchange"]["data"];
+    assert_eq!(competing["price"], "3001.00", "{competing}");
+    assert_eq!(competing["filled_qty"], "0.0000", "{competing}");
+
+    // Submitting another order also reads the cached quote without replenishing it.
+    daemon.cli("limit buy 1 at 2900 tif gtc for eth");
+    let (_, after_submit) = daemon.cli(&query);
+    let (_, competing_after_submit) = daemon.cli(&competing_query);
+    assert_eq!(
+        after_submit["result"]["exchange"]["data"]["filled_qty"], "5.0000",
+        "{after_submit}"
+    );
+    assert_eq!(
+        competing_after_submit["result"]["exchange"]["data"]["filled_qty"], "0.0000",
+        "{competing_after_submit}"
+    );
 
     // A read-only strategy starts the ETH fixture stream, whose first tick repeats
     // the same prices and sizes with a new timestamp.
@@ -912,7 +936,12 @@ fn e2e_paper_amend_can_match_at_the_touch_and_on_new_quotes() {
         let order = &after_quote["result"]["exchange"]["data"];
         if order["order_status"] == "FILLED" {
             assert_eq!(order["filled_qty"], "6.0000", "{order}");
-            break;
+            let (_, after_competing_quote) = daemon.cli(&competing_query);
+            let competing = &after_competing_quote["result"]["exchange"]["data"];
+            if competing["order_status"] == "FILLED" {
+                assert_eq!(competing["filled_qty"], "4.0000", "{competing}");
+                break;
+            }
         }
         assert!(
             Instant::now() < deadline,
