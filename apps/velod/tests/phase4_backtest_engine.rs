@@ -415,7 +415,12 @@ fn backtest_drawdown_counts_intrachunk_price_changes() {
         instrument_id,
         seen_frames: Arc::default(),
         seen_fills: Arc::default(),
-        orders_on_frame: vec![(0, "ORD-DD".to_owned(), "0.1".to_owned(), Decimal::from(5001))],
+        orders_on_frame: vec![(
+            0,
+            "ORD-DD".to_owned(),
+            "0.1".to_owned(),
+            Decimal::from(5001),
+        )],
         frame_idx: 0,
     };
     let mut handle = BacktestHostHandle::spawn(

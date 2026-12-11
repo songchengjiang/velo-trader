@@ -17,7 +17,11 @@ fn backtest_shorthand_takes_precedence_over_saved_aliases() {
             .unwrap()
     };
 
-    fs::write(&aliases, r#"{"bt":"query risk","peek":"query instruments"}"#).unwrap();
+    fs::write(
+        &aliases,
+        r#"{"bt":"query risk","peek":"query instruments"}"#,
+    )
+    .unwrap();
     let canonical = cli("backtest status");
     let shorthand = cli("bt status");
     assert_eq!(shorthand.status, canonical.status);

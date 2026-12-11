@@ -36,7 +36,9 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{BookType, OrderSide, PositionSide},
     events::AccountState,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -558,7 +560,10 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
 
                 let sim_offset_ms = frame.time_ms.saturating_sub(cfg.from_ms);
                 let target_secs = sim_offset_ms as f64 / 1_000.0 / speed_f64;
-                let elapsed_secs = wall_start.elapsed().saturating_sub(paused_total).as_secs_f64();
+                let elapsed_secs = wall_start
+                    .elapsed()
+                    .saturating_sub(paused_total)
+                    .as_secs_f64();
                 let remaining_secs = target_secs - elapsed_secs;
                 if remaining_secs > 0.0 {
                     // The full delay may exceed the wall clock range. Convert only one poll slice.
@@ -867,10 +872,16 @@ pub fn validate_historical_instrument(
 ) -> Result<(), CommandError> {
     let trimmed = query.trim();
     let id = instrument.id();
-    if instrument.raw_symbol().as_str().eq_ignore_ascii_case(trimmed)
+    if instrument
+        .raw_symbol()
+        .as_str()
+        .eq_ignore_ascii_case(trimmed)
         || id.to_string().eq_ignore_ascii_case(trimmed)
         || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
-        || id.symbol.as_str().eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
+        || id
+            .symbol
+            .as_str()
+            .eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
     {
         return Ok(());
     }

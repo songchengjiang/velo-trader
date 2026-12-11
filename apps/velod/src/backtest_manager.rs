@@ -215,7 +215,8 @@ impl BacktestJobManager {
         &self,
         input: &BacktestInput,
     ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to).await?;
+        self.validate_input(&input.path, input.from, input.to)
+            .await?;
         let mut st = self.state.lock().await;
         if let Some(active) = &st.active
             && matches!(
@@ -251,7 +252,8 @@ impl BacktestJobManager {
         &self,
         input: &ReplayInput,
     ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to).await?;
+        self.validate_input(&input.path, input.from, input.to)
+            .await?;
         if input.speed <= Decimal::ZERO {
             return Err(CommandError::new(
                 "invalid_replay_speed",
@@ -574,8 +576,14 @@ impl BacktestJobManager {
                 if let Some(query) = effective
                     && matches!(
                         target,
-                        "quote" | "balance" | "balances" | "positions" | "orders" | "history"
-                            | "order" | "fills"
+                        "quote"
+                            | "balance"
+                            | "balances"
+                            | "positions"
+                            | "orders"
+                            | "history"
+                            | "order"
+                            | "fills"
                     )
                 {
                     validate_historical_instrument(&self.default_instrument, query)?;

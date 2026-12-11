@@ -243,8 +243,12 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
     let wrong_schema = dir.path().join("missing_levels.parquet");
     let batch = RecordBatch::try_from_iter([("time", Arc::new(Int64Array::from(vec![1000])) as _)])
         .unwrap();
-    let mut writer =
-        ArrowWriter::try_new(fs::File::create(&wrong_schema).unwrap(), batch.schema(), None).unwrap();
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(&wrong_schema).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
@@ -254,7 +258,10 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
     ] {
         let daemon = E2eDaemon::spawn(environment, &["--execute"], None, &[]);
         let configure = |path: &Path| {
-            format!("{verb} input \"{}\" from 1000 to 1001{suffix}", path.display())
+            format!(
+                "{verb} input \"{}\" from 1000 to 1001{suffix}",
+                path.display()
+            )
         };
         let (_, configured) = daemon.cli(&configure(&valid));
         daemon.cli_error(&configure(&invalid), "invalid_replay_input");
