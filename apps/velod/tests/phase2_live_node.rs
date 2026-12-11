@@ -44,7 +44,7 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::dsl::compile as parse_command;
-use velo_command::protocol::ExchangeResult;
+use velo_command::protocol::{CancelBatchStatus, ExchangeResult};
 use velo_venues::{
     BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
 };
@@ -70,6 +70,8 @@ struct MockOpenOrder {
 
 #[derive(Default)]
 struct MockVenueState {
+    reject_cancel_oid: AtomicU64,
+    omit_cancel_update_oid: AtomicU64,
     next_oid: AtomicU64,
     drop_ws: AtomicBool,
     drop_notify: Notify,
@@ -82,6 +84,8 @@ struct MockVenueState {
 impl MockVenueState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            reject_cancel_oid: AtomicU64::new(0),
+            omit_cancel_update_oid: AtomicU64::new(0),
             next_oid: AtomicU64::new(90_000),
             drop_ws: AtomicBool::new(false),
             drop_notify: Notify::new(),
@@ -480,11 +484,59 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                     })
                                 }
                                 "cancel" | "cancelByCloid" => {
+                                    let mut orders = state.open_orders.lock().unwrap();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    for cancel in action["cancels"].as_array().unwrap() {
+                                        let index = orders.iter().position(|order| {
+                                            cancel["o"].as_u64() == Some(order.oid)
+                                                || order.cloid.as_deref().is_some_and(|cloid| {
+                                                    cancel["cloid"].as_str() == Some(cloid)
+                                                })
+                                        });
+                                        let Some(index) = index else {
+                                            statuses.push(json!({ "error": "order not found" }));
+                                            continue;
+                                        };
+                                        if orders[index].oid
+                                            == state.reject_cancel_oid.load(Ordering::Relaxed)
+                                        {
+                                            statuses
+                                                .push(json!({ "error": "mock cancel rejection" }));
+                                            continue;
+                                        }
+                                        let canceled = orders.remove(index);
+                                        statuses.push(json!("success"));
+                                        if canceled.oid
+                                            == state.omit_cancel_update_oid.load(Ordering::Relaxed)
+                                        {
+                                            continue;
+                                        }
+                                        updates.push(json!({
+                                            "order": {
+                                                "coin": canceled.coin,
+                                                "side": canceled.side,
+                                                "limitPx": canceled.limit_px,
+                                                "sz": canceled.sz,
+                                                "oid": canceled.oid,
+                                                "cloid": canceled.cloid,
+                                                "origSz": canceled.sz,
+                                                "timestamp": 1_700_000_000_000u64
+                                            },
+                                            "status": "canceled",
+                                            "statusTimestamp": 1_700_000_000_001u64
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(
+                                            json!({ "channel": "orderUpdates", "data": updates }),
+                                        );
+                                    }
                                     json!({
                                         "status": "ok",
                                         "response": {
                                             "type": "cancel",
-                                            "data": { "statuses": ["success"] }
+                                            "data": { "statuses": statuses }
                                         }
                                     })
                                 }
@@ -747,8 +799,140 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
     assert_eq!(reopened.list_order_intents().unwrap().len(), 0);
 }
 
+fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            dir.path().join("intents.db"),
+            None,
+            None,
+        );
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let order = parse_command("limit buy 0.1 at 49000").unwrap();
+            let mut placed = Vec::new();
+            for _ in 0..2 {
+                let result = ctx
+                    .execute_manual_command(&order, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Order(report)) = result.exchange else {
+                    panic!("expected accepted limit order");
+                };
+                placed.push(report);
+            }
+            let rejected = &placed[1];
+            state.reject_cancel_oid.store(
+                rejected.venue_order_id.as_str().parse().unwrap(),
+                Ordering::Relaxed,
+            );
+
+            let cancel = parse_command("cancel all for BTC").unwrap();
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (1, 1, 0, 0),
+                "{batch:?}"
+            );
+            assert!(batch.items.iter().any(|item| {
+                item.order_id == rejected.client_order_id.unwrap().as_str()
+                    && item.status == CancelBatchStatus::Rejected
+            }));
+
+            let query = parse_command("query orders").unwrap();
+            let result = ctx
+                .execute_manual_command(&query, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Orders(open_orders)) = result.exchange else {
+                panic!("expected open orders");
+            };
+            assert_eq!(open_orders.len(), 1, "{open_orders:?}");
+            assert_eq!(open_orders[0].venue_order_id, rejected.venue_order_id);
+
+            state.omit_cancel_update_oid.store(
+                state.reject_cancel_oid.swap(0, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch with missing order update");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (0, 0, 1, 0),
+                "{batch:?}"
+            );
+            assert!(state.open_orders.lock().unwrap().is_empty());
+
+            let before_disconnect = state.actions().len();
+            state.trigger_ws_disconnect();
+            timeout(Duration::from_secs(5), async {
+                while ctx.connection_gate.as_ref().unwrap().state().ready {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch after disconnect");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (0, 0, 0, 1),
+                "{batch:?}"
+            );
+            assert_eq!(state.actions().len(), before_disconnect);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
 #[test]
 fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
+    // Nautilus permits only one LiveNode at a time per test process.
+    check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders();
+
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join(".velo-testnet.sqlite3");
     let db_path_session1 = db_path.clone();

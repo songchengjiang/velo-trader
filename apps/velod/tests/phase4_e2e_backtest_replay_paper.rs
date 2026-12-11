@@ -735,6 +735,29 @@ fn e2e_paper_close_all_for_instrument_preserves_other_positions() {
 }
 
 #[test]
+fn e2e_paper_cancel_all_confirms_only_the_selected_market() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+
+    daemon.cli("limit buy 0.02 at 49000 for btc");
+    daemon.cli("limit buy 0.1 at 2900 for eth");
+    let (_, canceled) = daemon.cli("cancel all for btc");
+    let batch = &canceled["result"]["exchange"]["data"];
+    assert_eq!(batch["canceled"], 1, "{batch}");
+    assert_eq!(batch["items"][0]["status"], "canceled");
+
+    let (_, open) = daemon.cli("query orders");
+    let orders = open["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    assert_eq!(orders[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_live_node_simulated_exec_with_real_ts_strategy_and_manual_desk() {
     let dir = tempfile::tempdir().unwrap();
     let strat_dir = dir.path().join("strategies");
