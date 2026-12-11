@@ -848,14 +848,37 @@ fn capture_snapshot(
     }
 }
 
+/// Checks a user-supplied symbol against the instrument carried by the historical input.
+pub fn validate_historical_instrument(
+    instrument: &InstrumentAny,
+    query: &str,
+) -> Result<(), CommandError> {
+    let trimmed = query.trim();
+    let id = instrument.id();
+    if instrument.raw_symbol().as_str().eq_ignore_ascii_case(trimmed)
+        || id.to_string().eq_ignore_ascii_case(trimmed)
+        || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
+        || id.symbol.as_str().eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
+    {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        "unknown_instrument",
+        format!("Instrument {query:?} is not available in this historical dataset"),
+    ))
+}
+
 fn execute_backtest_manual_command(
     engine: &BacktestEngine,
     venue: Venue,
     instrument: &InstrumentAny,
     risk_gate: &RiskAdmissionGate,
     command: &CompiledCommand,
-    _instrument_query: Option<&str>,
+    instrument_query: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
+    if let Some(query) = command.instrument.as_deref().or(instrument_query) {
+        validate_historical_instrument(instrument, query)?;
+    }
     let kernel = engine.kernel();
     let mut result = CommandResult {
         command: command.clone(),

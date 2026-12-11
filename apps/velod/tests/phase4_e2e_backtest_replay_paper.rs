@@ -487,6 +487,8 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
     let (_, paused_ev) = daemon.cli("replay pause");
     assert_eq!(paused_ev["result"]["exchange"]["data"]["state"], "paused");
 
+    daemon.cli_error("buy 0.01 for eth", "unknown_instrument");
+
     // Interactive manual market buy inserted via CLI during paused replay!
     let (_, buy_ev) = daemon.cli("buy 0.01 for btc");
     assert_eq!(buy_ev["simulated"], true);
@@ -503,6 +505,7 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
     let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
     assert_eq!(positions.len(), 1, "Manual buy must hold open position: {positions:?}");
     assert_eq!(positions[0]["quantity"], "0.01000");
+    daemon.cli_error("query positions for eth", "unknown_instrument");
 
     daemon.stop();
 }

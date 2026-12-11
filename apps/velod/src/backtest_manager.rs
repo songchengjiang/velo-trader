@@ -33,7 +33,7 @@ use velo_venues::VenueRegistry;
 use velod::{
     backtest_host::{
         BacktestHostHandle, BacktestRunConfig, BacktestRunMode, BacktestSnapshot,
-        MountedBacktestStrategy,
+        MountedBacktestStrategy, validate_historical_instrument,
     },
     risk_gate::RiskAdmissionGate,
 };
@@ -113,24 +113,8 @@ impl BacktestJobManager {
 
     /// Resolves a symbol query against the configured historical instrument.
     pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
-        let trimmed = query.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let inst = &self.default_instrument;
-        if inst.raw_symbol().as_str().eq_ignore_ascii_case(&upper)
-            || inst.id().to_string().eq_ignore_ascii_case(trimmed)
-            || inst.id().symbol.as_str().eq_ignore_ascii_case(&upper)
-            || inst
-                .id()
-                .symbol
-                .as_str()
-                .eq_ignore_ascii_case(&format!("{upper}-USD-PERP"))
-        {
-            return Ok(inst.clone());
-        }
-        Err(CommandError::new(
-            "unknown_instrument",
-            format!("Instrument {query:?} is not available in this historical dataset"),
-        ))
+        validate_historical_instrument(&self.default_instrument, query)?;
+        Ok(self.default_instrument.clone())
     }
 
     /// Mounts a TS strategy either into the pre-mount queue (before `start`, zero missed frames)
@@ -586,8 +570,18 @@ impl BacktestJobManager {
                 ..
             } => {
                 let effective = instrument.as_deref().or(instrument_query);
+                let target = target.as_str();
+                if let Some(query) = effective
+                    && matches!(
+                        target,
+                        "quote" | "balance" | "balances" | "positions" | "orders" | "history"
+                            | "order" | "fills"
+                    )
+                {
+                    validate_historical_instrument(&self.default_instrument, query)?;
+                }
                 let snap = self.latest_snapshot().await;
-                match target.as_str() {
+                match target {
                     "instrument" => {
                         let q = effective.ok_or_else(|| {
                             CommandError::new(
