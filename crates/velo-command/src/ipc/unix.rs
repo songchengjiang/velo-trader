@@ -29,18 +29,51 @@ impl LocalListener {
     pub fn bind(endpoint: &Endpoint) -> io::Result<Self> {
         let path = socket_path(endpoint, true)?;
         let _binding = lock_socket_parent(&path)?;
+        let lock_path = lock_path_for_socket(&path);
+        let lock_preexisted = lock_path.try_exists()?;
         let lifetime_lock = acquire_lifetime_lock(&path)?;
-        remove_stale_socket(&path)?;
-        let socket = UnixListener::bind(&path)?;
-        let identity = socket_identity(&path)?;
-        let listener = Self {
+        let cleanup_new_lock = |lock_file: fs::File| {
+            // Remove a newly created lockfile while still holding `lock_socket_parent` and
+            // before releasing `lifetime_lock` so a subsequent retry does not mistake an
+            // existing legacy pre-PR4 socket for a PR4+ lifecycle socket.
+            if !lock_preexisted {
+                let _ = fs::remove_file(&lock_path);
+            }
+            drop(lock_file);
+        };
+        if let Err(error) = remove_stale_socket(&path, lock_preexisted) {
+            cleanup_new_lock(lifetime_lock);
+            return Err(error);
+        }
+        let socket = match UnixListener::bind(&path) {
+            Ok(socket) => socket,
+            Err(error) => {
+                cleanup_new_lock(lifetime_lock);
+                return Err(error);
+            }
+        };
+        let identity = match socket_identity(&path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                drop(socket);
+                cleanup_new_lock(lifetime_lock);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+            drop(socket);
+            if socket_identity(&path).is_ok_and(|id| id == identity) {
+                let _ = fs::remove_file(&path);
+            }
+            cleanup_new_lock(lifetime_lock);
+            return Err(error);
+        }
+        Ok(Self {
             socket: Some(socket),
             path,
             identity,
             lifetime_lock: Some(lifetime_lock),
-        };
-        fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o600))?;
-        Ok(listener)
+        })
     }
 
     pub async fn accept(&mut self) -> io::Result<LocalConnection> {
@@ -230,7 +263,7 @@ fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
     Ok((info.dev(), info.ino()))
 }
 
-fn remove_stale_socket(path: &Path) -> io::Result<()> {
+fn remove_stale_socket(path: &Path, lock_preexisted: bool) -> io::Result<()> {
     let identity = match socket_identity(path) {
         Ok(identity) => identity,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -238,6 +271,20 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
     };
     match probe_unix_socket_nonblocking(path) {
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            #[cfg(target_os = "macos")]
+            if !lock_preexisted {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "existing legacy IPC socket at '{}' could not be proven stale on macOS; \
+                         stop the legacy velod or remove the stale socket file",
+                        path.display()
+                    ),
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = lock_preexisted;
+
             if socket_identity(path)? == identity {
                 return fs::remove_file(path);
             }
@@ -374,13 +421,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn unlocked_stale_socket_is_cleaned_up_on_bind() {
-        let namespace = format!("unix-stale-cleanup-{}", std::process::id());
+    async fn pr4_stale_socket_with_preexisting_lockfile_is_cleaned_up_on_bind() {
+        let namespace = format!("unix-stale-pr4-{}", std::process::id());
         let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
         let path = socket_path(&endpoint, true).unwrap();
+        let lock_path = lock_path_for_socket(&path);
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
 
-        // Create a stale socket left behind with no live listener or held lock.
+        // Establish a PR4+ lockfile via a normal bind/drop cycle.
+        let initial = LocalListener::bind(&endpoint).unwrap();
+        drop(initial);
+        assert!(lock_path.exists());
+        assert!(!path.exists());
+
+        // Simulate a crashed PR4+ daemon leaving behind a stale socket alongside `<endpoint>.lock`.
         let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
         drop(stale);
         assert!(path.exists());
@@ -390,5 +445,49 @@ mod tests {
         assert!(endpoint_in_use(&endpoint).await.unwrap());
         drop(listener);
         assert!(!endpoint_in_use(&endpoint).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_socket_without_lockfile_refuses_unlink_on_macos_and_cleans_up_new_lock() {
+        let namespace = format!("unix-stale-legacy-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let path = socket_path(&endpoint, true).unwrap();
+        let lock_path = lock_path_for_socket(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+
+        // Create a legacy socket with NO pre-existing `<endpoint>.lock` file.
+        let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(stale);
+        assert!(path.exists());
+        assert!(!lock_path.exists());
+
+        #[cfg(target_os = "macos")]
+        {
+            for _ in 0..2 {
+                let Err(err) = LocalListener::bind(&endpoint) else {
+                    panic!("macOS must refuse to unlink ambiguous legacy socket without lockfile");
+                };
+                assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+                assert!(
+                    err.to_string()
+                        .contains("could not be proven stale on macOS")
+                );
+                assert!(path.exists(), "legacy socket must not be unlinked on macOS");
+                assert!(
+                    !lock_path.exists(),
+                    "newly created lockfile must be removed on refusal so retries stay protected"
+                );
+            }
+            let _ = fs::remove_file(&path);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let listener = LocalListener::bind(&endpoint).unwrap();
+            assert!(endpoint_in_use(&endpoint).await.unwrap());
+            drop(listener);
+            assert!(!endpoint_in_use(&endpoint).await.unwrap());
+        }
     }
 }

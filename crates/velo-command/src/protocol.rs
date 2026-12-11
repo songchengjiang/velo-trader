@@ -106,12 +106,10 @@ pub fn lossy_log_path(path: &OsStr) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string_lossy().into_owned())
 }
 
-/// Parses a positive risk-limit decimal string using the exact `rust_decimal::Decimal` parser
-/// used by `velod` CLI flags.
+/// Parses a positive risk-limit decimal string using the exact `rust_decimal::Decimal::from_str_exact`
+/// parser used by `velod` CLI flags (rejecting scientific notation like `1e3` and leading `_`).
 pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
-    input
-        .trim()
-        .parse::<Decimal>()
+    Decimal::from_str_exact(input.trim())
         .ok()
         .filter(|amount| *amount > Decimal::ZERO)
 }
@@ -792,6 +790,7 @@ mod tests {
         assert_eq!(parse_risk_decimal("1_000"), Some(thousand));
         assert_eq!(parse_risk_decimal("1000.00"), Some(thousand));
         assert_eq!(parse_risk_decimal(" 1_000.0_0 "), Some(thousand));
+        assert_eq!(parse_risk_decimal("1e3"), None);
         assert_eq!(parse_risk_decimal("_1000"), None);
         assert_eq!(parse_risk_decimal("0"), None);
         assert_eq!(parse_risk_decimal("-100"), None);

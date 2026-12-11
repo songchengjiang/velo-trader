@@ -14,8 +14,8 @@ use clap::{Parser, error::ErrorKind};
 use tokio::time::{Instant, sleep, timeout};
 use velo_command::{
     data_dir::{
-        DEFAULT_LOG_ROTATE_BYTES, acquire_daemon_launch_lock_in, current_ipc_namespace,
-        daemon_log_path_in, ensure_private_dir, open_private_append, rotate_log_if_needed,
+        DEFAULT_LOG_ROTATE_BYTES, current_ipc_namespace, daemon_log_path_in, ensure_private_dir,
+        open_private_append, rotate_log_if_needed, try_acquire_daemon_launch_lock_in,
         velo_data_dir,
     },
     ipc::{Endpoint, FrameError, connect, endpoint_in_use, read_frame, write_frame},
@@ -382,25 +382,25 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
             ));
         }
     }
-    if let Some(req_submit) = &requested.max_order_submit_rate {
+    if let Some(req_submit) = &requested.max_order_submit_rate
+        && let Some(run_submit) = existing.max_order_submit_rate.as_deref()
+    {
         let req_trimmed = req_submit.trim();
-        let run_trimmed = existing.max_order_submit_rate.as_deref().map(str::trim);
-        if run_trimmed != Some(req_trimmed) {
+        let run_trimmed = run_submit.trim();
+        if run_trimmed != req_trimmed {
             conflicts.push(format!(
-                "--max-order-submit-rate (running={}, requested={})",
-                run_trimmed.unwrap_or("unset"),
-                req_trimmed
+                "--max-order-submit-rate (running={run_trimmed}, requested={req_trimmed})"
             ));
         }
     }
-    if let Some(req_modify) = &requested.max_order_modify_rate {
+    if let Some(req_modify) = &requested.max_order_modify_rate
+        && let Some(run_modify) = existing.max_order_modify_rate.as_deref()
+    {
         let req_trimmed = req_modify.trim();
-        let run_trimmed = existing.max_order_modify_rate.as_deref().map(str::trim);
-        if run_trimmed != Some(req_trimmed) {
+        let run_trimmed = run_modify.trim();
+        if run_trimmed != req_trimmed {
             conflicts.push(format!(
-                "--max-order-modify-rate (running={}, requested={})",
-                run_trimmed.unwrap_or("unset"),
-                req_trimmed
+                "--max-order-modify-rate (running={run_trimmed}, requested={req_trimmed})"
             ));
         }
     }
@@ -637,6 +637,50 @@ async fn spawn_or_converge(
     .await
 }
 
+async fn acquire_launch_lock_until(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+    deadline: Instant,
+    ready_timeout: Duration,
+) -> io::Result<File> {
+    const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(15);
+    loop {
+        let lock_dir = data_dir.to_path_buf();
+        let lock_ns = namespace.map(str::to_owned);
+        if let Some(lock) = tokio::task::spawn_blocking(move || {
+            try_acquire_daemon_launch_lock_in(&lock_dir, environment, lock_ns.as_deref())
+        })
+        .await
+        .map_err(io::Error::other)??
+        {
+            return Ok(lock);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(startup_timeout_error(environment, ready_timeout, None, 0));
+        }
+        sleep(LOCK_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
+fn terminate_and_reap_child(child: &mut Child) {
+    #[cfg(unix)]
+    if child.try_wait().ok().flatten().is_none()
+        && let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: `child` has not been reaped yet and `detach_child` placed it in its own
+        // process group (`pgid == pid`), so signaling `-pid` terminates it and any helper child.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 async fn spawn_or_converge_with_timeout(
     endpoint: &Endpoint,
     spec: &StartArgs,
@@ -650,13 +694,8 @@ async fn spawn_or_converge_with_timeout(
 
     for attempt in 0..2 {
         let env = spec.environment;
-        let lock_dir = data_dir.to_path_buf();
-        let lock_ns = namespace.map(str::to_owned);
-        let lock = tokio::task::spawn_blocking(move || {
-            acquire_daemon_launch_lock_in(&lock_dir, env, lock_ns.as_deref())
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let lock =
+            acquire_launch_lock_until(data_dir, env, namespace, deadline, ready_timeout).await?;
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -696,17 +735,27 @@ async fn spawn_or_converge_with_timeout(
             }
             sleep(BIND_POLL_INTERVAL.min(remaining_poll)).await;
         }
-        drop(lock);
 
         if !bound && exited.is_none() && Instant::now() >= deadline {
-            return Err(startup_timeout_error(
-                env,
-                ready_timeout,
-                Some(&log_path),
-                log_start_offset,
-            ));
+            // Perform one final boundary check in case the child bound right at the deadline.
+            if endpoint_in_use(endpoint).await.unwrap_or(false) {
+                bound = true;
+            } else {
+                // Terminate and reap the still-pre-bind child BEFORE releasing `lock` so it can
+                // never bind IPC or come online later (e.g. under `--execute`).
+                terminate_and_reap_child(&mut child);
+                drop(lock);
+                return Err(startup_timeout_error(
+                    env,
+                    ready_timeout,
+                    Some(&log_path),
+                    log_start_offset,
+                ));
+            }
         }
+        drop(lock);
 
+        let _ = bound;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let info = wait_for_daemon_ready_with_timeout(
             endpoint,
@@ -1224,10 +1273,14 @@ fn spawn_detached_velod_in(
     let mut command = Command::new(&velod_bin);
     command
         .args(build_velod_args(spec))
+        .env("VELO_DATA_DIR", data_dir)
         .env("VELO_DAEMON_LOG_PATH", &log_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    if let Some(ns) = namespace {
+        command.env("VELO_IPC_NAMESPACE", ns);
+    }
 
     detach_child(&mut command);
 
@@ -1594,15 +1647,37 @@ mod tests {
                 "expected {valid:?} to match 1000"
             );
         }
-        let mut leading_underscore = base.clone();
-        leading_underscore.max_order_notional = Some("_1000".into());
-        assert!(
-            check_start_compatibility(&running_thousand, &leading_underscore)
-                .unwrap_err()
-                .to_string()
-                .contains("--max-order-notional"),
-            "malformed leading underscore `_1000` must be rejected on attach"
-        );
+        for invalid in ["_1000", "1e3"] {
+            let mut malformed = base.clone();
+            malformed.max_order_notional = Some(invalid.into());
+            assert!(
+                check_start_compatibility(&running_thousand, &malformed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--max-order-notional"),
+                "malformed/scientific decimal {invalid:?} must be rejected on attach"
+            );
+        }
+
+        // Backends that do not consume order rate limits (`max_order_submit_rate: None`) accept
+        // repeat `velo start` with the same rate flags cleanly, matching cold start behavior.
+        let running_replay = DaemonInfo {
+            pid: 5678,
+            environment: Environment::Replay,
+            execute_enabled: false,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+            ws_action_inflight: None,
+        };
+        let mut repeat_replay = auto_start_spec(Environment::Replay);
+        repeat_replay.max_order_submit_rate = Some("100/00:00:01".into());
+        repeat_replay.max_order_modify_rate = Some("100/00:00:01".into());
+        assert!(check_start_compatibility(&running_replay, &repeat_replay).is_ok());
 
         let mut normalized_match = base.clone();
         normalized_match.max_order_notional = Some("1_00.00".into());
@@ -2144,5 +2219,157 @@ mod tests {
             "remaining readiness wait must share the single unified deadline ({mid_budget:?}), took {elapsed_mid:?}"
         );
         binder.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pre_bind_timeout_kills_and_reaps_child_before_releasing_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-prebind-kill-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+        let came_online_marker = dir.path().join("child-came-online.marker");
+
+        let real_velod = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
+        let has_real_velod = real_velod.is_file();
+
+        // Fixture that sleeps ~2s (> ready_timeout of 450ms) and then creates a marker file
+        // (and launches real velod when built) simulating a delayed child coming online.
+        #[cfg(windows)]
+        let slow_fixture = {
+            let path = dir.path().join("delayed-online.cmd");
+            let exec_line = if has_real_velod {
+                format!("\"{}\" %*\r\n", real_velod.display())
+            } else {
+                "exit /b 0\r\n".to_owned()
+            };
+            std::fs::write(
+                &path,
+                format!(
+                    "@echo off\r\necho delayed-online-sentinel >&2\r\nping -n 3 127.0.0.1 >nul\r\necho online>\"{}\"\r\n{exec_line}",
+                    came_online_marker.display()
+                ),
+            )
+            .unwrap();
+            path
+        };
+        #[cfg(unix)]
+        let slow_fixture = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("delayed-online.sh");
+            let exec_line = if has_real_velod {
+                format!("exec \"{}\" \"$@\"\n", real_velod.display())
+            } else {
+                "exit 0\n".to_owned()
+            };
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho delayed-online-sentinel >&2\nsleep 1.8\necho online > \"{}\"\n{exec_line}",
+                    came_online_marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let budget = Duration::from_millis(450);
+        let started = Instant::now();
+        let err = spawn_or_converge_with_timeout(
+            &endpoint,
+            &spec,
+            dir.path(),
+            Some(&ns),
+            budget,
+            Some(&slow_fixture),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "pre-bind timeout should return promptly, took {:?}",
+            started.elapsed()
+        );
+
+        // Wait past the child's intended 1.8s–2.0s bind delay: child must have been killed and
+        // reaped before `lock` was released so it never comes online.
+        sleep(Duration::from_millis(2300)).await;
+        assert!(
+            !came_online_marker.exists(),
+            "killed pre-bind child must never reach its post-delay bind/online phase"
+        );
+        assert!(
+            !endpoint_in_use(&endpoint).await.unwrap(),
+            "endpoint must remain free after pre-bind child is killed"
+        );
+        assert!(
+            !stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                .await
+                .unwrap(),
+            "stop must report not running after pre-bind timeout kill"
+        );
+
+        // Launch lock was cleanly released and a subsequent fresh start succeeds cleanly.
+        let lock = try_acquire_daemon_launch_lock_in(dir.path(), Environment::Replay, Some(&ns))
+            .unwrap()
+            .expect("launch lock must be released after pre-bind kill");
+        drop(lock);
+        if has_real_velod {
+            let (probe, spawned_pid) = spawn_or_converge_with_timeout(
+                &endpoint,
+                &spec,
+                dir.path(),
+                Some(&ns),
+                Duration::from_secs(10),
+                Some(&real_velod),
+            )
+            .await
+            .expect("fresh start after pre-bind kill must succeed cleanly");
+            let DaemonProbe::Ready(info) = probe else {
+                panic!("expected Ready from fresh velod, got {probe:?}");
+            };
+            assert_eq!(spawned_pid, Some(info.pid));
+            assert!(
+                stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                    .await
+                    .unwrap()
+            );
+        } else {
+            let listener = velo_command::ipc::LocalListener::bind(&endpoint).unwrap();
+            assert!(endpoint_in_use(&endpoint).await.unwrap());
+            drop(listener);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_or_converge_times_out_within_deadline_when_launch_lock_is_held() {
+        use velo_command::data_dir::acquire_daemon_launch_lock_in;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-lock-deadline-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+
+        // Hold the launch lock from another file handle for longer than the 500ms budget.
+        let held_lock =
+            acquire_daemon_launch_lock_in(dir.path(), Environment::Replay, Some(&ns)).unwrap();
+
+        let budget = Duration::from_millis(500);
+        let started = Instant::now();
+        let err =
+            spawn_or_converge_with_timeout(&endpoint, &spec, dir.path(), Some(&ns), budget, None)
+                .await
+                .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1500),
+            "lock acquisition must respect unified deadline ({budget:?}), took {elapsed:?}"
+        );
+        drop(held_lock);
     }
 }

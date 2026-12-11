@@ -166,6 +166,26 @@ pub fn acquire_daemon_launch_lock_in(
     Ok(file)
 }
 
+/// Non-blocking variant of [`acquire_daemon_launch_lock_in`] returning `Ok(None)` when another
+/// process currently holds the launch lock so callers can enforce a strict startup deadline.
+pub fn try_acquire_daemon_launch_lock_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<Option<File>> {
+    let lock_path = daemon_lock_path_in(data_dir, environment, namespace)?;
+    ensure_private_dir(data_dir)?;
+    if let Some(logs_dir) = lock_path.parent() {
+        ensure_private_dir(logs_dir)?;
+    }
+    let file = open_verified_private_file(&lock_path, false)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Returns the legacy relative-cwd Intent DB path (`.velo-<env>.sqlite3`) for live environments.
 pub fn legacy_cwd_intent_db_path(cwd: &Path, environment: Environment) -> Option<PathBuf> {
     match environment {
