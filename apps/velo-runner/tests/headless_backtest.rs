@@ -1932,3 +1932,175 @@ export default VeloStrategy({
         "expected on_stop log to be preserved on settlement fault: {logs_err:?}"
     );
 }
+
+#[test]
+fn streaming_input_error_finalizes_strategies_and_preserves_partial_summary() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+
+    let strat = dir.path().join("streaming_err_strat.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({
+  on_quote(ctx) {
+    seen += 1;
+    if (seen === 1) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.02000" })
+        .then(() => ctx.log("buy_settled"))
+        .catch((e) => ctx.log(`buy_err=${e?.code}`));
+    }
+  },
+  on_stop(ctx) {
+    ctx.log(`on_stop_seen=${seen}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Case 1: Bad price row inside the very first batch (before any chunk runs).
+    // Strategy must still run `on_stop` and finish `stopped` (not `running`), with non-zero exit
+    // and preserved error diagnostic.
+    let parquet_first_batch = dir.path().join("bad_first_batch.parquet");
+    write_l2_parquet(
+        &parquet_first_batch,
+        &[(T0, "100.0", "100.5"), (T0 + 100, "not-a-price", "100.5")],
+    );
+
+    let out_first = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_first_batch.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 500).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_first.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_first.stderr).trim().is_empty(),
+        "expected streaming error diagnostic on stderr"
+    );
+    let json_first: Value = serde_json::from_slice(&out_first.stdout).unwrap();
+    assert_eq!(json_first["status"], "failed", "{json_first}");
+    assert_eq!(json_first["summary"]["frames"], 0, "{json_first}");
+    assert_eq!(json_first["summary"]["fill_count"], 0, "{json_first}");
+    assert_eq!(
+        json_first["strategies"][0]["state"], "stopped",
+        "{json_first}"
+    );
+    let logs_first: Vec<&str> = json_first["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_first.contains(&"on_stop_seen=0"),
+        "expected on_stop to run on first-batch streaming error: {logs_first:?}"
+    );
+
+    // Case 2: 2,048 valid L2 rows (complete chunk 1 where strategy processes all 2,048 quotes
+    // and fills its market buy) followed by a bad price row in chunk 2.
+    // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve actual partial frames & fills!
+    let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(BACKTEST_CHUNK_FRAMES + 1);
+    for i in 0..BACKTEST_CHUNK_FRAMES {
+        rows.push((T0 + i as i64, "100.0", "100.5"));
+    }
+    rows.push((T0 + BACKTEST_CHUNK_FRAMES as i64, "invalid_price", "100.5"));
+    let parquet_second_batch = dir.path().join("bad_second_batch.parquet");
+    write_l2_parquet(&parquet_second_batch, &rows);
+
+    let out_second = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_second_batch.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_second.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_second.stderr)
+            .trim()
+            .is_empty(),
+        "expected streaming error diagnostic on stderr"
+    );
+    let json_second: Value = serde_json::from_slice(&out_second.stdout).unwrap();
+    assert_eq!(json_second["status"], "failed", "{json_second}");
+    assert_eq!(
+        json_second["summary"]["frames"], BACKTEST_CHUNK_FRAMES as u64,
+        "{json_second}"
+    );
+    assert_eq!(json_second["summary"]["fill_count"], 1, "{json_second}");
+    assert_eq!(
+        json_second["strategies"][0]["state"], "stopped",
+        "{json_second}"
+    );
+    assert_eq!(
+        json_second["strategies"][0]["quotes_processed"], BACKTEST_CHUNK_FRAMES as u64,
+        "{json_second}"
+    );
+    let logs_second: Vec<&str> = json_second["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs_second.contains(&"buy_settled"),
+        "expected chunk-1 fill receipt in logs: {logs_second:?}"
+    );
+    assert!(
+        logs_second.contains(&format!("on_stop_seen={BACKTEST_CHUNK_FRAMES}").as_str()),
+        "expected on_stop to run after chunk-2 streaming error: {logs_second:?}"
+    );
+
+    // Also verify human-readable output preserves both the streaming error and partial frames/fills.
+    let out_human = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet_second_batch.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&out_human.stdout);
+    assert!(
+        human_stdout.contains("Backtest Summary (failed)"),
+        "human_stdout={human_stdout}"
+    );
+    assert!(
+        human_stdout.contains(&BACKTEST_CHUNK_FRAMES.to_string()),
+        "expected partial frame count in human summary: {human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Error"),
+        "expected preserved streaming error in human summary: {human_stdout}"
+    );
+}

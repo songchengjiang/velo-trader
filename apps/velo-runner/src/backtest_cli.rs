@@ -285,6 +285,9 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
     let status_label = if succeeded { "completed" } else { "failed" };
 
     if args.json {
+        if let Some(err) = final_status.error.as_deref() {
+            eprintln!("velo-runner: {err}");
+        }
         let payload = BacktestJsonOutput {
             status: status_label,
             summary,

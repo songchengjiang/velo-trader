@@ -498,77 +498,96 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut stopped_reply: Option<oneshot::Sender<Result<BacktestRunStatus, CommandError>>> = None;
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
+    let mut run_error: Option<anyhow::Error> = None;
 
     match &cfg.mode {
-        BacktestRunMode::Batch { .. } => {
-            while let Some(batch) = batcher.next_batch()? {
-                if stop_flag.load(Ordering::Acquire) {
-                    was_stopped = true;
+        BacktestRunMode::Batch { .. } => loop {
+            let batch = match batcher.next_batch() {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(err) => {
+                    run_error = Some(err.into());
                     break;
                 }
-                while let Ok(ctrl) = control_rx.try_recv() {
-                    match ctrl {
-                        BacktestControl::Stop { reply } => {
-                            was_stopped = true;
-                            stopped_reply = Some(reply);
-                        }
-                        BacktestControl::Pause { reply } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Backtest batch mode does not support pause; use stop",
-                            )));
-                        }
-                        BacktestControl::Resume { reply } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Backtest batch mode does not support resume",
-                            )));
-                        }
-                        BacktestControl::AttachStrategy { reply, .. } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "backtest_already_running",
-                                "Mount strategies with `strat start` before running `backtest start`",
-                            )));
-                        }
-                        BacktestControl::ManualCommand { reply, .. } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Interactive manual orders are only supported in replay mode",
-                            )));
-                        }
+            };
+            if stop_flag.load(Ordering::Acquire) {
+                was_stopped = true;
+                break;
+            }
+            while let Ok(ctrl) = control_rx.try_recv() {
+                match ctrl {
+                    BacktestControl::Stop { reply } => {
+                        was_stopped = true;
+                        stopped_reply = Some(reply);
+                    }
+                    BacktestControl::Pause { reply } => {
+                        let _ = reply.send(Err(CommandError::new(
+                            "unsupported_in_backtest",
+                            "Backtest batch mode does not support pause; use stop",
+                        )));
+                    }
+                    BacktestControl::Resume { reply } => {
+                        let _ = reply.send(Err(CommandError::new(
+                            "unsupported_in_backtest",
+                            "Backtest batch mode does not support resume",
+                        )));
+                    }
+                    BacktestControl::AttachStrategy { reply, .. } => {
+                        let _ = reply.send(Err(CommandError::new(
+                            "backtest_already_running",
+                            "Mount strategies with `strat start` before running `backtest start`",
+                        )));
+                    }
+                    BacktestControl::ManualCommand { reply, .. } => {
+                        let _ = reply.send(Err(CommandError::new(
+                            "unsupported_in_backtest",
+                            "Interactive manual orders are only supported in replay mode",
+                        )));
                     }
                 }
-                if was_stopped {
-                    break;
-                }
-
-                if first_time_ms.is_none() {
-                    first_time_ms = Some(batch.first_time_ms);
-                }
-                last_time_ms = Some(batch.last_time_ms);
-                total_frames += batch.frames;
-
-                // Rust's sort_by_key is stable: preserves [BookDeltas, Quote] and equal-ms file order.
-                engine.add_data(batch.data, None, false, true)?;
-                engine.run(None, None, None, true)?;
-                engine.clear_data();
-                ran_any_chunk = true;
-
-                status_tx.send_modify(|s| {
-                    s.frames = total_frames;
-                    s.time_ms = last_time_ms;
-                });
             }
-        }
+            if was_stopped {
+                break;
+            }
+
+            // Rust's sort_by_key is stable: preserves [BookDeltas, Quote] and equal-ms file order.
+            if let Err(err) = engine.add_data(batch.data, None, false, true) {
+                run_error = Some(err);
+                break;
+            }
+            if let Err(err) = engine.run(None, None, None, true) {
+                run_error = Some(err);
+                break;
+            }
+            engine.clear_data();
+            ran_any_chunk = true;
+
+            if first_time_ms.is_none() {
+                first_time_ms = Some(batch.first_time_ms);
+            }
+            last_time_ms = Some(batch.last_time_ms);
+            total_frames += batch.frames;
+
+            status_tx.send_modify(|s| {
+                s.frames = total_frames;
+                s.time_ms = last_time_ms;
+            });
+        },
         BacktestRunMode::Replay { speed } => {
             let speed_f64 = speed.to_f64().filter(|v| *v > 0.0).unwrap_or(1.0);
             let control_poll_interval = Duration::from_millis(5);
             let wall_start = Instant::now();
             let mut paused_at: Option<Instant> = None;
             let mut paused_total = Duration::ZERO;
-            let mut pending_frame = batcher.next_decoded_frame()?;
+            let mut pending_frame = match batcher.next_decoded_frame() {
+                Ok(frame) => frame,
+                Err(err) => {
+                    run_error = Some(err.into());
+                    None
+                }
+            };
 
-            loop {
+            while run_error.is_none() {
                 if stop_flag.load(Ordering::Acquire) {
                     was_stopped = true;
                     break;
@@ -704,17 +723,24 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     continue;
                 }
 
-                if first_time_ms.is_none() {
-                    first_time_ms = Some(frame.time_ms);
-                }
-                last_time_ms = Some(frame.time_ms);
-                total_frames += 1;
-
+                let frame_time_ms = frame.time_ms;
                 let data = frame_to_nautilus_data(frame);
-                engine.add_data(data, None, false, true)?;
-                engine.run(None, None, None, true)?;
+                if let Err(err) = engine.add_data(data, None, false, true) {
+                    run_error = Some(err);
+                    break;
+                }
+                if let Err(err) = engine.run(None, None, None, true) {
+                    run_error = Some(err);
+                    break;
+                }
                 engine.clear_data();
                 ran_any_chunk = true;
+
+                if first_time_ms.is_none() {
+                    first_time_ms = Some(frame_time_ms);
+                }
+                last_time_ms = Some(frame_time_ms);
+                total_frames += 1;
 
                 let live_snap = capture_snapshot(
                     &engine,
@@ -733,16 +759,27 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     s.time_ms = last_time_ms;
                 });
 
-                pending_frame = batcher.next_decoded_frame()?;
+                pending_frame = match batcher.next_decoded_frame() {
+                    Ok(next) => next,
+                    Err(err) => {
+                        run_error = Some(err.into());
+                        break;
+                    }
+                };
             }
         }
     }
 
     if ran_any_chunk {
-        engine.end()?;
+        if let Err(err) = engine.end()
+            && run_error.is_none()
+        {
+            run_error = Some(err);
+        }
     } else {
-        // 0-frame historical run: `BacktestEngine` never started/stopped mounted strategies, so
-        // explicitly fail & settle any `on_start` trades, release reservations, and stop TS hosts.
+        // 0-frame historical run (or error before the first completed chunk): `BacktestEngine`
+        // never started/stopped mounted strategies, so explicitly fail & settle any `on_start`
+        // trades, release reservations, invoke `on_stop`, and stop TS hosts.
         for strategy_id in &mounted_strategy_ids {
             if let Some(mut bridge) =
                 try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
@@ -766,16 +803,22 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
 
-    let final_state = if was_stopped {
+    let final_state = if run_error.is_some() {
+        ReplayState::Failed
+    } else if was_stopped {
         ReplayState::Stopped
     } else {
         ReplayState::Completed
     };
+    let error_text = run_error.as_ref().map(ToString::to_string);
     status_tx.send_modify(|s| {
         s.state = final_state;
         s.frames = total_frames;
         s.time_ms = last_time_ms;
         s.summary = Some(summary);
+        if let Some(err) = error_text {
+            s.error = Some(err);
+        }
     });
 
     if let Some(reply) = stopped_reply {
@@ -783,7 +826,10 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     }
 
     engine.dispose();
-    Ok(())
+    match run_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
