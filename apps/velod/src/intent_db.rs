@@ -6,6 +6,12 @@
 //! - All hot-path updates (`update_order`, `add_account`, `update_account`, `add_position`,
 //!   `update_position`, `add_quote`, `add_trade`, `add_bar`, `add_order_book`, `update_strategy`,
 //!   snapshots, heartbeats) are pure in-memory No-ops (ZERO disk writes on hot path).
+//! - All SQLite writes run on a dedicated FIFO background writer thread with ordered batched
+//!   transactions and `PRAGMA wal_autocheckpoint = 0`, while a dedicated background checkpointer
+//!   thread runs periodic `PRAGMA wal_checkpoint(PASSIVE)`.
+//! - An [`IntentPersistenceFence`] ensures the multi-threaded Tokio execution path waits for
+//!   each order's WAL commit before sending its WS frame (overlapping WAL commit with EIP-712
+//!   signing off `LocalSet`).
 //! - Partitioned by `account_id` across 3 minimal WAL tables:
 //!   1. `order_intents`
 //!   2. `account_risk_settings`
@@ -15,9 +21,11 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc::{self, Sender, SyncSender},
     },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -34,7 +42,8 @@ use nautilus_model::{
     data::{
         Bar, CustomData, DataType, FundingRateUpdate, InstrumentClose, QuoteTick, TradeTick,
     },
-    events::{OrderEventAny, OrderSnapshot, position::snapshot::PositionSnapshot},
+    enums::OrderStatus,
+    events::{OrderEventAny, OrderSnapshot, OrderSubmitted, position::snapshot::PositionSnapshot},
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId,
         TraderId, VenueOrderId,
@@ -48,7 +57,11 @@ use nautilus_model::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use ustr::Ustr;
-use velo_venues::derive_cloid_hex;
+use velo_venues::{IntentPersistenceFence, IntentPersistenceWriter, derive_cloid_hex};
+
+const MAX_WRITE_BATCH_OPS: usize = 64;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+const CHECKPOINT_COMMIT_THRESHOLD: u64 = 256;
 
 /// Persisted account-level risk limits and pause flag (`account_risk_settings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,27 +97,200 @@ pub struct PersistedOrderIntent {
     pub client_id: Option<ClientId>,
 }
 
+enum DbCommand {
+    // Async non-blocking hot-path mutations (batched in strict FIFO order)
+    AddOrder {
+        seq: u64,
+        order: Box<OrderAny>,
+        client_id: Option<ClientId>,
+    },
+    DeleteOrder {
+        seq: u64,
+        client_order_id: ClientOrderId,
+    },
+    FlushAllIntents {
+        seq: u64,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    // Synchronous low-frequency mutations & barriers (run strictly after all prior queued writes)
+    SyncBarrier {
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    SaveRiskSettings {
+        seq: u64,
+        settings: AccountRiskSettings,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    RecordNativeAttempt {
+        seq: u64,
+        instrument_id: InstrumentId,
+        intent: String,
+        reply: SyncSender<anyhow::Result<i64>>,
+    },
+    ResolveNativeAccepted {
+        seq: u64,
+        sequence: i64,
+        venue_order_id: String,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    ResolveNativeRejected {
+        seq: u64,
+        sequence: i64,
+        reason: String,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    // FIFO-ordered reads (automatically flush all prior writes before reading)
+    ListOrderIntents {
+        reply: SyncSender<anyhow::Result<Vec<PersistedOrderIntent>>>,
+    },
+    FindOrderIntentByCloid {
+        cloid: String,
+        reply: SyncSender<anyhow::Result<Option<PersistedOrderIntent>>>,
+    },
+    LoadOrders {
+        reply: SyncSender<anyhow::Result<AHashMap<ClientOrderId, OrderAny>>>,
+    },
+    LoadOrder {
+        client_order_id: ClientOrderId,
+        reply: SyncSender<anyhow::Result<Option<OrderAny>>>,
+    },
+    LoadIndexOrderClient {
+        reply: SyncSender<anyhow::Result<AHashMap<ClientOrderId, ClientId>>>,
+    },
+    LoadRiskSettings {
+        reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
+    },
+    PendingNativeAttempts {
+        reply: SyncSender<anyhow::Result<Vec<NativeOrderAttempt>>>,
+    },
+    Shutdown,
+}
+
+#[derive(Default)]
+struct CheckpointSignal {
+    dirty: bool,
+    commits_since: u64,
+    explicit_waiters: Vec<SyncSender<anyhow::Result<()>>>,
+    stop: bool,
+}
+
+struct CheckpointNotifier {
+    state: Mutex<CheckpointSignal>,
+    condvar: Condvar,
+}
+
+impl CheckpointNotifier {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CheckpointSignal::default()),
+            condvar: Condvar::new(),
+        })
+    }
+
+    fn note_commits(&self, count: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = true;
+        guard.commits_since = guard.commits_since.saturating_add(count);
+        if guard.commits_since >= CHECKPOINT_COMMIT_THRESHOLD {
+            self.condvar.notify_one();
+        }
+    }
+
+    fn request_checkpoint(&self) -> anyhow::Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stop {
+                return Ok(());
+            }
+            guard.dirty = true;
+            guard.explicit_waiters.push(tx);
+            self.condvar.notify_one();
+        }
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("intent database checkpointer stopped"))?
+    }
+
+    fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        for waiter in guard.explicit_waiters.drain(..) {
+            let _ = waiter.send(Ok(()));
+        }
+        self.condvar.notify_all();
+    }
+}
+
+struct IntentDbInner {
+    path: PathBuf,
+    account_id: AccountId,
+    tx: Mutex<Option<Sender<DbCommand>>>,
+    fence: IntentPersistenceFence,
+    write_count: Arc<AtomicU64>,
+    committed_write_count: Arc<AtomicU64>,
+    checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
+    checkpoint_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for IntentDbInner {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(DbCommand::Shutdown);
+        }
+        if let Some(handle) = self
+            .writer_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        if let Some(notifier) = &self.checkpoint_notifier {
+            notifier.stop();
+        }
+        if let Some(handle) = self
+            .checkpoint_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// SQLite WAL-backed minimal intent database implementing [`CacheDatabaseAdapter`].
 #[derive(Clone)]
 pub struct VeloIntentDatabase {
-    path: PathBuf,
-    account_id: AccountId,
-    conn: Arc<Mutex<Connection>>,
-    write_count: Arc<AtomicU64>,
+    inner: Arc<IntentDbInner>,
 }
 
 impl fmt::Debug for VeloIntentDatabase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VeloIntentDatabase")
-            .field("path", &self.path)
-            .field("account_id", &self.account_id)
-            .field("write_count", &self.write_count.load(Ordering::Relaxed))
+            .field("path", &self.inner.path)
+            .field("account_id", &self.inner.account_id)
+            .field(
+                "write_count",
+                &self.inner.write_count.load(Ordering::Relaxed),
+            )
+            .field(
+                "committed_write_count",
+                &self.inner.committed_write_count.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
 
 impl VeloIntentDatabase {
     /// Opens or creates the SQLite WAL database at `path`, scoped to `account_id`.
+    ///
+    /// Disables inline auto-checkpoint (`PRAGMA wal_autocheckpoint = 0`) on the hot write path
+    /// and spawns:
+    /// 1. A dedicated FIFO background SQLite writer thread supporting ordered batched commits.
+    /// 2. A dedicated background WAL checkpointer thread (for file-backed databases) executing
+    ///    periodic `PRAGMA wal_checkpoint(PASSIVE)`.
     ///
     /// # Errors
     ///
@@ -113,15 +299,20 @@ impl VeloIntentDatabase {
     pub fn open(path: &Path, account_id: AccountId) -> anyhow::Result<Self> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        let is_memory = path.to_string_lossy() == ":memory:";
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             let updated: String =
                 conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-            if !updated.eq_ignore_ascii_case("wal") && path.to_string_lossy() != ":memory:" {
+            if !updated.eq_ignore_ascii_case("wal") && !is_memory {
                 anyhow::bail!("SQLite WAL mode is required for VeloIntentDatabase, got {updated}");
             }
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Disable inline auto-checkpoint on the write path so hot order commits never stall
+        // with multi-millisecond WAL flush spikes; periodic PASSIVE checkpoints run on a
+        // dedicated background thread.
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -187,69 +378,127 @@ impl VeloIntentDatabase {
         }
         tx.commit()?;
 
+        let (fence, fence_writer) = IntentPersistenceFence::new();
+        let write_count = Arc::new(AtomicU64::new(0));
+        let committed_write_count = Arc::new(AtomicU64::new(0));
+
+        let (checkpoint_notifier, checkpoint_thread) = if is_memory {
+            (None, None)
+        } else {
+            let ckpt_conn = Connection::open(path)?;
+            ckpt_conn.busy_timeout(Duration::from_secs(5))?;
+            ckpt_conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+            let notifier = CheckpointNotifier::new();
+            let notifier_for_thread = Arc::clone(&notifier);
+            let handle = thread::Builder::new()
+                .name("velod-intent-ckpt".to_owned())
+                .spawn(move || run_checkpoint_loop(ckpt_conn, notifier_for_thread))?;
+            (Some(notifier), Some(handle))
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let committed_for_writer = Arc::clone(&committed_write_count);
+        let notifier_for_writer = checkpoint_notifier.clone();
+        let writer_handle = thread::Builder::new()
+            .name("velod-intent-writer".to_owned())
+            .spawn(move || {
+                run_writer_loop(
+                    conn,
+                    account_id,
+                    is_memory,
+                    cmd_rx,
+                    fence_writer,
+                    committed_for_writer,
+                    notifier_for_writer,
+                );
+            })?;
+
         Ok(Self {
-            path: path.to_path_buf(),
-            account_id,
-            conn: Arc::new(Mutex::new(conn)),
-            write_count: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(IntentDbInner {
+                path: path.to_path_buf(),
+                account_id,
+                tx: Mutex::new(Some(cmd_tx)),
+                fence,
+                write_count,
+                committed_write_count,
+                checkpoint_notifier,
+                writer_thread: Mutex::new(Some(writer_handle)),
+                checkpoint_thread: Mutex::new(checkpoint_thread),
+            }),
         })
     }
 
     /// Returns the account identifier partitioning this database view.
     #[must_use]
-    pub const fn account_id(&self) -> AccountId {
-        self.account_id
+    pub fn account_id(&self) -> AccountId {
+        self.inner.account_id
     }
 
-    /// Returns the total number of SQLite write operations executed through this handle.
+    /// Returns the shared async persistence fence tracking durable SQLite WAL commits.
+    #[must_use]
+    pub fn persistence_fence(&self) -> IntentPersistenceFence {
+        self.inner.fence.clone()
+    }
+
+    /// Returns the total number of SQLite write operations enqueued through this handle.
     ///
     /// Used in automated tests to prove hot-path updates perform zero disk writes.
     #[must_use]
     pub fn write_count(&self) -> u64 {
-        self.write_count.load(Ordering::Acquire)
+        self.inner.write_count.load(Ordering::Acquire)
     }
 
-    /// Lists persisted pre-submission order intents for this account.
+    /// Returns the total number of SQLite write operations durably committed by the writer thread.
+    #[must_use]
+    pub fn committed_write_count(&self) -> u64 {
+        self.inner.committed_write_count.load(Ordering::Acquire)
+    }
+
+    fn send_cmd(&self, cmd: DbCommand) -> anyhow::Result<()> {
+        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = guard.as_ref() else {
+            anyhow::bail!("VeloIntentDatabase writer has shut down");
+        };
+        tx.send(cmd)
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer channel closed"))
+    }
+
+    /// Blocks until every previously enqueued write has been committed to SQLite WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer stopped or a queued write failed.
+    pub fn flush_writes(&self) -> anyhow::Result<()> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::SyncBarrier { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped during flush"))?
+    }
+
+    /// Flushes all pending writes and requests a non-blocking `PRAGMA wal_checkpoint(PASSIVE)`
+    /// on the background checkpoint thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing or checkpointing fails.
+    pub fn checkpoint_passive(&self) -> anyhow::Result<()> {
+        self.flush_writes()?;
+        if let Some(notifier) = &self.inner.checkpoint_notifier {
+            notifier.request_checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Lists persisted pre-submission order intents for this account (flushing prior writes first).
     ///
     /// # Errors
     ///
     /// Returns an error if the SQLite query fails.
     pub fn list_order_intents(&self) -> anyhow::Result<Vec<PersistedOrderIntent>> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only, client_id
-             FROM order_intents
-             WHERE account_id = ?1
-             ORDER BY rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![self.account_id.as_str()], |row| {
-            let cid: String = row.get(0)?;
-            let cloid: String = row.get(1)?;
-            let inst: String = row.get(2)?;
-            let side: String = row.get(3)?;
-            let qty: String = row.get(4)?;
-            let price: Option<String> = row.get(5)?;
-            let order_type: String = row.get(6)?;
-            let reduce_only: i64 = row.get(7)?;
-            let client_id: Option<String> = row.get(8)?;
-            Ok(PersistedOrderIntent {
-                client_order_id: ClientOrderId::from(cid.as_str()),
-                cloid,
-                instrument_id: InstrumentId::from(inst.as_str()),
-                side,
-                qty,
-                price,
-                order_type,
-                reduce_only: reduce_only != 0,
-                account_id: self.account_id,
-                client_id: client_id.map(|c| ClientId::from(c.as_str())),
-            })
-        })?;
-        let mut intents = Vec::new();
-        for row in rows {
-            intents.push(row?);
-        }
-        Ok(intents)
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ListOrderIntents { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Looks up a persisted pre-submission order intent by its 128-bit hex `cloid` (case-insensitive).
@@ -263,38 +512,13 @@ impl VeloIntentDatabase {
         &self,
         cloid: &str,
     ) -> anyhow::Result<Option<PersistedOrderIntent>> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.query_row(
-            "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only, client_id
-             FROM order_intents
-             WHERE account_id = ?1 AND cloid = ?2 COLLATE NOCASE",
-            params![self.account_id.as_str(), cloid],
-            |row| {
-                let cid: String = row.get(0)?;
-                let cloid: String = row.get(1)?;
-                let inst: String = row.get(2)?;
-                let side: String = row.get(3)?;
-                let qty: String = row.get(4)?;
-                let price: Option<String> = row.get(5)?;
-                let order_type: String = row.get(6)?;
-                let reduce_only: i64 = row.get(7)?;
-                let client_id: Option<String> = row.get(8)?;
-                Ok(PersistedOrderIntent {
-                    client_order_id: ClientOrderId::from(cid.as_str()),
-                    cloid,
-                    instrument_id: InstrumentId::from(inst.as_str()),
-                    side,
-                    qty,
-                    price,
-                    order_type,
-                    reduce_only: reduce_only != 0,
-                    account_id: self.account_id,
-                    client_id: client_id.map(|c| ClientId::from(c.as_str())),
-                })
-            },
-        )
-        .optional()
-        .map_err(anyhow::Error::from)
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::FindOrderIntentByCloid {
+            cloid: cloid.to_owned(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Loads persisted risk limits and pause flag for this account.
@@ -303,30 +527,10 @@ impl VeloIntentDatabase {
     ///
     /// Returns an error if the SQLite read or decimal parsing fails.
     pub fn load_risk_settings(&self) -> anyhow::Result<AccountRiskSettings> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        let row: Option<(Option<String>, Option<String>, i64)> = conn
-            .query_row(
-                "SELECT max_order_notional, max_market_exposure, paused
-                 FROM account_risk_settings
-                 WHERE account_id = ?1",
-                params![self.account_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        match row {
-            Some((max_order, max_market, paused)) => Ok(AccountRiskSettings {
-                paused: paused != 0,
-                max_order_notional: max_order
-                    .as_deref()
-                    .map(Decimal::from_str_exact)
-                    .transpose()?,
-                max_market_exposure: max_market
-                    .as_deref()
-                    .map(Decimal::from_str_exact)
-                    .transpose()?,
-            }),
-            None => Ok(AccountRiskSettings::default()),
-        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadRiskSettings { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Updates persisted `max_order_notional` and/or `max_market_exposure` for this account.
@@ -376,23 +580,16 @@ impl VeloIntentDatabase {
     }
 
     fn save_risk_settings(&self, settings: &AccountRiskSettings) -> anyhow::Result<()> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id) DO UPDATE SET
-                max_order_notional = excluded.max_order_notional,
-                max_market_exposure = excluded.max_market_exposure,
-                paused = excluded.paused",
-            params![
-                self.account_id.as_str(),
-                settings.max_order_notional.map(|d| d.normalize().to_string()),
-                settings.max_market_exposure.map(|d| d.normalize().to_string()),
-                i64::from(settings.paused),
-            ],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::SaveRiskSettings {
+            seq,
+            settings: settings.clone(),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Records a pre-submission native venue action (e.g. TWAP) for crash recovery.
@@ -405,14 +602,17 @@ impl VeloIntentDatabase {
         instrument_id: InstrumentId,
         intent: &str,
     ) -> anyhow::Result<i64> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "INSERT INTO native_order_attempts (account_id, instrument_id, intent)
-             VALUES (?1, ?2, ?3)",
-            params![self.account_id.as_str(), instrument_id.to_string(), intent],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
-        Ok(conn.last_insert_rowid())
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::RecordNativeAttempt {
+            seq,
+            instrument_id,
+            intent: intent.to_owned(),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Resolves a native order attempt with its confirmed venue order/TWAP ID.
@@ -421,15 +621,17 @@ impl VeloIntentDatabase {
     ///
     /// Returns an error if the SQLite update fails.
     pub fn resolve_native_accepted(&self, sequence: i64, venue_order_id: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "UPDATE native_order_attempts
-             SET venue_order_id = ?1
-             WHERE sequence = ?2 AND account_id = ?3",
-            params![venue_order_id, sequence, self.account_id.as_str()],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ResolveNativeAccepted {
+            seq,
+            sequence,
+            venue_order_id: venue_order_id.to_owned(),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Resolves a native order attempt as rejected (or terminal/deleted).
@@ -438,15 +640,17 @@ impl VeloIntentDatabase {
     ///
     /// Returns an error if the SQLite update fails.
     pub fn resolve_native_rejected(&self, sequence: i64, reason: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "UPDATE native_order_attempts
-             SET rejection = ?1
-             WHERE sequence = ?2 AND account_id = ?3",
-            params![reason, sequence, self.account_id.as_str()],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ResolveNativeRejected {
+            seq,
+            sequence,
+            reason: reason.to_owned(),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     /// Returns native attempts that have neither a confirmed `venue_order_id` nor a `rejection`.
@@ -455,79 +659,34 @@ impl VeloIntentDatabase {
     ///
     /// Returns an error if the SQLite query fails.
     pub fn pending_native_attempts(&self) -> anyhow::Result<Vec<NativeOrderAttempt>> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT sequence, account_id, instrument_id, intent, venue_order_id, rejection
-             FROM native_order_attempts
-             WHERE account_id = ?1 AND venue_order_id IS NULL AND rejection IS NULL
-             ORDER BY sequence ASC",
-        )?;
-        let rows = stmt.query_map(params![self.account_id.as_str()], |row| {
-            Ok(NativeOrderAttempt {
-                sequence: row.get(0)?,
-                account_id: row.get(1)?,
-                instrument_id: row.get(2)?,
-                intent: row.get(3)?,
-                venue_order_id: row.get(4)?,
-                rejection: row.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::PendingNativeAttempts { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Deletes a single persisted order intent by client order ID.
+    /// Enqueues non-blocking deletion of a single persisted order intent by client order ID.
+    ///
+    /// Strictly ordered FIFO behind any preceding `add_order` for the same order.
     ///
     /// # Errors
     ///
-    /// Returns an error if the SQLite delete fails.
+    /// Returns an error if the background writer channel is closed.
     pub fn remove_order_intent(&self, client_order_id: &ClientOrderId) -> anyhow::Result<()> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "DELETE FROM order_intents WHERE account_id = ?1 AND client_order_id = ?2",
-            params![self.account_id.as_str(), client_order_id.as_str()],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
+        let seq = self.inner.fence.allocate_seq();
+        self.send_cmd(DbCommand::DeleteOrder {
+            seq,
+            client_order_id: *client_order_id,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn load_orders_sync(&self) -> anyhow::Result<AHashMap<ClientOrderId, OrderAny>> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT client_order_id, order_json FROM order_intents WHERE account_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![self.account_id.as_str()], |row| {
-            let cid: String = row.get(0)?;
-            let json: String = row.get(1)?;
-            Ok((cid, json))
-        })?;
-        let mut map = AHashMap::new();
-        for row in rows {
-            let (cid, json) = row?;
-            let mut order: OrderAny = serde_json::from_str(&json)?;
-            // Pre-submission intents are persisted once in `Initialized` state (zero hot-path
-            // disk writes on `update_order`). On restart reload, hydrate `Initialized -> Submitted`
-            // with this account's `AccountId` so Nautilus startup reconciliation can transition the
-            // order to `Accepted` / `Filled` / `Canceled` / `Rejected` via `cloid` matching.
-            if order.status() == nautilus_model::enums::OrderStatus::Initialized {
-                let submitted = nautilus_model::events::OrderSubmitted::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
-                    self.account_id,
-                    UUID4::new(),
-                    order.init_event().ts_event,
-                    order.ts_last(),
-                );
-                let _ = order.apply(OrderEventAny::Submitted(submitted));
-            }
-            map.insert(ClientOrderId::from(cid.as_str()), order);
-        }
-        Ok(map)
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadOrders { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 }
 
@@ -538,20 +697,649 @@ pub fn deterministic_cloid_hex(client_order_id: ClientOrderId) -> String {
     derive_cloid_hex(client_order_id)
 }
 
+fn run_checkpoint_loop(conn: Connection, notifier: Arc<CheckpointNotifier>) {
+    loop {
+        let waiters = {
+            let mut guard = notifier.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.stop {
+                    return;
+                }
+                if !guard.explicit_waiters.is_empty()
+                    || guard.commits_since >= CHECKPOINT_COMMIT_THRESHOLD
+                {
+                    break;
+                }
+                let (next_guard, timeout_res) = notifier
+                    .condvar
+                    .wait_timeout(guard, CHECKPOINT_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if guard.stop {
+                    return;
+                }
+                if timeout_res.timed_out() && guard.dirty {
+                    break;
+                }
+            }
+            guard.dirty = false;
+            guard.commits_since = 0;
+            std::mem::take(&mut guard.explicit_waiters)
+        };
+
+        let result = run_passive_checkpoint(&conn);
+        if let Err(ref err) = result {
+            eprintln!("velod intent_db: background WAL checkpoint warning: {err}");
+        }
+        let err_msg = result.as_ref().err().map(ToString::to_string);
+        for waiter in waiters {
+            let reply = match &err_msg {
+                None => Ok(()),
+                Some(msg) => Err(anyhow::anyhow!("{msg}")),
+            };
+            let _ = waiter.send(reply);
+        }
+    }
+}
+
+fn run_passive_checkpoint(conn: &Connection) -> anyhow::Result<()> {
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_row| Ok(()))
+        .map_err(anyhow::Error::from)
+}
+
+fn run_final_checkpoint(conn: &Connection) {
+    let truncate_ok = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))
+        .is_ok();
+    if !truncate_ok {
+        let _ = run_passive_checkpoint(conn);
+    }
+}
+
+fn is_async_batch_op(cmd: &DbCommand) -> bool {
+    matches!(cmd, DbCommand::AddOrder { .. } | DbCommand::DeleteOrder { .. })
+}
+
+fn run_writer_loop(
+    mut conn: Connection,
+    account_id: AccountId,
+    is_memory: bool,
+    rx: mpsc::Receiver<DbCommand>,
+    fence_writer: IntentPersistenceWriter,
+    committed_write_count: Arc<AtomicU64>,
+    checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
+) {
+    let mut pending: Vec<DbCommand> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
+    let mut shutdown = false;
+
+    while !shutdown {
+        let first = match rx.recv() {
+            Ok(cmd) => cmd,
+            Err(_) => break,
+        };
+        pending.push(first);
+        while pending.len() < MAX_WRITE_BATCH_OPS {
+            match rx.try_recv() {
+                Ok(cmd) => pending.push(cmd),
+                Err(_) => break,
+            }
+        }
+
+        let mut i = 0;
+        while i < pending.len() {
+            if is_async_batch_op(&pending[i]) {
+                let start = i;
+                while i < pending.len() && is_async_batch_op(&pending[i]) {
+                    i += 1;
+                }
+                commit_async_batch(
+                    &mut conn,
+                    account_id,
+                    &pending[start..i],
+                    &fence_writer,
+                    &committed_write_count,
+                    checkpoint_notifier.as_deref(),
+                );
+            } else {
+                // Swap out the command to move owned reply senders without shifting the vec.
+                let cmd = std::mem::replace(&mut pending[i], DbCommand::Shutdown);
+                i += 1;
+                match cmd {
+                    DbCommand::Shutdown => {
+                        shutdown = true;
+                        break;
+                    }
+                    other => execute_single_cmd(
+                        &mut conn,
+                        account_id,
+                        other,
+                        &fence_writer,
+                        &committed_write_count,
+                        checkpoint_notifier.as_deref(),
+                    ),
+                }
+            }
+        }
+        pending.clear();
+    }
+
+    if !is_memory {
+        run_final_checkpoint(&conn);
+    }
+}
+
+fn commit_async_batch(
+    conn: &mut Connection,
+    account_id: AccountId,
+    ops: &[DbCommand],
+    fence_writer: &IntentPersistenceWriter,
+    committed_write_count: &AtomicU64,
+    checkpoint_notifier: Option<&CheckpointNotifier>,
+) {
+    let mut min_seq = u64::MAX;
+    let mut max_seq = 0u64;
+    for op in ops {
+        let seq = match op {
+            DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => *seq,
+            _ => continue,
+        };
+        min_seq = min_seq.min(seq);
+        max_seq = max_seq.max(seq);
+    }
+
+    let result: anyhow::Result<u64> = (|| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0u64;
+        {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO order_intents (
+                    account_id, client_order_id, cloid, instrument_id, side, qty, price,
+                    order_type, reduce_only, client_id, order_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            let mut delete_stmt = tx.prepare_cached(
+                "DELETE FROM order_intents WHERE account_id = ?1 AND client_order_id = ?2",
+            )?;
+
+            for op in ops {
+                match op {
+                    DbCommand::AddOrder {
+                        order, client_id, ..
+                    } => {
+                        let client_order_id = order.client_order_id();
+                        let cloid = deterministic_cloid_hex(client_order_id);
+                        let price = order
+                            .price()
+                            .or_else(|| order.trigger_price())
+                            .map(|p| p.to_string());
+                        let order_json = serde_json::to_string(order.as_ref())?;
+                        insert_stmt.execute(params![
+                            account_id.as_str(),
+                            client_order_id.as_str(),
+                            cloid,
+                            order.instrument_id().to_string(),
+                            order.order_side().to_string(),
+                            order.quantity().to_string(),
+                            price,
+                            order.order_type().to_string(),
+                            i64::from(order.is_reduce_only()),
+                            client_id.map(|id| id.to_string()),
+                            order_json,
+                        ])?;
+                        count += 1;
+                    }
+                    DbCommand::DeleteOrder {
+                        client_order_id, ..
+                    } => {
+                        delete_stmt.execute(params![
+                            account_id.as_str(),
+                            client_order_id.as_str(),
+                        ])?;
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    })();
+
+    match result {
+        Ok(count) => {
+            committed_write_count.fetch_add(count, Ordering::AcqRel);
+            if max_seq > 0 {
+                fence_writer.mark_committed(max_seq);
+            }
+            if let Some(notifier) = checkpoint_notifier
+                && count > 0
+            {
+                notifier.note_commits(count);
+            }
+        }
+        Err(err) => {
+            eprintln!("velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}): {err}");
+            fence_writer.mark_failed(min_seq, err.to_string());
+        }
+    }
+}
+
+fn execute_single_cmd(
+    conn: &mut Connection,
+    account_id: AccountId,
+    cmd: DbCommand,
+    fence_writer: &IntentPersistenceWriter,
+    committed_write_count: &AtomicU64,
+    checkpoint_notifier: Option<&CheckpointNotifier>,
+) {
+    match cmd {
+        DbCommand::FlushAllIntents { seq, reply } => {
+            let res = conn
+                .execute(
+                    "DELETE FROM order_intents WHERE account_id = ?1",
+                    params![account_id.as_str()],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::SyncBarrier { reply } => {
+            let _ = reply.send(Ok(()));
+        }
+        DbCommand::SaveRiskSettings {
+            seq,
+            settings,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                        max_order_notional = excluded.max_order_notional,
+                        max_market_exposure = excluded.max_market_exposure,
+                        paused = excluded.paused",
+                    params![
+                        account_id.as_str(),
+                        settings.max_order_notional.map(|d| d.normalize().to_string()),
+                        settings.max_market_exposure.map(|d| d.normalize().to_string()),
+                        i64::from(settings.paused),
+                    ],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::RecordNativeAttempt {
+            seq,
+            instrument_id,
+            intent,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO native_order_attempts (account_id, instrument_id, intent)
+                     VALUES (?1, ?2, ?3)",
+                    params![account_id.as_str(), instrument_id.to_string(), intent],
+                )
+                .map(|_| conn.last_insert_rowid())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(_) => {
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::ResolveNativeAccepted {
+            seq,
+            sequence,
+            venue_order_id,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "UPDATE native_order_attempts
+                     SET venue_order_id = ?1
+                     WHERE sequence = ?2 AND account_id = ?3",
+                    params![venue_order_id, sequence, account_id.as_str()],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::ResolveNativeRejected {
+            seq,
+            sequence,
+            reason,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "UPDATE native_order_attempts
+                     SET rejection = ?1
+                     WHERE sequence = ?2 AND account_id = ?3",
+                    params![reason, sequence, account_id.as_str()],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::ListOrderIntents { reply } => {
+            let res = query_order_intents(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::FindOrderIntentByCloid { cloid, reply } => {
+            let res = query_order_intent_by_cloid(conn, account_id, &cloid);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadOrders { reply } => {
+            let res = query_load_orders(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadOrder {
+            client_order_id,
+            reply,
+        } => {
+            let res = query_load_order(conn, account_id, &client_order_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadIndexOrderClient { reply } => {
+            let res = query_load_index_order_client(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadRiskSettings { reply } => {
+            let res = query_load_risk_settings(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::PendingNativeAttempts { reply } => {
+            let res = query_pending_native_attempts(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::AddOrder { .. } | DbCommand::DeleteOrder { .. } | DbCommand::Shutdown => {}
+    }
+}
+
+fn query_order_intents(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<Vec<PersistedOrderIntent>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only, client_id
+         FROM order_intents
+         WHERE account_id = ?1
+         ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![account_id.as_str()], |row| {
+        let cid: String = row.get(0)?;
+        let cloid: String = row.get(1)?;
+        let inst: String = row.get(2)?;
+        let side: String = row.get(3)?;
+        let qty: String = row.get(4)?;
+        let price: Option<String> = row.get(5)?;
+        let order_type: String = row.get(6)?;
+        let reduce_only: i64 = row.get(7)?;
+        let client_id: Option<String> = row.get(8)?;
+        Ok(PersistedOrderIntent {
+            client_order_id: ClientOrderId::from(cid.as_str()),
+            cloid,
+            instrument_id: InstrumentId::from(inst.as_str()),
+            side,
+            qty,
+            price,
+            order_type,
+            reduce_only: reduce_only != 0,
+            account_id,
+            client_id: client_id.map(|c| ClientId::from(c.as_str())),
+        })
+    })?;
+    let mut intents = Vec::new();
+    for row in rows {
+        intents.push(row?);
+    }
+    Ok(intents)
+}
+
+fn query_order_intent_by_cloid(
+    conn: &Connection,
+    account_id: AccountId,
+    cloid: &str,
+) -> anyhow::Result<Option<PersistedOrderIntent>> {
+    conn.query_row(
+        "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only, client_id
+         FROM order_intents
+         WHERE account_id = ?1 AND cloid = ?2 COLLATE NOCASE",
+        params![account_id.as_str(), cloid],
+        |row| {
+            let cid: String = row.get(0)?;
+            let cloid: String = row.get(1)?;
+            let inst: String = row.get(2)?;
+            let side: String = row.get(3)?;
+            let qty: String = row.get(4)?;
+            let price: Option<String> = row.get(5)?;
+            let order_type: String = row.get(6)?;
+            let reduce_only: i64 = row.get(7)?;
+            let client_id: Option<String> = row.get(8)?;
+            Ok(PersistedOrderIntent {
+                client_order_id: ClientOrderId::from(cid.as_str()),
+                cloid,
+                instrument_id: InstrumentId::from(inst.as_str()),
+                side,
+                qty,
+                price,
+                order_type,
+                reduce_only: reduce_only != 0,
+                account_id,
+                client_id: client_id.map(|c| ClientId::from(c.as_str())),
+            })
+        },
+    )
+    .optional()
+    .map_err(anyhow::Error::from)
+}
+
+fn hydrate_reloaded_order(mut order: OrderAny, account_id: AccountId) -> OrderAny {
+    // Pre-submission intents are persisted once in `Initialized` state (zero hot-path
+    // disk writes on `update_order`). On restart reload, hydrate `Initialized -> Submitted`
+    // with this account's `AccountId` so Nautilus startup reconciliation can transition the
+    // order to `Accepted` / `Filled` / `Canceled` / `Rejected` via `cloid` matching.
+    if order.status() == OrderStatus::Initialized {
+        let submitted = OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            account_id,
+            UUID4::new(),
+            order.init_event().ts_event,
+            order.ts_last(),
+        );
+        let _ = order.apply(OrderEventAny::Submitted(submitted));
+    }
+    order
+}
+
+fn query_load_orders(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<AHashMap<ClientOrderId, OrderAny>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT client_order_id, order_json FROM order_intents WHERE account_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![account_id.as_str()], |row| {
+        let cid: String = row.get(0)?;
+        let json: String = row.get(1)?;
+        Ok((cid, json))
+    })?;
+    let mut map = AHashMap::new();
+    for row in rows {
+        let (cid, json) = row?;
+        let order: OrderAny = serde_json::from_str(&json)?;
+        let order = hydrate_reloaded_order(order, account_id);
+        map.insert(ClientOrderId::from(cid.as_str()), order);
+    }
+    Ok(map)
+}
+
+fn query_load_order(
+    conn: &Connection,
+    account_id: AccountId,
+    client_order_id: &ClientOrderId,
+) -> anyhow::Result<Option<OrderAny>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT order_json FROM order_intents
+             WHERE account_id = ?1 AND client_order_id = ?2",
+            params![account_id.as_str(), client_order_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|raw| {
+        serde_json::from_str::<OrderAny>(&raw)
+            .map(|order| hydrate_reloaded_order(order, account_id))
+            .map_err(anyhow::Error::from)
+    })
+    .transpose()
+}
+
+fn query_load_index_order_client(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<AHashMap<ClientOrderId, ClientId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT client_order_id, client_id FROM order_intents
+         WHERE account_id = ?1 AND client_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![account_id.as_str()], |row| {
+        let cid: String = row.get(0)?;
+        let client_id: String = row.get(1)?;
+        Ok((
+            ClientOrderId::from(cid.as_str()),
+            ClientId::from(client_id.as_str()),
+        ))
+    })?;
+    let mut map = AHashMap::new();
+    for row in rows {
+        let (cid, client_id) = row?;
+        map.insert(cid, client_id);
+    }
+    Ok(map)
+}
+
+fn query_load_risk_settings(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<AccountRiskSettings> {
+    let row: Option<(Option<String>, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT max_order_notional, max_market_exposure, paused
+             FROM account_risk_settings
+             WHERE account_id = ?1",
+            params![account_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((max_order, max_market, paused)) => Ok(AccountRiskSettings {
+            paused: paused != 0,
+            max_order_notional: max_order
+                .as_deref()
+                .map(Decimal::from_str_exact)
+                .transpose()?,
+            max_market_exposure: max_market
+                .as_deref()
+                .map(Decimal::from_str_exact)
+                .transpose()?,
+        }),
+        None => Ok(AccountRiskSettings::default()),
+    }
+}
+
+fn query_pending_native_attempts(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<Vec<NativeOrderAttempt>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT sequence, account_id, instrument_id, intent, venue_order_id, rejection
+         FROM native_order_attempts
+         WHERE account_id = ?1 AND venue_order_id IS NULL AND rejection IS NULL
+         ORDER BY sequence ASC",
+    )?;
+    let rows = stmt.query_map(params![account_id.as_str()], |row| {
+        Ok(NativeOrderAttempt {
+            sequence: row.get(0)?,
+            account_id: row.get(1)?,
+            instrument_id: row.get(2)?,
+            intent: row.get(3)?,
+            venue_order_id: row.get(4)?,
+            rejection: row.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl CacheDatabaseAdapter for VeloIntentDatabase {
     fn close(&mut self) -> anyhow::Result<()> {
-        Ok(())
+        self.checkpoint_passive()
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "DELETE FROM order_intents WHERE account_id = ?1",
-            params![self.account_id.as_str()],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::FlushAllIntents { seq, reply })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     async fn load_all(&self) -> anyhow::Result<CacheMap> {
@@ -602,25 +1390,10 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
     }
 
     fn load_index_order_client(&self) -> anyhow::Result<AHashMap<ClientOrderId, ClientId>> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT client_order_id, client_id FROM order_intents
-             WHERE account_id = ?1 AND client_id IS NOT NULL",
-        )?;
-        let rows = stmt.query_map(params![self.account_id.as_str()], |row| {
-            let cid: String = row.get(0)?;
-            let client_id: String = row.get(1)?;
-            Ok((
-                ClientOrderId::from(cid.as_str()),
-                ClientId::from(client_id.as_str()),
-            ))
-        })?;
-        let mut map = AHashMap::new();
-        for row in rows {
-            let (cid, client_id) = row?;
-            map.insert(cid, client_id);
-        }
-        Ok(map)
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadIndexOrderClient { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     async fn load_currency(&self, _code: &Ustr) -> anyhow::Result<Option<Currency>> {
@@ -663,17 +1436,13 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
         &self,
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<Option<OrderAny>> {
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT order_json FROM order_intents
-                 WHERE account_id = ?1 AND client_order_id = ?2",
-                params![self.account_id.as_str(), client_order_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        json.map(|raw| serde_json::from_str(&raw).map_err(anyhow::Error::from))
-            .transpose()
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadOrder {
+            client_order_id: *client_order_id,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
     async fn load_position(&self, _position_id: &PositionId) -> anyhow::Result<Option<Position>> {
@@ -729,37 +1498,16 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
         Ok(Vec::new())
     }
 
-    // --- Only add_order and delete_order persist to SQLite; everything else is hot-path No-op ---
+    // --- Only add_order and delete_order enqueue SQLite writes; everything else is hot-path No-op ---
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
-        let client_order_id = order.client_order_id();
-        let cloid = deterministic_cloid_hex(client_order_id);
-        let price = order
-            .price()
-            .or_else(|| order.trigger_price())
-            .map(|p| p.to_string());
-        let order_json = serde_json::to_string(order)?;
-        let conn = self.conn.lock().expect("intent_db lock poisoned");
-        conn.execute(
-            "INSERT OR REPLACE INTO order_intents (
-                account_id, client_order_id, cloid, instrument_id, side, qty, price,
-                order_type, reduce_only, client_id, order_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                self.account_id.as_str(),
-                client_order_id.as_str(),
-                cloid,
-                order.instrument_id().to_string(),
-                order.order_side().to_string(),
-                order.quantity().to_string(),
-                price,
-                order.order_type().to_string(),
-                i64::from(order.is_reduce_only()),
-                client_id.map(|id| id.to_string()),
-                order_json,
-            ],
-        )?;
-        self.write_count.fetch_add(1, Ordering::AcqRel);
+        let seq = self.inner.fence.allocate_seq();
+        self.send_cmd(DbCommand::AddOrder {
+            seq,
+            order: Box::new(order.clone()),
+            client_id,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -946,6 +1694,8 @@ impl CacheDatabaseFactory for VeloIntentDatabaseFactory {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use nautilus_model::{
         enums::{OrderSide, TimeInForce},
         orders::LimitOrder,
@@ -1040,6 +1790,120 @@ mod tests {
         let intents = reopened.list_order_intents().unwrap();
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].cloid, expected_cloid);
-        assert!(reopened.find_order_intent_by_cloid(&expected_cloid).unwrap().is_some());
+        assert!(
+            reopened
+                .find_order_intent_by_cloid(&expected_cloid)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rapid_add_and_delete_preserves_fifo_with_no_residual_rows() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("fifo.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        for i in 0..500 {
+            let cid = ClientOrderId::from(format!("VELO-LMT-FIFO-{i:04}").as_str());
+            let order = sample_limit_order(cid.as_str());
+            db.add_order(&order, None).unwrap();
+            db.delete_order(&cid).unwrap();
+        }
+        // Keep one final order alive to prove writes after rapid deletes still commit cleanly.
+        let survivor = sample_limit_order("VELO-LMT-SURVIVOR");
+        db.add_order(&survivor, None).unwrap();
+        db.flush_writes().unwrap();
+
+        let intents = db.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].client_order_id, ClientOrderId::from("VELO-LMT-SURVIVOR"));
+        assert_eq!(db.committed_write_count(), 1001);
+        drop(db);
+
+        let check = Connection::open(&db_path).unwrap();
+        let integrity: String = check
+            .pragma_query_value(None, "integrity_check", |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn high_volume_async_writes_avoid_caller_spikes_and_pass_integrity_check() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("burst.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        let mut max_enqueue = Duration::ZERO;
+        for i in 0..2_500 {
+            let order = sample_limit_order(&format!("VELO-LMT-BURST-{i:05}"));
+            let start = Instant::now();
+            db.add_order(&order, None).unwrap();
+            let elapsed = start.elapsed();
+            if elapsed > max_enqueue {
+                max_enqueue = elapsed;
+            }
+        }
+        assert!(
+            max_enqueue < Duration::from_millis(5),
+            "LocalSet add_order enqueue spiked to {max_enqueue:?}"
+        );
+
+        db.checkpoint_passive().unwrap();
+        assert_eq!(db.list_order_intents().unwrap().len(), 2_500);
+        assert_eq!(db.committed_write_count(), 2_500);
+        drop(db);
+
+        let check = Connection::open(&db_path).unwrap();
+        let integrity: String = check
+            .pragma_query_value(None, "integrity_check", |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn persistence_fence_commits_normally_and_propagates_sqlite_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("fence.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let fence = db.persistence_fence();
+
+        let ok_order = sample_limit_order("VELO-LMT-FENCE-OK");
+        db.add_order(&ok_order, None).unwrap();
+        let ok_seq = fence.current_seq();
+        rt.block_on(fence.wait_persisted(ok_seq))
+            .expect("normal write must commit via persistence fence");
+        assert!(fence.committed_seq() >= ok_seq);
+
+        // Install a real SQLite trigger that aborts subsequent inserts (simulating disk full / IO error).
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER fail_order_insert
+                 BEFORE INSERT ON order_intents
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated disk full');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let bad_order = sample_limit_order("VELO-LMT-FENCE-FAIL");
+        db.add_order(&bad_order, None).unwrap();
+        let fail_seq = fence.current_seq();
+        let err = rt
+            .block_on(fence.wait_persisted(fail_seq))
+            .expect_err("persistence fence must surface SQLite write failure");
+        assert!(
+            err.contains("simulated disk full"),
+            "unexpected persistence error: {err}"
+        );
     }
 }

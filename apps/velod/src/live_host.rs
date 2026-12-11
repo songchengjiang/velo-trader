@@ -168,14 +168,16 @@ impl LiveNodeHost {
 
         let mut builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloLiveNode");
 
+        let mut live_options = cfg.live_options;
         if let Some(db) = &intent_db {
+            live_options.intent_persistence_fence = Some(db.persistence_fence());
             builder =
                 builder.with_cache_database_factory(Box::new(VeloIntentDatabaseFactory::new(db.clone())));
         }
 
         let plugin = registry.get(&cfg.venue)?;
         let registration =
-            plugin.register_live_clients(builder, cfg.credentials.as_ref(), &cfg.live_options)?;
+            plugin.register_live_clients(builder, cfg.credentials.as_ref(), &live_options)?;
 
         let mut node = registration.builder.build()?;
 

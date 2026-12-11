@@ -98,8 +98,9 @@ use crate::{
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     velo::{
         HyperliquidExecutionGates, HyperliquidExecutionHandle, HyperliquidExecutionVeloConfig,
-        TrailingStopResponseOutcome, apply_close_position_semantics, build_trailing_stop_action,
-        is_close_position_params, parse_trailing_stop_response, requested_grouping,
+        IntentPersistenceFence, TrailingStopResponseOutcome, apply_close_position_semantics,
+        build_trailing_stop_action, is_close_position_params, parse_trailing_stop_response,
+        requested_grouping,
     },
     websocket::{
         ExecutionReport, NautilusWsMessage, OrderGuard, SocketState, USER_STREAMS_ENDPOINT,
@@ -139,6 +140,7 @@ pub struct HyperliquidExecutionClient {
     outcome_settlement_tracker: Arc<Mutex<OutcomeSettlementTracker>>,
     velo_gates: HyperliquidExecutionGates,
     auto_open_recovery_on_connect: bool,
+    intent_persistence_fence: Option<IntentPersistenceFence>,
 }
 
 impl HyperliquidExecutionClient {
@@ -544,6 +546,7 @@ impl HyperliquidExecutionClient {
             outcome_settlement_tracker: Arc::new(Mutex::new(OutcomeSettlementTracker::new())),
             velo_gates,
             auto_open_recovery_on_connect: velo_config.auto_open_recovery_on_connect,
+            intent_persistence_fence: velo_config.intent_persistence_fence,
         })
     }
 
@@ -551,6 +554,23 @@ impl HyperliquidExecutionClient {
     #[must_use]
     pub fn velo_gates(&self) -> &HyperliquidExecutionGates {
         &self.velo_gates
+    }
+
+    fn arm_ws_client_for_order(
+        &self,
+        order_guard: OrderGuard,
+        opens_exposure: bool,
+    ) -> HyperliquidWebSocketClient {
+        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+        if opens_exposure {
+            ws_client =
+                ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+        }
+        if let Some(fence) = &self.intent_persistence_fence {
+            let target_seq = fence.current_seq();
+            ws_client = ws_client.with_persistence_fence(fence.clone(), target_seq);
+        }
+        ws_client
     }
 
     fn restore_cached_order_cloids(&self) {
@@ -1171,11 +1191,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let emitter = self.emitter.clone();
             let clock = self.clock;
-            let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
-            if opens_exposure {
-                ws_client = ws_client
-                    .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-            }
+            let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
             let dispatch_state = self.ws_dispatch_state.clone();
             let denied_order = order.clone();
 
@@ -1350,11 +1366,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
-        if opens_exposure {
-            ws_client = ws_client
-                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
         let cloid_hex = Ustr::from(&cloid.to_hex());
         let dispatch_state = self.ws_dispatch_state.clone();
         let nested_spawner = task_spawner.clone();
@@ -1565,11 +1577,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
-        if opens_exposure {
-            ws_client = ws_client
-                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
         let builder = self.http_client.builder_attribution();

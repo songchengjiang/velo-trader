@@ -189,6 +189,7 @@ impl VenuePlugin for HyperliquidPlugin {
                 gates: exec_gates.clone(),
                 handle_slot: exec_handle_slot.clone(),
                 auto_open_recovery_on_connect: opts.auto_open_recovery_on_connect,
+                intent_persistence_fence: opts.intent_persistence_fence.clone(),
             };
 
             builder = builder.add_exec_client_with_routing(

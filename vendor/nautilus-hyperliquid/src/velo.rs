@@ -16,7 +16,10 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use anyhow::Context;
@@ -288,6 +291,148 @@ impl HyperliquidExecutionHandleSlot {
     }
 }
 
+/// Committed persistence state published by the background intent database writer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistenceWatermark {
+    pub committed_seq: u64,
+    pub failed_at_seq: Option<u64>,
+    pub last_error: Option<Arc<str>>,
+}
+
+/// Lightweight async persistence fence shared between `VeloIntentDatabase` (on `LocalSet` +
+/// background writer thread) and `HyperliquidExecutionClient` (on the multi-threaded Tokio
+/// runtime).
+///
+/// Guarantees that every order's pre-submission SQLite intent commits before its WS frame is
+/// dispatched, while overlapping SQLite WAL commit with EIP-712 signing off `LocalSet`.
+#[derive(Clone, Debug)]
+pub struct IntentPersistenceFence {
+    enqueued_seq: Arc<AtomicU64>,
+    rx: tokio::sync::watch::Receiver<PersistenceWatermark>,
+}
+
+/// Write-side controller owned by the dedicated background SQLite writer thread.
+#[derive(Debug)]
+pub struct IntentPersistenceWriter {
+    tx: tokio::sync::watch::Sender<PersistenceWatermark>,
+}
+
+impl IntentPersistenceFence {
+    /// Creates a matched `(fence, writer)` pair starting at sequence `0`.
+    #[must_use]
+    pub fn new() -> (Self, IntentPersistenceWriter) {
+        let (tx, rx) = tokio::sync::watch::channel(PersistenceWatermark::default());
+        let fence = Self {
+            enqueued_seq: Arc::new(AtomicU64::new(0)),
+            rx,
+        };
+        (fence, IntentPersistenceWriter { tx })
+    }
+
+    /// Allocates the next monotonically increasing intent write sequence number.
+    #[must_use]
+    pub fn allocate_seq(&self) -> u64 {
+        self.enqueued_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Captures the highest intent write sequence number enqueued so far.
+    #[must_use]
+    pub fn current_seq(&self) -> u64 {
+        self.enqueued_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns the highest sequence number durably committed to SQLite WAL.
+    #[must_use]
+    pub fn committed_seq(&self) -> u64 {
+        self.rx.borrow().committed_seq
+    }
+
+    /// Waits asynchronously until `target_seq` is durably committed to SQLite WAL.
+    ///
+    /// Returns `Err(reason)` if persistence fails at or before `target_seq`, or if the writer
+    /// shuts down before committing `target_seq`.
+    pub async fn wait_persisted(&self, target_seq: u64) -> Result<(), String> {
+        if target_seq == 0 {
+            return Ok(());
+        }
+        {
+            let state = self.rx.borrow();
+            if let Some(fail_seq) = state.failed_at_seq
+                && fail_seq <= target_seq
+            {
+                return Err(state
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("intent persistence failed")
+                    .to_owned());
+            }
+            if state.committed_seq >= target_seq {
+                return Ok(());
+            }
+        }
+        let mut rx = self.rx.clone();
+        loop {
+            {
+                let state = rx.borrow_and_update();
+                if let Some(fail_seq) = state.failed_at_seq
+                    && fail_seq <= target_seq
+                {
+                    return Err(state
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("intent persistence failed")
+                        .to_owned());
+                }
+                if state.committed_seq >= target_seq {
+                    return Ok(());
+                }
+            }
+            if rx.changed().await.is_err() {
+                let state = rx.borrow();
+                if let Some(fail_seq) = state.failed_at_seq
+                    && fail_seq <= target_seq
+                {
+                    return Err(state
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("intent persistence failed")
+                        .to_owned());
+                }
+                if state.committed_seq >= target_seq {
+                    return Ok(());
+                }
+                return Err(
+                    "intent database writer stopped before committing order intent".to_owned(),
+                );
+            }
+        }
+    }
+}
+
+impl IntentPersistenceWriter {
+    /// Advances the durable watermark after a SQLite transaction commits.
+    pub fn mark_committed(&self, seq: u64) {
+        self.tx.send_modify(|state| {
+            if seq > state.committed_seq {
+                state.committed_seq = seq;
+            }
+        });
+    }
+
+    /// Marks persistence as failed starting at `failed_seq`, unblocking any waiting orders with
+    /// an explicit error so they are prevented from being sent to the venue.
+    pub fn mark_failed(&self, failed_seq: u64, error: impl Into<String>) {
+        let msg: Arc<str> = Arc::from(error.into());
+        self.tx.send_modify(|state| {
+            state.failed_at_seq = Some(match state.failed_at_seq {
+                Some(prev) => prev.min(failed_seq),
+                None => failed_seq,
+            });
+            state.last_error = Some(Arc::clone(&msg));
+        });
+    }
+}
+
 /// Velo runtime hooks passed to [`crate::execution::HyperliquidExecutionClient::new_with_velo`]
 /// and [`crate::factories::HyperliquidExecutionClientFactory::with_velo_config`].
 #[derive(Clone, Debug)]
@@ -302,6 +447,9 @@ pub struct HyperliquidExecutionVeloConfig {
     /// Set to `false` when an external host (like `LiveNodeHost`) opens `recovery` only after
     /// `perform_startup_reconciliation()` succeeds.
     pub auto_open_recovery_on_connect: bool,
+    /// Optional async persistence fence ensuring pre-submission SQLite order intents commit
+    /// before the signed WS action frame is dispatched to the venue.
+    pub intent_persistence_fence: Option<IntentPersistenceFence>,
 }
 
 impl Default for HyperliquidExecutionVeloConfig {
@@ -311,6 +459,7 @@ impl Default for HyperliquidExecutionVeloConfig {
             gates: HyperliquidExecutionGates::new(),
             handle_slot: HyperliquidExecutionHandleSlot::new(),
             auto_open_recovery_on_connect: true,
+            intent_persistence_fence: None,
         }
     }
 }

@@ -77,6 +77,8 @@ struct MockVenueState {
     open_orders: Mutex<Vec<MockOpenOrder>>,
     position_szi: Mutex<String>,
     leverage: AtomicU64,
+    verify_sqlite_on_order: Mutex<Option<std::path::PathBuf>>,
+    sqlite_missing_at_venue_recv: AtomicU64,
 }
 
 impl MockVenueState {
@@ -89,6 +91,8 @@ impl MockVenueState {
             open_orders: Mutex::new(Vec::new()),
             position_szi: Mutex::new("0.1".to_owned()),
             leverage: AtomicU64::new(5),
+            verify_sqlite_on_order: Mutex::new(None),
+            sqlite_missing_at_venue_recv: AtomicU64::new(0),
         })
     }
 
@@ -415,6 +419,28 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             .get("c")
                                             .and_then(Value::as_str)
                                             .map(ToOwned::to_owned);
+                                        if let (Some(c), Some(db_path)) = (
+                                            &cloid,
+                                            state.verify_sqlite_on_order.lock().unwrap().clone(),
+                                        ) {
+                                            let conn = rusqlite::Connection::open_with_flags(
+                                                &db_path,
+                                                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                                            )
+                                            .expect("open sqlite read-only on venue recv");
+                                            let count: i64 = conn
+                                                .query_row(
+                                                    "SELECT COUNT(*) FROM order_intents WHERE cloid = ?1 COLLATE NOCASE",
+                                                    rusqlite::params![c],
+                                                    |row| row.get(0),
+                                                )
+                                                .unwrap_or(0);
+                                            if count == 0 {
+                                                state
+                                                    .sqlite_missing_at_venue_recv
+                                                    .fetch_add(1, Ordering::SeqCst);
+                                            }
+                                        }
                                         let side_str =
                                             if o.get("b").and_then(Value::as_bool).unwrap_or(true) {
                                                 "B"
@@ -737,6 +763,7 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
     );
 
     // Reopen database (simulating restart) and verify order intent reloads
+    db.flush_writes().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1094,5 +1121,108 @@ fn sqlite_cloid_matches_ws_wire_payload_and_crash_recovery_reconciles_by_cloid()
 
         http_task2.abort();
         ws_task2.abort();
+    });
+}
+
+#[test]
+fn order_intent_is_committed_in_sqlite_before_venue_receives_ws_frame() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_for_venue = db_path.clone();
+
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        *state.verify_sqlite_on_order.lock().unwrap() = Some(db_path_for_venue);
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            for i in 0..15 {
+                let price = 48_000 + i * 10;
+                let cmd = parse_command(&format!("limit buy 0.01 at {price}")).unwrap();
+                let res = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+                assert!(matches!(res.exchange, Some(ExchangeResult::Order(_))));
+            }
+
+            assert_eq!(
+                state_check
+                    .sqlite_missing_at_venue_recv
+                    .load(Ordering::SeqCst),
+                0,
+                "Every order intent must be committed in SQLite WAL BEFORE the WS frame reaches the venue"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn persistence_fence_blocks_venue_submission_on_sqlite_write_failure() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_trigger = db_path.clone();
+
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Inject a genuine SQLite write failure via BEFORE INSERT trigger.
+            {
+                let raw = rusqlite::Connection::open(&db_path_trigger).unwrap();
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_live_order_insert
+                     BEFORE INSERT ON order_intents
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated disk full');
+                     END;",
+                )
+                .unwrap();
+            }
+
+            let actions_before = state_check.actions().len();
+            let cmd = parse_command("limit buy 0.05 at 48500").unwrap();
+            let err = ctx
+                .execute_manual_command(&cmd, Some("BTC"))
+                .await
+                .expect_err("order must fail when SQLite intent persistence fails");
+            assert_eq!(err.code, "order_rejected", "unexpected error: {err:?}");
+            assert!(
+                err.message.contains("Order intent persistence failed")
+                    && err.message.contains("simulated disk full"),
+                "unexpected persistence error message: {err:?}"
+            );
+            assert_eq!(
+                state_check.actions().len(),
+                actions_before,
+                "Order with failed SQLite persistence must NEVER be sent to the venue"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
     });
 }

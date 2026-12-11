@@ -22,9 +22,9 @@ pub use hyperliquid::{HyperliquidExtension, HyperliquidPlugin};
 pub use nautilus_hyperliquid::{
     http::models::Cloid,
     velo::{
-        DEFAULT_WS_ACTION_LIMIT, MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT,
-        PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_TRAILING_RETRACEMENT_PCT,
-        PARAMS_TRAILING_RETRACEMENT_PX,
+        DEFAULT_WS_ACTION_LIMIT, IntentPersistenceFence, IntentPersistenceWriter,
+        MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT, PARAMS_CLOSE_POSITION, PARAMS_GROUPING,
+        PARAMS_TRAILING_RETRACEMENT_PCT, PARAMS_TRAILING_RETRACEMENT_PX, PersistenceWatermark,
     },
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };

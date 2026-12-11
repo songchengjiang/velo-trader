@@ -187,6 +187,7 @@ pub struct HyperliquidWebSocketClient {
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
     state_callback: Option<StateCallback>,
+    persistence_fence: Option<(crate::velo::IntentPersistenceFence, u64)>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -229,6 +230,7 @@ impl Clone for HyperliquidWebSocketClient {
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
             state_callback: self.state_callback.clone(),
+            persistence_fence: self.persistence_fence.clone(),
         }
     }
 }
@@ -312,6 +314,7 @@ impl HyperliquidWebSocketClient {
             socket_sink: None,
             socket_control: None,
             state_callback: None,
+            persistence_fence: None,
         }
     }
 
@@ -319,6 +322,18 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub fn with_state_sink(mut self, state_sink: SocketStateSink) -> Self {
         self.socket_sink = Some(state_sink);
+        self
+    }
+
+    /// Attaches a pre-dispatch SQLite intent persistence barrier that must commit `target_seq`
+    /// before this client writes an order action frame to the WebSocket.
+    #[must_use]
+    pub fn with_persistence_fence(
+        mut self,
+        fence: crate::velo::IntentPersistenceFence,
+        target_seq: u64,
+    ) -> Self {
+        self.persistence_fence = Some((fence, target_seq));
         self
     }
 
@@ -854,6 +869,13 @@ impl HyperliquidWebSocketClient {
         let payload = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
+        if let Some((fence, target_seq)) = &self.persistence_fence {
+            fence.wait_persisted(*target_seq).await.map_err(|reason| {
+                PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
+                    "Order intent persistence failed: {reason}"
+                )))
+            })?;
+        }
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }
