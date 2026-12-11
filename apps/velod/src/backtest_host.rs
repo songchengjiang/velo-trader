@@ -905,6 +905,10 @@ fn execute_backtest_manual_command(
                 let cid = ClientOrderId::from(order_id.as_str());
                 cache
                     .order(&cid)
+                    .or_else(|| {
+                        let venue_id = VenueOrderId::new_checked(order_id.as_str()).ok()?;
+                        cache.order(cache.client_order_id(&venue_id)?)
+                    })
                     .map(|o| (*o).clone())
                     .ok_or_else(|| {
                         CommandError::new("order_not_found", format!("Order {order_id} not found"))

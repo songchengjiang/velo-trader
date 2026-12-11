@@ -511,6 +511,46 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
 }
 
 #[test]
+fn e2e_replay_can_cancel_using_the_venue_id_from_query_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("cancel.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (1000, "50000.0", "50001.0"),
+            (3000, "50000.0", "50001.0"),
+            (5000, "50000.0", "50001.0"),
+        ],
+    );
+    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    daemon.cli(&format!(
+        "replay input \"{}\" from 1000 to 5001 speed 1",
+        parquet.display()
+    ));
+    daemon.cli("replay start");
+    daemon.cli("limit buy 0.01 at 49000 tif gtc for btc");
+
+    let deadline = Instant::now() + WAIT;
+    let venue_id = loop {
+        let (_, event) = daemon.cli("query orders for btc");
+        let order = &event["result"]["exchange"]["data"][0];
+        if order["order_status"] == "ACCEPTED" {
+            assert_ne!(order["venue_order_id"], order["client_order_id"], "{order}");
+            break order["venue_order_id"].as_str().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "order was not accepted: {event}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    daemon.cli(&format!("cancel {venue_id} for btc"));
+    let finished = daemon.event("replay_finished");
+    assert_eq!(finished["status"]["state"], "completed", "{finished}");
+    let (_, queried) = daemon.cli(&format!("query order {venue_id} for btc"));
+    let order = &queried["result"]["exchange"]["data"];
+    assert_eq!(order["order_status"], "CANCELED", "{queried}");
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_live_node_simulated_exec_with_real_ts_strategy_and_manual_desk() {
     let dir = tempfile::tempdir().unwrap();
     let strat_dir = dir.path().join("strategies");
