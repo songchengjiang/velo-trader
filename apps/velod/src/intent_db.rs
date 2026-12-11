@@ -104,6 +104,11 @@ enum DbCommand {
         order: Box<OrderAny>,
         client_id: Option<ClientId>,
     },
+    /// Atomic multi-leg order list (e.g. `NormalTpsl` bracket or batch `SubmitOrderList`)
+    /// enqueued as one indivisible message so queue slicing can never split its legs.
+    AddOrderList {
+        entries: Vec<(u64, Box<OrderAny>, Option<ClientId>)>,
+    },
     DeleteOrder {
         seq: u64,
         client_order_id: ClientOrderId,
@@ -221,10 +226,30 @@ impl CheckpointNotifier {
     }
 }
 
+struct StagedOrderList {
+    expected_len: usize,
+    entries: Vec<(u64, Box<OrderAny>, Option<ClientId>)>,
+}
+
+/// RAII scope grouping all `add_order` calls for an `OrderListId` into a single atomic
+/// `DbCommand::AddOrderList` so neither producer-consumer timing nor 64-op batch slicing
+/// can split legs across separate SQLite transactions.
+pub struct OrderListStageGuard {
+    db: VeloIntentDatabase,
+    order_list_id: nautilus_model::identifiers::OrderListId,
+}
+
+impl Drop for OrderListStageGuard {
+    fn drop(&mut self) {
+        let _ = self.db.flush_staged_order_list(self.order_list_id);
+    }
+}
+
 struct IntentDbInner {
     path: PathBuf,
     account_id: AccountId,
     tx: Mutex<Option<Sender<DbCommand>>>,
+    staged_lists: Mutex<AHashMap<nautilus_model::identifiers::OrderListId, StagedOrderList>>,
     fence: IntentPersistenceFence,
     write_count: Arc<AtomicU64>,
     committed_write_count: Arc<AtomicU64>,
@@ -418,6 +443,7 @@ impl VeloIntentDatabase {
                 path: path.to_path_buf(),
                 account_id,
                 tx: Mutex::new(Some(cmd_tx)),
+                staged_lists: Mutex::new(AHashMap::new()),
                 fence,
                 write_count,
                 committed_write_count,
@@ -463,12 +489,78 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer channel closed"))
     }
 
+    /// Begins staging every `add_order` call carrying `order_list_id` into one indivisible
+    /// `DbCommand::AddOrderList` flushed once `expected_len` legs arrive (or when the returned
+    /// guard drops).
+    #[must_use]
+    pub fn stage_order_list(
+        &self,
+        order_list_id: nautilus_model::identifiers::OrderListId,
+        expected_len: usize,
+    ) -> OrderListStageGuard {
+        if expected_len > 1 {
+            let mut staged = self
+                .inner
+                .staged_lists
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            staged.entry(order_list_id).or_insert_with(|| StagedOrderList {
+                expected_len,
+                entries: Vec::with_capacity(expected_len),
+            });
+        }
+        OrderListStageGuard {
+            db: self.clone(),
+            order_list_id,
+        }
+    }
+
+    fn flush_staged_order_list(
+        &self,
+        order_list_id: nautilus_model::identifiers::OrderListId,
+    ) -> anyhow::Result<()> {
+        let entries = {
+            let mut staged = self
+                .inner
+                .staged_lists
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            staged.remove(&order_list_id).map(|s| s.entries)
+        };
+        if let Some(entries) = entries
+            && !entries.is_empty()
+        {
+            self.send_cmd(DbCommand::AddOrderList { entries })?;
+        }
+        Ok(())
+    }
+
+    fn flush_all_staged_order_lists(&self) -> anyhow::Result<()> {
+        let drained: Vec<Vec<(u64, Box<OrderAny>, Option<ClientId>)>> = {
+            let mut staged = self
+                .inner
+                .staged_lists
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            staged
+                .drain()
+                .map(|(_, s)| s.entries)
+                .filter(|e| !e.is_empty())
+                .collect()
+        };
+        for entries in drained {
+            self.send_cmd(DbCommand::AddOrderList { entries })?;
+        }
+        Ok(())
+    }
+
     /// Blocks until every previously enqueued write has been committed to SQLite WAL.
     ///
     /// # Errors
     ///
     /// Returns an error if the writer stopped or a queued write failed.
     pub fn flush_writes(&self) -> anyhow::Result<()> {
+        self.flush_all_staged_order_lists()?;
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::SyncBarrier { reply })?;
         rx.recv()
@@ -757,7 +849,28 @@ fn run_final_checkpoint(conn: &Connection) {
 }
 
 fn is_async_batch_op(cmd: &DbCommand) -> bool {
-    matches!(cmd, DbCommand::AddOrder { .. } | DbCommand::DeleteOrder { .. })
+    matches!(
+        cmd,
+        DbCommand::AddOrder { .. }
+            | DbCommand::AddOrderList { .. }
+            | DbCommand::DeleteOrder { .. }
+    )
+}
+
+fn op_seq_bounds(cmd: &DbCommand) -> Option<(u64, u64)> {
+    match cmd {
+        DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => Some((*seq, *seq)),
+        DbCommand::AddOrderList { entries } => {
+            let mut min_s = u64::MAX;
+            let mut max_s = 0u64;
+            for (seq, _, _) in entries {
+                min_s = min_s.min(*seq);
+                max_s = max_s.max(*seq);
+            }
+            (max_s > 0).then_some((min_s, max_s))
+        }
+        _ => None,
+    }
 }
 
 fn run_writer_loop(
@@ -770,19 +883,40 @@ fn run_writer_loop(
     checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
 ) {
     let mut pending: Vec<DbCommand> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
+    let mut carry_over: Option<DbCommand> = None;
     let mut pending_async_error: Option<String> = None;
     let mut shutdown = false;
 
     while !shutdown {
-        let first = match rx.recv() {
-            Ok(cmd) => cmd,
-            Err(_) => break,
+        let first = match carry_over.take() {
+            Some(cmd) => cmd,
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
         };
         pending.push(first);
         while pending.len() < MAX_WRITE_BATCH_OPS {
             match rx.try_recv() {
                 Ok(cmd) => pending.push(cmd),
                 Err(_) => break,
+            }
+        }
+        // Never slice an active `OrderListId` run across the `MAX_WRITE_BATCH_OPS` (64) boundary:
+        // if the 64th queued op is an `AddOrder` belonging to an `OrderListId`, keep draining
+        // contiguous members of that same `OrderListId` into this batch slice.
+        if let Some(DbCommand::AddOrder { order, .. }) = pending.last()
+            && let Some(tail_list_id) = order.order_list_id()
+        {
+            while let Ok(next_cmd) = rx.try_recv() {
+                if let DbCommand::AddOrder { order: next_order, .. } = &next_cmd
+                    && next_order.order_list_id() == Some(tail_list_id)
+                {
+                    pending.push(next_cmd);
+                } else {
+                    carry_over = Some(next_cmd);
+                    break;
+                }
             }
         }
 
@@ -843,12 +977,10 @@ fn commit_async_batch(
     let mut min_seq = u64::MAX;
     let mut max_seq = 0u64;
     for op in ops {
-        let seq = match op {
-            DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => *seq,
-            _ => continue,
-        };
-        min_seq = min_seq.min(seq);
-        max_seq = max_seq.max(seq);
+        if let Some((s, e)) = op_seq_bounds(op) {
+            min_seq = min_seq.min(s);
+            max_seq = max_seq.max(e);
+        }
     }
 
     let result = apply_async_ops_in_tx(conn, account_id, ops);
@@ -895,14 +1027,10 @@ fn commit_async_batch(
                 let mut grp_min = u64::MAX;
                 let mut grp_max = 0u64;
                 for op in group {
-                    let seq = match op {
-                        DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => {
-                            *seq
-                        }
-                        _ => continue,
-                    };
-                    grp_min = grp_min.min(seq);
-                    grp_max = grp_max.max(seq);
+                    if let Some((s, e)) = op_seq_bounds(op) {
+                        grp_min = grp_min.min(s);
+                        grp_max = grp_max.max(e);
+                    }
                 }
                 if grp_max == 0 {
                     idx = end;
@@ -942,6 +1070,35 @@ fn commit_async_batch(
     }
 }
 
+fn insert_order_intent_row(
+    insert_stmt: &mut rusqlite::CachedStatement<'_>,
+    account_id: AccountId,
+    order: &OrderAny,
+    client_id: Option<ClientId>,
+) -> anyhow::Result<()> {
+    let client_order_id = order.client_order_id();
+    let cloid = deterministic_cloid_hex(client_order_id);
+    let price = order
+        .price()
+        .or_else(|| order.trigger_price())
+        .map(|p| p.to_string());
+    let order_json = serde_json::to_string(order)?;
+    insert_stmt.execute(params![
+        account_id.as_str(),
+        client_order_id.as_str(),
+        cloid,
+        order.instrument_id().to_string(),
+        order.order_side().to_string(),
+        order.quantity().to_string(),
+        price,
+        order.order_type().to_string(),
+        i64::from(order.is_reduce_only()),
+        client_id.map(|id| id.to_string()),
+        order_json,
+    ])?;
+    Ok(())
+}
+
 fn apply_async_ops_in_tx(
     conn: &mut Connection,
     account_id: AccountId,
@@ -965,27 +1122,14 @@ fn apply_async_ops_in_tx(
                 DbCommand::AddOrder {
                     order, client_id, ..
                 } => {
-                    let client_order_id = order.client_order_id();
-                    let cloid = deterministic_cloid_hex(client_order_id);
-                    let price = order
-                        .price()
-                        .or_else(|| order.trigger_price())
-                        .map(|p| p.to_string());
-                    let order_json = serde_json::to_string(order.as_ref())?;
-                    insert_stmt.execute(params![
-                        account_id.as_str(),
-                        client_order_id.as_str(),
-                        cloid,
-                        order.instrument_id().to_string(),
-                        order.order_side().to_string(),
-                        order.quantity().to_string(),
-                        price,
-                        order.order_type().to_string(),
-                        i64::from(order.is_reduce_only()),
-                        client_id.map(|id| id.to_string()),
-                        order_json,
-                    ])?;
+                    insert_order_intent_row(&mut insert_stmt, account_id, order, *client_id)?;
                     count += 1;
+                }
+                DbCommand::AddOrderList { entries } => {
+                    for (_, order, client_id) in entries {
+                        insert_order_intent_row(&mut insert_stmt, account_id, order, *client_id)?;
+                        count += 1;
+                    }
                 }
                 DbCommand::DeleteOrder {
                     client_order_id, ..
@@ -1186,7 +1330,10 @@ fn execute_single_cmd(
             let res = query_pending_native_attempts(conn, account_id);
             let _ = reply.send(res);
         }
-        DbCommand::AddOrder { .. } | DbCommand::DeleteOrder { .. } | DbCommand::Shutdown => {}
+        DbCommand::AddOrder { .. }
+        | DbCommand::AddOrderList { .. }
+        | DbCommand::DeleteOrder { .. }
+        | DbCommand::Shutdown => {}
     }
 }
 
@@ -1588,6 +1735,31 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
         let seq = self.inner.fence.allocate_seq();
         self.inner.fence.record_order_seq(order.client_order_id(), seq);
+        if let Some(list_id) = order.order_list_id() {
+            let ready_batch = {
+                let mut staged = self
+                    .inner
+                    .staged_lists
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = staged.get_mut(&list_id) {
+                    slot.entries.push((seq, Box::new(order.clone()), client_id));
+                    if slot.entries.len() >= slot.expected_len {
+                        staged.remove(&list_id).map(|s| s.entries)
+                    } else {
+                        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+                        return Ok(());
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(entries) = ready_batch {
+                self.send_cmd(DbCommand::AddOrderList { entries })?;
+                self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+                return Ok(());
+            }
+        }
         self.send_cmd(DbCommand::AddOrder {
             seq,
             order: Box::new(order.clone()),
@@ -2179,6 +2351,143 @@ mod tests {
         );
         rt.block_on(fence.wait_persisted(4))
             .expect("unrelated sibling order seq 4 must commit independently");
+    }
+
+    #[test]
+    fn order_list_crossing_64_op_slice_boundary_rolls_back_atomically_on_child_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cross_64_boundary.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let fence = db.persistence_fence();
+
+        // Install trigger failing ONLY the SL child of our cross-boundary OrderList.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER fail_cross_boundary_sl
+                 BEFORE INSERT ON order_intents
+                 WHEN NEW.client_order_id = 'VELO-CROSS-SL'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated cross-64 SL failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        // Hold an IMMEDIATE write lock on a separate connection so all 63 single orders + the
+        // 3-leg OrderList (op indices 64, 65, 66) sit queued in the channel across the 64-op
+        // slice boundary before the writer thread drains!
+        let (lock_tx, lock_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let db_path_lock = db_path.clone();
+        let lock_thread = std::thread::spawn(move || {
+            let mut conn = Connection::open(&db_path_lock).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let _ = lock_tx.send(());
+            let _ = release_rx.recv();
+            tx.commit().unwrap();
+        });
+        lock_rx.recv().unwrap();
+
+        // Enqueue 1 warmup order so the writer thread blocks inside BEGIN IMMEDIATE on our lock,
+        // then enqueue 63 single orders + 3-leg OrderList (crossing the 64-op boundary) + 1 trailing
+        // single order! Test BOTH staged `stage_order_list` AND raw `AddOrder` boundary continuation.
+        db.add_order(&sample_limit_order("VELO-WARMUP"), None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        for i in 0..63 {
+            db.add_order(&sample_limit_order(&format!("VELO-PRE-{i:02}")), None)
+                .unwrap();
+        }
+
+        // Cross-boundary 3-leg OrderList (index 63, 64, 65 in the channel -> straddles 64!).
+        let list_id = nautilus_model::identifiers::OrderListId::from("OL-CROSS-64");
+        let parent = sample_limit_order_in_list("VELO-CROSS-PARENT", Some(list_id.as_str()));
+        let sl = sample_limit_order_in_list("VELO-CROSS-SL", Some(list_id.as_str()));
+        let tp = sample_limit_order_in_list("VELO-CROSS-TP", Some(list_id.as_str()));
+        {
+            let _stage = db.stage_order_list(list_id, 3);
+            db.add_order(&parent, None).unwrap();
+            db.add_order(&sl, None).unwrap();
+            db.add_order(&tp, None).unwrap();
+        }
+        let (cross_start, cross_end) = fence.resolve_order_seq_range(&[
+            parent.client_order_id(),
+            sl.client_order_id(),
+            tp.client_order_id(),
+        ]);
+
+        // Also enqueue a second un-staged 3-leg OrderList straddling the next 64-op boundary!
+        for i in 0..62 {
+            db.add_order(&sample_limit_order(&format!("VELO-MID-{i:02}")), None)
+                .unwrap();
+        }
+        let raw_list_id = nautilus_model::identifiers::OrderListId::from("OL-CROSS-RAW-64");
+        let raw_parent = sample_limit_order_in_list("VELO-RAW-PARENT", Some(raw_list_id.as_str()));
+        let raw_sl = sample_limit_order_in_list("VELO-CROSS-SL", Some(raw_list_id.as_str()));
+        let raw_tp = sample_limit_order_in_list("VELO-RAW-TP", Some(raw_list_id.as_str()));
+        db.add_order(&raw_parent, None).unwrap();
+        db.add_order(&raw_sl, None).unwrap();
+        db.add_order(&raw_tp, None).unwrap();
+        let (raw_start, raw_end) = fence.resolve_order_seq_range(&[
+            raw_parent.client_order_id(),
+            raw_sl.client_order_id(),
+            raw_tp.client_order_id(),
+        ]);
+
+        let tail = sample_limit_order("VELO-POST-TAIL");
+        db.add_order(&tail, None).unwrap();
+        let tail_seq = fence.current_seq();
+
+        // Release lock so writer thread drains & commits all queued ops!
+        let _ = release_tx.send(());
+        lock_thread.join().unwrap();
+
+        // Both cross-boundary OrderLists MUST fail atomically across their entire seq ranges!
+        assert!(
+            rt.block_on(fence.wait_persisted_range(cross_start, cross_end))
+                .is_err(),
+            "staged cross-64 OrderList must fail fence"
+        );
+        assert!(
+            rt.block_on(fence.wait_persisted_range(raw_start, raw_end))
+                .is_err(),
+            "raw cross-64 OrderList must fail fence"
+        );
+        // Trailing healthy order MUST still commit cleanly!
+        rt.block_on(fence.wait_persisted(tail_seq))
+            .expect("trailing healthy order after cross-64 OrderList failure must commit");
+
+        let intents: Vec<String> = db
+            .list_order_intents()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.client_order_id.to_string())
+            .collect();
+        // Zero partial parent or TP rows from EITHER cross-64 OrderList may remain!
+        for forbidden in [
+            "VELO-CROSS-PARENT",
+            "VELO-CROSS-SL",
+            "VELO-CROSS-TP",
+            "VELO-RAW-PARENT",
+            "VELO-RAW-TP",
+        ] {
+            assert!(
+                !intents.iter().any(|id| id == forbidden),
+                "partial OrderList row {forbidden} leaked into SQLite across 64-op boundary!"
+            );
+        }
+        assert!(intents.iter().any(|id| id == "VELO-POST-TAIL"));
+        assert_eq!(intents.len(), 1 + 63 + 62 + 1);
     }
 
     #[test]

@@ -83,10 +83,12 @@ struct MockVenueState {
     sqlite_missing_at_venue_recv: AtomicU64,
     reject_price_exact: Mutex<Option<String>>,
     fill_first_non_trigger_order: AtomicBool,
+    ws_broadcast: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
 }
 
 impl MockVenueState {
     fn new() -> Arc<Self> {
+        let (tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
             next_oid: AtomicU64::new(90_000),
             drop_ws: AtomicBool::new(false),
@@ -100,7 +102,14 @@ impl MockVenueState {
             sqlite_missing_at_venue_recv: AtomicU64::new(0),
             reject_price_exact: Mutex::new(None),
             fill_first_non_trigger_order: AtomicBool::new(false),
+            ws_broadcast: Mutex::new(Some(tx)),
         })
+    }
+
+    fn push_ws_event(&self, event: Value) {
+        if let Some(tx) = self.ws_broadcast.lock().unwrap().as_ref() {
+            let _ = tx.send(event);
+        }
     }
 
     fn record_action(&self, action: Value) {
@@ -359,6 +368,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                     let _ = ws.close(None).await;
                     return;
                 }
+                let mut push_rx = state
+                    .ws_broadcast
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(tokio::sync::broadcast::Sender::subscribe);
                 loop {
                     let next_msg = tokio::select! {
                         () = state.drop_notify.notified() => {
@@ -366,6 +381,15 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                 let _ = ws.close(None).await;
                                 break;
                             }
+                            continue;
+                        }
+                        Ok(pushed) = async {
+                            match push_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let _ = ws.send(Message::Text(pushed.to_string().into())).await;
                             continue;
                         }
                         msg = ws.next() => msg,
@@ -2186,6 +2210,212 @@ fn close_all_and_native_twap_enforce_per_leg_submit_rate_without_stale_recovery_
                 "expected CloseBatchOutcome::Submitted after window reset, got: {:?}",
                 ok_batch.items[0].outcome
             );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn normal_tpsl_children_still_dispatch_after_260_unrelated_sqlite_failures_evict_history() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("normal_tpsl_eviction_proof.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+        let db_path_check = db_path.clone();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit a resting NormalTpsl bracket in the background on LocalSet: parent rests on
+            //    mock venue and latches its shared group PersistenceBarrier `verified = true` for
+            //    parent + SL + TP, while SL/TP remain staged waiting for the parent fill.
+            let bracket = parse_command("limit buy 0.05 at 49000 sl 45000 tp 55000").unwrap();
+            let ctx_submit = ctx.clone();
+            let bracket_task = tokio::task::spawn_local(async move {
+                ctx_submit.execute_manual_command(&bracket, Some("BTC")).await
+            });
+
+            // Wait until the resting parent order arrives at mock venue (proof parent passed fence!).
+            let mut parent_open = None;
+            for _ in 0..80 {
+                if let Some(open) = state_check.open_orders.lock().unwrap().first().cloned() {
+                    parent_open = Some(open);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let parent_open = parent_open.expect("resting parent order must arrive at mock venue");
+            let parent_cloid = parent_open
+                .cloid
+                .clone()
+                .expect("resting parent must carry CLOID");
+
+            // 2. Trigger >= 265 distinct unrelated SQLite write failure ranges to overflow
+            //    MAX_FAILED_SEQ_RANGES (256) and push `evicted_failed_through_seq` past the
+            //    original bracket's committed sequence range!
+            {
+                let raw = rusqlite::Connection::open(&db_path_check).unwrap();
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_unrelated_intents
+                     BEFORE INSERT ON order_intents
+                     WHEN NEW.client_order_id LIKE 'VELO-UNRELATED-FAIL-%'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated unrelated transient failure');
+                     END;",
+                )
+                .unwrap();
+            }
+
+            let db = ctx.intent_db().unwrap();
+            let fence = db.persistence_fence();
+            for i in 0..265u32 {
+                let failing_order = OrderAny::Limit(LimitOrder::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    ClientOrderId::from(format!("VELO-UNRELATED-FAIL-{i:03}").as_str()),
+                    OrderSide::Buy,
+                    Quantity::from("0.0100"),
+                    Price::from("48000.00"),
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                ));
+                db.add_order(&failing_order, None).unwrap();
+                let fail_seq = fence.current_seq();
+                // Wait for each failure to register as a distinct failed_ranges entry!
+                assert!(fence.wait_persisted(fail_seq).await.is_err());
+            }
+
+            // 3. Recover SQLite (drop trigger) and verify normal writes commit again.
+            {
+                let raw = rusqlite::Connection::open(&db_path_check).unwrap();
+                raw.execute_batch("DROP TRIGGER fail_unrelated_intents;")
+                    .unwrap();
+            }
+            let recovered_order = OrderAny::Limit(LimitOrder::new(
+                TraderId::from("TRADER-001"),
+                StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                ClientOrderId::from("VELO-RECOVERED-AFTER-265"),
+                OrderSide::Buy,
+                Quantity::from("0.0100"),
+                Price::from("48000.00"),
+                TimeInForce::Gtc,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+            ));
+            db.add_order(&recovered_order, None).unwrap();
+            fence
+                .wait_persisted(fence.current_seq())
+                .await
+                .expect("DB must be recovered before delayed parent fill");
+
+            // 4. Now fill the long-resting parent order via mock WS `userEvents`!
+            //    Both TP and SL staged children MUST still dispatch cleanly despite >256
+            //    intervening failure evictions!
+            state_check.push_ws_event(json!({
+                "channel": "userEvents",
+                "data": {
+                    "fills": [{
+                        "coin": "BTC",
+                        "px": parent_open.limit_px,
+                        "sz": parent_open.sz,
+                        "side": parent_open.side,
+                        "time": 1_700_000_000_100u64,
+                        "startPosition": "0.1",
+                        "dir": "Open Long",
+                        "closedPnl": "0.0",
+                        "hash": "0x02",
+                        "oid": parent_open.oid,
+                        "crossed": false,
+                        "fee": "0.0",
+                        "tid": parent_open.oid + 100,
+                        "feeToken": "USDC",
+                        "cloid": parent_cloid,
+                    }]
+                }
+            }));
+
+            let mut dispatched_children = false;
+            for _ in 0..60 {
+                let order_actions: Vec<Value> = state_check
+                    .actions()
+                    .into_iter()
+                    .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                    .collect();
+                if order_actions.len() >= 2 {
+                    let child_orders = order_actions[1]
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .unwrap();
+                    assert_eq!(
+                        child_orders.len(),
+                        2,
+                        "both TP and SL children must dispatch after delayed parent fill"
+                    );
+                    assert!(
+                        child_orders.iter().all(|o| o.pointer("/t/trigger").is_some()),
+                        "dispatched children must be TP/SL trigger orders: {child_orders:?}"
+                    );
+                    dispatched_children = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                dispatched_children,
+                "staged TP/SL children were falsely blocked after >256 unrelated failure evictions! actions={:?}",
+                state_check.actions()
+            );
+            bracket_task
+                .await
+                .unwrap()
+                .expect("NormalTpsl bracket command must complete cleanly once staged children ACK");
 
             Ok(())
         })

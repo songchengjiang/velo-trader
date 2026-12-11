@@ -98,7 +98,8 @@ use crate::{
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     velo::{
         HyperliquidExecutionGates, HyperliquidExecutionHandle, HyperliquidExecutionVeloConfig,
-        IntentPersistenceFence, TrailingStopResponseOutcome, apply_close_position_semantics,
+        IntentPersistenceFence, PersistenceBarrier, TrailingStopResponseOutcome,
+        apply_close_position_semantics,
         build_trailing_stop_action, is_close_position_params, parse_trailing_stop_response,
         requested_grouping,
     },
@@ -358,10 +359,10 @@ impl HyperliquidExecutionClient {
             let parent = orders.remove(0);
             let parent_request = requests.remove(0);
             let parent_id = parent.client_order_id();
-            let restored_fence = self
+            let restored_barrier = self
                 .intent_persistence_fence
                 .as_ref()
-                .map(|fence| (fence.clone(), 0, 0));
+                .map(|fence| PersistenceBarrier::already_verified(fence.clone()));
             let (staged_children, active_children): (Vec<_>, Vec<_>) = orders
                 .drain(..)
                 .zip(requests.drain(..))
@@ -369,7 +370,7 @@ impl HyperliquidExecutionClient {
                 .map(|(order, request)| StagedBracketChild {
                     order,
                     request,
-                    persistence_fence: restored_fence.clone(),
+                    persistence_barrier: restored_barrier.clone(),
                 })
                 .partition(|child| child.order.status() == OrderStatus::Initialized);
 
@@ -1596,9 +1597,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let all_cids: Vec<ClientOrderId> =
             valid_orders.iter().map(Order::client_order_id).collect();
-        let group_persistence_fence = self.intent_persistence_fence.as_ref().map(|fence| {
+        let group_persistence_barrier = self.intent_persistence_fence.as_ref().map(|fence| {
             let (start_seq, end_seq) = fence.resolve_order_seq_range(&all_cids);
-            (fence.clone(), start_seq, end_seq)
+            PersistenceBarrier::new(fence.clone(), start_seq, end_seq)
         });
 
         let (submission_grouping, staged_children) =
@@ -1611,7 +1612,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     .map(|(order, request)| StagedBracketChild {
                         order,
                         request,
-                        persistence_fence: group_persistence_fence.clone(),
+                        persistence_barrier: group_persistence_barrier.clone(),
                     })
                     .collect();
                 let staged_children = Some((parent.client_order_id(), children));
@@ -1629,8 +1630,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
             ws_client =
                 ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
         }
-        if let Some((fence, start_seq, end_seq)) = group_persistence_fence {
-            ws_client = ws_client.with_persistence_fence(fence, start_seq, end_seq);
+        if let Some(barrier) = group_persistence_barrier {
+            ws_client = ws_client.with_persistence_barriers([barrier]);
         }
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
@@ -4001,7 +4002,7 @@ fn opening_report(report: &OrderStatusReport) -> OrderStatusReport {
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
-    persistence_fence: Option<(IntentPersistenceFence, u64, u64)>,
+    persistence_barrier: Option<PersistenceBarrier>,
 }
 
 #[derive(Debug, Default)]
@@ -4949,19 +4950,11 @@ async fn post_order_batch(
     }
 }
 
-fn merge_staged_child_fences(
-    children: &[StagedBracketChild],
-) -> Option<(IntentPersistenceFence, u64, u64)> {
-    let mut child_fence: Option<(IntentPersistenceFence, u64, u64)> = None;
-    for child in children {
-        if let Some((fence, start_seq, end_seq)) = &child.persistence_fence {
-            child_fence = Some(match child_fence {
-                Some((f, min_s, max_e)) => (f, min_s.min(*start_seq), max_e.max(*end_seq)),
-                None => (fence.clone(), *start_seq, *end_seq),
-            });
-        }
-    }
-    child_fence
+fn collect_staged_child_barriers(children: &[StagedBracketChild]) -> Vec<PersistenceBarrier> {
+    children
+        .iter()
+        .filter_map(|child| child.persistence_barrier.clone())
+        .collect()
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -4976,7 +4969,7 @@ fn spawn_staged_children(
     clock: &'static AtomicTime,
     task_spawner: &TaskSpawner,
 ) {
-    let child_fence = merge_staged_child_fences(&children);
+    let child_barriers = collect_staged_child_barriers(&children);
 
     let (orders, requests): (Vec<_>, Vec<_>) = children
         .into_iter()
@@ -4986,8 +4979,8 @@ fn spawn_staged_children(
     let denied_orders = orders.clone();
     let task_emitter = emitter.clone();
     let mut ws_client = ws_client.clone();
-    if let Some((fence, start_seq, end_seq)) = child_fence {
-        ws_client = ws_client.with_persistence_fence(fence, start_seq, end_seq);
+    if !child_barriers.is_empty() {
+        ws_client = ws_client.with_persistence_barriers(child_barriers);
     }
     let http_client = http_client.clone();
     let child_spawner = task_spawner.clone();
@@ -6375,34 +6368,47 @@ mod tests {
                 },
                 cloid: Some(Cloid::from_client_order_id(ClientOrderId::from(id))),
             },
-            persistence_fence: None,
+            persistence_barrier: None,
         }
     }
 
     #[rstest]
-    fn test_staged_bracket_merge_child_fences_covers_full_group_range() {
-        let (fence, writer) = IntentPersistenceFence::new();
-        let mut sl = staged_child("O-SL", "O-TP");
-        let mut tp = staged_child("O-TP", "O-SL");
-        sl.persistence_fence = Some((fence.clone(), 10, 12));
-        tp.persistence_fence = Some((fence.clone(), 11, 13));
-
-        let (merged, start_seq, end_seq) =
-            merge_staged_child_fences(&[sl, tp]).expect("children must carry group fence");
-        assert_eq!((start_seq, end_seq), (10, 13));
-
-        // Simulate child seq 12 failing SQLite persistence -> merged child fence rejects dispatch.
-        writer.mark_committed(11);
-        writer.mark_failed(12, "child write failed");
-        writer.mark_committed(13);
+    fn test_staged_bracket_barriers_preserve_verified_proof_and_block_unverified_failure() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let err = rt
-            .block_on(merged.wait_persisted_range(start_seq, end_seq))
-            .expect_err("failed child persistence must fail merged child fence");
-        assert!(err.contains("child write failed"));
+        let (fence, writer) = IntentPersistenceFence::new();
+        let group_barrier = PersistenceBarrier::new(fence.clone(), 10, 12);
+        let mut sl = staged_child("O-SL", "O-TP");
+        let mut tp = staged_child("O-TP", "O-SL");
+        sl.persistence_barrier = Some(group_barrier.clone());
+        tp.persistence_barrier = Some(group_barrier.clone());
+
+        // Parent verifies the shared group barrier once all 3 intents commit.
+        writer.mark_committed(12);
+        rt.block_on(group_barrier.wait())
+            .expect("committed group must verify barrier");
+        assert!(group_barrier.is_verified());
+
+        // Trigger >= 260 unrelated failure ranges so failed_ranges evicts past seq 12.
+        for i in 0..265u64 {
+            let s = 20 + i;
+            writer.mark_failed(s, "unrelated transient failure");
+        }
+        writer.mark_committed(500);
+
+        // Staged children sharing the verified proof still pass without false eviction failure!
+        let barriers = collect_staged_child_barriers(&[sl, tp]);
+        assert_eq!(barriers.len(), 2);
+        for b in &barriers {
+            rt.block_on(b.wait())
+                .expect("verified child barrier must survive >256 unrelated failure evictions");
+        }
+
+        // An unverified barrier on a failed sequence range still blocks dispatch.
+        let unverified = PersistenceBarrier::new(fence, 20, 22);
+        assert!(rt.block_on(unverified.wait()).is_err());
     }
 
     #[rstest]

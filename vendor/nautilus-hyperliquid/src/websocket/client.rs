@@ -187,7 +187,7 @@ pub struct HyperliquidWebSocketClient {
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
     state_callback: Option<StateCallback>,
-    persistence_fence: Option<(crate::velo::IntentPersistenceFence, u64, u64)>,
+    persistence_barriers: Vec<crate::velo::PersistenceBarrier>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -230,7 +230,7 @@ impl Clone for HyperliquidWebSocketClient {
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
             state_callback: self.state_callback.clone(),
-            persistence_fence: self.persistence_fence.clone(),
+            persistence_barriers: self.persistence_barriers.clone(),
         }
     }
 }
@@ -314,7 +314,7 @@ impl HyperliquidWebSocketClient {
             socket_sink: None,
             socket_control: None,
             state_callback: None,
-            persistence_fence: None,
+            persistence_barriers: Vec::new(),
         }
     }
 
@@ -334,7 +334,21 @@ impl HyperliquidWebSocketClient {
         start_seq: u64,
         end_seq: u64,
     ) -> Self {
-        self.persistence_fence = Some((fence, start_seq, end_seq));
+        self.persistence_barriers
+            .push(crate::velo::PersistenceBarrier::new(
+                fence, start_seq, end_seq,
+            ));
+        self
+    }
+
+    /// Attaches one or more shared [`crate::velo::PersistenceBarrier`]s whose verified proof
+    /// persists across clones (e.g. from a `NormalTpsl` parent to its staged TP/SL children).
+    #[must_use]
+    pub fn with_persistence_barriers(
+        mut self,
+        barriers: impl IntoIterator<Item = crate::velo::PersistenceBarrier>,
+    ) -> Self {
+        self.persistence_barriers.extend(barriers);
         self
     }
 
@@ -870,15 +884,12 @@ impl HyperliquidWebSocketClient {
         let payload = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
-        if let Some((fence, start_seq, end_seq)) = &self.persistence_fence {
-            fence
-                .wait_persisted_range(*start_seq, *end_seq)
-                .await
-                .map_err(|reason| {
-                    PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
-                        "Order intent persistence failed: {reason}"
-                    )))
-                })?;
+        for barrier in &self.persistence_barriers {
+            barrier.wait().await.map_err(|reason| {
+                PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
+                    "Order intent persistence failed: {reason}"
+                )))
+            })?;
         }
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }

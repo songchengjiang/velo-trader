@@ -455,6 +455,12 @@ impl VeloStrategyBridge {
         for &cid in &cids {
             receivers.push((cid, waiters.register_order(cid)));
         }
+        let _intent_list_guard = self.intent_db.as_ref().and_then(|db| {
+            orders
+                .first()
+                .and_then(Order::order_list_id)
+                .map(|list_id| db.stage_order_list(list_id, orders.len()))
+        });
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
             for cid in &cids {
                 waiters.resolve_order(

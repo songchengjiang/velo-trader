@@ -485,6 +485,73 @@ impl IntentPersistenceFence {
     }
 }
 
+/// Persistence barrier carrying an un-evictable proof once its `(start_seq..=end_seq)` order
+/// group has been verified as durably committed to SQLite WAL.
+///
+/// Once [`Self::wait`] succeeds, `verified` is latched to `true` across all clones of the barrier
+/// (e.g. a `NormalTpsl` parent and its staged TP/SL children). Long-resting children dispatched
+/// after more than [`MAX_FAILED_SEQ_RANGES`] unrelated transient DB write failures therefore
+/// retain their already-verified durability proof instead of being falsely rejected by evicted
+/// failure-history watermarks, while unverified barriers continue to strictly enforce the live
+/// persistence fence.
+#[derive(Clone, Debug)]
+pub struct PersistenceBarrier {
+    fence: IntentPersistenceFence,
+    start_seq: u64,
+    end_seq: u64,
+    verified: Arc<AtomicBool>,
+}
+
+impl PersistenceBarrier {
+    /// Creates a new unverified barrier for `start_seq..=end_seq`.
+    #[must_use]
+    pub fn new(fence: IntentPersistenceFence, start_seq: u64, end_seq: u64) -> Self {
+        Self {
+            fence,
+            start_seq,
+            end_seq,
+            verified: Arc::new(AtomicBool::new(end_seq == 0)),
+        }
+    }
+
+    /// Creates a barrier for intents already restored from SQLite on disk during startup recovery.
+    #[must_use]
+    pub fn already_verified(fence: IntentPersistenceFence) -> Self {
+        Self {
+            fence,
+            start_seq: 0,
+            end_seq: 0,
+            verified: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Returns `true` if this barrier's sequence range has already been verified as durably
+    /// committed to SQLite WAL.
+    #[must_use]
+    pub fn is_verified(&self) -> bool {
+        self.verified.load(Ordering::Acquire)
+    }
+
+    /// Returns the `(start_seq, end_seq)` sequence range guarded by this barrier.
+    #[must_use]
+    pub const fn seq_range(&self) -> (u64, u64) {
+        (self.start_seq, self.end_seq)
+    }
+
+    /// Waits until the guarded order group is durably committed to SQLite WAL, latching
+    /// `verified = true` upon success.
+    pub async fn wait(&self) -> Result<(), String> {
+        if self.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.fence
+            .wait_persisted_range(self.start_seq, self.end_seq)
+            .await?;
+        self.verified.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
 impl IntentPersistenceWriter {
     /// Advances the durable watermark after a SQLite transaction commits.
     pub fn mark_committed(&self, seq: u64) {
