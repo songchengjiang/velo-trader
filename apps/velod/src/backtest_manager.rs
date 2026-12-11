@@ -5,7 +5,7 @@
 //! [`velo_venues::VenueRegistry`] and historical decoders through [`velo_replay::default_decoder_for_venue`].
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,7 +27,7 @@ use velo_command::{
         ReplayStatus,
     },
 };
-use velo_replay::DEFAULT_CHUNK_FRAMES;
+use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader};
 use velo_venues::VenueRegistry;
 
 use velod::{
@@ -231,7 +231,7 @@ impl BacktestJobManager {
         &self,
         input: &BacktestInput,
     ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to)?;
+        self.validate_input(&input.path, input.from, input.to).await?;
         let mut st = self.state.lock().await;
         if let Some(active) = &st.active
             && matches!(
@@ -267,7 +267,7 @@ impl BacktestJobManager {
         &self,
         input: &ReplayInput,
     ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to)?;
+        self.validate_input(&input.path, input.from, input.to).await?;
         if input.speed <= Decimal::ZERO {
             return Err(CommandError::new(
                 "invalid_replay_speed",
@@ -293,21 +293,19 @@ impl BacktestJobManager {
             speed: input.speed,
             latency_ms: 0,
         });
+        st.active = None;
+        st.last_status = None;
+        st.last_snapshot = None;
         Ok(BacktestStatus {
-            state: ReplayState::Idle,
-            job_id: None,
-            frames: 0,
-            time_ms: None,
-            error: None,
+            state: ReplayState::Ready,
             configured_initial_balance: Some(st.initial_balance),
-            job_initial_balance: None,
-            summary: None,
+            ..BacktestStatus::default()
         })
     }
 
-    fn validate_input(
+    async fn validate_input(
         &self,
-        path: &PathBuf,
+        path: &Path,
         from_ms: u64,
         to_ms: u64,
     ) -> Result<(), CommandError> {
@@ -323,7 +321,19 @@ impl BacktestJobManager {
                 "End timestamp `to` must be strictly greater than `from`",
             ));
         }
-        Ok(())
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            ReplayReader::open(&path, from_ms, to_ms)
+                .map(|_| ())
+                .map_err(|error| {
+                    CommandError::new(
+                        "invalid_replay_input",
+                        format!("{}: {error}", path.display()),
+                    )
+                })
+        })
+        .await
+        .map_err(|error| CommandError::new("invalid_replay_input", error.to_string()))?
     }
 
     async fn configure_balance(&self, balance: Decimal) -> Result<(), CommandError> {
@@ -510,14 +520,13 @@ impl BacktestJobManager {
             return s;
         }
         BacktestStatus {
-            state: ReplayState::Idle,
-            job_id: None,
-            frames: 0,
-            time_ms: None,
-            error: None,
+            state: if self.environment == Environment::Replay && st.input.is_some() {
+                ReplayState::Ready
+            } else {
+                ReplayState::Idle
+            },
             configured_initial_balance: Some(st.initial_balance),
-            job_initial_balance: None,
-            summary: None,
+            ..BacktestStatus::default()
         }
     }
 

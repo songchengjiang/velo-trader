@@ -118,14 +118,14 @@ impl E2eDaemon {
         daemon
     }
 
-    fn cli(&self, expression: &str) -> (Output, Value) {
+    fn run_cli(&self, expression: &str) -> Output {
         let cli_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
             .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
         assert!(
             cli_bin.is_file(),
             "build velo-cli before running phase4 e2e tests"
         );
-        let output = Command::new(cli_bin)
+        Command::new(cli_bin)
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env(
                 "VELO_ALIASES_FILE",
@@ -133,7 +133,11 @@ impl E2eDaemon {
             )
             .args(["--environment", self.environment.as_str(), expression])
             .output()
-            .expect("run velo cli");
+            .expect("run velo cli")
+    }
+
+    fn cli(&self, expression: &str) -> (Output, Value) {
+        let output = self.run_cli(expression);
         assert!(
             output.status.success(),
             "CLI `{expression}` failed:\nstdout: {}\nstderr: {}",
@@ -142,6 +146,17 @@ impl E2eDaemon {
         );
         let event = self.event("command_result");
         (output, event)
+    }
+
+    fn cli_error(&self, expression: &str, code: &str) {
+        let output = self.run_cli(expression);
+        assert!(
+            !output.status.success(),
+            "CLI `{expression}` unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let event = self.event("command_error");
+        assert_eq!(event["error"]["code"], code, "{event}");
     }
 
     fn event(&self, expected: &str) -> Value {
@@ -216,6 +231,61 @@ fn spawn_reader(stream: impl std::io::Read + Send + 'static) -> Receiver<String>
         }
     });
     rx
+}
+
+#[test]
+fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid = dir.path().join("l2.parquet");
+    write_l2_parquet(&valid, &[(1000, "50000.0", "50001.0")]);
+    let invalid = dir.path().join("invalid.parquet");
+    fs::write(&invalid, "not a Parquet file").unwrap();
+    let wrong_schema = dir.path().join("missing_levels.parquet");
+    let batch = RecordBatch::try_from_iter([("time", Arc::new(Int64Array::from(vec![1000])) as _)])
+        .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(&wrong_schema).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    for (environment, verb, suffix) in [
+        (Environment::Replay, "replay", " speed 1000"),
+        (Environment::Backtest, "backtest", ""),
+    ] {
+        let daemon = E2eDaemon::spawn(environment, &["--execute"], None, &[]);
+        let configure = |path: &Path| {
+            format!("{verb} input \"{}\" from 1000 to 1001{suffix}", path.display())
+        };
+        let (_, configured) = daemon.cli(&configure(&valid));
+        daemon.cli_error(&configure(&invalid), "invalid_replay_input");
+        daemon.cli_error(&configure(&wrong_schema), "invalid_replay_input");
+        if environment == Environment::Replay {
+            assert_eq!(configured["result"]["exchange"]["data"]["state"], "ready");
+            let (_, status) = daemon.cli("replay status");
+            assert_eq!(status["result"]["exchange"]["data"]["state"], "ready");
+        }
+        daemon.cli(&format!("{verb} start"));
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (_, event) = daemon.cli(&format!("{verb} status"));
+            let status = &event["result"]["exchange"]["data"];
+            if status["state"] != "running" {
+                assert_eq!(status["state"], "completed", "{status}");
+                assert_eq!(status["frames"], 1, "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{verb} did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if environment == Environment::Replay {
+            daemon.cli(&configure(&valid));
+            let (_, event) = daemon.cli("replay status");
+            let status = &event["result"]["exchange"]["data"];
+            assert_eq!(status["state"], "ready", "{status}");
+            assert_eq!(status["frames"], 0, "{status}");
+        }
+        daemon.stop();
+    }
 }
 
 #[test]
