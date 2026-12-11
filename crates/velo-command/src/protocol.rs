@@ -123,6 +123,7 @@ pub enum ExchangeResult {
     ReplayStatus(ReplayStatus),
     BacktestStatus(BacktestStatus),
     Order(OrderStatusReport),
+    OrderBatch(OrderBatchResult),
     Scale(ScaleResult),
     ProtectedEntry(ProtectedEntryResult),
     Amend(AmendResult),
@@ -359,6 +360,33 @@ pub struct ScaleOrderResult {
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum ScaleOrderOutcome {
     Accepted(OrderStatusReport),
+    Rejected(CommandError),
+    Unknown(CommandError),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OrderBatchResult {
+    pub instrument: InstrumentId,
+    pub accepted: usize,
+    pub filled: usize,
+    pub denied: usize,
+    pub rejected: usize,
+    pub unknown: usize,
+    pub orders: Vec<OrderBatchItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OrderBatchItem {
+    pub client_order_id: String,
+    pub outcome: OrderBatchOutcome,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum OrderBatchOutcome {
+    Accepted(OrderStatusReport),
+    Filled(OrderStatusReport),
+    Denied(CommandError),
     Rejected(CommandError),
     Unknown(CommandError),
 }

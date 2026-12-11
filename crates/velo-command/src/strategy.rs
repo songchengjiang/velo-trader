@@ -128,8 +128,46 @@ pub struct StrategyIndicatorSubscriptions {
 
 pub const SIMULATED_PENDING_TRADES: usize = 8;
 pub const LIVE_PENDING_TRADES: usize = 128;
+pub const MAX_STRATEGY_BATCH_ORDERS: usize = 50;
 pub const STRATEGY_PENDING_TRADES_ENV: &str = "VELO_STRATEGY_PENDING_TRADES";
 pub const STRATEGY_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One order leg inside [`StrategyTrade::Batch`], submitted together as a single `SubmitOrderList`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StrategyBatchOrder {
+    Market {
+        side: OrderSide,
+        amount: String,
+        slippage_bps: Option<u32>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Limit {
+        side: OrderSide,
+        amount: String,
+        price: String,
+        tif: Option<StrategyTimeInForce>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Stop {
+        side: OrderSide,
+        amount: Option<String>,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Take {
+        side: OrderSide,
+        amount: String,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+}
 
 /// The daemon binds every operation to the run's account and instrument.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,6 +254,9 @@ pub enum StrategyTrade {
         amount: Option<String>,
         sl: String,
         tp: String,
+    },
+    Batch {
+        orders: Vec<StrategyBatchOrder>,
     },
 }
 
@@ -431,6 +472,42 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<StrategyHostRequest>(wire).unwrap(),
             request
+        );
+    }
+
+    #[test]
+    fn strategy_batch_trade_round_trips_mixed_order_legs() {
+        let trade = StrategyTrade::Batch {
+            orders: vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49900".into(),
+                    tif: Some(StrategyTimeInForce::Alo),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    price: "50100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: true,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    slippage_bps: Some(25),
+                    reduce_only: false,
+                },
+            ],
+        };
+        assert!(trade.creates_order());
+        let wire = serde_json::to_value(&trade).unwrap();
+        assert_eq!(wire["kind"], "batch");
+        assert_eq!(wire["orders"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            serde_json::from_value::<StrategyTrade>(wire).unwrap(),
+            trade
         );
     }
 }

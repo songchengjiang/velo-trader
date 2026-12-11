@@ -20,8 +20,9 @@ use nautilus_model::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::json;
 use velo_command::{
-    dsl::{Action, CompiledCommand, Expr, Unit},
+    dsl::{Action, CompiledCommand, Expr, Expression, Unit},
     protocol::CommandError,
+    strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce},
 };
 use velo_venues::{
     PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_TRAILING_RETRACEMENT_PCT,
@@ -36,6 +37,9 @@ fn invalid(error: impl std::fmt::Display) -> CommandError {
 
 /// Maximum number of ladder slices permitted in a single `scale` order.
 pub const MAX_SCALE_ORDERS: usize = 20;
+
+/// Maximum number of independent legs permitted in a single batch `SubmitOrderList`.
+pub const MAX_BATCH_ORDERS: usize = MAX_STRATEGY_BATCH_ORDERS;
 
 /// Context supplied to [`OrderPlanner`] for evaluating sizes and prices.
 #[derive(Clone, Debug)]
@@ -191,6 +195,343 @@ impl OrderPlanner {
                 "Action is not a standard order submission",
             )),
         }
+    }
+
+    /// Plans a heterogeneous batch of independent strategy orders into a single atomic
+    /// Nautilus `OrderList` (`SubmitOrderList` with `grouping = "na"`).
+    ///
+    /// Every leg shares one `OrderListId` with no contingency links so Hyperliquid packs
+    /// all legs into a single WS `order` action (consuming 1 message rate-limit token).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CommandError`] if the batch is empty, exceeds [`MAX_BATCH_ORDERS`], or any
+    /// leg has invalid price, trigger, or quantity parameters.
+    pub fn plan_batch(
+        legs: &[StrategyBatchOrder],
+        ctx: &PlanContext<'_>,
+    ) -> Result<PlannedSubmission, CommandError> {
+        if legs.is_empty() || legs.len() > MAX_BATCH_ORDERS {
+            return Err(invalid(format!(
+                "Batch order requires between 1 and {MAX_BATCH_ORDERS} legs, got {}",
+                legs.len()
+            )));
+        }
+
+        let order_list_id = OrderListId::from(format!("OL-BATCH-{}", UUID4::new()).as_str());
+        let mut orders = Vec::with_capacity(legs.len());
+        let mut risk = Vec::with_capacity(legs.len());
+        let mut slippage_bps: Option<u32> = None;
+
+        for leg in legs {
+            match leg {
+                StrategyBatchOrder::Limit {
+                    side,
+                    amount,
+                    price,
+                    tif,
+                    reduce_only,
+                } => {
+                    let price_expr = parse_literal_expr(price)?;
+                    let amount_expr = parse_literal_expr(amount)?;
+                    let ref_px = reference_mid_price(ctx);
+                    let resolved_px = resolve_price(ctx.instrument, &price_expr, ref_px)?;
+                    let qty = resolve_quantity(ctx, &amount_expr, resolved_px, *reduce_only)?;
+                    let (order_tif, post_only) = match tif {
+                        Some(StrategyTimeInForce::Ioc) => (TimeInForce::Ioc, false),
+                        Some(StrategyTimeInForce::Alo) => (TimeInForce::Gtc, true),
+                        Some(StrategyTimeInForce::Gtc) | None => (TimeInForce::Gtc, false),
+                    };
+                    let cid = next_client_order_id("BLT");
+                    orders.push(OrderAny::Limit(LimitOrder::new(
+                        ctx.trader_id,
+                        ctx.strategy_id,
+                        ctx.instrument.id(),
+                        cid,
+                        *side,
+                        qty,
+                        resolved_px,
+                        order_tif,
+                        None,
+                        post_only,
+                        *reduce_only,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(order_list_id),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        UUID4::new(),
+                        ctx.ts_init,
+                    )));
+                    risk.push(ProposedRiskOrder {
+                        client_order_id: cid,
+                        instrument_id: ctx.instrument.id(),
+                        reduce_only: *reduce_only,
+                        notional: Some(order_notional(qty, resolved_px)),
+                    });
+                }
+                StrategyBatchOrder::Market {
+                    side,
+                    amount,
+                    slippage_bps: leg_slippage,
+                    reduce_only,
+                } => {
+                    let amount_expr = parse_literal_expr(amount)?;
+                    let ref_price = reference_market_price(ctx, *side)?;
+                    let qty = resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?;
+                    let cid = next_client_order_id("BMK");
+                    if let Some(bps) = leg_slippage {
+                        slippage_bps = Some(slippage_bps.map_or(*bps, |prev| prev.max(*bps)));
+                    }
+                    orders.push(OrderAny::Market(MarketOrder::new(
+                        ctx.trader_id,
+                        ctx.strategy_id,
+                        ctx.instrument.id(),
+                        cid,
+                        *side,
+                        qty,
+                        TimeInForce::Ioc,
+                        UUID4::new(),
+                        ctx.ts_init,
+                        *reduce_only,
+                        false,
+                        None,
+                        Some(order_list_id),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )));
+                    risk.push(ProposedRiskOrder {
+                        client_order_id: cid,
+                        instrument_id: ctx.instrument.id(),
+                        reduce_only: *reduce_only,
+                        notional: Some(order_notional(qty, ref_price)),
+                    });
+                }
+                StrategyBatchOrder::Stop {
+                    side,
+                    amount,
+                    trigger,
+                    limit_price,
+                    reduce_only,
+                } => {
+                    let trigger_expr = parse_literal_expr(trigger)?;
+                    let limit_expr = limit_price
+                        .as_deref()
+                        .map(parse_literal_expr)
+                        .transpose()?;
+                    let amount_expr = amount
+                        .as_deref()
+                        .map(parse_literal_expr)
+                        .transpose()?;
+                    let ref_px = reference_mid_price(ctx);
+                    let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
+                    let limit_px = limit_expr
+                        .as_ref()
+                        .map(|e| resolve_price(ctx.instrument, e, Some(trigger_px)))
+                        .transpose()?;
+                    let qty = match amount_expr.as_ref() {
+                        Some(expr) => resolve_quantity(ctx, expr, trigger_px, *reduce_only)?,
+                        None => {
+                            let pos_qty = ctx
+                                .open_position_qty
+                                .map(|(_, q)| q)
+                                .filter(|q| *q > Decimal::ZERO)
+                                .ok_or_else(|| {
+                                    CommandError::new(
+                                        "no_open_position",
+                                        "Stop order without amount requires an open position",
+                                    )
+                                })?;
+                            ctx.instrument
+                                .try_make_qty_from_decimal(pos_qty, Some(true))
+                                .map_err(invalid)?
+                        }
+                    };
+                    let effective_reduce_only = *reduce_only || amount_expr.is_none();
+                    let cid = next_client_order_id("BST");
+                    let order = match limit_px {
+                        None => OrderAny::StopMarket(StopMarketOrder::new(
+                            ctx.trader_id,
+                            ctx.strategy_id,
+                            ctx.instrument.id(),
+                            cid,
+                            *side,
+                            qty,
+                            trigger_px,
+                            TriggerType::MarkPrice,
+                            TimeInForce::Gtc,
+                            None,
+                            effective_reduce_only,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(order_list_id),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            UUID4::new(),
+                            ctx.ts_init,
+                        )),
+                        Some(lpx) => OrderAny::StopLimit(StopLimitOrder::new(
+                            ctx.trader_id,
+                            ctx.strategy_id,
+                            ctx.instrument.id(),
+                            cid,
+                            *side,
+                            qty,
+                            lpx,
+                            trigger_px,
+                            TriggerType::MarkPrice,
+                            TimeInForce::Gtc,
+                            None,
+                            false,
+                            effective_reduce_only,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(order_list_id),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            UUID4::new(),
+                            ctx.ts_init,
+                        )),
+                    };
+                    orders.push(order);
+                    risk.push(ProposedRiskOrder {
+                        client_order_id: cid,
+                        instrument_id: ctx.instrument.id(),
+                        reduce_only: effective_reduce_only,
+                        notional: Some(order_notional(qty, limit_px.unwrap_or(trigger_px))),
+                    });
+                }
+                StrategyBatchOrder::Take {
+                    side,
+                    amount,
+                    trigger,
+                    limit_price,
+                    reduce_only,
+                } => {
+                    let trigger_expr = parse_literal_expr(trigger)?;
+                    let limit_expr = limit_price
+                        .as_deref()
+                        .map(parse_literal_expr)
+                        .transpose()?;
+                    let amount_expr = parse_literal_expr(amount)?;
+                    let ref_px = reference_mid_price(ctx);
+                    let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
+                    let limit_px = limit_expr
+                        .as_ref()
+                        .map(|e| resolve_price(ctx.instrument, e, Some(trigger_px)))
+                        .transpose()?;
+                    let qty = resolve_quantity(ctx, &amount_expr, trigger_px, *reduce_only)?;
+                    let cid = next_client_order_id("BTP");
+                    let order = match limit_px {
+                        None => OrderAny::MarketIfTouched(MarketIfTouchedOrder::new(
+                            ctx.trader_id,
+                            ctx.strategy_id,
+                            ctx.instrument.id(),
+                            cid,
+                            *side,
+                            qty,
+                            trigger_px,
+                            TriggerType::MarkPrice,
+                            TimeInForce::Gtc,
+                            None,
+                            *reduce_only,
+                            false,
+                            None,
+                            None,
+                            None,
+                            Some(order_list_id),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            UUID4::new(),
+                            ctx.ts_init,
+                        )),
+                        Some(lpx) => OrderAny::LimitIfTouched(LimitIfTouchedOrder::new(
+                            ctx.trader_id,
+                            ctx.strategy_id,
+                            ctx.instrument.id(),
+                            cid,
+                            *side,
+                            qty,
+                            lpx,
+                            trigger_px,
+                            TriggerType::MarkPrice,
+                            TimeInForce::Gtc,
+                            None,
+                            false,
+                            *reduce_only,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(order_list_id),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            UUID4::new(),
+                            ctx.ts_init,
+                        )),
+                    };
+                    orders.push(order);
+                    risk.push(ProposedRiskOrder {
+                        client_order_id: cid,
+                        instrument_id: ctx.instrument.id(),
+                        reduce_only: *reduce_only,
+                        notional: Some(order_notional(qty, limit_px.unwrap_or(trigger_px))),
+                    });
+                }
+            }
+        }
+
+        let params: Params = match slippage_bps {
+            Some(bps) => serde_json::from_value(json!({
+                PARAMS_GROUPING: "na",
+                "market_order_slippage_bps": bps,
+            }))
+            .unwrap(),
+            None => serde_json::from_value(json!({
+                PARAMS_GROUPING: "na",
+            }))
+            .unwrap(),
+        };
+
+        Ok(PlannedSubmission::List {
+            orders,
+            params: Some(params),
+            risk,
+        })
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1252,4 +1593,147 @@ fn resolve_risk_quantity(
 
 fn order_notional(qty: Quantity, price: Price) -> Decimal {
     (qty.as_decimal() * price.as_decimal()).normalize()
+}
+
+fn parse_literal_expr(raw: &str) -> Result<Expr, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return Err(invalid("Expected a single decimal trade argument"));
+    }
+    let (decimal, unit) = if let Some(d) = trimmed.strip_suffix('$') {
+        (d, Unit::QuoteAmount)
+    } else if let Some(d) = trimmed.strip_suffix('%') {
+        (d, Unit::Percent)
+    } else {
+        (trimmed, Unit::Unspecified)
+    };
+    if Decimal::from_str_exact(decimal).is_err() {
+        return Err(invalid(format!("Invalid decimal trade argument: {raw:?}")));
+    }
+    Ok(Expr {
+        unit,
+        value: Expression::Number {
+            decimal: decimal.to_owned(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        identifiers::{InstrumentId, Symbol},
+        instruments::CryptoPerpetual,
+        types::Currency,
+    };
+
+    use super::*;
+
+    fn test_btc_perp() -> InstrumentAny {
+        InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+                .raw_symbol(Symbol::from("BTC"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDC())
+                .settlement_currency(Currency::USDC())
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.10"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(UnixNanos::from(1u64))
+                .ts_init(UnixNanos::from(1u64))
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn plan_batch_builds_shared_order_list_with_na_grouping_and_cumulative_risk() {
+        let inst = test_btc_perp();
+        let quote = QuoteTick::new(
+            inst.id(),
+            Price::from("49999.00"),
+            Price::from("50001.00"),
+            Quantity::from("1.0000"),
+            Quantity::from("1.0000"),
+            UnixNanos::from(1u64),
+            UnixNanos::from(1u64),
+        );
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: Some(quote),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(100_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(10u64),
+        };
+        let legs = vec![
+            StrategyBatchOrder::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                price: "49900".into(),
+                tif: Some(StrategyTimeInForce::Alo),
+                reduce_only: false,
+            },
+            StrategyBatchOrder::Limit {
+                side: OrderSide::Sell,
+                amount: "0.02".into(),
+                price: "50100".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                reduce_only: false,
+            },
+            StrategyBatchOrder::Market {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                slippage_bps: Some(15),
+                reduce_only: false,
+            },
+        ];
+        let PlannedSubmission::List {
+            orders,
+            params,
+            risk,
+        } = OrderPlanner::plan_batch(&legs, &ctx).unwrap()
+        else {
+            panic!("expected PlannedSubmission::List");
+        };
+        assert_eq!(orders.len(), 3);
+        assert_eq!(risk.len(), 3);
+        let list_id = orders[0].order_list_id().expect("shared order_list_id");
+        assert!(orders.iter().all(|o| o.order_list_id() == Some(list_id)));
+        assert!(orders[0].is_post_only());
+        assert!(!orders[1].is_post_only());
+        let p = params.expect("batch params");
+        assert_eq!(p.get_str(PARAMS_GROUPING), Some("na"));
+        assert_eq!(p.get_u64("market_order_slippage_bps"), Some(15));
+    }
+
+    #[test]
+    fn plan_batch_rejects_empty_or_oversized_batches() {
+        let inst = test_btc_perp();
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: None,
+            mark_price: None,
+            available_quote_balance: None,
+            open_position_qty: None,
+            ts_init: UnixNanos::from(10u64),
+        };
+        assert!(OrderPlanner::plan_batch(&[], &ctx).is_err());
+        let too_many: Vec<StrategyBatchOrder> = (0..=MAX_BATCH_ORDERS)
+            .map(|_| StrategyBatchOrder::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                price: "49000".into(),
+                tif: None,
+                reduce_only: false,
+            })
+            .collect();
+        assert!(OrderPlanner::plan_batch(&too_many, &ctx).is_err());
+    }
 }

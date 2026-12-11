@@ -45,8 +45,12 @@ use nautilus_model::{
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
 use nautilus_system::{controller::Controller, trader::Trader};
+use futures_util::future::join_all;
 use rust_decimal::Decimal;
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout, timeout_at},
+};
 use ustr::Ustr;
 use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
@@ -54,9 +58,11 @@ use velo_command::{
         CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchResult,
         CommandError, CommandResult, ExchangeResult, FundingPayment, InstrumentInfo,
         InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange, MarketProduct,
-        PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
-        TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
+        OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrder, PendingOrders,
+        PositionDetails, RecoveryState, RecoveryStatus, TwapCancelResult, TwapHistoryRow,
+        TwapPlacedResult,
     },
+    strategy::StrategyBatchOrder,
 };
 use velo_venues::{
     AccountProfile, CredentialsStore, OrderGate, VenueCredentials, VenueEnvironment,
@@ -1257,10 +1263,14 @@ impl LiveNodeContext {
                     self.risk_gate.admit(&cache, &risk)?;
                 }
                 let receivers = self.submit_list_via_manual_desk(orders, params)?;
-                let mut reports = Vec::with_capacity(receivers.len());
-                for (_, rx) in receivers {
-                    let ack = timeout(ORDER_ACK_TIMEOUT, rx)
-                        .await
+                let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
+                let acks = join_all(receivers.into_iter().map(|(_, rx)| async move {
+                    timeout_at(deadline, rx).await
+                }))
+                .await;
+                let mut reports = Vec::with_capacity(acks.len());
+                for ack_res in acks {
+                    let ack = ack_res
                         .map_err(|_| {
                             CommandError::new(
                                 "order_outcome_unknown",
@@ -1689,10 +1699,14 @@ impl LiveNodeContext {
                         .submit_strategy_order_list(orders, None, None, params)
                         .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
                 };
-                let mut reports = Vec::with_capacity(receivers.len());
-                for (_, rx) in receivers {
-                    let ack = timeout(ORDER_ACK_TIMEOUT, rx)
-                        .await
+                let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
+                let acks = join_all(receivers.into_iter().map(|(_, rx)| async move {
+                    timeout_at(deadline, rx).await
+                }))
+                .await;
+                let mut reports = Vec::with_capacity(acks.len());
+                for ack_res in acks {
+                    let ack = ack_res
                         .map_err(|_| {
                             CommandError::new(
                                 "order_outcome_unknown",
@@ -1722,6 +1736,181 @@ impl LiveNodeContext {
         }
 
         Ok(result)
+    }
+
+    /// Executes a TS strategy batch order (`ctx.trade.batch`) through a live
+    /// [`crate::bridge::VeloStrategyBridge`] as a single Nautilus `SubmitOrderList`.
+    ///
+    /// Hyperliquid packs all legs into ONE WebSocket `order` action (consuming 1 token from the
+    /// 2,000 msg/min WS budget), while preserving per-order SQLite intent persistence, per-order
+    /// ACK / partial rejection / denial status reporting, and `on_order_event` delivery.
+    pub async fn execute_strategy_batch(
+        &self,
+        strategy_id: StrategyId,
+        legs: &[StrategyBatchOrder],
+        instrument: &InstrumentAny,
+    ) -> Result<OrderBatchResult, CommandError> {
+        self.require_running()?;
+
+        let quote = self.query_quote(instrument).await.ok();
+        let (avail_balance, open_pos, open_pos_id) = {
+            let cache = self.cache.borrow();
+            let balance = cache
+                .account(&self.account_id)
+                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
+                .map(|m| m.as_decimal());
+            let pos = cache
+                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
+                .into_iter()
+                .find(|p| !p.quantity.is_zero())
+                .map(|p| {
+                    let side = match p.side {
+                        PositionSide::Short => OrderSide::Sell,
+                        _ => OrderSide::Buy,
+                    };
+                    ((side, p.quantity.as_decimal().abs()), p.id)
+                });
+            match pos {
+                Some((qty, pid)) => (balance, Some(qty), Some(pid)),
+                None => (balance, None, None),
+            }
+        };
+
+        let planned = OrderPlanner::plan_batch(
+            legs,
+            &PlanContext {
+                trader_id: self.trader_id,
+                strategy_id,
+                instrument,
+                quote,
+                mark_price: None,
+                available_quote_balance: avail_balance,
+                open_position_qty: open_pos,
+                ts_init: get_atomic_clock_realtime().get_time_ns(),
+            },
+        )?;
+
+        let PlannedSubmission::List {
+            orders,
+            params,
+            risk,
+        } = planned
+        else {
+            return Err(CommandError::new(
+                "internal",
+                "Batch planner produced unexpected single submission",
+            ));
+        };
+
+        {
+            let cache = self.cache.borrow();
+            self.risk_gate.admit(&cache, &risk)?;
+        }
+
+        let pos_id = if orders.iter().all(Order::is_reduce_only) {
+            open_pos_id
+        } else {
+            None
+        };
+
+        let receivers = {
+            let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                &strategy_id.inner(),
+            )
+            .ok_or_else(|| {
+                CommandError::new("strategy_not_found", "Strategy bridge is not active")
+            })?;
+            bridge
+                .submit_strategy_order_list(orders, pos_id, None, params)
+                .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+        };
+
+        let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
+        let settled = join_all(receivers.into_iter().map(|(cid, rx)| async move {
+            (cid, timeout_at(deadline, rx).await)
+        }))
+        .await;
+
+        let mut accepted = 0usize;
+        let mut filled = 0usize;
+        let mut denied = 0usize;
+        let mut rejected = 0usize;
+        let mut unknown = 0usize;
+        let mut items = Vec::with_capacity(settled.len());
+
+        for (cid, ack_res) in settled {
+            let cid_str = cid.to_string();
+            let outcome = match ack_res {
+                Ok(Ok(ManualOrderAck::Accepted { report, .. })) => {
+                    let report = report.or_else(|| self.query_order_from_cache(&cid_str));
+                    match report {
+                        Some(r) => {
+                            accepted += 1;
+                            OrderBatchOutcome::Accepted(r)
+                        }
+                        None => {
+                            unknown += 1;
+                            OrderBatchOutcome::Unknown(CommandError::new(
+                                "order_outcome_unknown",
+                                "Accepted order missing from cache",
+                            ))
+                        }
+                    }
+                }
+                Ok(Ok(ManualOrderAck::Filled { report, .. })) => {
+                    let report = report.or_else(|| self.query_order_from_cache(&cid_str));
+                    match report {
+                        Some(r) => {
+                            filled += 1;
+                            OrderBatchOutcome::Filled(r)
+                        }
+                        None => {
+                            unknown += 1;
+                            OrderBatchOutcome::Unknown(CommandError::new(
+                                "order_outcome_unknown",
+                                "Filled order missing from cache",
+                            ))
+                        }
+                    }
+                }
+                Ok(Ok(ManualOrderAck::Denied { reason, .. })) => {
+                    denied += 1;
+                    OrderBatchOutcome::Denied(denial_reason_to_cmd(&reason))
+                }
+                Ok(Ok(ManualOrderAck::Rejected { reason, .. })) => {
+                    rejected += 1;
+                    OrderBatchOutcome::Rejected(CommandError::new("order_rejected", reason))
+                }
+                Ok(Err(_)) => {
+                    unknown += 1;
+                    OrderBatchOutcome::Unknown(CommandError::new(
+                        "order_outcome_unknown",
+                        "Order acknowledgment channel closed",
+                    ))
+                }
+                Err(_) => {
+                    unknown += 1;
+                    OrderBatchOutcome::Unknown(CommandError::new(
+                        "order_outcome_unknown",
+                        "Order timed out waiting for acknowledgment",
+                    ))
+                }
+            };
+            items.push(OrderBatchItem {
+                client_order_id: cid_str,
+                outcome,
+            });
+        }
+
+        Ok(OrderBatchResult {
+            instrument: instrument.id(),
+            accepted,
+            filled,
+            denied,
+            rejected,
+            unknown,
+            orders: items,
+        })
     }
 
     /// Resolves the manual-desk-owned open position ID when `order` is `reduce_only`.

@@ -1208,4 +1208,108 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn batch_trade_validates_payload_and_supports_dependency_chaining() {
+        let mock = r#"
+            const submitted = [];
+            Deno.core.ops.op_strategy_trade = (trade, after) => {
+                const parsed = JSON.parse(trade);
+                submitted.push(`${parsed.kind}:${parsed.orders ? parsed.orders.length : 0}:${after}`);
+                return submitted.length;
+            };
+            const prepare =
+        "#;
+        let strategy = r#"
+            let batchPromise;
+            prepare({ default: {
+                on_start(ctx) {
+                    const logError = (e) => ctx.log(e.message);
+                    ctx.trade.batch({ orders: [] }).catch(logError);
+                    ctx.trade.batch({ orders: [{ kind: "limit", side: "BUY", amount: "0.01", price: "49000", bad: 1 }] }).catch(logError);
+                    batchPromise = ctx.trade.batch({
+                        orders: [
+                            { kind: "limit", side: "BUY", amount: "0.01", price: "49000", tif: "alo" },
+                            { kind: "limit", side: "SELL", amount: "0.01", price: "51000", tif: "gtc" },
+                        ],
+                    });
+                    batchPromise.then((res) => ctx.log(`batch:${res.exchange.data.accepted}/${res.exchange.data.rejected}`));
+                    ctx.trade.cancelAll({ after: batchPromise }).catch(logError);
+                    ctx.log(submitted.join(","));
+                },
+            }}, 8)[0];
+        "#;
+        let mut runtime = JsRuntime::new(RuntimeOptions::default());
+        let invoke = runtime
+            .execute_script("velo:test-batch-trade", [mock, BOOTSTRAP, strategy].concat())
+            .unwrap();
+        let invoke = as_function(&mut runtime, invoke).unwrap();
+        let mut runtime = StrategyRuntime {
+            execution_callbacks: false,
+            invoke,
+            runtime,
+            native_declarations: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            runtime.invoke("on_start", None).await.unwrap(),
+            [
+                "batch:2:0,cancel_all:0:1",
+                "Strategy batch trade requires 1 to 50 orders",
+                "Unknown strategy batch order option: bad",
+            ]
+        );
+        let partial = StrategyTradeResult::Ok {
+            data: serde_json::json!({
+                "simulated": false,
+                "exchange": {
+                    "kind": "order_batch",
+                    "data": { "accepted": 1, "rejected": 1 }
+                },
+                "limit": null,
+                "market_estimate": null,
+            }),
+            dependency_succeeded: false,
+        };
+        assert_eq!(
+            runtime.complete_trade(1, &partial).await.unwrap(),
+            ["batch:1/1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_transpiles_strategy_calling_ctx_trade_batch() {
+        let source = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                on_quote(ctx, quote) {
+                    const p = ctx.trade.batch({
+                        orders: [
+                            { kind: "limit", side: "BUY", amount: "0.01", price: quote.bid_price, tif: "alo" },
+                            { kind: "limit", side: "SELL", amount: "0.01", price: quote.ask_price, tif: "gtc" },
+                        ],
+                    });
+                    p.catch((e) => ctx.log(e.message));
+                },
+            });
+        "#;
+        let (mut runtime, callbacks, _) =
+            StrategyRuntime::new(Path::new("batch.ts"), source, None, None)
+                .await
+                .unwrap();
+        assert!(callbacks.quote);
+        let tick = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("49999.0"),
+            Price::from("50001.0"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            1u64.into(),
+            2u64.into(),
+        );
+        assert_eq!(
+            runtime.invoke_market(MarketEvent::Quote(&tick)).await.unwrap(),
+            ["Strategy trade connection is unavailable"]
+        );
+    }
 }

@@ -56,8 +56,8 @@ use velo_command::{
     ipc::{FrameError, read_frame, read_frame_sync, write_frame, write_frame_sync},
     protocol::{
         AttachedProtectionState, CommandError, CommandResult, Environment, ExchangeResult,
-        InstrumentPage, LimitResult, MarketEstimate, PendingOrders, RecoveryState, RecoveryStatus,
-        ScaleOrderOutcome,
+        InstrumentPage, LimitResult, MarketEstimate, OrderBatchItem, OrderBatchOutcome,
+        OrderBatchResult, PendingOrders, RecoveryState, RecoveryStatus, ScaleOrderOutcome,
     },
     strategy::{
         LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV,
@@ -1898,6 +1898,67 @@ fn plan_backtest_trade(
                 trigger_price: None,
             });
         }
+        StrategyTrade::Batch { orders } => {
+            let quote = cache.and_then(|c| c.quote(&instrument.id()).copied());
+            let (avail_balance, open_pos, position_id) = cache
+                .map(|c| {
+                    let balance = c
+                        .account_for_venue(&instrument.id().venue)
+                        .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
+                        .map(|m| m.as_decimal());
+                    let pos = c
+                        .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
+                        .into_iter()
+                        .find(|p| !p.quantity.is_zero())
+                        .map(|p| {
+                            let side = match p.side {
+                                nautilus_model::enums::PositionSide::Short => OrderSide::Sell,
+                                _ => OrderSide::Buy,
+                            };
+                            ((side, p.quantity.as_decimal().abs()), p.id)
+                        });
+                    match pos {
+                        Some((qty, pid)) => (balance, Some(qty), Some(pid)),
+                        None => (balance, None, None),
+                    }
+                })
+                .unwrap_or((None, None, None));
+            let planned = OrderPlanner::plan_batch(
+                orders,
+                &PlanContext {
+                    trader_id: TraderId::from("TRADER-BT"),
+                    strategy_id,
+                    instrument,
+                    quote,
+                    mark_price: None,
+                    available_quote_balance: avail_balance,
+                    open_position_qty: open_pos,
+                    ts_init: ts_event_ns.into(),
+                },
+            )?;
+            let PlannedSubmission::List {
+                orders,
+                params,
+                risk,
+            } = planned
+            else {
+                return Err(error(
+                    "internal",
+                    "Batch planner produced unexpected single submission",
+                ));
+            };
+            let pos_id = if orders.iter().all(Order::is_reduce_only) {
+                position_id
+            } else {
+                None
+            };
+            return Ok(BufferedStrategyCommand::SubmitOrderList {
+                orders,
+                position_id: pos_id,
+                params,
+                risk,
+            });
+        }
         _ => {}
     }
 
@@ -2341,6 +2402,100 @@ async fn execute_strategy_trade(
     bound: &InstrumentAny,
     trade: StrategyTrade,
 ) -> Result<(Value, bool), CommandError> {
+    if let StrategyTrade::Batch { orders } = trade {
+        let (simulated, batch) = match backend {
+            SupervisorBackend::Live {
+                environment,
+                ctx,
+                execute_enabled,
+            } => {
+                if *environment != Environment::Paper && !*execute_enabled {
+                    return Err(crate::command::unconfigured_account(*environment, "trade"));
+                }
+                let batch = ctx
+                    .execute_strategy_batch(strategy_id, &orders, bound)
+                    .await?;
+                (*environment == Environment::Paper, batch)
+            }
+            SupervisorBackend::OfflinePaperFixture => {
+                let planned = OrderPlanner::plan_batch(
+                    &orders,
+                    &PlanContext {
+                        trader_id: TraderId::from("TRADER-PAPER"),
+                        strategy_id,
+                        instrument: bound,
+                        quote: None,
+                        mark_price: None,
+                        available_quote_balance: None,
+                        open_position_qty: None,
+                        ts_init: 0.into(),
+                    },
+                )?;
+                let PlannedSubmission::List { orders, .. } = planned else {
+                    return Err(error(
+                        "internal",
+                        "Batch planner produced unexpected single submission",
+                    ));
+                };
+                let items = orders
+                    .iter()
+                    .filter_map(|o| {
+                        let report = order_to_status_report(
+                            o,
+                            nautilus_model::identifiers::AccountId::from("PAPER-001"),
+                        )?;
+                        Some(OrderBatchItem {
+                            client_order_id: o.client_order_id().to_string(),
+                            outcome: OrderBatchOutcome::Accepted(report),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let accepted = items.len();
+                (
+                    true,
+                    OrderBatchResult {
+                        instrument: bound.id(),
+                        accepted,
+                        filled: 0,
+                        denied: 0,
+                        rejected: 0,
+                        unknown: 0,
+                        orders: items,
+                    },
+                )
+            }
+            SupervisorBackend::Backtest { .. } => {
+                return Err(error(
+                    "unsupported_command",
+                    "Use TsBacktestStepHandler for historical batch execution",
+                ));
+            }
+            SupervisorBackend::OfflineUnavailable(env) => {
+                return Err(crate::command::unconfigured_account(*env, "trade"));
+            }
+        };
+        let exchange = ExchangeResult::OrderBatch(batch);
+        let dependency_succeeded = simulated || confirmed_trade(&exchange);
+
+        #[derive(serde::Serialize)]
+        struct TradeResultPayload {
+            simulated: bool,
+            exchange: Option<ExchangeResult>,
+            limit: Option<LimitResult>,
+            market_estimate: Option<MarketEstimate>,
+        }
+
+        let mut data = serde_json::to_value(TradeResultPayload {
+            simulated,
+            exchange: Some(exchange),
+            limit: None,
+            market_estimate: None,
+        })
+        .map_err(|e| error("strategy_trade_serialization_failed", e.to_string()))?;
+        normalize_strategy_data(&mut data, None);
+        return Ok((data, dependency_succeeded));
+    }
+
     let (kind, expression) = trade_expression(trade)?;
     let compiled_result = crate::command::compile_result(&expression)?;
     if compiled_result.command.action.kind() != kind
@@ -2417,6 +2572,9 @@ fn confirmed_trade(exchange: &ExchangeResult) -> bool {
     }
     match exchange {
         ExchangeResult::Order(order) => accepted(order.order_status),
+        ExchangeResult::OrderBatch(batch) => {
+            batch.denied == 0 && batch.rejected == 0 && batch.unknown == 0
+        }
         ExchangeResult::Orders(orders) => orders.iter().all(|o| accepted(o.order_status)),
         ExchangeResult::CancelBatch(batch) => {
             batch.rejected == 0 && batch.unknown == 0 && batch.not_sent == 0
@@ -2632,6 +2790,12 @@ fn trade_expression(trade: StrategyTrade) -> Result<(ActionKind, String), Comman
                 ],
             )?;
             (ActionKind::Protect, expression, false)
+        }
+        StrategyTrade::Batch { .. } => {
+            return Err(error(
+                "internal",
+                "Batch trades are planned directly without DSL text round-tripping",
+            ));
         }
     };
     if reduce_only {

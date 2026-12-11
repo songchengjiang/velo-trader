@@ -511,3 +511,142 @@ export default VeloStrategy({
 
     daemon.stop();
 }
+
+#[test]
+fn e2e_ts_strategy_batch_orders_work_in_backtest_and_paper() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    fs::write(
+        strat_dir.join("batch_trader.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let placed = false;
+
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (!placed) {
+      placed = true;
+      void ctx.trade
+        .batch({
+          orders: [
+            { kind: "market", side: "BUY", amount: "0.01000" },
+            { kind: "market", side: "BUY", amount: "0.02000" },
+          ],
+        })
+        .then((reply) => {
+          const ex = reply.exchange;
+          ctx.log(
+            `batch_reply kind=${ex?.kind} accepted=${ex?.data?.accepted} filled=${ex?.data?.filled} total=${ex?.data?.orders?.length}`,
+          );
+        })
+        .catch((err) => {
+          ctx.log(`batch_err ${String(err)}`);
+        });
+    }
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      ctx.log(`batch_filled ${ev.order_side} ${ev.last_qty}`);
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // 1. Paper LiveNode with real TS strategy calling `ctx.trade.batch(...)`
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(&strat_dir),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, start_ev) = daemon.cli("strat start batch_trader for btc");
+    let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let run = daemon.strategy_until(&run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "batch_reply kind=order_batch accepted=0 filled=2 total=2")
+                && logs
+                    .iter()
+                    .filter(|l| l.as_str().is_some_and(|s| s.starts_with("batch_filled BUY")))
+                    .count()
+                    >= 2
+        })
+    });
+    let logs: Vec<&str> = run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs.contains(&"batch_reply kind=order_batch accepted=0 filled=2 total=2"),
+        "Expected structured order_batch reply in TS strategy: {logs:?}"
+    );
+
+    let (_, pos_ev) = daemon.cli("query positions");
+    let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1, "Expected net 0.03 BTC position: {positions:?}");
+    assert_eq!(positions[0]["quantity"], "0.03000");
+
+    let (_, stop_ev) = daemon.cli(&format!("strat stop {run_id}"));
+    assert_eq!(stop_ev["result"]["exchange"]["data"][0]["state"], "stopped");
+    daemon.stop();
+
+    // 2. BacktestEngine with the exact same TS strategy (`ctx.trade.batch(...)`)
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("batch_bt.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 1000, "100.0", "101.0"),
+            (T0 + 2000, "100.0", "102.0"),
+        ],
+    );
+    let bt_daemon = E2eDaemon::spawn(Environment::Backtest, &["--execute"], Some(&strat_dir), &[]);
+    bt_daemon.cli("bt account balance 10000");
+    bt_daemon.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 3000
+    ));
+    let (_, bt_start_ev) = bt_daemon.cli("strat start batch_trader for btc");
+    let bt_run_id = bt_start_ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt_daemon.cli("bt start");
+    let finished = bt_daemon.event("backtest_finished");
+    assert_eq!(finished["status"]["state"], "completed", "{finished}");
+    assert_eq!(finished["summary"]["fills_count"], 2, "{finished}");
+
+    let bt_run = bt_daemon.strategy_until(&bt_run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .filter(|l| l.as_str().is_some_and(|s| s.starts_with("batch_filled BUY")))
+                .count()
+                == 2
+        })
+    });
+    let bt_logs: Vec<&str> = bt_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_logs.contains(&"batch_filled BUY 0.01000") && bt_logs.contains(&"batch_filled BUY 0.02000"),
+        "Both batch legs must fill in BacktestEngine: {bt_logs:?}"
+    );
+    bt_daemon.stop();
+}

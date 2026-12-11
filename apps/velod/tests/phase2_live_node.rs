@@ -30,6 +30,7 @@ use nautilus_model::{
     enums::{AccountType, OrderSide, TimeInForce, TradingState},
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
+    instruments::Instrument,
     orders::{LimitOrder, Order, OrderAny},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
@@ -79,6 +80,7 @@ struct MockVenueState {
     leverage: AtomicU64,
     verify_sqlite_on_order: Mutex<Option<std::path::PathBuf>>,
     sqlite_missing_at_venue_recv: AtomicU64,
+    reject_price_exact: Mutex<Option<String>>,
 }
 
 impl MockVenueState {
@@ -93,6 +95,7 @@ impl MockVenueState {
             leverage: AtomicU64::new(5),
             verify_sqlite_on_order: Mutex::new(None),
             sqlite_missing_at_venue_recv: AtomicU64::new(0),
+            reject_price_exact: Mutex::new(None),
         })
     }
 
@@ -452,6 +455,14 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             .and_then(Value::as_str)
                                             .unwrap_or("50000.0")
                                             .to_owned();
+                                        let reject_target =
+                                            state.reject_price_exact.lock().unwrap().clone();
+                                        if reject_target.as_deref() == Some(limit_px.as_str()) {
+                                            statuses.push(json!({
+                                                "error": "Post only order would have immediately matched"
+                                            }));
+                                            continue;
+                                        }
                                         let sz = o
                                             .get("s")
                                             .and_then(Value::as_str)
@@ -493,10 +504,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             "statusTimestamp": 1_700_000_000_000u64
                                         }));
                                     }
-                                    ws_pushes.push(json!({
-                                        "channel": "orderUpdates",
-                                        "data": updates
-                                    }));
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
                                     json!({
                                         "status": "ok",
                                         "response": {
@@ -1219,6 +1232,196 @@ fn persistence_fence_blocks_venue_submission_on_sqlite_write_failure() {
                 actions_before,
                 "Order with failed SQLite persistence must NEVER be sent to the venue"
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn batch_order_list_sends_single_ws_action_with_persistence_and_partial_rejection() {
+    use velo_command::{
+        protocol::OrderBatchOutcome,
+        strategy::{StrategyBatchOrder, StrategyExecutionEvent, StrategyTimeInForce},
+    };
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_for_venue = db_path.clone();
+
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        *state.verify_sqlite_on_order.lock().unwrap() = Some(db_path_for_venue);
+        *state.reject_price_exact.lock().unwrap() = Some("49200".to_owned());
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let sid = StrategyId::from("VELO-STRAT-BATCH-TEST");
+            let (market_tx, _market_rx) = mpsc::channel(64);
+            let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            let legs = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49000".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                // This leg matches reject_price_exact = "49200" -> venue rejects ONLY this leg!
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49200".into(),
+                    tif: Some(StrategyTimeInForce::Alo),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    price: "51000".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    price: "51100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+
+            let db = ctx.intent_db().unwrap();
+            let writes_before = db.write_count();
+            let intents_before = db.list_order_intents().unwrap().len();
+            let batch = ctx.execute_strategy_batch(sid, &legs, &btc).await.unwrap();
+            assert_eq!(batch.orders.len(), 5);
+            assert_eq!(batch.accepted, 4, "expected 4 accepted legs: {batch:?}");
+            assert_eq!(batch.rejected, 1, "expected 1 rejected leg: {batch:?}");
+            assert_eq!(batch.denied, 0);
+            assert_eq!(batch.unknown, 0);
+
+            // Verify exact per-leg statuses and error reporting
+            assert!(matches!(batch.orders[0].outcome, OrderBatchOutcome::Accepted(_)));
+            assert!(matches!(batch.orders[1].outcome, OrderBatchOutcome::Accepted(_)));
+            match &batch.orders[2].outcome {
+                OrderBatchOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "order_rejected");
+                    assert!(err.message.contains("Post only"));
+                }
+                other => panic!("expected leg 2 Rejected, got {other:?}"),
+            }
+            assert!(matches!(batch.orders[3].outcome, OrderBatchOutcome::Accepted(_)));
+            assert!(matches!(batch.orders[4].outcome, OrderBatchOutcome::Accepted(_)));
+
+            // 1. Verify Hyperliquid received ALL 5 orders in ONE single WS `order` action!
+            let order_actions: Vec<Value> = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .collect();
+            assert_eq!(
+                order_actions.len(),
+                1,
+                "5-order batch must consume exactly 1 WS order action, got {}",
+                order_actions.len()
+            );
+            assert_eq!(order_actions[0]["grouping"].as_str(), Some("na"));
+            let wire_orders = order_actions[0]["orders"].as_array().unwrap();
+            assert_eq!(wire_orders.len(), 5);
+
+            // 2. Verify persistence fence ensured ALL 5 intents were in SQLite BEFORE WS frame arrived
+            assert_eq!(
+                state_check
+                    .sqlite_missing_at_venue_recv
+                    .load(Ordering::SeqCst),
+                0
+            );
+
+            // 3. Verify rejected leg intent was cleaned up from SQLite (`on_order_rejected` ->
+            //    `cleanup_terminal`), leaving +4 accepted intents with exact wire cloids, and
+            //    total SQLite writes = 5 `add_order` + 1 `delete_order` (zero writes on the 4 ACKs).
+            let intents = db.list_order_intents().unwrap();
+            assert_eq!(
+                intents.len() - intents_before,
+                4,
+                "Rejected leg intent must be deleted from SQLite, leaving 4 new accepted intents"
+            );
+            assert_eq!(
+                db.write_count() - writes_before,
+                6,
+                "5 add_order + 1 delete_order (rejected leg) = 6 writes; 4 ACKs perform 0 writes"
+            );
+            let rejected_cid = ClientOrderId::from(batch.orders[2].client_order_id.as_str());
+            assert!(
+                intents.iter().all(|r| r.client_order_id != rejected_cid),
+                "Rejected leg intent must not remain in SQLite"
+            );
+            for idx in [0usize, 1, 3, 4] {
+                let cid = ClientOrderId::from(batch.orders[idx].client_order_id.as_str());
+                let wire_cloid = wire_orders[idx]["c"].as_str().unwrap();
+                let row = intents
+                    .iter()
+                    .find(|r| r.client_order_id == cid)
+                    .expect("accepted batch leg intent must exist in SQLite");
+                assert_eq!(row.cloid, wire_cloid);
+            }
+
+            // 4. Verify strategy execution callback channel received 4 OrderAccepted + 1 OrderRejected
+            let mut accepted_evts = 0usize;
+            let mut rejected_evts = 0usize;
+            while let Ok(ev) = exec_rx.try_recv() {
+                match ev {
+                    StrategyExecutionEvent::OrderAccepted(_) => accepted_evts += 1,
+                    StrategyExecutionEvent::OrderRejected(_) => rejected_evts += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(accepted_evts, 4);
+            assert_eq!(rejected_evts, 1);
+
+            ctx.remove_strategy(&sid).unwrap();
             Ok(())
         })
         .await
