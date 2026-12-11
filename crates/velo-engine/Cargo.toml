@@ -1,0 +1,32 @@
+[package]
+name = "velo-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ahash.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+nautilus-backtest.workspace = true
+nautilus-common.workspace = true
+nautilus-core.workspace = true
+nautilus-execution = { workspace = true, features = ["simulation"] }
+nautilus-model.workspace = true
+nautilus-risk.workspace = true
+nautilus-trading.workspace = true
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+ustr.workspace = true
+velo-command.workspace = true
+velo-replay.workspace = true
+velo-venues.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time", "net"] }

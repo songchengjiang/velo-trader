@@ -1,7 +1,7 @@
 use std::{
     env,
     fs::{self, TryLockError},
-    io,
+    io::{self, Read, Seek, SeekFrom, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{
         ffi::OsStrExt,
@@ -16,6 +16,7 @@ use super::Endpoint;
 
 pub type LocalClient = UnixStream;
 pub type LocalConnection = UnixStream;
+pub type SyncLocalClient = std::os::unix::net::UnixStream;
 
 pub struct LocalListener {
     socket: Option<UnixListener>,
@@ -31,7 +32,7 @@ impl LocalListener {
         let _binding = lock_socket_parent(&path)?;
         let lock_path = lock_path_for_socket(&path);
         let lock_preexisted = lock_path.try_exists()?;
-        let lifetime_lock = acquire_lifetime_lock(&path)?;
+        let mut lifetime_lock = acquire_lifetime_lock(&path)?;
         let cleanup_new_lock = |lock_file: fs::File| {
             // Remove a newly created lockfile while still holding `lock_socket_parent` and
             // before releasing `lifetime_lock` so a subsequent retry does not mistake an
@@ -41,7 +42,14 @@ impl LocalListener {
             }
             drop(lock_file);
         };
-        if let Err(error) = remove_stale_socket(&path, lock_preexisted) {
+        let recorded_identity = match read_recorded_socket_identity(&mut lifetime_lock) {
+            Ok(identity) => identity,
+            Err(error) => {
+                cleanup_new_lock(lifetime_lock);
+                return Err(error);
+            }
+        };
+        if let Err(error) = remove_stale_socket(&path, recorded_identity) {
             cleanup_new_lock(lifetime_lock);
             return Err(error);
         }
@@ -61,6 +69,14 @@ impl LocalListener {
             }
         };
         if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+            drop(socket);
+            if socket_identity(&path).is_ok_and(|id| id == identity) {
+                let _ = fs::remove_file(&path);
+            }
+            cleanup_new_lock(lifetime_lock);
+            return Err(error);
+        }
+        if let Err(error) = write_recorded_socket_identity(&mut lifetime_lock, identity) {
             drop(socket);
             if socket_identity(&path).is_ok_and(|id| id == identity) {
                 let _ = fs::remove_file(&path);
@@ -93,6 +109,12 @@ impl Drop for LocalListener {
         drop(self.socket.take());
         if socket_identity(&self.path).is_ok_and(|identity| identity == self.identity) {
             let _ = fs::remove_file(&self.path);
+        }
+        // Truncate the recorded `(dev, ino)` provenance record while still holding both
+        // `lock_socket_parent` and `lifetime_lock` so a clean PR4 stop followed by a rollback to
+        // a legacy pre-PR4 daemon cannot match stale provenance.
+        if let Some(lock_file) = self.lifetime_lock.as_mut() {
+            clear_recorded_socket_identity(lock_file);
         }
         // Release the exclusive lifetime lock before releasing `lock_socket_parent`.
         // Intentionally do not unlink `<endpoint>.lock` to prevent flock unlink-inode races.
@@ -137,6 +159,28 @@ pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
         Ok(Err(error)) => Err(error),
         Err(_) => Ok(true),
     }
+}
+
+pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
+    let stream = std::os::unix::net::UnixStream::connect(socket_path(endpoint, false)?)?;
+    stream.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let result: io::Result<std::os::unix::net::UnixStream> = (|| {
+        let _guard = runtime.enter();
+        let async_stream = UnixStream::from_std(stream)?;
+        verify_peer(&async_stream)?;
+        async_stream.into_std()
+    })();
+    if tokio::runtime::Handle::try_current().is_ok() {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
+    let stream = result?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 fn current_uid() -> u32 {
@@ -263,7 +307,40 @@ fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
     Ok((info.dev(), info.ino()))
 }
 
-fn remove_stale_socket(path: &Path, lock_preexisted: bool) -> io::Result<()> {
+fn read_recorded_socket_identity(lock_file: &mut fs::File) -> io::Result<Option<(u64, u64)>> {
+    lock_file.seek(SeekFrom::Start(0))?;
+    let mut content = String::new();
+    lock_file.read_to_string(&mut content)?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some((dev, ino)) = trimmed.split_once(':') else {
+        return Ok(None);
+    };
+    match (dev.parse::<u64>(), ino.parse::<u64>()) {
+        (Ok(dev), Ok(ino)) => Ok(Some((dev, ino))),
+        _ => Ok(None),
+    }
+}
+
+fn write_recorded_socket_identity(
+    lock_file: &mut fs::File,
+    identity: (u64, u64),
+) -> io::Result<()> {
+    lock_file.seek(SeekFrom::Start(0))?;
+    lock_file.set_len(0)?;
+    writeln!(lock_file, "{}:{}", identity.0, identity.1)?;
+    lock_file.flush()
+}
+
+fn clear_recorded_socket_identity(lock_file: &mut fs::File) {
+    let _ = lock_file.seek(SeekFrom::Start(0));
+    let _ = lock_file.set_len(0);
+    let _ = lock_file.flush();
+}
+
+fn remove_stale_socket(path: &Path, recorded_identity: Option<(u64, u64)>) -> io::Result<()> {
     let identity = match socket_identity(path) {
         Ok(identity) => identity,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -272,7 +349,7 @@ fn remove_stale_socket(path: &Path, lock_preexisted: bool) -> io::Result<()> {
     match probe_unix_socket_nonblocking(path) {
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
             #[cfg(target_os = "macos")]
-            if !lock_preexisted {
+            if recorded_identity != Some(identity) {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     format!(
@@ -283,7 +360,7 @@ fn remove_stale_socket(path: &Path, lock_preexisted: bool) -> io::Result<()> {
                 ));
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = lock_preexisted;
+            let _ = recorded_identity;
 
             if socket_identity(path)? == identity {
                 return fs::remove_file(path);
@@ -421,7 +498,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn pr4_stale_socket_with_preexisting_lockfile_is_cleaned_up_on_bind() {
+    async fn pr4_crashed_stale_socket_matching_recorded_identity_is_cleaned_up_on_bind() {
         let namespace = format!("unix-stale-pr4-{}", std::process::id());
         let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
         let path = socket_path(&endpoint, true).unwrap();
@@ -429,22 +506,78 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&lock_path);
 
-        // Establish a PR4+ lockfile via a normal bind/drop cycle.
-        let initial = LocalListener::bind(&endpoint).unwrap();
-        drop(initial);
-        assert!(lock_path.exists());
-        assert!(!path.exists());
-
-        // Simulate a crashed PR4+ daemon leaving behind a stale socket alongside `<endpoint>.lock`.
+        // Simulate a crashed PR4+ daemon: `<endpoint>.sock` remains on disk and `<endpoint>.lock`
+        // contains its matching `(dev, ino)` while the OS released the flock upon process crash.
         let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
         drop(stale);
+        let stale_identity = socket_identity(&path).unwrap();
+        let mut lock_file = acquire_lifetime_lock(&path).unwrap();
+        write_recorded_socket_identity(&mut lock_file, stale_identity).unwrap();
+        drop(lock_file);
+
         assert!(path.exists());
+        assert!(lock_path.exists());
         assert!(!endpoint_in_use(&endpoint).await.unwrap());
 
         let listener = LocalListener::bind(&endpoint).unwrap();
         assert!(endpoint_in_use(&endpoint).await.unwrap());
         drop(listener);
         assert!(!endpoint_in_use(&endpoint).await.unwrap());
+        assert_eq!(fs::metadata(&lock_path).unwrap().len(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pr4_clean_stop_then_legacy_rollback_socket_is_protected_on_macos() {
+        let namespace = format!("unix-rollback-legacy-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let path = socket_path(&endpoint, true).unwrap();
+        let lock_path = lock_path_for_socket(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+
+        // 1. PR4+ start followed by clean PR4+ stop leaves an empty `<endpoint>.lock` on disk.
+        let initial = LocalListener::bind(&endpoint).unwrap();
+        drop(initial);
+        assert!(!path.exists());
+        assert!(lock_path.exists());
+        assert_eq!(fs::metadata(&lock_path).unwrap().len(), 0);
+
+        // 2. Rollback to a legacy pre-PR4 daemon binding `<endpoint>.sock` without touching `.lock`.
+        let legacy = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(legacy);
+        assert!(path.exists());
+
+        #[cfg(target_os = "macos")]
+        {
+            let Err(err) = LocalListener::bind(&endpoint) else {
+                panic!(
+                    "macOS must refuse to unlink legacy rollback socket whose inode is not recorded in .lock"
+                );
+            };
+            assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+            assert!(
+                err.to_string()
+                    .contains("could not be proven stale on macOS")
+            );
+            assert!(
+                path.exists(),
+                "legacy rollback socket must not be unlinked on macOS"
+            );
+            assert_eq!(
+                fs::metadata(&lock_path).unwrap().len(),
+                0,
+                "existing empty lockfile must remain untouched on refusal"
+            );
+            let _ = fs::remove_file(&path);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let listener = LocalListener::bind(&endpoint).unwrap();
+            assert!(endpoint_in_use(&endpoint).await.unwrap());
+            drop(listener);
+            assert!(!endpoint_in_use(&endpoint).await.unwrap());
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

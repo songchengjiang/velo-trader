@@ -35,7 +35,7 @@ use velo_command::{
 };
 
 use crate::{
-    connection::Connection,
+    channel::SharedChannel,
     indicators::{IndicatorRegistry, Input},
 };
 
@@ -59,10 +59,10 @@ fn op_strategy_query(
     // exceed the range serde_v8 treats as integers for tagged enum inputs.
     let query = serde_json::from_str::<StrategyQuery>(&query)
         .map_err(|error| JsErrorBox::type_error(format!("Invalid strategy query: {error}")))?;
-    let connection = state
-        .try_borrow::<Connection>()
+    let channel = state
+        .try_borrow::<SharedChannel>()
         .ok_or_else(|| JsErrorBox::generic("Strategy query connection is unavailable"))?;
-    connection
+    channel
         .borrow_mut()
         .query(query)
         .map_err(|error| JsErrorBox::generic(error.to_string()))
@@ -76,10 +76,10 @@ fn op_strategy_trade(
 ) -> Result<u32, JsErrorBox> {
     let trade = serde_json::from_str::<StrategyTrade>(&trade)
         .map_err(|error| JsErrorBox::type_error(format!("Invalid strategy trade: {error}")))?;
-    let connection = state
-        .try_borrow::<Connection>()
+    let channel = state
+        .try_borrow::<SharedChannel>()
         .ok_or_else(|| JsErrorBox::generic("Strategy trade connection is unavailable"))?;
-    connection
+    channel
         .borrow_mut()
         .trade(trade, (after != 0).then_some(after))
         .map_err(|error| JsErrorBox::generic(error.to_string()))
@@ -133,7 +133,7 @@ impl StrategyRuntime {
     pub async fn new(
         path: &Path,
         source: &str,
-        connection: Option<Connection>,
+        channel: Option<SharedChannel>,
         indicators: Option<PathBuf>,
     ) -> Result<
         (
@@ -152,13 +152,11 @@ impl StrategyRuntime {
             ..Default::default()
         })
         .map_err(|error| error.to_string())?;
-        let pending_trade_limit = connection
-            .as_ref()
-            .map_or(SIMULATED_PENDING_TRADES, |pipes| {
-                pipes.borrow().pending_trade_limit
-            });
-        if let Some(connection) = connection {
-            runtime.op_state().borrow_mut().put(connection);
+        let pending_trade_limit = channel.as_ref().map_or(SIMULATED_PENDING_TRADES, |ch| {
+            ch.borrow().pending_trade_limit()
+        });
+        if let Some(channel) = channel {
+            runtime.op_state().borrow_mut().put(channel);
         }
         runtime
             .op_state()
@@ -412,7 +410,7 @@ fn transpile(path: &Path, source: &str) -> Result<String, String> {
     Ok(Codegen::new().build(&program).code)
 }
 
-pub(super) fn read_source(path: &Path) -> Result<String, String> {
+pub fn read_source(path: &Path) -> Result<String, String> {
     let file =
         File::open(path).map_err(|error| format!("Could not open strategy source: {error}"))?;
     let mut source = String::new();
@@ -1241,7 +1239,10 @@ mod tests {
         "#;
         let mut runtime = JsRuntime::new(RuntimeOptions::default());
         let invoke = runtime
-            .execute_script("velo:test-batch-trade", [mock, BOOTSTRAP, strategy].concat())
+            .execute_script(
+                "velo:test-batch-trade",
+                [mock, BOOTSTRAP, strategy].concat(),
+            )
             .unwrap();
         let invoke = as_function(&mut runtime, invoke).unwrap();
         let mut runtime = StrategyRuntime {
@@ -1308,7 +1309,10 @@ mod tests {
             2u64.into(),
         );
         assert_eq!(
-            runtime.invoke_market(MarketEvent::Quote(&tick)).await.unwrap(),
+            runtime
+                .invoke_market(MarketEvent::Quote(&tick))
+                .await
+                .unwrap(),
             ["Strategy trade connection is unavailable"]
         );
     }
@@ -1358,5 +1362,70 @@ mod tests {
                 "Strategy batch stop order requires an explicit amount",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn shared_channel_handles_sync_queries_trades_and_pending_limit() {
+        use std::{cell::RefCell, io};
+
+        use crate::channel::StrategyHostChannel;
+
+        struct MockChannel {
+            limit: usize,
+            next_id: u32,
+            queries: Vec<StrategyQuery>,
+            trades: Vec<(StrategyTrade, Option<u32>)>,
+        }
+
+        impl StrategyHostChannel for MockChannel {
+            fn pending_trade_limit(&self) -> usize {
+                self.limit
+            }
+
+            fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
+                self.queries.push(query);
+                Ok(StrategyQueryResult::Ok {
+                    data: json!({ "state": "ready" }),
+                })
+            }
+
+            fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.trades.push((trade, after));
+                Ok(id)
+            }
+        }
+
+        let mock = Rc::new(RefCell::new(MockChannel {
+            limit: 1,
+            next_id: 1,
+            queries: Vec::new(),
+            trades: Vec::new(),
+        }));
+        let channel: SharedChannel = mock.clone();
+        let source = r#"
+            export default {
+                on_start(ctx) {
+                    const status = ctx.query.status();
+                    ctx.log(`status:${status.state}`);
+                    ctx.trade.market({ side: "BUY", amount: "0.01" });
+                    ctx.trade.cancelAll().catch((e) => ctx.log(e.message));
+                },
+            };
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("channel.ts"), source, Some(channel), None)
+                .await
+                .unwrap();
+        let logs = runtime.invoke("on_start", None).await.unwrap();
+        assert_eq!(
+            logs,
+            ["status:ready", "At most 1 strategy trades may be pending"]
+        );
+        let state = mock.borrow();
+        assert_eq!(state.queries.len(), 1);
+        assert_eq!(state.trades.len(), 1);
+        assert_eq!(state.trades[0].1, None);
     }
 }

@@ -6,9 +6,7 @@
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::QuoteTick,
-    enums::{
-        ContingencyType, OrderSide, TimeInForce, TrailingOffsetType, TriggerType,
-    },
+    enums::{ContingencyType, OrderSide, TimeInForce, TrailingOffsetType, TriggerType},
     identifiers::{ClientOrderId, OrderListId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
     orders::{
@@ -344,10 +342,7 @@ impl OrderPlanner {
                         ));
                     }
                     let trigger_expr = parse_literal_expr(trigger)?;
-                    let limit_expr = limit_price
-                        .as_deref()
-                        .map(parse_literal_expr)
-                        .transpose()?;
+                    let limit_expr = limit_price.as_deref().map(parse_literal_expr).transpose()?;
                     let amount_expr = parse_literal_expr(amount)?;
                     let ref_px = reference_mid_price(ctx);
                     let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
@@ -449,10 +444,7 @@ impl OrderPlanner {
                     reduce_only,
                 } => {
                     let trigger_expr = parse_literal_expr(trigger)?;
-                    let limit_expr = limit_price
-                        .as_deref()
-                        .map(parse_literal_expr)
-                        .transpose()?;
+                    let limit_expr = limit_price.as_deref().map(parse_literal_expr).transpose()?;
                     let amount_expr = parse_literal_expr(amount)?;
                     let ref_px = reference_mid_price(ctx);
                     let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
@@ -585,7 +577,8 @@ impl OrderPlanner {
         validate_slippage_bps(slippage_bps)?;
         let ref_price = reference_market_price(ctx, side)?;
         let qty = if is_risk {
-            let stop_expr = risk_stop.ok_or_else(|| invalid("Risk sizing requires a stop price"))?;
+            let stop_expr =
+                risk_stop.ok_or_else(|| invalid("Risk sizing requires a stop price"))?;
             let stop_px = resolve_price(ctx.instrument, stop_expr, Some(ref_price))?;
             resolve_risk_quantity(ctx.instrument, amount, ref_price, stop_px)?
         } else {
@@ -593,13 +586,8 @@ impl OrderPlanner {
         };
 
         let entry_cid = next_client_order_id("MKT");
-        let (budget_notional, buy_cap) = market_budget_notional_and_cap(
-            ctx.instrument,
-            side,
-            qty,
-            ref_price,
-            slippage_bps,
-        );
+        let (budget_notional, buy_cap) =
+            market_budget_notional_and_cap(ctx.instrument, side, qty, ref_price, slippage_bps);
         let mut params_obj = serde_json::Map::new();
         if let Some(bps) = slippage_bps {
             params_obj.insert("market_order_slippage_bps".to_owned(), json!(bps));
@@ -824,7 +812,8 @@ impl OrderPlanner {
         let mut orders = vec![parent];
 
         if let (Some(sl_expr), Some(cid)) = (sl, sl_cid) {
-            let trigger_px = resolve_offset_price(ctx.instrument, sl_expr, entry_price, entry_side, false)?;
+            let trigger_px =
+                resolve_offset_price(ctx.instrument, sl_expr, entry_price, entry_side, false)?;
             let linked = tp_cid.map(|other| vec![other]);
             let contingency = if tp_cid.is_some() {
                 Some(ContingencyType::Oco)
@@ -861,7 +850,8 @@ impl OrderPlanner {
         }
 
         if let (Some(tp_expr), Some(cid)) = (tp, tp_cid) {
-            let trigger_px = resolve_offset_price(ctx.instrument, tp_expr, entry_price, entry_side, true)?;
+            let trigger_px =
+                resolve_offset_price(ctx.instrument, tp_expr, entry_price, entry_side, true)?;
             let linked = sl_cid.map(|other| vec![other]);
             let contingency = if sl_cid.is_some() {
                 Some(ContingencyType::Oco)
@@ -1227,7 +1217,11 @@ impl OrderPlanner {
             .literal()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| (2..=MAX_SCALE_ORDERS).contains(&n))
-            .ok_or_else(|| invalid(format!("Scale slices must be between 2 and {MAX_SCALE_ORDERS}")))?;
+            .ok_or_else(|| {
+                invalid(format!(
+                    "Scale slices must be between 2 and {MAX_SCALE_ORDERS}"
+                ))
+            })?;
         let ref_px = reference_mid_price(ctx);
         let from_px = resolve_price(ctx.instrument, from_expr, ref_px)?;
         let to_px = resolve_price(ctx.instrument, to_expr, ref_px)?;
@@ -1324,7 +1318,9 @@ impl OrderPlanner {
         }
 
         if orders.is_empty() {
-            return Err(invalid("Scale quantity is too small to split across slices"));
+            return Err(invalid(
+                "Scale quantity is too small to split across slices",
+            ));
         }
 
         Ok(PlannedSubmission::List {
@@ -1346,9 +1342,9 @@ impl OrderPlanner {
         let activation = activation_price
             .map(|e| resolve_price(ctx.instrument, e, ref_px))
             .transpose()?;
-        let sizing_px = activation
-            .or(ref_px)
-            .ok_or_else(|| invalid("Trailing stop requires a market quote or activation price for sizing"))?;
+        let sizing_px = activation.or(ref_px).ok_or_else(|| {
+            invalid("Trailing stop requires a market quote or activation price for sizing")
+        })?;
         let qty = resolve_quantity(ctx, amount, sizing_px, reduce_only)?;
 
         let lit = retracement
@@ -1547,9 +1543,7 @@ fn resolve_price(
     if raw <= Decimal::ZERO {
         return Err(invalid("Price must be positive"));
     }
-    instrument
-        .try_make_price_from_decimal(raw)
-        .map_err(invalid)
+    instrument.try_make_price_from_decimal(raw).map_err(invalid)
 }
 
 fn resolve_offset_price(
@@ -1577,9 +1571,7 @@ fn resolve_offset_price(
     if raw <= Decimal::ZERO {
         return Err(invalid("Protection trigger price must be positive"));
     }
-    instrument
-        .try_make_price_from_decimal(raw)
-        .map_err(invalid)
+    instrument.try_make_price_from_decimal(raw).map_err(invalid)
 }
 
 fn resolve_quantity(
@@ -1620,8 +1612,8 @@ fn resolve_quantity(
             }
         }
         Unit::QuoteAmount => {
-            let money = Money::from_decimal_exact(val, ctx.instrument.quote_currency())
-                .map_err(invalid)?;
+            let money =
+                Money::from_decimal_exact(val, ctx.instrument.quote_currency()).map_err(invalid)?;
             money.as_decimal() / price.as_decimal()
         }
         Unit::Quantity | Unit::Scalar | Unit::Unspecified => val,
@@ -1968,8 +1960,7 @@ mod tests {
             ],
             &ctx,
         )
-        .expect("boundary 0 and 10_000 bps must succeed")
-        else {
+        .expect("boundary 0 and 10_000 bps must succeed") else {
             panic!("expected PlannedSubmission::List");
         };
 

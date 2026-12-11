@@ -106,12 +106,56 @@ pub fn lossy_log_path(path: &OsStr) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string_lossy().into_owned())
 }
 
+/// Default Nautilus-format order submission/modification rate limit (`<limit>/<HH:MM:SS>`).
+pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
+
 /// Parses a positive risk-limit decimal string using the exact `rust_decimal::Decimal::from_str_exact`
-/// parser used by `velod` CLI flags (rejecting scientific notation like `1e3` and leading `_`).
+/// parser used by `velod` CLI flags (rejecting surrounding whitespace, scientific notation like
+/// `1e3`, and leading `_`).
 pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
-    Decimal::from_str_exact(input.trim())
+    Decimal::from_str_exact(input)
         .ok()
         .filter(|amount| *amount > Decimal::ZERO)
+}
+
+/// Validates a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) with a positive limit,
+/// valid minutes/seconds (`00..59`), and positive total interval duration.
+pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let invalid = || {
+        format!(
+            "Invalid rate limit '{trimmed}' (expected <limit>/<HH:MM:SS> with positive limit and interval, e.g. {DEFAULT_ORDER_RATE_LIMIT})"
+        )
+    };
+    let (limit_str, interval) = trimmed.split_once('/').ok_or_else(invalid)?;
+    let limit = limit_str.parse::<usize>().map_err(|_| invalid())?;
+    if limit == 0 {
+        return Err(invalid());
+    }
+    let mut parts = interval.split(':');
+    let hours = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let minutes = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let seconds = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() || minutes >= 60 || seconds >= 60 {
+        return Err(invalid());
+    }
+    let interval_secs = hours
+        .checked_mul(3_600)
+        .and_then(|h| minutes.checked_mul(60).and_then(|m| h.checked_add(m)))
+        .and_then(|hm| hm.checked_add(seconds))
+        .filter(|&total| total > 0)
+        .ok_or_else(invalid)?;
+    let _ = interval_secs;
+    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -789,12 +833,39 @@ mod tests {
         let thousand = parse_risk_decimal("1000").unwrap();
         assert_eq!(parse_risk_decimal("1_000"), Some(thousand));
         assert_eq!(parse_risk_decimal("1000.00"), Some(thousand));
-        assert_eq!(parse_risk_decimal(" 1_000.0_0 "), Some(thousand));
+        assert_eq!(parse_risk_decimal("1_000.0_0"), Some(thousand));
+        assert_eq!(parse_risk_decimal(" 1000 "), None);
         assert_eq!(parse_risk_decimal("1e3"), None);
         assert_eq!(parse_risk_decimal("_1000"), None);
         assert_eq!(parse_risk_decimal("0"), None);
         assert_eq!(parse_risk_decimal("-100"), None);
         assert_eq!(parse_risk_decimal("abc"), None);
+    }
+
+    #[test]
+    fn validate_order_rate_limit_checks_syntax_bounds_and_positive_duration() {
+        assert_eq!(
+            validate_order_rate_limit("100/00:00:01").unwrap(),
+            "100/00:00:01"
+        );
+        assert_eq!(
+            validate_order_rate_limit(" 400/00:01:30 ").unwrap(),
+            "400/00:01:30"
+        );
+        for bad in [
+            "bogus",
+            "0/00:00:01",
+            "100/00:00:00",
+            "100/00:60:00",
+            "100/00:00:60",
+            "100/00:01",
+            "100/00:00:01:00",
+        ] {
+            assert!(
+                validate_order_rate_limit(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -54,7 +54,7 @@ use velo_command::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
         CancelResult, CloseBatchResult,
         CommandError, CommandResult, ExchangeResult, FundingPayment, InstrumentInfo,
-        InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange, MarketProduct,
+        InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange,
         OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrder, PendingOrders,
         PositionDetails, RecoveryState, RecoveryStatus, TwapCancelResult, TwapHistoryRow,
         TwapPlacedResult,
@@ -3082,57 +3082,7 @@ fn venue_err_to_cmd(err: velo_venues::VenueError) -> CommandError {
     CommandError::new(err.code(), err.to_string())
 }
 
-pub fn order_to_status_report(order: &OrderAny, default_account: AccountId) -> Option<OrderStatusReport> {
-    let account_id = order.account_id().unwrap_or(default_account);
-    let venue_order_id = order
-        .venue_order_id()
-        .unwrap_or_else(|| VenueOrderId::from(order.client_order_id().as_str()));
-    let mut report = OrderStatusReport::new(
-        account_id,
-        order.instrument_id(),
-        Some(order.client_order_id()),
-        venue_order_id,
-        Some(order.order_side()),
-        order.order_type(),
-        order.time_in_force(),
-        order.status(),
-        order.quantity(),
-        order.filled_qty(),
-        order.init_event().ts_event,
-        order.ts_last(),
-        UnixNanos::default(),
-        None,
-    );
-    if let Some(px) = order.price() {
-        report = report.with_price(px);
-    }
-    if let Some(tp) = order.trigger_price() {
-        report = report.with_trigger_price(tp);
-    }
-    if order.is_reduce_only() {
-        report = report.with_reduce_only(true);
-    }
-    if order.is_post_only() {
-        report = report.with_post_only(true);
-    }
-    Some(report)
-}
-
-/// Converts a Nautilus [`InstrumentAny`] into the CLI [`InstrumentInfo`] summary.
-#[must_use]
-pub fn instrument_to_info(inst: &InstrumentAny) -> InstrumentInfo {
-    let product = match inst {
-        InstrumentAny::CryptoPerpetual(_) => MarketProduct::Perpetual,
-        _ => MarketProduct::Spot,
-    };
-    InstrumentInfo {
-        symbol: inst.raw_symbol().as_str().to_owned(),
-        instrument: inst.id(),
-        product,
-        price_increment: inst.price_increment(),
-        size_increment: inst.size_increment(),
-    }
-}
+pub use velo_engine::backtest_strategy_core::{instrument_to_info, order_to_status_report};
 
 /// Parses contract quantity from a persisted native TWAP intent (`"twap <SIDE> <QTY> <MIN>m[ reduce]"`).
 fn parse_native_twap_intent_qty(intent: &str) -> Option<Decimal> {

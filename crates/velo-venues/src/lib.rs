@@ -1,6 +1,6 @@
 //! Multi-venue plugin layer for `velo-trader`.
 //!
-//! Core runtime layers (`velod`, `cli`, `velo-command`, `ts-strategy-host`) interact with
+//! Core runtime layers (`velod`, `cli`, `velo-command`, `velo-runner`) interact with
 //! exchanges strictly through [`VenueRegistry`], [`VenuePlugin`], and [`VenueExtension`],
 //! keeping venue-specific adapters isolated inside this crate.
 

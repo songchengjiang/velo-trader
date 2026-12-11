@@ -39,9 +39,7 @@ use nautilus_common::cache::{
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::AccountAny,
-    data::{
-        Bar, CustomData, DataType, FundingRateUpdate, InstrumentClose, QuoteTick, TradeTick,
-    },
+    data::{Bar, CustomData, DataType, FundingRateUpdate, InstrumentClose, QuoteTick, TradeTick},
     enums::OrderStatus,
     events::{OrderEventAny, OrderSnapshot, OrderSubmitted, position::snapshot::PositionSnapshot},
     identifiers::{
@@ -394,7 +392,10 @@ impl VeloIntentDatabase {
             found
         };
         if !has_created_at_ms {
-            tx.execute("ALTER TABLE native_order_attempts ADD COLUMN created_at_ms INTEGER", [])?;
+            tx.execute(
+                "ALTER TABLE native_order_attempts ADD COLUMN created_at_ms INTEGER",
+                [],
+            )?;
         }
         // Transparently backfill any legacy rows whose cloid used an older derivation
         // so restart reconciliation by cloid stays 100% consistent with the wire adapter.
@@ -525,10 +526,12 @@ impl VeloIntentDatabase {
                 .staged_lists
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            staged.entry(order_list_id).or_insert_with(|| StagedOrderList {
-                expected_len,
-                entries: Vec::with_capacity(expected_len),
-            });
+            staged
+                .entry(order_list_id)
+                .or_insert_with(|| StagedOrderList {
+                    expected_len,
+                    entries: Vec::with_capacity(expected_len),
+                });
         }
         OrderListStageGuard {
             db: self.clone(),
@@ -733,7 +736,11 @@ impl VeloIntentDatabase {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
-    pub fn resolve_native_accepted(&self, sequence: i64, venue_order_id: &str) -> anyhow::Result<()> {
+    pub fn resolve_native_accepted(
+        &self,
+        sequence: i64,
+        venue_order_id: &str,
+    ) -> anyhow::Result<()> {
         let seq = self.inner.fence.allocate_seq();
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::ResolveNativeAccepted {
@@ -784,7 +791,9 @@ impl VeloIntentDatabase {
     /// # Errors
     ///
     /// Returns an error if the SQLite query fails.
-    pub fn known_native_venue_order_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+    pub fn known_native_venue_order_ids(
+        &self,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::KnownNativeVenueOrderIds { reply })?;
         rx.recv()
@@ -885,9 +894,7 @@ fn run_final_checkpoint(conn: &Connection) {
 fn is_async_batch_op(cmd: &DbCommand) -> bool {
     matches!(
         cmd,
-        DbCommand::AddOrder { .. }
-            | DbCommand::AddOrderList { .. }
-            | DbCommand::DeleteOrder { .. }
+        DbCommand::AddOrder { .. } | DbCommand::AddOrderList { .. } | DbCommand::DeleteOrder { .. }
     )
 }
 
@@ -943,7 +950,9 @@ fn run_writer_loop(
             && let Some(tail_list_id) = order.order_list_id()
         {
             while let Ok(next_cmd) = rx.try_recv() {
-                if let DbCommand::AddOrder { order: next_order, .. } = &next_cmd
+                if let DbCommand::AddOrder {
+                    order: next_order, ..
+                } = &next_cmd
                     && next_order.order_list_id() == Some(tail_list_id)
                 {
                     pending.push(next_cmd);
@@ -1095,7 +1104,9 @@ fn commit_async_batch(
         }
         Err(err) => {
             let msg = err.to_string();
-            eprintln!("velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}): {msg}");
+            eprintln!(
+                "velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}): {msg}"
+            );
             if max_seq > 0 {
                 fence_writer.mark_failed_range(min_seq, max_seq, msg.clone());
             }
@@ -1168,10 +1179,7 @@ fn apply_async_ops_in_tx(
                 DbCommand::DeleteOrder {
                     client_order_id, ..
                 } => {
-                    delete_stmt.execute(params![
-                        account_id.as_str(),
-                        client_order_id.as_str(),
-                    ])?;
+                    delete_stmt.execute(params![account_id.as_str(), client_order_id.as_str(),])?;
                     count += 1;
                 }
                 _ => {}
@@ -1660,9 +1668,7 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
         Ok(AHashMap::new())
     }
 
-    async fn load_synthetics(
-        &self,
-    ) -> anyhow::Result<AHashMap<InstrumentId, SyntheticInstrument>> {
+    async fn load_synthetics(&self) -> anyhow::Result<AHashMap<InstrumentId, SyntheticInstrument>> {
         Ok(AHashMap::new())
     }
 
@@ -1795,7 +1801,9 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
         let seq = self.inner.fence.allocate_seq();
-        self.inner.fence.record_order_seq(order.client_order_id(), seq);
+        self.inner
+            .fence
+            .record_order_seq(order.client_order_id(), seq);
         if let Some(list_id) = order.order_list_id() {
             let ready_batch = {
                 let mut staged = self
@@ -2137,7 +2145,10 @@ mod tests {
 
         let intents = db.list_order_intents().unwrap();
         assert_eq!(intents.len(), 1);
-        assert_eq!(intents[0].client_order_id, ClientOrderId::from("VELO-LMT-SURVIVOR"));
+        assert_eq!(
+            intents[0].client_order_id,
+            ClientOrderId::from("VELO-LMT-SURVIVOR")
+        );
         assert_eq!(db.committed_write_count(), 1001);
         drop(db);
 
@@ -2238,7 +2249,8 @@ mod tests {
         // commit cleanly and pass both the persistence fence and `flush_writes`.
         {
             let raw = Connection::open(&db_path).unwrap();
-            raw.execute_batch("DROP TRIGGER fail_order_insert;").unwrap();
+            raw.execute_batch("DROP TRIGGER fail_order_insert;")
+                .unwrap();
         }
         let recovered_order = sample_limit_order("VELO-LMT-FENCE-RECOVERED");
         db.add_order(&recovered_order, None).unwrap();
@@ -2363,17 +2375,26 @@ mod tests {
         let ops = vec![
             DbCommand::AddOrder {
                 seq: 1,
-                order: Box::new(sample_limit_order_in_list("VELO-PARENT-1", Some("OL-BRACKET-1"))),
+                order: Box::new(sample_limit_order_in_list(
+                    "VELO-PARENT-1",
+                    Some("OL-BRACKET-1"),
+                )),
                 client_id: None,
             },
             DbCommand::AddOrder {
                 seq: 2,
-                order: Box::new(sample_limit_order_in_list("VELO-SL-FAIL", Some("OL-BRACKET-1"))),
+                order: Box::new(sample_limit_order_in_list(
+                    "VELO-SL-FAIL",
+                    Some("OL-BRACKET-1"),
+                )),
                 client_id: None,
             },
             DbCommand::AddOrder {
                 seq: 3,
-                order: Box::new(sample_limit_order_in_list("VELO-TP-1", Some("OL-BRACKET-1"))),
+                order: Box::new(sample_limit_order_in_list(
+                    "VELO-TP-1",
+                    Some("OL-BRACKET-1"),
+                )),
                 client_id: None,
             },
             DbCommand::AddOrder {

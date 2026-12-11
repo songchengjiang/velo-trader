@@ -1,5 +1,5 @@
 [package]
-name = "ts-strategy-host"
+name = "velo-ts-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,8 @@ nautilus-model.workspace = true
 oxc = { version = "=0.101.0", default-features = false, features = ["semantic", "transformer", "codegen"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
 velo-command.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

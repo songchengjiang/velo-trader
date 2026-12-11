@@ -22,7 +22,10 @@ use velo_command::{
         ensure_private_file_if_exists, intent_db_path_in, legacy_cwd_intent_db_path, velo_data_dir,
     },
     ipc::{Endpoint, LocalListener},
-    protocol::{DaemonInfo, lossy_log_path},
+    protocol::{
+        DEFAULT_ORDER_RATE_LIMIT, DaemonInfo, lossy_log_path, parse_risk_decimal,
+        validate_order_rate_limit,
+    },
 };
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT,
@@ -30,9 +33,7 @@ use velo_venues::{
 };
 use velod::{
     Environment, Service, ServiceError,
-    live_host::{
-        DEFAULT_ORDER_RATE_LIMIT, LiveNodeHost, LiveNodeHostConfig, validate_order_rate_limit,
-    },
+    live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
 use crate::{
@@ -90,10 +91,7 @@ struct Args {
 }
 
 fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
-    Decimal::from_str_exact(input)
-        .ok()
-        .filter(|amount| *amount > Decimal::ZERO)
-        .ok_or("Enter a positive decimal amount")
+    parse_risk_decimal(input).ok_or("Enter a positive decimal amount")
 }
 
 #[derive(Debug, Error)]

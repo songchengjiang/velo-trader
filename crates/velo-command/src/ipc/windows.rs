@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 
 pub type LocalClient = NamedPipeClient;
 pub type LocalConnection = NamedPipeServer;
+pub type SyncLocalClient = std::fs::File;
 
 use super::Endpoint;
 
@@ -109,6 +110,31 @@ pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
     }
 }
 
+pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
+    let owner_sid = current_sid()?;
+    let name = pipe_name(endpoint, &owner_sid);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+        {
+            Ok(connection) => {
+                verify_server(&connection, &owner_sid)?;
+                return Ok(connection);
+            }
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn pipe_name(endpoint: &Endpoint, owner_sid: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(owner_sid.as_bytes());
@@ -158,7 +184,7 @@ fn current_sid() -> io::Result<String> {
     process_sid(unsafe { GetCurrentProcess() })
 }
 
-fn verify_server(connection: &NamedPipeClient, expected_sid: &str) -> io::Result<()> {
+fn verify_server(connection: &impl AsRawHandle, expected_sid: &str) -> io::Result<()> {
     let mut pid = 0;
     // SAFETY: connection owns a valid client pipe handle and pid is an out pointer.
     if unsafe { GetNamedPipeServerProcessId(connection.as_raw_handle(), &mut pid) } == 0 {

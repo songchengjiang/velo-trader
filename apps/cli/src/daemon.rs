@@ -21,7 +21,7 @@ use velo_command::{
     ipc::{Endpoint, FrameError, connect, endpoint_in_use, read_frame, write_frame},
     protocol::{
         CommandError, ControlRequest, DaemonInfo, Environment, IpcRequest, Reply,
-        parse_risk_decimal,
+        parse_risk_decimal, validate_order_rate_limit,
     },
 };
 
@@ -328,10 +328,51 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     args
 }
 
+/// Validates explicit risk-limit decimals and order rate limits on `velo start` BEFORE probing
+/// or spawning, using the exact shared parsers from `velo_command::protocol` so malformed flags
+/// fail immediately on both cold start and attach.
+pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
+    if let Some(notional) = &args.max_order_notional
+        && parse_risk_decimal(notional).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --max-order-notional {notional:?}: Enter a positive decimal amount"),
+        ));
+    }
+    if let Some(exposure) = &args.max_market_exposure
+        && parse_risk_decimal(exposure).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --max-market-exposure {exposure:?}: Enter a positive decimal amount"),
+        ));
+    }
+    if let Some(submit_rate) = &args.max_order_submit_rate {
+        validate_order_rate_limit(submit_rate).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--max-order-submit-rate: {err}"),
+            )
+        })?;
+    }
+    if let Some(modify_rate) = &args.max_order_modify_rate {
+        validate_order_rate_limit(modify_rate).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--max-order-modify-rate: {err}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Checks whether an already-running daemon matches the requested `velo start` configuration
 /// on `execute_enabled`, `offline`, `book_feed`, and any explicitly provided risk, rate,
 /// or in-flight flags.
 pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -> io::Result<()> {
+    validate_start_args(requested)?;
+
     let requested_feed = requested.book_feed.as_str();
     let mut conflicts: Vec<String> = Vec::new();
 
@@ -459,6 +500,7 @@ fn finalize_start_outcome(
 }
 
 async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
+    validate_start_args(&args)?;
     let endpoint = Endpoint::for_environment(args.environment)?;
     match probe_or_wait_for_existing(&endpoint, args.environment, PROBE_ATTEMPT_TIMEOUT).await? {
         DaemonProbe::Ready(existing) => {
@@ -665,20 +707,111 @@ async fn acquire_launch_lock_until(
     }
 }
 
-fn terminate_and_reap_child(child: &mut Child) {
-    #[cfg(unix)]
-    if child.try_wait().ok().flatten().is_none()
-        && let Ok(pid) = libc::pid_t::try_from(child.id())
-        && pid > 0
-    {
-        // SAFETY: `child` has not been reaped yet and `detach_child` placed it in its own
-        // process group (`pgid == pid`), so signaling `-pid` terminates it and any helper child.
+/// RAII Windows Job Object (WITHOUT `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) tracking the entire
+/// process tree spawned during `velod` startup so pre-bind timeouts terminate every descendant
+/// while healthy startups simply close the handle leaving `velod` completely alive.
+#[cfg(windows)]
+struct ChildJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ChildJob {
+    fn try_create_and_assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // Intentionally do NOT set `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing this handle
+        // on healthy startup never terminates the detached `velod` or its future children.
+        // SAFETY: null security attributes and null name create a private anonymous job object.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = Self { handle };
+        // SAFETY: `job.handle` is a valid job handle and `child.as_raw_handle()` is a process handle.
+        let assigned = unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) };
+        if assigned == 0 {
+            return None;
+        }
+        Some(job)
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.handle` is a valid owned Job Object handle.
         unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+
+    fn wait_until_empty(&self, max_wait: Duration) {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+
+        let deadline = std::time::Instant::now() + max_wait;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: POD struct safe to zero-initialize.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut returned = 0u32;
+            // SAFETY: `info` matches `JobObjectBasicAccountingInformation` size and alignment.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    &mut returned,
+                )
+            };
+            if ok == 0 || info.ActiveProcesses == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is an owned non-null handle without KILL_ON_JOB_CLOSE.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ChildJob;
+
+fn terminate_and_reap_child(child: &mut Child, child_job: Option<&ChildJob>) {
+    #[cfg(windows)]
+    if let Some(job) = child_job {
+        job.terminate();
+    }
+    #[cfg(unix)]
+    {
+        let _ = child_job;
+        if child.try_wait().ok().flatten().is_none()
+            && let Ok(pid) = libc::pid_t::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: `child` has not been reaped yet and `detach_child` placed it in its own
+            // process group (`pgid == pid`), so signaling `-pid` terminates it and any helper child.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    #[cfg(windows)]
+    if let Some(job) = child_job {
+        job.wait_until_empty(Duration::from_secs(2));
+    }
 }
 
 async fn spawn_or_converge_with_timeout(
@@ -711,7 +844,7 @@ async fn spawn_or_converge_with_timeout(
             }
         }
 
-        let (mut child, log_path, log_start_offset) =
+        let (mut child, child_job, log_path, log_start_offset) =
             spawn_detached_velod_in(spec, data_dir, namespace, velod_bin_override)?;
         let spawned_pid = child.id();
 
@@ -741,9 +874,10 @@ async fn spawn_or_converge_with_timeout(
             if endpoint_in_use(endpoint).await.unwrap_or(false) {
                 bound = true;
             } else {
-                // Terminate and reap the still-pre-bind child BEFORE releasing `lock` so it can
-                // never bind IPC or come online later (e.g. under `--execute`).
-                terminate_and_reap_child(&mut child);
+                // Terminate and reap the entire still-pre-bind child tree BEFORE dropping
+                // `child_job` and BEFORE releasing `lock` so no descendant can bind IPC later.
+                terminate_and_reap_child(&mut child, child_job.as_ref());
+                drop(child_job);
                 drop(lock);
                 return Err(startup_timeout_error(
                     env,
@@ -753,6 +887,8 @@ async fn spawn_or_converge_with_timeout(
                 ));
             }
         }
+        // Normal startup (bound or exited early): close the job handle without killing `velod`.
+        drop(child_job);
         drop(lock);
 
         let _ = bound;
@@ -1254,7 +1390,7 @@ fn spawn_detached_velod_in(
     data_dir: &Path,
     namespace: Option<&str>,
     velod_bin_override: Option<&Path>,
-) -> io::Result<(Child, PathBuf, u64)> {
+) -> io::Result<(Child, Option<ChildJob>, PathBuf, u64)> {
     let velod_bin = match velod_bin_override {
         Some(path) => path.to_path_buf(),
         None => resolve_velod_binary()?,
@@ -1290,7 +1426,12 @@ fn spawn_detached_velod_in(
             format!("failed to spawn {}: {error}", velod_bin.display()),
         )
     })?;
-    Ok((child, log_path, log_start_offset))
+    #[cfg(windows)]
+    let child_job = ChildJob::try_create_and_assign(&child);
+    #[cfg(not(windows))]
+    let child_job: Option<ChildJob> = None;
+
+    Ok((child, child_job, log_path, log_start_offset))
 }
 
 #[cfg(unix)]
@@ -1647,20 +1788,28 @@ mod tests {
                 "expected {valid:?} to match 1000"
             );
         }
-        for invalid in ["_1000", "1e3"] {
+        for invalid in ["_1000", "1e3", " 1000 "] {
             let mut malformed = base.clone();
             malformed.max_order_notional = Some(invalid.into());
+            assert!(
+                validate_start_args(&malformed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--max-order-notional"),
+                "malformed decimal {invalid:?} must fail up-front validation before probe/spawn"
+            );
             assert!(
                 check_start_compatibility(&running_thousand, &malformed)
                     .unwrap_err()
                     .to_string()
                     .contains("--max-order-notional"),
-                "malformed/scientific decimal {invalid:?} must be rejected on attach"
+                "malformed/scientific/padded decimal {invalid:?} must be rejected on attach"
             );
         }
 
         // Backends that do not consume order rate limits (`max_order_submit_rate: None`) accept
-        // repeat `velo start` with the same rate flags cleanly, matching cold start behavior.
+        // repeat `velo start` with valid rate flags cleanly, while rejecting bogus rate flags on
+        // BOTH cold start and repeat attach.
         let running_replay = DaemonInfo {
             pid: 5678,
             environment: Environment::Replay,
@@ -1677,7 +1826,38 @@ mod tests {
         let mut repeat_replay = auto_start_spec(Environment::Replay);
         repeat_replay.max_order_submit_rate = Some("100/00:00:01".into());
         repeat_replay.max_order_modify_rate = Some("100/00:00:01".into());
+        assert!(validate_start_args(&repeat_replay).is_ok());
         assert!(check_start_compatibility(&running_replay, &repeat_replay).is_ok());
+
+        let mut bogus_submit = auto_start_spec(Environment::Replay);
+        bogus_submit.max_order_submit_rate = Some("bogus".into());
+        assert!(
+            validate_start_args(&bogus_submit)
+                .unwrap_err()
+                .to_string()
+                .contains("--max-order-submit-rate")
+        );
+        assert!(
+            check_start_compatibility(&running_replay, &bogus_submit)
+                .unwrap_err()
+                .to_string()
+                .contains("--max-order-submit-rate")
+        );
+
+        let mut bogus_modify = auto_start_spec(Environment::Replay);
+        bogus_modify.max_order_modify_rate = Some("bogus".into());
+        assert!(
+            validate_start_args(&bogus_modify)
+                .unwrap_err()
+                .to_string()
+                .contains("--max-order-modify-rate")
+        );
+        assert!(
+            check_start_compatibility(&running_replay, &bogus_modify)
+                .unwrap_err()
+                .to_string()
+                .contains("--max-order-modify-rate")
+        );
 
         let mut normalized_match = base.clone();
         normalized_match.max_order_notional = Some("1_00.00".into());
@@ -2371,5 +2551,108 @@ mod tests {
             "lock acquisition must respect unified deadline ({budget:?}), took {elapsed:?}"
         );
         drop(held_lock);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_pre_bind_timeout_terminates_entire_descendant_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-win-job-tree-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+        let descendant_marker = dir.path().join("descendant-survived.marker");
+        let real_velod = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(format!("velod{}", std::env::consts::EXE_SUFFIX));
+        let has_real_velod = real_velod.is_file();
+
+        // Wrapper immediately spawns an independent background descendant process that sleeps
+        // past `ready_timeout` before writing `descendant_marker` (and binding velod if built),
+        // while the wrapper itself waits. Without a Windows Job Object, killing the wrapper
+        // alone leaves the already-spawned descendant alive!
+        let descendant_script = dir.path().join("descendant.cmd");
+        let descendant_exec = if has_real_velod {
+            format!("\"{}\" %*\r\n", real_velod.display())
+        } else {
+            "exit /b 0\r\n".to_owned()
+        };
+        std::fs::write(
+            &descendant_script,
+            format!(
+                "@echo off\r\nping -n 3 127.0.0.1 >nul\r\necho survived>\"{}\"\r\n{descendant_exec}",
+                descendant_marker.display()
+            ),
+        )
+        .unwrap();
+
+        let wrapper_script = dir.path().join("wrapper-spawns-descendant.cmd");
+        std::fs::write(
+            &wrapper_script,
+            format!(
+                "@echo off\r\necho wrapper-tree-sentinel >&2\r\nstart \"\" /b cmd /c \"\"{}\" %*\"\r\nping -n 5 127.0.0.1 >nul\r\nexit /b 0\r\n",
+                descendant_script.display()
+            ),
+        )
+        .unwrap();
+
+        let budget = Duration::from_millis(600);
+        let started = Instant::now();
+        let err = spawn_or_converge_with_timeout(
+            &endpoint,
+            &spec,
+            dir.path(),
+            Some(&ns),
+            budget,
+            Some(&wrapper_script),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2000),
+            "pre-bind job termination should return promptly, took {:?}",
+            started.elapsed()
+        );
+
+        // Wait past the descendant's ~2s delay: the Job Object MUST have terminated BOTH the
+        // wrapper AND the already-spawned background descendant before releasing the lock.
+        sleep(Duration::from_millis(2500)).await;
+        assert!(
+            !descendant_marker.exists(),
+            "background descendant process must be terminated by Windows Job Object before timeout returns"
+        );
+        assert!(
+            !endpoint_in_use(&endpoint).await.unwrap(),
+            "endpoint must remain free after job-tree termination"
+        );
+        assert!(
+            !stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                .await
+                .unwrap(),
+            "stop must report not running after job-tree termination"
+        );
+
+        // Fresh start succeeds cleanly after job-tree cleanup.
+        if has_real_velod {
+            let (probe, spawned_pid) = spawn_or_converge_with_timeout(
+                &endpoint,
+                &spec,
+                dir.path(),
+                Some(&ns),
+                Duration::from_secs(10),
+                Some(&real_velod),
+            )
+            .await
+            .expect("fresh start after Windows Job Object cleanup must succeed cleanly");
+            let DaemonProbe::Ready(info) = probe else {
+                panic!("expected Ready from fresh velod, got {probe:?}");
+            };
+            assert_eq!(spawned_pid, Some(info.pid));
+            assert!(
+                stop_daemon_on_endpoint(&endpoint, Environment::Replay)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 }

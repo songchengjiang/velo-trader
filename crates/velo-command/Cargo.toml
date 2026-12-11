@@ -6,12 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 nautilus-model.workspace = true
+rmp-serde.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
