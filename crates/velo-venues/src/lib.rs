@@ -20,6 +20,7 @@ pub use extension::{
 };
 pub use hyperliquid::{HyperliquidExtension, HyperliquidPlugin};
 pub use nautilus_hyperliquid::{
+    common::parse::derive_market_order_limit_price,
     http::models::Cloid,
     velo::{
         DEFAULT_WS_ACTION_LIMIT, IntentPersistenceFence, IntentPersistenceWriter,
@@ -34,6 +35,9 @@ pub use plugin::{
     VenueLiveRegistration, VenuePlugin,
 };
 pub use registry::VenueRegistry;
+
+/// Default market-order slippage buffer (in bps) matching `HyperliquidExecClientConfig`.
+pub const DEFAULT_MARKET_ORDER_SLIPPAGE_BPS: u32 = 50;
 
 /// Derives the deterministic 128-bit hex `cloid` (`0x` + 32 lowercase hex chars) from a Nautilus
 /// [`nautilus_model::identifiers::ClientOrderId`], matching the online Hyperliquid wire format.

@@ -634,6 +634,7 @@ impl VenueExtension for HyperliquidExtension {
                 reduce_only: parsed.reduce_only,
                 randomize: parsed.randomize,
                 status,
+                ts_created: parsed.state_timestamp,
                 ts_event: parsed.ts_event,
             });
         }
@@ -720,6 +721,7 @@ impl VenueExtension for HyperliquidExtension {
                 reduce_only: parsed.reduce_only,
                 randomize: parsed.randomize,
                 status,
+                ts_created: parsed.state_timestamp,
                 ts_event: parsed.ts_event,
             });
         }

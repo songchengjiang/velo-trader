@@ -284,7 +284,7 @@ strat stop <run-id>
 
 `strat stop` 会让 `order_preview` 按提交回执中的交易所订单 ID 检查并尝试撤销本次运行的挂单。已结束的委托记录交易所状态。Paper 只记录模拟提交。若提交结果未知且缺少已确认的交易所订单 ID，或交易所未确认撤单，宿主仍会退出，`strat stop` 返回 `strategy_stop_failed`。用 `query order <order-id> for btc` 核对已知委托的交易所状态，仍在挂单时可用 `cancel <order-id> for btc` 撤销。
 
-下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`twap` 和 `trailing`。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
+下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`batch`、`twap` 和 `trailing`。`batch` 将 1–50 笔独立订单打包为单条 WebSocket 批量动作发送（仅消耗 1 枚 WS 速率令牌），但各腿在交易所独立撮合或拒单（非全有或全无原子成交）；批量止损腿必须显式指定 `amount`（需要动态整仓止损时使用单笔 `ctx.trade.stop` 并省略 `amount`），批量市价腿的 `slippage_bps` 与单笔一致限制为 `0..=10000` bps 并按滑点上限计入本地敞口预算。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
 
 一次回调正常结束后，在线和 Paper 模式会并发派发已就绪的交易。回放模式按请求顺序串行派发，保持模拟盘口深度的分配顺序。同一实例最多有 8 笔未完成的请求，包括等依赖和等场所回执的请求。要让第二笔等第一笔成功返回，在第二笔的选项中传入 `after: first`，其中 `first` 是同一实例里 `ctx.trade` 直接返回的 Promise。
 
@@ -293,7 +293,7 @@ const first = ctx.trade.limit({ side: "BUY", price: firstPrice, amount: "0.001" 
 const second = ctx.trade.limit({ side: "BUY", price: secondPrice, amount: "0.001", after: first });
 ```
 
-限价单已挂单即可满足依赖。要根据实际成交派发后续委托，可以在 `on_order_event` 收到对应的 `OrderFilled` 后提交。依赖失败、结果未知或批量请求只部分成功时，后续请求返回 `strategy_trade_dependency_failed`。等待交易所回执期间，策略可继续接收行情。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
+限价单已挂单即可满足依赖。要根据实际成交派发后续委托，可以在 `on_order_event` 收到对应的 `OrderFilled` 后提交。依赖失败、结果未知或批量请求存在拒单、未确认或 IOC 余量被撤销（包含部分成交后余量取消的 `canceled` 腿）而未全部确认时，后续请求返回 `strategy_trade_dependency_failed`。等待交易所回执期间，策略可继续接收行情。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
 
 Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分别收到 `execution_disconnected` 或 `execution_recovering`，包括减仓、平仓和改单或保护单替换。订阅行情回调或指标输入的 TS 实例在行情流断开时也会收到 `strategy_market_disconnected`。TS Promise 拒绝携带对应的 `request_id`。排队的未发送委托在连接丢失时作废，恢复后仅接受新请求。已交给传输层且结果未知的请求沿用原标识对账。普通撤单仍沿用其独立回执。
 

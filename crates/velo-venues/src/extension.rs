@@ -75,6 +75,7 @@ pub struct VenueTwapHistoryEntry {
     pub reduce_only: bool,
     pub randomize: bool,
     pub status: VenueTwapStatus,
+    pub ts_created: UnixNanos,
     pub ts_event: UnixNanos,
 }
 

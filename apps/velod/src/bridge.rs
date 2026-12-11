@@ -1152,8 +1152,20 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         self.risk_gate.release(&event.client_order_id);
+        let is_immediate_tif = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&event.client_order_id)
+            .is_some_and(|o| {
+                matches!(
+                    o.time_in_force(),
+                    nautilus_model::enums::TimeInForce::Ioc
+                        | nautilus_model::enums::TimeInForce::Fok
+                )
+            });
         let report = self.build_order_report(event.client_order_id);
-        if let BridgeMode::Live { waiters, .. } = &self.mode {
+        if !is_immediate_tif
+            && let BridgeMode::Live { waiters, .. } = &self.mode
+        {
             waiters.resolve_order(
                 &event.client_order_id,
                 ManualOrderAck::Accepted {
@@ -1171,30 +1183,63 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        let is_closed = DataActorNative::cache_rc(self)
+        let (is_closed, is_fully_filled, is_immediate_tif) = DataActorNative::cache_rc(self)
             .borrow()
             .order(&event.client_order_id)
-            .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
+            .map_or((false, false, false), |o| {
+                (
+                    o.status() == OrderStatus::Filled || o.is_closed(),
+                    o.status() == OrderStatus::Filled,
+                    matches!(
+                        o.time_in_force(),
+                        nautilus_model::enums::TimeInForce::Ioc
+                            | nautilus_model::enums::TimeInForce::Fok
+                    ),
+                )
+            });
         if is_closed {
             self.cleanup_terminal(&event.client_order_id);
         }
         let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(
-                &event.client_order_id,
-                ManualOrderAck::Filled {
-                    client_order_id: event.client_order_id,
-                    venue_order_id: event.venue_order_id,
-                    report,
-                },
-            );
+            if is_fully_filled {
+                waiters.resolve_order(
+                    &event.client_order_id,
+                    ManualOrderAck::Filled {
+                        client_order_id: event.client_order_id,
+                        venue_order_id: event.venue_order_id,
+                        report,
+                    },
+                );
+            } else if !is_immediate_tif {
+                // Resting order partially filled immediately: report as Accepted (working),
+                // NOT fully Filled. Immediate-TIF partial fills wait for remaining fill or
+                // terminal OrderCanceled/OrderExpired!
+                waiters.resolve_order(
+                    &event.client_order_id,
+                    ManualOrderAck::Accepted {
+                        client_order_id: event.client_order_id,
+                        venue_order_id: event.venue_order_id,
+                        report,
+                    },
+                );
+            }
         }
         self.push_execution_event(StrategyExecutionEvent::OrderFilled(event.clone()));
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
         self.cleanup_terminal(&event.client_order_id);
+        let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_order(
+                &event.client_order_id,
+                ManualOrderAck::Canceled {
+                    client_order_id: event.client_order_id,
+                    venue_order_id: event.venue_order_id,
+                    report,
+                },
+            );
             waiters.resolve_cancel(&event.client_order_id, ManualActionAck::Confirmed);
         }
         self.push_execution_event(StrategyExecutionEvent::OrderCanceled(*event));
@@ -1202,6 +1247,17 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_expired(&mut self, event: OrderExpired) {
         self.cleanup_terminal(&event.client_order_id);
+        let report = self.build_order_report(event.client_order_id);
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_order(
+                &event.client_order_id,
+                ManualOrderAck::Canceled {
+                    client_order_id: event.client_order_id,
+                    venue_order_id: event.venue_order_id,
+                    report,
+                },
+            );
+        }
     }
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {

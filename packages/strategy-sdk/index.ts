@@ -560,7 +560,7 @@ export interface ScaleResult {
 }
 
 export type OrderBatchOutcome =
-  | { readonly status: "accepted" | "filled"; readonly data: OrderStatusReport }
+  | { readonly status: "accepted" | "filled" | "canceled"; readonly data: OrderStatusReport }
   | { readonly status: "denied" | "rejected" | "unknown"; readonly data: CommandError };
 
 export interface OrderBatchItem {
@@ -572,6 +572,7 @@ export interface OrderBatchResult {
   readonly instrument: string;
   readonly accepted: number;
   readonly filled: number;
+  readonly canceled: number;
   readonly denied: number;
   readonly rejected: number;
   readonly unknown: number;
@@ -752,6 +753,7 @@ export interface BatchMarketOrderOptions {
   readonly kind: "market";
   readonly side: OrderSide;
   readonly amount: TradeAmount;
+  /** Optional slippage cap in basis points (`0..=10000`); defaults to 50 bps when omitted. */
   readonly slippage_bps?: number;
   readonly reduce_only?: boolean;
 }
@@ -768,7 +770,8 @@ export interface BatchLimitOrderOptions {
 export interface BatchStopOrderOptions {
   readonly kind: "stop";
   readonly side: OrderSide;
-  readonly amount?: TradeAmount;
+  /** Explicit order quantity is required for batch stops (use single `ctx.trade.stop` without `amount` for dynamic whole-position stops). */
+  readonly amount: TradeAmount;
   readonly trigger: DecimalString;
   readonly limit_price?: DecimalString;
   readonly reduce_only?: boolean;
@@ -800,7 +803,11 @@ export interface StrategyTrading {
   stop(options: TradeStopOptions): Promise<TradeResult>;
   take(options: TradeTakeOptions): Promise<TradeResult>;
   scale(options: TradeScaleOptions): Promise<TradeResult>;
-  /** Submit multiple independent orders in one atomic OrderList / WS batch action (1..=50 legs). */
+  /**
+   * Submit 1..=50 independent orders packed into one WebSocket batch action (consuming 1 WS rate
+   * token). Legs are transmitted together, but matched, partially filled, canceled, or rejected
+   * independently on the venue (not all-or-nothing atomic execution).
+   */
   batch(options: TradeBatchOptions): Promise<TradeResult>;
   twap(options: TradeTwapOptions): Promise<TradeResult>;
   trailing(options: TradeTrailingOptions): Promise<TradeResult>;

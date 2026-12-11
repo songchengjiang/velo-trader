@@ -1312,4 +1312,51 @@ mod tests {
             ["Strategy trade connection is unavailable"]
         );
     }
+
+    #[tokio::test]
+    async fn batch_trade_rejects_out_of_range_slippage_and_stop_without_amount() {
+        let mock = r#"
+            Deno.core.ops.op_strategy_trade = () => 1;
+            const prepare =
+        "#;
+        let strategy = r#"
+            prepare({ default: {
+                on_start(ctx) {
+                    const logError = (e) => ctx.log(e.message);
+                    ctx.trade.batch({
+                        orders: [{ kind: "market", side: "BUY", amount: "0.01", slippage_bps: 10001 }],
+                    }).catch(logError);
+                    ctx.trade.batch({
+                        orders: [{ kind: "market", side: "BUY", amount: "0.01", slippage_bps: -1 }],
+                    }).catch(logError);
+                    ctx.trade.batch({
+                        orders: [{ kind: "stop", side: "SELL", trigger: "45000", reduce_only: true }],
+                    }).catch(logError);
+                },
+            }}, 8)[0];
+        "#;
+        let mut js = JsRuntime::new(RuntimeOptions::default());
+        let invoke = js
+            .execute_script(
+                "velo:test-batch-bounds",
+                [mock, BOOTSTRAP, strategy].concat(),
+            )
+            .unwrap();
+        let invoke = as_function(&mut js, invoke).unwrap();
+        let mut runtime = StrategyRuntime {
+            execution_callbacks: false,
+            invoke,
+            runtime: js,
+            native_declarations: BTreeMap::new(),
+        };
+        let logs = runtime.invoke("on_start", None).await.unwrap();
+        assert_eq!(
+            logs,
+            [
+                "batch trade slippage_bps must be between 0 and 10000",
+                "Strategy batch trade slippage_bps must be a non-negative safe integer",
+                "Strategy batch stop order requires an explicit amount",
+            ]
+        );
+    }
 }

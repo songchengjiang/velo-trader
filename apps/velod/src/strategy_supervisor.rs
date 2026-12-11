@@ -1519,6 +1519,7 @@ impl BoundedTradeOutcomeHistory {
 enum BacktestLegOutcome {
     Accepted,
     Filled,
+    Canceled,
     Denied(String),
     Rejected(String),
 }
@@ -1703,6 +1704,9 @@ impl TsBacktestStepHandler {
                 StrategyExecutionEvent::OrderFilled(e) => {
                     (e.client_order_id, BacktestLegOutcome::Filled)
                 }
+                StrategyExecutionEvent::OrderCanceled(e) => {
+                    (e.client_order_id, BacktestLegOutcome::Canceled)
+                }
                 StrategyExecutionEvent::OrderDenied(e) => {
                     (e.client_order_id, BacktestLegOutcome::Denied(e.reason.to_string()))
                 }
@@ -1719,7 +1723,12 @@ impl TsBacktestStepHandler {
                     .any(|o| o.client_order_id() == cid)
                 {
                     match (trade.outcomes.get(&cid), &outcome) {
-                        (None, _) | (Some(BacktestLegOutcome::Accepted), BacktestLegOutcome::Filled) => {
+                        (None, _)
+                        | (
+                            Some(BacktestLegOutcome::Accepted),
+                            BacktestLegOutcome::Filled | BacktestLegOutcome::Canceled,
+                        )
+                        | (Some(BacktestLegOutcome::Filled), BacktestLegOutcome::Canceled) => {
                             trade.outcomes.insert(cid, outcome.clone());
                         }
                         _ => {}
@@ -1739,10 +1748,28 @@ impl TsBacktestStepHandler {
         let mut remaining = Vec::with_capacity(self.in_flight_trades.len());
         for trade in self.in_flight_trades.drain(..) {
             let done = trade.preflight_rejection.is_some()
-                || trade
-                    .tracked_orders
-                    .iter()
-                    .all(|o| trade.outcomes.contains_key(&o.client_order_id()));
+                || trade.tracked_orders.iter().all(|o| {
+                    let cid = o.client_order_id();
+                    let is_immediate_tif = matches!(
+                        o.time_in_force(),
+                        nautilus_model::enums::TimeInForce::Ioc
+                            | nautilus_model::enums::TimeInForce::Fok
+                    );
+                    match trade.outcomes.get(&cid) {
+                        None => false,
+                        Some(BacktestLegOutcome::Accepted) if is_immediate_tif => {
+                            cache
+                                .and_then(|c| c.order(&cid))
+                                .is_some_and(|o| o.is_closed())
+                        }
+                        Some(BacktestLegOutcome::Filled) if is_immediate_tif => {
+                            cache
+                                .and_then(|c| c.order(&cid))
+                                .is_none_or(|o| o.is_closed())
+                        }
+                        Some(_) => true,
+                    }
+                });
             if done {
                 completed.push(trade);
             } else {
@@ -2764,6 +2791,7 @@ fn build_settled_backtest_trade_result(
             .unwrap_or_else(|| nautilus_model::identifiers::AccountId::from("SIM-001"));
         let mut accepted = 0usize;
         let mut filled = 0usize;
+        let mut canceled = 0usize;
         let mut denied = 0usize;
         let mut rejected = 0usize;
         let mut unknown = 0usize;
@@ -2776,6 +2804,19 @@ fn build_settled_backtest_trade_result(
             let outcome = match trade.outcomes.get(&cid) {
                 Some(BacktestLegOutcome::Accepted) => {
                     match order_to_status_report(live_order, account_id) {
+                        Some(report)
+                            if matches!(
+                                report.order_status,
+                                OrderStatus::Canceled | OrderStatus::Expired
+                            ) =>
+                        {
+                            canceled += 1;
+                            OrderBatchOutcome::Canceled(report)
+                        }
+                        Some(report) if report.order_status == OrderStatus::Filled => {
+                            filled += 1;
+                            OrderBatchOutcome::Filled(report)
+                        }
                         Some(report) => {
                             accepted += 1;
                             OrderBatchOutcome::Accepted(report)
@@ -2791,15 +2832,43 @@ fn build_settled_backtest_trade_result(
                 }
                 Some(BacktestLegOutcome::Filled) => {
                     match order_to_status_report(live_order, account_id) {
-                        Some(report) => {
+                        Some(report) if report.order_status == OrderStatus::Filled => {
                             filled += 1;
                             OrderBatchOutcome::Filled(report)
+                        }
+                        Some(report)
+                            if matches!(
+                                report.order_status,
+                                OrderStatus::Canceled | OrderStatus::Expired
+                            ) =>
+                        {
+                            canceled += 1;
+                            OrderBatchOutcome::Canceled(report)
+                        }
+                        Some(report) => {
+                            accepted += 1;
+                            OrderBatchOutcome::Accepted(report)
                         }
                         None => {
                             unknown += 1;
                             OrderBatchOutcome::Unknown(error(
                                 "order_outcome_unknown",
                                 "Filled order could not be converted to status report",
+                            ))
+                        }
+                    }
+                }
+                Some(BacktestLegOutcome::Canceled) => {
+                    match order_to_status_report(live_order, account_id) {
+                        Some(report) => {
+                            canceled += 1;
+                            OrderBatchOutcome::Canceled(report)
+                        }
+                        None => {
+                            unknown += 1;
+                            OrderBatchOutcome::Unknown(error(
+                                "order_outcome_unknown",
+                                "Canceled order could not be converted to status report",
                             ))
                         }
                     }
@@ -2830,6 +2899,7 @@ fn build_settled_backtest_trade_result(
             instrument: instrument.id(),
             accepted,
             filled,
+            canceled,
             denied,
             rejected,
             unknown,
@@ -2958,6 +3028,7 @@ async fn execute_strategy_trade(
                         instrument: bound.id(),
                         accepted,
                         filled: 0,
+                        canceled: 0,
                         denied: 0,
                         rejected: 0,
                         unknown: 0,
@@ -3077,7 +3148,18 @@ fn confirmed_trade(exchange: &ExchangeResult) -> bool {
     match exchange {
         ExchangeResult::Order(order) => accepted(order.order_status),
         ExchangeResult::OrderBatch(batch) => {
-            batch.denied == 0 && batch.rejected == 0 && batch.unknown == 0
+            batch.denied == 0
+                && batch.rejected == 0
+                && batch.unknown == 0
+                && batch.canceled == 0
+                && batch.orders.iter().all(|item| match &item.outcome {
+                    OrderBatchOutcome::Accepted(o) => accepted(o.order_status),
+                    OrderBatchOutcome::Filled(o) => o.order_status == OrderStatus::Filled,
+                    OrderBatchOutcome::Canceled(_)
+                    | OrderBatchOutcome::Denied(_)
+                    | OrderBatchOutcome::Rejected(_)
+                    | OrderBatchOutcome::Unknown(_) => false,
+                })
         }
         ExchangeResult::Orders(orders) => orders.iter().all(|o| accepted(o.order_status)),
         ExchangeResult::CancelBatch(batch) => {

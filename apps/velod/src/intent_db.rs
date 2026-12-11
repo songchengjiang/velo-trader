@@ -80,6 +80,7 @@ pub struct NativeOrderAttempt {
     pub intent: String,
     pub venue_order_id: Option<String>,
     pub rejection: Option<String>,
+    pub created_at_ms: Option<u64>,
 }
 
 /// Persisted pre-submission order intent summary row.
@@ -167,6 +168,9 @@ enum DbCommand {
     },
     PendingNativeAttempts {
         reply: SyncSender<anyhow::Result<Vec<NativeOrderAttempt>>>,
+    },
+    KnownNativeVenueOrderIds {
+        reply: SyncSender<anyhow::Result<std::collections::HashSet<String>>>,
     },
     Shutdown,
 }
@@ -369,12 +373,29 @@ impl VeloIntentDatabase {
                 instrument_id TEXT NOT NULL,
                 intent TEXT NOT NULL,
                 venue_order_id TEXT,
-                rejection TEXT
+                rejection TEXT,
+                created_at_ms INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_native_attempts_pending
                 ON native_order_attempts (account_id, sequence)
                 WHERE venue_order_id IS NULL AND rejection IS NULL;",
         )?;
+        // Backfill `created_at_ms` column on existing SQLite DBs created before it existed.
+        let has_created_at_ms: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(native_order_attempts)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "created_at_ms" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_created_at_ms {
+            tx.execute("ALTER TABLE native_order_attempts ADD COLUMN created_at_ms INTEGER", [])?;
+        }
         // Transparently backfill any legacy rows whose cloid used an older derivation
         // so restart reconciliation by cloid stays 100% consistent with the wire adapter.
         let mut stale_rows: Vec<(String, String)> = Vec::new();
@@ -753,6 +774,19 @@ impl VeloIntentDatabase {
     pub fn pending_native_attempts(&self) -> anyhow::Result<Vec<NativeOrderAttempt>> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::PendingNativeAttempts { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Returns all previously confirmed `venue_order_id`s from `native_order_attempts` so
+    /// unknown-receipt TWAP correlation never falsely matches an already-claimed TWAP.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn known_native_venue_order_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::KnownNativeVenueOrderIds { reply })?;
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
@@ -1225,11 +1259,15 @@ fn execute_single_cmd(
             intent,
             reply,
         } => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
             let res = conn
                 .execute(
-                    "INSERT INTO native_order_attempts (account_id, instrument_id, intent)
-                     VALUES (?1, ?2, ?3)",
-                    params![account_id.as_str(), instrument_id.to_string(), intent],
+                    "INSERT INTO native_order_attempts (account_id, instrument_id, intent, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id.as_str(), instrument_id.to_string(), intent, now_ms],
                 )
                 .map(|_| conn.last_insert_rowid())
                 .map_err(anyhow::Error::from);
@@ -1328,6 +1366,10 @@ fn execute_single_cmd(
         }
         DbCommand::PendingNativeAttempts { reply } => {
             let res = query_pending_native_attempts(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::KnownNativeVenueOrderIds { reply } => {
+            let res = query_known_native_venue_order_ids(conn, account_id);
             let _ = reply.send(res);
         }
         DbCommand::AddOrder { .. }
@@ -1537,12 +1579,13 @@ fn query_pending_native_attempts(
     account_id: AccountId,
 ) -> anyhow::Result<Vec<NativeOrderAttempt>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT sequence, account_id, instrument_id, intent, venue_order_id, rejection
+        "SELECT sequence, account_id, instrument_id, intent, venue_order_id, rejection, created_at_ms
          FROM native_order_attempts
          WHERE account_id = ?1 AND venue_order_id IS NULL AND rejection IS NULL
          ORDER BY sequence ASC",
     )?;
     let rows = stmt.query_map(params![account_id.as_str()], |row| {
+        let created_at_ms: Option<i64> = row.get(6)?;
         Ok(NativeOrderAttempt {
             sequence: row.get(0)?,
             account_id: row.get(1)?,
@@ -1550,11 +1593,29 @@ fn query_pending_native_attempts(
             intent: row.get(3)?,
             venue_order_id: row.get(4)?,
             rejection: row.get(5)?,
+            created_at_ms: created_at_ms.and_then(|v| u64::try_from(v).ok()),
         })
     })?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
+    }
+    Ok(out)
+}
+
+fn query_known_native_venue_order_ids(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT venue_order_id
+         FROM native_order_attempts
+         WHERE account_id = ?1 AND venue_order_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![account_id.as_str()], |row| row.get::<_, String>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for row in rows {
+        out.insert(row?);
     }
     Ok(out)
 }

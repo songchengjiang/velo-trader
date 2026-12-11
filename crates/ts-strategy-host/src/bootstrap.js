@@ -287,6 +287,12 @@
         leg[field] = value;
       }
       validateInteger(leg.slippage_bps, "batch trade slippage_bps");
+      if (leg.slippage_bps !== undefined && (leg.slippage_bps < 0 || leg.slippage_bps > 10000)) {
+        throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
+      }
+      if (kind === "stop" && (leg.amount === undefined || String(leg.amount).trim() === "")) {
+        throw new ErrorType("Strategy batch stop order requires an explicit amount");
+      }
       apply(arrayPush, orders, [leg]);
     }
     const trade = create(null);

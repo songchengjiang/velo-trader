@@ -12,7 +12,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -20,7 +20,7 @@ use std::{
 
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    enums::TradingState,
+    enums::{OrderSide, TradingState},
     identifiers::{ClientOrderId, InstrumentId},
     orders::Order,
 };
@@ -74,6 +74,10 @@ struct ActiveNativeTwap {
     /// Fallback reference price if `Cache` has no live quote yet.
     fallback_ref_px: Decimal,
     lifecycle: NativeTwapLifecycle,
+    /// Monotonic version incremented on every creation / lifecycle mutation so a stale position
+    /// snapshot can NEVER release a TWAP that entered `TerminalAwaitingPositionSync` after the
+    /// snapshot was initiated.
+    state_version: u64,
 }
 
 /// Restored active opening TWAP input for atomic account-wide reconciliation.
@@ -86,31 +90,99 @@ pub struct RestoredNativeTwap {
     pub fallback_ref_px: Decimal,
 }
 
+/// Captured identity + state version of a pending position-sync reservation captured strictly
+/// BEFORE initiating an authoritative `clearinghouseState` HTTP snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PositionSyncTarget {
+    Twap {
+        twap_id: u64,
+        state_version: u64,
+    },
+    StartupPositionLag {
+        instrument_id: InstrumentId,
+        state_version: u64,
+    },
+}
+
+/// Conservative exposure reservation for an instrument whose post-`twapHistory` authoritative
+/// venue position snapshot exceeded local `Cache` during cold start or account-wide recovery
+/// retry (e.g., a TWAP filled its final slice and turned terminal between position bootstrap and
+/// `twapHistory`). Released via the same `(target, state_version)` causal snapshot rule once
+/// local `Cache` catches up to a subsequent quiescent authoritative venue snapshot.
+#[derive(Clone, Debug)]
+struct StartupPositionLag {
+    reserved_qty: Decimal,
+    fallback_ref_px: Decimal,
+    state_version: u64,
+}
+
+/// Input describing a post-`twapHistory` authoritative position lag discovered during startup
+/// or account-wide recovery reconciliation.
+#[derive(Clone, Debug)]
+pub struct StartupPositionLagInput {
+    pub instrument_id: InstrumentId,
+    pub lag_qty: Decimal,
+    pub fallback_ref_px: Decimal,
+}
+
+/// Structured metadata for an opening native TWAP whose submission returned `OutcomeUnknown`
+/// (or was loaded as an unconfirmed SQLite `native_order_attempts` row on restart).
+#[derive(Clone, Debug)]
+pub struct UnknownNativeTwapInput {
+    pub cid: ClientOrderId,
+    pub attempt_seq: Option<i64>,
+    pub instrument_id: InstrumentId,
+    pub side: Option<OrderSide>,
+    pub qty: Option<Decimal>,
+    pub minutes: Option<u32>,
+    pub created_at_ms: Option<u64>,
+    pub fallback_ref_px: Decimal,
+}
+
 /// Opening native TWAP whose submission returned `OutcomeUnknown` (transport timeout/disconnect)
 /// or was loaded as an unconfirmed SQLite attempt across restart; stays conservatively reserved
-/// until resolved.
+/// until uniquely correlated with venue `twapHistory` and settled.
 #[derive(Clone, Debug)]
 struct UnknownNativeTwap {
+    attempt_seq: Option<i64>,
     instrument_id: InstrumentId,
+    side: Option<OrderSide>,
     qty: Option<Decimal>,
+    minutes: Option<u32>,
+    created_at_ms: Option<u64>,
     fallback_ref_px: Decimal,
 }
+
+/// Maximum timestamp delta (5 minutes) allowed when uniquely correlating an `OutcomeUnknown`
+/// native TWAP attempt against a venue `twapHistory` row.
+const UNKNOWN_TWAP_CORRELATION_WINDOW_MS: u64 = 300_000;
 
 #[derive(Debug, Default)]
 struct RiskGateState {
     settings: AccountRiskSettings,
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
-    /// Active opening native TWAPs keyed by venue `twap_id`, valued by remaining qty × live price.
+    /// Active opening native TWAPs keyed by venue `twap_id`, valued by quantity × live price.
     active_twaps: BTreeMap<u64, ActiveNativeTwap>,
+    /// Post-`twapHistory` cold-start/recovery position lag reservations keyed by `InstrumentId`.
+    startup_position_lags: HashMap<InstrumentId, StartupPositionLag>,
+    /// Monotonic state-version counter for causal position-snapshot ownership checks.
+    next_twap_state_version: u64,
     /// Unconfirmed / unknown-receipt opening native TWAPs (fail-closed exposure protection).
     unknown_twaps: HashMap<ClientOrderId, UnknownNativeTwap>,
-    /// Set if startup TWAP history reconciliation failed while `max_market_exposure` is active
-    /// (blocks new openings fail-closed until reconciled, while `reduce_only` remains allowed).
+    /// Set if startup TWAP history reconciliation is pending or failed while `max_market_exposure`
+    /// is active (blocks new openings fail-closed until reconciled, while `reduce_only` remains allowed).
     twap_reconcile_required: bool,
     /// Optional per-order-leg sliding-window submit rate limiter shared across single orders,
     /// brackets/scales, and batch `SubmitOrderList` submissions.
     submit_rate_limiter: Option<OrderSubmitRateLimiter>,
+}
+
+impl RiskGateState {
+    fn next_state_version(&mut self) -> u64 {
+        self.next_twap_state_version = self.next_twap_state_version.saturating_add(1);
+        self.next_twap_state_version
+    }
 }
 
 #[derive(Debug)]
@@ -221,11 +293,7 @@ impl RiskAdmissionGate {
             db: Some(db),
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
-                reservations: HashMap::new(),
-                active_twaps: BTreeMap::new(),
-                unknown_twaps: HashMap::new(),
-                twap_reconcile_required: false,
-                submit_rate_limiter: None,
+                ..RiskGateState::default()
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
         })
@@ -245,11 +313,7 @@ impl RiskAdmissionGate {
                     max_order_notional,
                     max_market_exposure,
                 },
-                reservations: HashMap::new(),
-                active_twaps: BTreeMap::new(),
-                unknown_twaps: HashMap::new(),
-                twap_reconcile_required: false,
-                submit_rate_limiter: None,
+                ..RiskGateState::default()
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
         }
@@ -413,6 +477,7 @@ impl RiskAdmissionGate {
     ) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         guard.reservations.remove(temp_cid);
+        let state_version = guard.next_state_version();
         guard.active_twaps.insert(
             twap_id,
             ActiveNativeTwap {
@@ -420,14 +485,19 @@ impl RiskAdmissionGate {
                 reserved_qty: total_qty,
                 fallback_ref_px,
                 lifecycle: NativeTwapLifecycle::Running,
+                state_version,
             },
         );
     }
 
-    /// Atomically loads all active opening native TWAPs discovered by a full account-wide
-    /// `twapHistory` reconciliation across all venue instruments, applies any terminal statuses
-    /// to already-tracked TWAPs, and clears `twap_reconcile_required` in one lock acquisition.
-    pub fn complete_account_twap_reconciliation(
+    /// Stages all active opening native TWAPs discovered by a full account-wide `twapHistory`
+    /// fetch and applies terminal statuses to already-tracked TWAPs WITHOUT clearing
+    /// `twap_reconcile_required` yet.
+    ///
+    /// Callers with `max_market_exposure` enabled MUST follow this with a post-`twapHistory`
+    /// authoritative `clearinghouseState` snapshot and then call
+    /// [`Self::complete_account_twap_position_reconciliation`].
+    pub fn stage_account_twap_history(
         &self,
         restored: &[RestoredNativeTwap],
         all_entries: &[velo_venues::VenueTwapHistoryEntry],
@@ -437,39 +507,248 @@ impl RiskAdmissionGate {
             if twap.reserved_qty <= Decimal::ZERO {
                 continue;
             }
-            guard
-                .active_twaps
-                .entry(twap.twap_id)
-                .or_insert(ActiveNativeTwap {
-                    instrument_id: twap.instrument_id,
-                    reserved_qty: twap.reserved_qty,
-                    fallback_ref_px: twap.fallback_ref_px,
-                    lifecycle: NativeTwapLifecycle::Running,
-                });
+            if !guard.active_twaps.contains_key(&twap.twap_id) {
+                let state_version = guard.next_state_version();
+                guard.active_twaps.insert(
+                    twap.twap_id,
+                    ActiveNativeTwap {
+                        instrument_id: twap.instrument_id,
+                        reserved_qty: twap.reserved_qty,
+                        fallback_ref_px: twap.fallback_ref_px,
+                        lifecycle: NativeTwapLifecycle::Running,
+                        state_version,
+                    },
+                );
+            }
+        }
+        apply_terminal_history_locked(&mut guard, all_entries);
+    }
+
+    /// Completes account-wide TWAP reconciliation when `max_market_exposure` is NOT active
+    /// (stages active TWAPs / terminal statuses and clears `twap_reconcile_required`).
+    pub fn complete_account_twap_reconciliation_without_limit(
+        &self,
+        restored: &[RestoredNativeTwap],
+        all_entries: &[velo_venues::VenueTwapHistoryEntry],
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        for twap in restored {
+            if twap.reserved_qty <= Decimal::ZERO {
+                continue;
+            }
+            if !guard.active_twaps.contains_key(&twap.twap_id) {
+                let state_version = guard.next_state_version();
+                guard.active_twaps.insert(
+                    twap.twap_id,
+                    ActiveNativeTwap {
+                        instrument_id: twap.instrument_id,
+                        reserved_qty: twap.reserved_qty,
+                        fallback_ref_px: twap.fallback_ref_px,
+                        lifecycle: NativeTwapLifecycle::Running,
+                        state_version,
+                    },
+                );
+            }
         }
         apply_terminal_history_locked(&mut guard, all_entries);
         guard.twap_reconcile_required = false;
     }
 
-    /// Converts an opening native TWAP whose submission returned `OutcomeUnknown` (or was loaded
-    /// as an unconfirmed SQLite attempt on restart) into a conservative fail-closed reservation.
-    pub fn mark_native_twap_unknown(
+    /// Atomically completes account-wide TWAP + post-`twapHistory` authoritative position
+    /// reconciliation in one lock acquisition:
+    ///
+    /// - Re-verifies that `Cache` signed position did not drift during the snapshot
+    ///   (`cache_before == cache_after`) for every checked instrument; returns `false` and keeps
+    ///   `twap_reconcile_required = true` if any instrument drifted.
+    /// - For instruments synced with the authoritative snapshot, releases ONLY the pre-captured
+    ///   `(target, state_version)` entries whose `state_version` still matches.
+    /// - For instruments where authoritative venue position diverges from `Cache` (e.g., a TWAP
+    ///   executed its final slice and turned terminal between position bootstrap and `twapHistory`),
+    ///   installs/updates a versioned `StartupPositionLag` reservation so opening orders cannot
+    ///   exceed `max_market_exposure` before `Cache` catches up.
+    /// - Clears `twap_reconcile_required = false` atomically once all lags are installed.
+    pub fn complete_account_twap_position_reconciliation(
         &self,
-        cid: ClientOrderId,
-        instrument_id: InstrumentId,
-        qty: Option<Decimal>,
-        fallback_ref_px: Decimal,
-    ) {
+        cache: &Cache,
+        cache_before_by_inst: &HashMap<InstrumentId, Decimal>,
+        synced_captured_by_inst: &HashMap<InstrumentId, Vec<PositionSyncTarget>>,
+        position_lags: &[StartupPositionLagInput],
+    ) -> bool {
+        for (&inst_id, &before_qty) in cache_before_by_inst {
+            let after_qty = observed_signed_position_qty(cache, inst_id);
+            if after_qty != before_qty {
+                return false;
+            }
+        }
+
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        guard.reservations.remove(&cid);
+
+        // 1. Release pre-captured sync targets for instruments confirmed quiescent & synced.
+        for (&inst_id, captured) in synced_captured_by_inst {
+            release_captured_targets_locked(&mut guard, inst_id, captured);
+        }
+
+        // 2. Install/refresh versioned startup position lag reservations for any instrument
+        //    where authoritative post-`twapHistory` venue position still leads local `Cache`.
+        for lag in position_lags {
+            if lag.lag_qty <= Decimal::ZERO {
+                continue;
+            }
+            let state_version = guard.next_state_version();
+            guard.startup_position_lags.insert(
+                lag.instrument_id,
+                StartupPositionLag {
+                    reserved_qty: lag.lag_qty,
+                    fallback_ref_px: lag.fallback_ref_px,
+                    state_version,
+                },
+            );
+        }
+
+        guard.twap_reconcile_required = false;
+        true
+    }
+
+    /// Converts an opening native TWAP whose submission returned `OutcomeUnknown` (or was loaded
+    /// as an unconfirmed SQLite attempt on restart) into a conservative fail-closed reservation
+    /// with structured correlation metadata so subsequent `twapHistory` reconciliation can match
+    /// and settle it cleanly.
+    pub fn mark_native_twap_unknown(&self, input: UnknownNativeTwapInput) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        guard.reservations.remove(&input.cid);
         guard.unknown_twaps.insert(
-            cid,
+            input.cid,
             UnknownNativeTwap {
-                instrument_id,
-                qty,
-                fallback_ref_px,
+                attempt_seq: input.attempt_seq,
+                instrument_id: input.instrument_id,
+                side: input.side,
+                qty: input.qty,
+                minutes: input.minutes,
+                created_at_ms: input.created_at_ms,
+                fallback_ref_px: input.fallback_ref_px,
             },
         );
+    }
+
+    /// Attempts unique 1-to-1 correlation of pending `OutcomeUnknown` opening native TWAPs against
+    /// venue `twapHistory` rows (`(instrument, side, qty, minutes, reduce_only=false, created_at ±5m)`),
+    /// excluding any `twap_id` already tracked in `active_twaps` or already claimed in
+    /// `claimed_twap_ids` (previously resolved SQLite attempts).
+    ///
+    /// Every uniquely correlated unknown attempt is atomically promoted into `active_twaps` and
+    /// immediately evaluated against terminal `entries` (releasing immediately if zero-fill
+    /// terminal, or entering `TerminalAwaitingPositionSync` if `executed_qty > 0`).
+    ///
+    /// Returns `(attempt_seq, matched_twap_id)` pairs so the caller can persist resolution to SQLite.
+    pub fn correlate_unknown_native_twaps_with_history(
+        &self,
+        entries: &[velo_venues::VenueTwapHistoryEntry],
+        claimed_twap_ids: &HashSet<u64>,
+    ) -> Vec<(Option<i64>, u64)> {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if guard.unknown_twaps.is_empty() {
+            return Vec::new();
+        }
+
+        // Deduplicate venue TWAP metadata by `twap_id`.
+        #[derive(Clone, Copy)]
+        struct CandidateTwap {
+            instrument_id: InstrumentId,
+            side: OrderSide,
+            qty: Decimal,
+            minutes: u32,
+            created_at_ms: u64,
+        }
+        let mut candidates_by_id: HashMap<u64, CandidateTwap> = HashMap::new();
+        for row in entries {
+            let Some(twap_id) = row.twap_id else {
+                continue;
+            };
+            if row.reduce_only
+                || guard.active_twaps.contains_key(&twap_id)
+                || claimed_twap_ids.contains(&twap_id)
+            {
+                continue;
+            }
+            candidates_by_id.entry(twap_id).or_insert(CandidateTwap {
+                instrument_id: row.instrument_id,
+                side: row.side,
+                qty: row.quantity.as_decimal(),
+                minutes: row.minutes,
+                created_at_ms: row.ts_created.as_millis(),
+            });
+        }
+        if candidates_by_id.is_empty() {
+            return Vec::new();
+        }
+
+        // Compute candidate sets per unknown TWAP and enforce strict unique 1-to-1 matching.
+        let mut matches_for_unknown: Vec<(ClientOrderId, u64)> = Vec::new();
+        let mut twap_id_hit_count: HashMap<u64, usize> = HashMap::new();
+
+        for (&cid, unknown) in &guard.unknown_twaps {
+            let (Some(side), Some(qty), Some(minutes)) =
+                (unknown.side, unknown.qty, unknown.minutes)
+            else {
+                continue;
+            };
+            let matched: Vec<u64> = candidates_by_id
+                .iter()
+                .filter_map(|(&twap_id, cand)| {
+                    if cand.instrument_id != unknown.instrument_id
+                        || cand.side != side
+                        || cand.qty != qty
+                        || cand.minutes != minutes
+                    {
+                        return None;
+                    }
+                    if let Some(created_ms) = unknown.created_at_ms
+                        && cand.created_at_ms > 0
+                        && created_ms.abs_diff(cand.created_at_ms)
+                            > UNKNOWN_TWAP_CORRELATION_WINDOW_MS
+                    {
+                        return None;
+                    }
+                    Some(twap_id)
+                })
+                .collect();
+            if matched.len() == 1 {
+                let twap_id = matched[0];
+                *twap_id_hit_count.entry(twap_id).or_insert(0) += 1;
+                matches_for_unknown.push((cid, twap_id));
+            }
+        }
+
+        let mut resolved = Vec::new();
+        for (cid, twap_id) in matches_for_unknown {
+            if twap_id_hit_count.get(&twap_id).copied().unwrap_or(0) != 1 {
+                // Ambiguous: multiple unknown attempts matched the same twap_id -> fail-closed.
+                continue;
+            }
+            if let Some(unknown) = guard.unknown_twaps.remove(&cid) {
+                let qty = unknown.qty.unwrap_or(Decimal::ZERO);
+                if qty > Decimal::ZERO {
+                    let state_version = guard.next_state_version();
+                    guard.active_twaps.insert(
+                        twap_id,
+                        ActiveNativeTwap {
+                            instrument_id: unknown.instrument_id,
+                            reserved_qty: qty,
+                            fallback_ref_px: unknown.fallback_ref_px,
+                            lifecycle: NativeTwapLifecycle::Running,
+                            state_version,
+                        },
+                    );
+                }
+                resolved.push((unknown.attempt_seq, twap_id));
+            }
+        }
+
+        if !resolved.is_empty() {
+            apply_terminal_history_locked(&mut guard, entries);
+        }
+
+        resolved
     }
 
     /// Marks whether full account-wide TWAP reconciliation is still required (fail-closed for all
@@ -497,37 +776,81 @@ impl RiskAdmissionGate {
     /// terminal status (and post-terminal position sync if `executed_qty > 0`).
     pub fn mark_native_twap_cancel_requested(&self, twap_id: u64) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let next_ver = guard.next_state_version();
         if let Some(twap) = guard.active_twaps.get_mut(&twap_id)
             && twap.lifecycle == NativeTwapLifecycle::Running
         {
             twap.lifecycle = NativeTwapLifecycle::CancelRequested;
+            twap.state_version = next_ver;
         }
     }
 
-    /// Returns `true` if any active or awaiting-sync native TWAP reservation exists for
-    /// `instrument_id`, or if account-wide TWAP reconciliation is still required.
+    /// Returns `true` if any active, unknown-receipt, or awaiting-sync native TWAP / startup
+    /// position-lag reservation exists for `instrument_id`, or if account-wide TWAP reconciliation
+    /// is still required.
     #[must_use]
     pub fn has_active_native_twaps(&self, instrument_id: InstrumentId) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
         guard.twap_reconcile_required
+            || guard.startup_position_lags.contains_key(&instrument_id)
+            || guard
+                .unknown_twaps
+                .values()
+                .any(|u| u.instrument_id == instrument_id)
             || guard
                 .active_twaps
                 .values()
                 .any(|t| t.instrument_id == instrument_id)
     }
 
-    /// Returns `true` if any TWAP on `instrument_id` has reached a terminal state with
-    /// `executed_qty > 0` and still awaits a post-terminal authoritative position sync check.
+    /// Returns `true` if any TWAP or cold-start position-lag reservation on `instrument_id`
+    /// currently awaits a post-terminal authoritative position snapshot check.
     #[must_use]
-    pub fn has_terminal_twaps_awaiting_position_sync(&self, instrument_id: InstrumentId) -> bool {
+    pub fn has_position_sync_targets(&self, instrument_id: InstrumentId) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
-        guard.active_twaps.values().any(|t| {
-            t.instrument_id == instrument_id
+        guard.startup_position_lags.contains_key(&instrument_id)
+            || guard.active_twaps.values().any(|t| {
+                t.instrument_id == instrument_id
+                    && matches!(
+                        t.lifecycle,
+                        NativeTwapLifecycle::TerminalAwaitingPositionSync { .. }
+                    )
+            })
+    }
+
+    /// Captures the exact `(target, state_version)` set currently awaiting position sync on
+    /// `instrument_id` strictly BEFORE initiating a `clearinghouseState` HTTP snapshot.
+    ///
+    /// A subsequent snapshot response may release ONLY targets returned by this capture whose
+    /// `state_version` is still unchanged — preventing an in-flight snapshot from releasing a
+    /// TWAP that transitioned to terminal AFTER the snapshot began.
+    #[must_use]
+    pub fn capture_position_sync_targets(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Vec<PositionSyncTarget> {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        let mut targets = Vec::new();
+        for (&twap_id, twap) in &guard.active_twaps {
+            if twap.instrument_id == instrument_id
                 && matches!(
-                    t.lifecycle,
+                    twap.lifecycle,
                     NativeTwapLifecycle::TerminalAwaitingPositionSync { .. }
                 )
-        })
+            {
+                targets.push(PositionSyncTarget::Twap {
+                    twap_id,
+                    state_version: twap.state_version,
+                });
+            }
+        }
+        if let Some(lag) = guard.startup_position_lags.get(&instrument_id) {
+            targets.push(PositionSyncTarget::StartupPositionLag {
+                instrument_id,
+                state_version: lag.state_version,
+            });
+        }
+        targets
     }
 
     /// Applies single-instrument venue `twapHistory` statuses to already-tracked TWAPs.
@@ -536,8 +859,9 @@ impl RiskAdmissionGate {
     /// - NEVER shrinks `Running` / `CancelRequested` reservations based on partial fills or
     ///   net position growth.
     /// - Releases a terminal TWAP immediately ONLY when `executed_qty == 0`; when
-    ///   `executed_qty > 0`, transitions it to `TerminalAwaitingPositionSync` until a subsequent
-    ///   post-terminal authoritative venue position snapshot proves local `Cache` is synced.
+    ///   `executed_qty > 0`, transitions it to `TerminalAwaitingPositionSync` (bumping
+    ///   `state_version`) until a subsequent post-terminal authoritative venue position snapshot
+    ///   proves local `Cache` is synced.
     pub fn apply_native_twap_history_statuses(
         &self,
         entries: &[velo_venues::VenueTwapHistoryEntry],
@@ -556,21 +880,26 @@ impl RiskAdmissionGate {
         observed_signed_position_qty(cache, instrument_id)
     }
 
-    /// Completes release of `TerminalAwaitingPositionSync` TWAPs on `instrument_id` after an
-    /// authoritative venue position snapshot (`clearinghouseState`) was fetched *strictly after*
-    /// observing terminal `twapHistory` status.
+    /// Completes release of ONLY the pre-captured `(target, state_version)` entries on
+    /// `instrument_id` after an authoritative venue position snapshot (`clearinghouseState`) was
+    /// fetched *strictly after* those targets were captured.
     ///
-    /// Releases ONLY when local `Cache` signed net position did not drift while the snapshot was
-    /// in flight (`cache_before == cache_after`) AND either matches the post-terminal authoritative
-    /// venue position exactly (`cache_after == authoritative_venue_signed_qty`) or the venue
-    /// position is flat (`authoritative_venue_signed_qty == 0`).
-    pub fn release_terminal_twaps_if_position_synced(
+    /// Releases ONLY when:
+    /// 1. Local `Cache` signed net position did not drift while the snapshot was in flight
+    ///    (`cache_before == cache_after`), AND
+    /// 2. `cache_after == authoritative_venue_signed_qty` or `authoritative_venue_signed_qty == 0`, AND
+    /// 3. Each released entry appears in `captured` with an exact `state_version` match.
+    pub fn release_position_sync_targets_if_synced(
         &self,
         cache: &Cache,
         instrument_id: InstrumentId,
         cache_before_signed_qty: Decimal,
         authoritative_venue_signed_qty: Decimal,
+        captured: &[PositionSyncTarget],
     ) -> bool {
+        if captured.is_empty() {
+            return false;
+        }
         let cache_after_signed_qty = observed_signed_position_qty(cache, instrument_id);
         let synced = cache_before_signed_qty == cache_after_signed_qty
             && (cache_after_signed_qty == authoritative_venue_signed_qty
@@ -579,13 +908,7 @@ impl RiskAdmissionGate {
             return false;
         }
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        guard.active_twaps.retain(|_, twap| {
-            !(twap.instrument_id == instrument_id
-                && matches!(
-                    twap.lifecycle,
-                    NativeTwapLifecycle::TerminalAwaitingPositionSync { .. }
-                ))
-        });
+        release_captured_targets_locked(&mut guard, instrument_id, captured);
         true
     }
 
@@ -744,6 +1067,40 @@ fn observed_signed_position_qty(cache: &Cache, instrument_id: InstrumentId) -> D
         .fold(Decimal::ZERO, |acc, q| acc + q)
 }
 
+fn release_captured_targets_locked(
+    guard: &mut RiskGateState,
+    instrument_id: InstrumentId,
+    captured: &[PositionSyncTarget],
+) {
+    if captured.is_empty() {
+        return;
+    }
+    let captured_set: HashSet<PositionSyncTarget> = captured.iter().copied().collect();
+    guard.active_twaps.retain(|&twap_id, twap| {
+        if twap.instrument_id == instrument_id
+            && matches!(
+                twap.lifecycle,
+                NativeTwapLifecycle::TerminalAwaitingPositionSync { .. }
+            )
+            && captured_set.contains(&PositionSyncTarget::Twap {
+                twap_id,
+                state_version: twap.state_version,
+            })
+        {
+            return false;
+        }
+        true
+    });
+    if let Some(lag) = guard.startup_position_lags.get(&instrument_id)
+        && captured_set.contains(&PositionSyncTarget::StartupPositionLag {
+            instrument_id,
+            state_version: lag.state_version,
+        })
+    {
+        guard.startup_position_lags.remove(&instrument_id);
+    }
+}
+
 fn apply_terminal_history_locked(
     guard: &mut RiskGateState,
     entries: &[velo_venues::VenueTwapHistoryEntry],
@@ -768,18 +1125,29 @@ fn apply_terminal_history_locked(
     }
 
     let mut zero_fill_terminal = Vec::new();
-    for (&twap_id, twap) in &mut guard.active_twaps {
+    let mut updated_terminal = Vec::new();
+    for (&twap_id, twap) in &guard.active_twaps {
         if let Some(&executed_qty) = terminal_exec_qty.get(&twap_id) {
             if executed_qty <= Decimal::ZERO {
                 zero_fill_terminal.push(twap_id);
             } else {
-                twap.lifecycle =
+                let new_lifecycle =
                     NativeTwapLifecycle::TerminalAwaitingPositionSync { executed_qty };
+                if twap.lifecycle != new_lifecycle {
+                    updated_terminal.push((twap_id, new_lifecycle));
+                }
             }
         }
     }
     for twap_id in zero_fill_terminal {
         guard.active_twaps.remove(&twap_id);
+    }
+    for (twap_id, new_lifecycle) in updated_terminal {
+        let ver = guard.next_state_version();
+        if let Some(twap) = guard.active_twaps.get_mut(&twap_id) {
+            twap.lifecycle = new_lifecycle;
+            twap.state_version = ver;
+        }
     }
 }
 
@@ -834,6 +1202,14 @@ fn compute_twap_exposure(
         let px = live_ref_px.unwrap_or(twap.fallback_ref_px);
         total = total
             .checked_add(qty * px)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "TWAP exposure overflow"))?;
+    }
+
+    // 3. Cold-start / recovery post-`twapHistory` authoritative position lag reservations
+    if let Some(lag) = guard.startup_position_lags.get(&instrument_id) {
+        let px = live_ref_px.unwrap_or(lag.fallback_ref_px);
+        total = total
+            .checked_add(lag.reserved_qty * px)
             .ok_or_else(|| CommandError::new("risk_unavailable", "TWAP exposure overflow"))?;
     }
 
@@ -1015,6 +1391,7 @@ mod tests {
             reduce_only: false,
             randomize: false,
             status: VenueTwapStatus::Activated,
+            ts_created: UnixNanos::from(10u64),
             ts_event: UnixNanos::from(20u64),
         }]);
 
@@ -1046,15 +1423,19 @@ mod tests {
             reduce_only: false,
             randomize: false,
             status: VenueTwapStatus::Finished,
+            ts_created: UnixNanos::from(10u64),
             ts_event: UnixNanos::from(30u64),
         }]);
-        assert!(gate.has_terminal_twaps_awaiting_position_sync(inst_id));
+        assert!(gate.has_position_sync_targets(inst_id));
+        let captured = gate.capture_position_sync_targets(inst_id);
+        assert_eq!(captured.len(), 1);
         assert!(
-            !gate.release_terminal_twaps_if_position_synced(
+            !gate.release_position_sync_targets_if_synced(
                 &cache,
                 inst_id,
                 Decimal::ZERO,
-                Decimal::from_str_exact("0.2").unwrap()
+                Decimal::from_str_exact("0.2").unwrap(),
+                &captured,
             ),
             "must NOT release terminal TWAP while Cache (0.0) lags authoritative venue position (0.2)"
         );
@@ -1118,17 +1499,19 @@ mod tests {
 
         // Even if Cache moved during an in-flight snapshot (cache_before != cache_after), refuse
         // release until a clean quiescent snapshot confirms cache == venue.
-        assert!(!gate.release_terminal_twaps_if_position_synced(
+        assert!(!gate.release_position_sync_targets_if_synced(
             &cache,
             inst_id,
             Decimal::ZERO,
-            Decimal::from_str_exact("0.2").unwrap()
+            Decimal::from_str_exact("0.2").unwrap(),
+            &captured,
         ));
-        assert!(gate.release_terminal_twaps_if_position_synced(
+        assert!(gate.release_position_sync_targets_if_synced(
             &cache,
             inst_id,
             Decimal::from_str_exact("0.2").unwrap(),
-            Decimal::from_str_exact("0.2").unwrap()
+            Decimal::from_str_exact("0.2").unwrap(),
+            &captured,
         ));
         gate.admit_with_leg_count(
             &cache,

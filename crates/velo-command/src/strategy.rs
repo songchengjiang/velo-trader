@@ -153,7 +153,7 @@ pub enum StrategyBatchOrder {
     },
     Stop {
         side: OrderSide,
-        amount: Option<String>,
+        amount: String,
         trigger: String,
         limit_price: Option<String>,
         #[serde(default)]

@@ -369,6 +369,8 @@ pub struct OrderBatchResult {
     pub instrument: InstrumentId,
     pub accepted: usize,
     pub filled: usize,
+    #[serde(default)]
+    pub canceled: usize,
     pub denied: usize,
     pub rejected: usize,
     pub unknown: usize,
@@ -386,6 +388,7 @@ pub struct OrderBatchItem {
 pub enum OrderBatchOutcome {
     Accepted(OrderStatusReport),
     Filled(OrderStatusReport),
+    Canceled(OrderStatusReport),
     Denied(CommandError),
     Rejected(CommandError),
     Unknown(CommandError),

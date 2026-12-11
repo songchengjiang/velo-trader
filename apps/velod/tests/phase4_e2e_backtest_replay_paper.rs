@@ -1547,3 +1547,110 @@ export default VeloStrategy({
     assert_eq!(r2["state"], "stopped");
     bt.stop();
 }
+
+/// Regression (Fix 3): Backtest & Replay batch IOC partial fill + canceled remainder MUST NOT
+/// be reported as `filled: 1` and MUST block dependent `after` orders with
+/// `trade_dependency_failed`!
+#[test]
+fn e2e_backtest_and_replay_batch_ioc_partial_fill_reports_canceled_and_blocks_after() {
+    const T0: i64 = 1_700_000_000_000;
+    let dir = tempfile::TempDir::new().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+
+    // Strategy submits a 2.5 BTC IOC batch leg against a book with only 2.0 BTC ask depth:
+    // 2.0 BTC fills and 0.5 BTC is canceled -> receipt MUST show `filled=0 canceled=1` and
+    // `outcome.status="canceled"` (`filled_qty="2.00000"`), and `after` MUST fail!
+    fs::write(
+        strat_dir.join("hist_ioc_partial_batch.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let sent = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (sent) return;
+    sent = true;
+    const b1 = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "2.50000", price: "105.0", tif: "ioc" },
+      ],
+    });
+    b1.then((reply) => {
+      const d = reply.exchange?.data;
+      const leg = d?.orders?.[0]?.outcome;
+      ctx.log(
+        `ioc_batch filled=${d?.filled} canceled=${d?.canceled} accepted=${d?.accepted} leg_status=${leg?.status} filled_qty=${leg?.data?.filled_qty}`
+      );
+    }).catch((err) => ctx.log(`ioc_batch_err code=${err?.code}`));
+    ctx.trade
+      .limit({ side: "BUY", amount: "0.01000", price: "99.0", tif: "gtc", after: b1 })
+      .then(() => ctx.log("ioc_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`ioc_dep_failed code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let parquet_path = dir.path().join("ioc_partial_depth.parquet");
+    // `write_l2_parquet` writes bid/ask depth = 2.0 BTC at each frame!
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "101.0"),
+            (T0 + 200, "100.0", "101.5"),
+        ],
+    );
+
+    for (env, prefix, done_event, extra_input) in [
+        (Environment::Backtest, "bt", "backtest_finished", ""),
+        (Environment::Replay, "replay", "replay_finished", " speed 100"),
+    ] {
+        let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        d.cli(&format!("{prefix} account balance 100000"));
+        d.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_path.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_ev) = d.cli("strat start hist_ioc_partial_batch for btc");
+        let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d.cli(&format!("{prefix} start"));
+        let done = d.event(done_event);
+        assert_eq!(done["status"]["state"], "completed", "{done}");
+        // Only the 2.0 BTC partial fill occurs; the dependent `after` order MUST NOT execute!
+        assert_eq!(done["summary"]["fills_count"], 1, "{prefix}: {done}");
+
+        let run = d.strategy_until(&run_id, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "ioc_dep_failed code=trade_dependency_failed")
+            })
+        });
+        let logs: Vec<&str> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs.iter().any(|l| l.starts_with("ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2")),
+            "{prefix}: partial IOC batch leg must report canceled (not filled) with partial filled_qty: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"ioc_dep_failed code=trade_dependency_failed"),
+            "{prefix}: dependent after order must be blocked on canceled partial IOC leg: {logs:?}"
+        );
+        assert!(
+            !logs.contains(&"ioc_dep_unexpected_ok"),
+            "{prefix}: dependent after order must NOT succeed: {logs:?}"
+        );
+        d.stop();
+    }
+}

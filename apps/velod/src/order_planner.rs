@@ -283,6 +283,7 @@ impl OrderPlanner {
                     slippage_bps: leg_slippage,
                     reduce_only,
                 } => {
+                    validate_slippage_bps(*leg_slippage)?;
                     let amount_expr = parse_literal_expr(amount)?;
                     let ref_price = reference_market_price(ctx, *side)?;
                     let qty = resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?;
@@ -290,6 +291,13 @@ impl OrderPlanner {
                     if let Some(bps) = leg_slippage {
                         slippage_by_cid.insert(cid.to_string(), json!(*bps));
                     }
+                    let budget_notional = market_budget_notional(
+                        ctx.instrument,
+                        *side,
+                        qty,
+                        ref_price,
+                        *leg_slippage,
+                    );
                     orders.push(OrderAny::Market(MarketOrder::new(
                         ctx.trader_id,
                         ctx.strategy_id,
@@ -315,7 +323,7 @@ impl OrderPlanner {
                         client_order_id: cid,
                         instrument_id: ctx.instrument.id(),
                         reduce_only: *reduce_only,
-                        notional: Some(order_notional(qty, ref_price)),
+                        notional: Some(budget_notional),
                     });
                 }
                 StrategyBatchOrder::Stop {
@@ -325,40 +333,26 @@ impl OrderPlanner {
                     limit_price,
                     reduce_only,
                 } => {
+                    if amount.trim().is_empty() {
+                        return Err(CommandError::new(
+                            "invalid_order",
+                            "Batch stop order requires an explicit amount; use single ctx.trade.stop without amount for dynamic whole-position stops",
+                        ));
+                    }
                     let trigger_expr = parse_literal_expr(trigger)?;
                     let limit_expr = limit_price
                         .as_deref()
                         .map(parse_literal_expr)
                         .transpose()?;
-                    let amount_expr = amount
-                        .as_deref()
-                        .map(parse_literal_expr)
-                        .transpose()?;
+                    let amount_expr = parse_literal_expr(amount)?;
                     let ref_px = reference_mid_price(ctx);
                     let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
                     let limit_px = limit_expr
                         .as_ref()
                         .map(|e| resolve_price(ctx.instrument, e, Some(trigger_px)))
                         .transpose()?;
-                    let qty = match amount_expr.as_ref() {
-                        Some(expr) => resolve_quantity(ctx, expr, trigger_px, *reduce_only)?,
-                        None => {
-                            let pos_qty = ctx
-                                .open_position_qty
-                                .map(|(_, q)| q)
-                                .filter(|q| *q > Decimal::ZERO)
-                                .ok_or_else(|| {
-                                    CommandError::new(
-                                        "no_open_position",
-                                        "Stop order without amount requires an open position",
-                                    )
-                                })?;
-                            ctx.instrument
-                                .try_make_qty_from_decimal(pos_qty, Some(true))
-                                .map_err(invalid)?
-                        }
-                    };
-                    let effective_reduce_only = *reduce_only || amount_expr.is_none();
+                    let qty = resolve_quantity(ctx, &amount_expr, trigger_px, *reduce_only)?;
+                    let effective_reduce_only = *reduce_only;
                     let cid = next_client_order_id("BST");
                     let order = match limit_px {
                         None => OrderAny::StopMarket(StopMarketOrder::new(
@@ -544,6 +538,7 @@ impl OrderPlanner {
         tp: Option<&Expr>,
         reduce_only: bool,
     ) -> Result<PlannedSubmission, CommandError> {
+        validate_slippage_bps(slippage_bps)?;
         let ref_price = reference_market_price(ctx, side)?;
         let qty = if is_risk {
             let stop_expr = risk_stop.ok_or_else(|| invalid("Risk sizing requires a stop price"))?;
@@ -556,9 +551,11 @@ impl OrderPlanner {
         let entry_cid = next_client_order_id("MKT");
         let params = slippage_bps
             .map(|bps| serde_json::from_value(json!({ "market_order_slippage_bps": bps })).unwrap());
+        let budget_notional =
+            market_budget_notional(ctx.instrument, side, qty, ref_price, slippage_bps);
 
         if sl.is_some() || tp.is_some() {
-            return Self::build_bracket(
+            let mut submission = Self::build_bracket(
                 ctx,
                 side,
                 qty,
@@ -589,7 +586,13 @@ impl OrderPlanner {
                 sl,
                 tp,
                 params,
-            );
+            )?;
+            if let PlannedSubmission::List { ref mut risk, .. } = submission
+                && let Some(entry_risk) = risk.first_mut()
+            {
+                entry_risk.notional = Some(budget_notional);
+            }
+            return Ok(submission);
         }
 
         let order = OrderAny::Market(MarketOrder::new(
@@ -613,12 +616,11 @@ impl OrderPlanner {
             None,
             None,
         ));
-        let notional = order_notional(qty, ref_price);
         let risk = vec![ProposedRiskOrder {
             client_order_id: entry_cid,
             instrument_id: ctx.instrument.id(),
             reduce_only,
-            notional: Some(notional),
+            notional: Some(budget_notional),
         }];
         Ok(PlannedSubmission::Single {
             order,
@@ -1589,6 +1591,52 @@ fn resolve_risk_quantity(
     Ok(qty)
 }
 
+/// Maximum allowed market-order slippage cap in basis points (`10_000` bps = 100%), matching
+/// single-order DSL parsing (`crates/velo-command/src/dsl/parser.rs`).
+pub const MAX_SLIPPAGE_BPS: u32 = 10_000;
+
+fn validate_slippage_bps(slippage_bps: Option<u32>) -> Result<(), CommandError> {
+    if let Some(bps) = slippage_bps
+        && bps > MAX_SLIPPAGE_BPS
+    {
+        return Err(CommandError::new(
+            "invalid_slippage",
+            format!("Slippage {bps} bps exceeds maximum {MAX_SLIPPAGE_BPS} bps (100%)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Computes worst-case local exposure / notional budget for a market order aligned with
+/// Hyperliquid's outbound IOC slippage limit price (`derive_market_order_limit_price`).
+///
+/// For BUY orders, uses the slippage-widened outbound IOC limit price (at least `ref_price`);
+/// for SELL orders, uses `ref_price` (since sell slippage lowers the limit price).
+fn market_budget_notional(
+    instrument: &InstrumentAny,
+    side: OrderSide,
+    qty: Quantity,
+    ref_price: Price,
+    slippage_bps: Option<u32>,
+) -> Decimal {
+    let ref_dec = ref_price.as_decimal();
+    let budget_px = match side {
+        OrderSide::Buy => {
+            let effective_bps =
+                slippage_bps.unwrap_or(velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
+            let ioc_limit = velo_venues::derive_market_order_limit_price(
+                ref_dec,
+                true,
+                instrument.price_precision(),
+                effective_bps,
+            );
+            ioc_limit.max(ref_dec)
+        }
+        _ => ref_dec,
+    };
+    (qty.as_decimal() * budget_px).normalize()
+}
+
 fn order_notional(qty: Quantity, price: Price) -> Decimal {
     (qty.as_decimal() * price.as_decimal()).normalize()
 }
@@ -1770,5 +1818,170 @@ mod tests {
             })
             .collect();
         assert!(OrderPlanner::plan_batch(&too_many, &ctx).is_err());
+    }
+
+    #[test]
+    fn batch_and_single_market_slippage_bounds_and_budget_alignment() {
+        let inst = test_btc_perp();
+        let quote = QuoteTick::new(
+            inst.id(),
+            Price::from("49999.00"),
+            Price::from("50000.00"),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(10u64),
+            UnixNanos::from(10u64),
+        );
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: Some(quote),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(500_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(10u64),
+        };
+
+        // 1. Out-of-bounds slippage (`10_001` and `u32::MAX`) MUST be rejected on batch market legs!
+        for bad_bps in [10_001u32, u32::MAX] {
+            let err = OrderPlanner::plan_batch(
+                &[StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.1".into(),
+                    slippage_bps: Some(bad_bps),
+                    reduce_only: false,
+                }],
+                &ctx,
+            )
+            .expect_err("slippage_bps > 10_000 must be rejected");
+            assert_eq!(err.code, "invalid_slippage", "bps={bad_bps}: {err:?}");
+        }
+
+        // 2. Boundary values `0` and `10_000` (100%) MUST be accepted AND budget notional MUST
+        //    match `qty * derive_market_order_limit_price(...)` identically for single & batch!
+        let PlannedSubmission::List { risk, .. } = OrderPlanner::plan_batch(
+            &[
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.1".into(),
+                    slippage_bps: Some(0),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.1".into(),
+                    slippage_bps: Some(10_000),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.1".into(),
+                    slippage_bps: None, // default 50 bps -> 50250
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Sell,
+                    amount: "0.1".into(),
+                    slippage_bps: Some(10_000),
+                    reduce_only: false,
+                },
+            ],
+            &ctx,
+        )
+        .expect("boundary 0 and 10_000 bps must succeed")
+        else {
+            panic!("expected PlannedSubmission::List");
+        };
+
+        let qty = Decimal::from_str_exact("0.1").unwrap();
+        let expected_buy_0 = qty
+            * velo_venues::derive_market_order_limit_price(
+                Decimal::from(50_000),
+                true,
+                inst.price_precision(),
+                0,
+            );
+        let expected_buy_10000 = qty
+            * velo_venues::derive_market_order_limit_price(
+                Decimal::from(50_000),
+                true,
+                inst.price_precision(),
+                10_000,
+            );
+        let expected_buy_default = qty
+            * velo_venues::derive_market_order_limit_price(
+                Decimal::from(50_000),
+                true,
+                inst.price_precision(),
+                velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
+            );
+        assert_eq!(risk[0].notional, Some(expected_buy_0.normalize()));
+        assert_eq!(risk[1].notional, Some(expected_buy_10000.normalize()));
+        assert_eq!(risk[1].notional, Some(Decimal::from(10_000)));
+        assert_eq!(risk[2].notional, Some(expected_buy_default.normalize()));
+        assert_eq!(risk[2].notional, Some(Decimal::from(5_025)));
+        // SELL market leg uses ref bid price (49999 * 0.1 = 4999.9) rather than zero.
+        assert_eq!(
+            risk[3].notional,
+            Some(Decimal::from_str_exact("4999.9").unwrap())
+        );
+
+        // Single-order market buy with 10_000 bps MUST match batch valuation identically!
+        let single_cmd = velo_command::dsl::compile("buy 0.1 slippage 10000bps").unwrap();
+        let PlannedSubmission::Single {
+            risk: single_risk, ..
+        } = OrderPlanner::plan(&single_cmd, &ctx).unwrap()
+        else {
+            panic!("expected PlannedSubmission::Single");
+        };
+        assert_eq!(single_risk[0].notional, risk[1].notional);
+    }
+
+    #[test]
+    fn batch_stop_requires_explicit_amount() {
+        let inst = test_btc_perp();
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: None,
+            mark_price: None,
+            available_quote_balance: None,
+            open_position_qty: Some((OrderSide::Buy, Decimal::from_str_exact("0.5").unwrap())),
+            ts_init: UnixNanos::from(10u64),
+        };
+        let err = OrderPlanner::plan_batch(
+            &[StrategyBatchOrder::Stop {
+                side: OrderSide::Sell,
+                amount: "   ".into(),
+                trigger: "45000".into(),
+                limit_price: None,
+                reduce_only: true,
+            }],
+            &ctx,
+        )
+        .expect_err("batch stop with empty amount must be rejected");
+        assert_eq!(err.code, "invalid_order", "got: {err:?}");
+
+        let ok = OrderPlanner::plan_batch(
+            &[StrategyBatchOrder::Stop {
+                side: OrderSide::Sell,
+                amount: "0.25".into(),
+                trigger: "45000".into(),
+                limit_price: None,
+                reduce_only: true,
+            }],
+            &ctx,
+        )
+        .expect("batch stop with explicit amount must succeed");
+        let PlannedSubmission::List { orders, .. } = ok else {
+            panic!("expected PlannedSubmission::List");
+        };
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            orders[0].quantity().as_decimal(),
+            Decimal::from_str_exact("0.25").unwrap()
+        );
     }
 }

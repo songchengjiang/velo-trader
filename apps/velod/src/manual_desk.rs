@@ -48,6 +48,11 @@ pub enum ManualOrderAck {
         venue_order_id: VenueOrderId,
         report: Option<OrderStatusReport>,
     },
+    Canceled {
+        client_order_id: ClientOrderId,
+        venue_order_id: Option<VenueOrderId>,
+        report: Option<OrderStatusReport>,
+    },
     Denied {
         client_order_id: ClientOrderId,
         reason: String,
