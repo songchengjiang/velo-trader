@@ -958,9 +958,12 @@ impl LiveNodeContext {
                             .await
                             .map_err(|_| CommandError::new("exchange_query_timeout", "TWAP query timed out"))?
                             .map_err(venue_err_to_cmd)?;
+                        self.risk_gate.apply_native_twap_history_statuses(&rows);
+                        if self
+                            .risk_gate
+                            .has_terminal_twaps_awaiting_position_sync(inst.id())
                         {
-                            let cache = self.cache.borrow();
-                            self.risk_gate.reconcile_native_twap_history(&cache, &rows);
+                            self.sync_terminal_twap_positions(&inst).await;
                         }
                         result.exchange = Some(ExchangeResult::TwapHistory(
                             rows.into_iter()
@@ -1167,11 +1170,10 @@ impl LiveNodeContext {
                 {
                     Ok(twap_id) => {
                         if !command.reduce_only {
-                            // Keep opening TWAP exposure reserved by remaining qty × live ref price
-                            // until canceled or confirmed terminal AND reflected in `Cache`!
-                            let cache = self.cache.borrow();
+                            // Conservatively reserve full opening TWAP quantity × live ref price
+                            // until authoritative `twapHistory` confirms terminal status (and
+                            // post-terminal venue position sync if `executed_qty > 0`).
                             self.risk_gate.bind_native_twap(
-                                &cache,
                                 &twap_cid,
                                 twap_id,
                                 inst.id(),
@@ -1221,7 +1223,10 @@ impl LiveNodeContext {
                 ext.cancel_native_twap(&inst, *twap_id)
                     .await
                     .map_err(venue_err_to_cmd)?;
-                self.risk_gate.release_native_twap(*twap_id);
+                // Cancel ACK carries no cumulative executed quantity — keep full reservation
+                // until authoritative `twapHistory` confirms terminal status (and post-terminal
+                // venue position sync if `executed_qty > 0`).
+                self.risk_gate.mark_native_twap_cancel_requested(*twap_id);
                 result.exchange = Some(ExchangeResult::TwapCancel(TwapCancelResult {
                     twap_id: *twap_id,
                 }));
@@ -2158,7 +2163,7 @@ impl LiveNodeContext {
     ///
     /// Performs ZERO HTTP calls on the hot path; only queries `twapHistory` on demand when an
     /// opening order is actually blocked by `max_market_exposure` AND an active native TWAP
-    /// reservation (or failed startup TWAP reconciliation) exists for `inst`.
+    /// reservation (or failed startup TWAP reconciliation) exists.
     async fn admit_with_twap_reconcile(
         &self,
         inst: &InstrumentAny,
@@ -2176,12 +2181,32 @@ impl LiveNodeContext {
                     && risk.iter().any(|r| !r.reduce_only)
                     && self.risk_gate.has_active_native_twaps(inst.id()) =>
             {
-                self.reconcile_active_native_twaps(inst).await;
+                if self.risk_gate.needs_account_twap_reconcile() {
+                    // Account-wide recovery failure MUST be resolved by a full account-wide
+                    // `twapHistory` reconciliation across ALL venue instruments before
+                    // clearing the account-level block.
+                    self.reconcile_account_native_twaps_all_instruments().await;
+                } else {
+                    self.reconcile_active_native_twaps(inst).await;
+                }
                 let cache = self.cache.borrow();
                 self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
             }
             Err(err) => Err(err),
         }
+    }
+
+    async fn reconcile_account_native_twaps_all_instruments(&self) {
+        let all_instrument_ids: Vec<InstrumentId> = {
+            let cache = self.cache.borrow();
+            cache
+                .instruments(&self.primary_venue, None)
+                .into_iter()
+                .map(Instrument::id)
+                .collect()
+        };
+        self.reconcile_startup_native_twaps(&all_instrument_ids)
+            .await;
     }
 
     async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
@@ -2194,14 +2219,54 @@ impl LiveNodeContext {
         if let Ok(Ok(rows)) =
             timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(inst, None)).await
         {
-            let cache = self.cache.borrow();
-            self.risk_gate.reconcile_native_twap_history(&cache, &rows);
+            self.risk_gate.apply_native_twap_history_statuses(&rows);
+            if self
+                .risk_gate
+                .has_terminal_twaps_awaiting_position_sync(inst.id())
+            {
+                self.sync_terminal_twap_positions(inst).await;
+            }
         }
     }
 
-    /// Startup reconciliation restoring active opening native TWAPs (from venue `twapHistory`)
-    /// and unconfirmed `OutcomeUnknown` opening TWAP attempts (from SQLite `native_order_attempts`)
-    /// into `RiskAdmissionGate` before `recovery_gate` opens after a daemon restart.
+    /// Queries an authoritative post-terminal venue position snapshot (`clearinghouseState`)
+    /// strictly AFTER terminal `twapHistory` status was observed, releasing
+    /// `TerminalAwaitingPositionSync` TWAP reservations on `inst` only when local `Cache`
+    /// signed net position has caught up to the venue snapshot.
+    async fn sync_terminal_twap_positions(&self, inst: &InstrumentAny) {
+        let Ok(ext) = self.require_extension(inst.id().venue) else {
+            return;
+        };
+        let cache_before_signed_qty = {
+            let cache = self.cache.borrow();
+            self.risk_gate.observed_signed_position_qty(&cache, inst.id())
+        };
+        let Ok(Ok(details)) = timeout(
+            VENUE_QUERY_TIMEOUT,
+            ext.query_position_details(Some(inst), std::slice::from_ref(inst)),
+        )
+        .await
+        else {
+            return;
+        };
+        let venue_signed_qty: Decimal = details
+            .into_iter()
+            .filter(|d| d.position.instrument_id == inst.id())
+            .map(|d| d.position.signed_decimal_qty)
+            .fold(Decimal::ZERO, |acc, q| acc + q);
+        let cache = self.cache.borrow();
+        self.risk_gate.release_terminal_twaps_if_position_synced(
+            &cache,
+            inst.id(),
+            cache_before_signed_qty,
+            venue_signed_qty,
+        );
+    }
+
+    /// Startup (and account-wide retry) reconciliation restoring ALL active opening native TWAPs
+    /// across all venue instruments from `twapHistory` and any unconfirmed `OutcomeUnknown`
+    /// opening TWAP attempts from SQLite `native_order_attempts` atomically into
+    /// `RiskAdmissionGate` before clearing `twap_reconcile_required`.
     async fn reconcile_startup_native_twaps(&self, instrument_ids: &[InstrumentId]) {
         let has_exposure_limit = self.risk_gate.settings().max_market_exposure.is_some();
         let pending_attempts = self
@@ -2221,59 +2286,76 @@ impl LiveNodeContext {
                 .collect()
         };
 
-        // 1. Restore still-running opening TWAPs from venue `twapHistory` (single account request).
-        if let Ok(ext) = self.require_extension(self.primary_venue) {
-            match timeout(VENUE_QUERY_TIMEOUT, ext.query_all_twap_history(&instruments)).await {
-                Ok(Ok(rows)) => {
-                    self.risk_gate.set_twap_reconcile_required(false);
-                    let mut terminal_ids = std::collections::HashSet::new();
-                    for row in &rows {
-                        if let Some(twap_id) = row.twap_id
-                            && matches!(
+        // 1. Restore ALL still-running opening TWAPs across ALL instruments from venue
+        //    `twapHistory` (single account request) and load them atomically before clearing
+        //    `twap_reconcile_required`.
+        match self.require_extension(self.primary_venue) {
+            Ok(ext) => {
+                match timeout(VENUE_QUERY_TIMEOUT, ext.query_all_twap_history(&instruments)).await {
+                    Ok(Ok(rows)) => {
+                        let mut terminal_ids = std::collections::HashSet::new();
+                        for row in &rows {
+                            if let Some(twap_id) = row.twap_id
+                                && matches!(
+                                    row.status,
+                                    velo_venues::VenueTwapStatus::Finished
+                                        | velo_venues::VenueTwapStatus::Terminated
+                                        | velo_venues::VenueTwapStatus::Error
+                                )
+                            {
+                                terminal_ids.insert(twap_id);
+                            }
+                        }
+                        let mut restored_ids = std::collections::HashSet::new();
+                        let mut restored = Vec::new();
+                        for row in &rows {
+                            let Some(twap_id) = row.twap_id else {
+                                continue;
+                            };
+                            if row.reduce_only
+                                || terminal_ids.contains(&twap_id)
+                                || !restored_ids.insert(twap_id)
+                            {
+                                continue;
+                            }
+                            if matches!(
                                 row.status,
-                                velo_venues::VenueTwapStatus::Finished
-                                    | velo_venues::VenueTwapStatus::Terminated
-                                    | velo_venues::VenueTwapStatus::Error
-                            )
-                        {
-                            terminal_ids.insert(twap_id);
+                                velo_venues::VenueTwapStatus::Activated
+                                    | velo_venues::VenueTwapStatus::Unknown
+                            ) {
+                                let ref_px =
+                                    self.resolve_twap_startup_ref_px(row.instrument_id, Some(row)).await;
+                                restored.push(crate::risk_gate::RestoredNativeTwap {
+                                    twap_id,
+                                    instrument_id: row.instrument_id,
+                                    reserved_qty: row.quantity.as_decimal(),
+                                    fallback_ref_px: ref_px,
+                                });
+                            }
+                        }
+                        self.risk_gate
+                            .complete_account_twap_reconciliation(&restored, &rows);
+                        for inst in &instruments {
+                            if self
+                                .risk_gate
+                                .has_terminal_twaps_awaiting_position_sync(inst.id())
+                            {
+                                self.sync_terminal_twap_positions(inst).await;
+                            }
                         }
                     }
-                    let mut restored_ids = std::collections::HashSet::new();
-                    for row in &rows {
-                        let Some(twap_id) = row.twap_id else {
-                            continue;
-                        };
-                        if row.reduce_only
-                            || terminal_ids.contains(&twap_id)
-                            || !restored_ids.insert(twap_id)
-                        {
-                            continue;
-                        }
-                        if matches!(
-                            row.status,
-                            velo_venues::VenueTwapStatus::Activated
-                                | velo_venues::VenueTwapStatus::Unknown
-                        ) {
-                            let ref_px = self.resolve_twap_startup_ref_px(row.instrument_id, Some(row)).await;
-                            let cache = self.cache.borrow();
-                            self.risk_gate.restore_active_native_twap(
-                                &cache,
-                                twap_id,
-                                row.instrument_id,
-                                row.quantity.as_decimal(),
-                                row.executed_qty.as_decimal(),
-                                ref_px,
-                            );
+                    Ok(Err(_)) | Err(_) => {
+                        // Fail-closed when `max_market_exposure` is configured and account-wide
+                        // TWAP history cannot be verified from the venue!
+                        if has_exposure_limit {
+                            self.risk_gate.set_twap_reconcile_required(true);
                         }
                     }
                 }
-                Ok(Err(_)) | Err(_) => {
-                    // Fail-closed when `max_market_exposure` is configured and startup TWAP
-                    // history cannot be verified from the venue!
-                    if has_exposure_limit {
-                        self.risk_gate.set_twap_reconcile_required(true);
-                    }
+            }
+            Err(_) => {
+                if has_exposure_limit {
+                    self.risk_gate.set_twap_reconcile_required(true);
                 }
             }
         }

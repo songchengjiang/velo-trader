@@ -86,6 +86,7 @@ struct MockVenueState {
     ws_broadcast: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
     twap_history: Mutex<Vec<Value>>,
     twap_history_http_count: AtomicU64,
+    fail_twap_history_times: AtomicU64,
 }
 
 impl MockVenueState {
@@ -107,6 +108,7 @@ impl MockVenueState {
             ws_broadcast: Mutex::new(Some(tx)),
             twap_history: Mutex::new(Vec::new()),
             twap_history_http_count: AtomicU64::new(0),
+            fail_twap_history_times: AtomicU64::new(0),
         })
     }
 
@@ -323,26 +325,45 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                     }
                     "twapHistory" => {
                         state.twap_history_http_count.fetch_add(1, Ordering::SeqCst);
-                        let req_user = req_json
-                            .get("user")
-                            .and_then(Value::as_str)
-                            .unwrap_or("0x0000000000000000000000000000000000000001");
-                        let mut rows = state.twap_history.lock().unwrap().clone();
-                        for row in &mut rows {
-                            if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut) {
-                                st.insert("user".to_owned(), json!(req_user));
+                        let should_fail = state
+                            .fail_twap_history_times
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
+                            })
+                            .is_ok();
+                        if should_fail {
+                            json!({ "error": "simulated twapHistory outage" })
+                        } else {
+                            let req_user = req_json
+                                .get("user")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x0000000000000000000000000000000000000001");
+                            let mut rows = state.twap_history.lock().unwrap().clone();
+                            for row in &mut rows {
+                                if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut)
+                                {
+                                    st.insert("user".to_owned(), json!(req_user));
+                                }
                             }
+                            Value::Array(rows)
                         }
-                        Value::Array(rows)
                     }
-                    "l2Book" => json!({
-                        "coin": req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC"),
-                        "time": 1_700_000_000_000u64,
-                        "levels": [
-                            [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
-                            [{ "px": "50001.0", "sz": "2.0", "n": 1 }]
-                        ]
-                    }),
+                    "l2Book" => {
+                        let coin = req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                        let (bid, ask) = if coin == "ETH" {
+                            ("2999.0", "3001.0")
+                        } else {
+                            ("49999.0", "50001.0")
+                        };
+                        json!({
+                            "coin": coin,
+                            "time": 1_700_000_000_000u64,
+                            "levels": [
+                                [{ "px": bid, "sz": "2.0", "n": 1 }],
+                                [{ "px": ask, "sz": "2.0", "n": 1 }]
+                            ]
+                        })
+                    }
                     "activeAssetData" => json!({
                         "user": "0x0000000000000000000000000000000000000001",
                         "coin": req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC"),
@@ -2508,15 +2529,36 @@ fn opening_native_twap_holds_exposure_until_terminal_while_reduce_only_succeeds(
                 Some(ExchangeResult::TwapPlaced(p)) if p.reduce_only
             ));
 
-            // 4. Cancel TWAP #1 -> releases its $20,000 reservation -> Opening TWAP #2 ($10k) succeeds!
+            // 4. Cancel TWAP #1 -> cancel ACK alone holds reservation until venue `twapHistory`
+            //    confirms terminal `terminated` with `executedSz: 0` -> Opening TWAP #2 ($10k) succeeds!
             let cancel1_cmd = parse_command(&format!("cancel twap {twap1_id}")).unwrap();
             ctx.execute_manual_command(&cancel1_cmd, Some("BTC"))
                 .await
                 .expect("cancel twap 1 must succeed");
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": {
+                    "status": "terminated",
+                    "description": ""
+                },
+                "time": 1_700_000_010_000u64,
+                "twapId": twap1_id
+            }));
             let twap2_res = ctx
                 .execute_manual_command(&twap2_cmd, Some("BTC"))
                 .await
-                .expect("opening TWAP #2 must succeed after TWAP #1 is canceled and released");
+                .expect("opening TWAP #2 must succeed after TWAP #1 reaches zero-fill terminated in twapHistory");
             let twap2_id = match twap2_res.exchange {
                 Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
                 other => panic!("expected TwapPlaced, got: {other:?}"),
@@ -2758,6 +2800,421 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
                 .await
                 .unwrap();
         }
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_account_recovery_failure_retry_loads_all_instruments_atomically() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_acct_retry.sqlite3");
+
+        let state = MockVenueState::new();
+        // Venue ALREADY has running opening TWAPs on BOTH BTC (0.4 BTC = $20k) and ETH (8 ETH = $24k)!
+        *state.twap_history.lock().unwrap() = vec![
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 10,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": 1_700_000_000_000u64,
+                "twapId": 77001
+            }),
+            json!({
+                "state": {
+                    "coin": "ETH",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "8.0",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 10,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": 1_700_000_000_000u64,
+                "twapId": 77002
+            }),
+        ];
+        // Fail the FIRST `twapHistory` call (startup reconciliation!) so account-wide recovery
+        // enters fail-closed retry mode; the retry succeeds!
+        state.fail_twap_history_times.store(1, Ordering::SeqCst);
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Trigger opening on BTC (0.2 BTC = $10k): retry MUST perform full account-wide
+            //    `twapHistory` reconciliation loading BOTH BTC ($20k) AND ETH ($24k) atomically!
+            //    BTC total = $5k (pos) + $20k (restored TWAP 77001) + $10k = $35k > $30k -> REJECT!
+            let btc_over = parse_command("limit buy 0.2 at 50000").unwrap();
+            let err_btc = ctx
+                .execute_manual_command(&btc_over, Some("BTC"))
+                .await
+                .expect_err("BTC opening after retry must enforce restored BTC TWAP 77001");
+            assert_eq!(err_btc.code, "risk_market_limit", "got: {err_btc:?}");
+
+            // 2. ETH opening (3 ETH = $9k): ETH total = $24k (restored TWAP 77002) + $9k = $33k > $30k
+            //    MUST ALSO be rejected (proving retry loaded ALL instruments, not just BTC)!
+            let eth_over = parse_command("limit buy 3.0 at 3000 for ETH").unwrap();
+            let err_eth = ctx
+                .execute_manual_command(&eth_over, Some("ETH"))
+                .await
+                .expect_err("ETH opening after BTC retry must enforce restored ETH TWAP 77002");
+            assert_eq!(err_eth.code, "risk_market_limit", "got: {err_eth:?}");
+
+            // 3. Hot-path small opening within remaining headroom (0.01 BTC = $500 -> $25.5k <= $30k)
+            //    succeeds with ZERO extra `twapHistory` HTTP calls!
+            let http_before = state_check.twap_history_http_count.load(Ordering::SeqCst);
+            let btc_small = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&btc_small, Some("BTC"))
+                .await
+                .expect("small BTC opening within reconciled headroom must succeed");
+            assert_eq!(
+                state_check.twap_history_http_count.load(Ordering::SeqCst),
+                http_before,
+                "healthy hot-path opening after account reconciliation must make 0 twapHistory HTTP calls"
+            );
+
+            // 4. Reduce-only remains available.
+            let red = parse_command("limit sell 0.05 at 52000 reduce").unwrap();
+            ctx.execute_manual_command(&red, Some("BTC"))
+                .await
+                .expect("reduce-only order must remain available");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_cancel_ack_holds_reservation_until_terminal_history_and_authoritative_position_sync() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_cancel_ack_sync.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        // Existing BTC pos = 0.1 ($5k); max_market_exposure = $30k -> $25k headroom.
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit opening TWAP 0.4 BTC ($20k).
+            let twap_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect("opening TWAP must succeed");
+            let twap_id = match res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 2. Cancel TWAP -> cancel ACK returns BEFORE `twapHistory` shows terminal status!
+            //    Cancel ACK carries NO executed_qty -> MUST NOT drop the $20k reservation!
+            let cancel_cmd = parse_command(&format!("cancel twap {twap_id}")).unwrap();
+            ctx.execute_manual_command(&cancel_cmd, Some("BTC"))
+                .await
+                .expect("cancel twap ACK succeeds");
+
+            // Attempting to open 0.3 BTC ($15k -> $5k + $20k + $15k = $40k > $30k) MUST BE REJECTED!
+            let open_30 = parse_command("limit buy 0.3 at 50000").unwrap();
+            let err_after_ack = ctx
+                .execute_manual_command(&open_30, Some("BTC"))
+                .await
+                .expect_err("cancel ACK alone must NOT release TWAP exposure before terminal history");
+            assert_eq!(err_after_ack.code, "risk_market_limit", "got: {err_after_ack:?}");
+
+            // 3. Venue now reports terminal `terminated` with PARTIAL FILL `executedSz: "0.2"`,
+            //    and authoritative `clearinghouseState` reflects `0.3` (0.1 initial + 0.2 TWAP fill),
+            //    while local `Cache` STILL lags at `0.1`!
+            *state_check.position_szi.lock().unwrap() = "0.3".to_owned();
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "terminated", "description": "" },
+                "time": 1_700_000_060_000u64,
+                "twapId": twap_id
+            }));
+
+            // Proposing 0.4 BTC ($20k): true exposure is 0.3 ($15k) + 0.4 ($20k) = $35k > $30k!
+            // Because local Cache (0.1) < authoritative post-terminal venue position (0.3), the
+            // terminal TWAP's 0.2 ($10k) executed exposure MUST stay reserved -> REJECT!
+            let open_40 = parse_command("limit buy 0.4 at 50000").unwrap();
+            let err_before_sync = ctx
+                .execute_manual_command(&open_40, Some("BTC"))
+                .await
+                .expect_err("must keep terminal partial-fill TWAP reserved while Cache lags venue position");
+            assert_eq!(err_before_sync.code, "risk_market_limit", "got: {err_before_sync:?}");
+
+            // 4. Delayed 0.2 BTC fill arrives in local `Cache` (Cache pos 0.1 -> 0.3 == venue 0.3)!
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let existing_pos = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let mut updated = existing_pos;
+                let fill = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-DELAYED-FILL-1"),
+                    nautilus_model::identifiers::VenueOrderId::from("99001"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-T-1"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_061_000_000_000u64),
+                    UnixNanos::from(1_700_000_061_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill);
+                cache.update_position(&updated).unwrap();
+            }
+
+            // Now Cache (0.3) == authoritative post-terminal venue position (0.3) -> terminal TWAP
+            // reservation safely releases! Opening 0.25 BTC ($12.5k -> $15k + $12.5k = $27.5k <= $30k)
+            // SUCCEEDS, while 0.4 BTC ($20k -> $35k > $30k) is still rejected by observed position!
+            let open_25 = parse_command("limit buy 0.25 at 50000").unwrap();
+            ctx.execute_manual_command(&open_25, Some("BTC"))
+                .await
+                .expect("after authoritative post-terminal position sync, valid opening within headroom must succeed");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_parallel_regular_order_fill_never_shrinks_twap_reservation_until_authoritative_terminal() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_parallel_fill_no_heuristic.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        // Existing BTC pos = 0.1 ($5k); max_market_exposure = $35k (0.7 BTC @ $50k).
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(35_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit opening TWAP 0.4 BTC ($20k -> $5k + $20k = $25k <= $35k).
+            let twap_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect("opening TWAP 0.4 BTC must succeed");
+            let twap_id = match res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 2. Venue `twapHistory` reports TWAP still `activated` with `executedSz: "0.2"`
+            //    (NOT yet in local Cache!).
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": 1_700_000_030_000u64,
+                "twapId": twap_id
+            }));
+
+            // 3. Simultaneously, an UNRELATED regular 0.2 BTC order fills and lands in local Cache
+            //    (Cache pos grows 0.1 -> 0.3 = $15k; true exposure is 0.3 + 0.4 TWAP = 0.7 BTC = $35k!).
+            state_check
+                .fill_first_non_trigger_order
+                .store(true, Ordering::SeqCst);
+            let reg_order = parse_command("limit buy 0.2 at 50000").unwrap();
+            ctx.execute_manual_command(&reg_order, Some("BTC"))
+                .await
+                .expect("parallel regular 0.2 BTC order ($5k + $20k + $10k = $35k) must succeed");
+
+            // Wait until the regular 0.2 BTC fill updates Cache position to 0.3.
+            for _ in 0..40 {
+                let qty: Decimal = ctx
+                    .cache
+                    .borrow()
+                    .positions_open(None, None, None, None, None)
+                    .into_iter()
+                    .map(|p| p.quantity.as_decimal().abs())
+                    .sum();
+                if qty >= Decimal::from_str_exact("0.3").unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 4. Refresh `query twap` so `twapHistory` (`executedSz: 0.2`, `activated`) is observed.
+            let q_twap = parse_command("query twap").unwrap();
+            ctx.execute_manual_command(&q_twap, Some("BTC")).await.unwrap();
+
+            // 5. CRITICAL CHECK (P1-3): An extra 0.2 BTC ($10k) opening order MUST BE REJECTED!
+            //    The regular order's 0.2 BTC position growth MUST NOT be misattributed to the TWAP!
+            let extra_open = parse_command("limit buy 0.2 at 50000").unwrap();
+            let err_extra = ctx
+                .execute_manual_command(&extra_open, Some("BTC"))
+                .await
+                .expect_err("regular order 0.2 BTC fill must NOT shrink running TWAP reservation");
+            assert_eq!(err_extra.code, "risk_market_limit", "got: {err_extra:?}");
+
+            // 6. Now TWAP terminates with ONLY 0.2 BTC executed (0.2 BTC unfilled canceled),
+            //    authoritative venue `clearinghouseState` = 0.5 (0.1 init + 0.2 reg + 0.2 TWAP),
+            //    and the TWAP's 0.2 fill lands in local Cache (Cache = 0.5 == venue 0.5):
+            //    total exposure is now 0.5 BTC ($25k), so a 0.15 BTC ($7.5k -> $32.5k <= $35k)
+            //    opening order now SUCCEEDS!
+            *state_check.position_szi.lock().unwrap() = "0.5".to_owned();
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "finished", "description": "" },
+                "time": 1_700_000_090_000u64,
+                "twapId": twap_id
+            }));
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let mut updated = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let fill = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-PARALLEL-FILL-2"),
+                    nautilus_model::identifiers::VenueOrderId::from("99002"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-T-2"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_091_000_000_000u64),
+                    UnixNanos::from(1_700_000_091_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill);
+                cache.update_position(&updated).unwrap();
+            }
+
+            let post_term_open = parse_command("limit buy 0.15 at 50000").unwrap();
+            ctx.execute_manual_command(&post_term_open, Some("BTC"))
+                .await
+                .expect("after terminal TWAP + authoritative position sync, valid opening must succeed");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
 
         http_task.abort();
         ws_task.abort();
