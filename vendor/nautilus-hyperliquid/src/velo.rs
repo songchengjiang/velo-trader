@@ -354,6 +354,46 @@ impl PersistenceWatermark {
         }
         None
     }
+
+    fn evaluate_seqs(&self, seqs: &[u64]) -> Option<Result<(), String>> {
+        if seqs.is_empty() {
+            return Some(Err(
+                "order persistence identity list is empty; refusing dispatch".to_owned(),
+            ));
+        }
+        let mut max_seq = 0u64;
+        for &seq in seqs {
+            if seq == 0 {
+                return Some(Err(
+                    "invalid zero order persistence sequence; refusing dispatch".to_owned(),
+                ));
+            }
+            if let Some(failed) = self
+                .failed_ranges
+                .iter()
+                .rev()
+                .find(|r| r.start_seq <= seq && r.end_seq >= seq)
+            {
+                return Some(Err(failed.error.to_string()));
+            }
+            if seq <= self.evicted_failed_through_seq {
+                return Some(Err(
+                    "order intent persistence failure history overflowed; refusing dispatch"
+                        .to_owned(),
+                ));
+            }
+            max_seq = max_seq.max(seq);
+        }
+        if self.processed_seq >= max_seq {
+            if self.committed_seq >= max_seq {
+                return Some(Ok(()));
+            }
+            return Some(Err(
+                "order intent was not durably committed to SQLite".to_owned(),
+            ));
+        }
+        None
+    }
 }
 
 /// Lightweight async persistence fence shared between `VeloIntentDatabase` (on `LocalSet` +
@@ -406,25 +446,43 @@ impl IntentPersistenceFence {
         map.insert(client_order_id, seq);
     }
 
-    /// Resolves and consumes the exact `(start_seq, end_seq)` range for a set of orders.
+    /// Resolves and consumes the exact sequence number for EVERY order in `client_order_ids`.
     ///
-    /// Falls back to `(current_seq, current_seq)` when no order-specific sequence was recorded.
-    #[must_use]
-    pub fn resolve_order_seq_range(&self, client_order_ids: &[ClientOrderId]) -> (u64, u64) {
+    /// Strictly fail-closed: if `client_order_ids` is empty OR ANY `ClientOrderId` is missing
+    /// from the persistence tracker (e.g. never recorded or previously evicted), returns `Err`
+    /// instead of falling back to another order's latest committed sequence.
+    pub fn resolve_order_seqs(
+        &self,
+        client_order_ids: &[ClientOrderId],
+    ) -> Result<Vec<u64>, String> {
+        if client_order_ids.is_empty() {
+            return Err(
+                "missing SQLite intent persistence tracking: empty client_order_ids".to_owned(),
+            );
+        }
         let mut map = self.order_seqs.lock();
-        let mut min_seq = u64::MAX;
-        let mut max_seq = 0u64;
         for cid in client_order_ids {
-            if let Some(seq) = map.remove(cid) {
-                min_seq = min_seq.min(seq);
-                max_seq = max_seq.max(seq);
+            if !map.contains_key(cid) {
+                return Err(format!(
+                    "missing SQLite intent persistence tracking for client_order_id {cid}; refusing dispatch"
+                ));
             }
         }
-        if max_seq > 0 {
-            (min_seq, max_seq)
-        } else {
-            let cur = self.current_seq();
-            (cur, cur)
+        let mut seqs = Vec::with_capacity(client_order_ids.len());
+        for cid in client_order_ids {
+            if let Some(seq) = map.remove(cid) {
+                seqs.push(seq);
+            }
+        }
+        Ok(seqs)
+    }
+
+    /// Resolves a fail-closed [`PersistenceBarrier`] verifying every leg in `client_order_ids`.
+    #[must_use]
+    pub fn resolve_barrier(&self, client_order_ids: &[ClientOrderId]) -> PersistenceBarrier {
+        match self.resolve_order_seqs(client_order_ids) {
+            Ok(seqs) => PersistenceBarrier::for_sequences(self.clone(), seqs),
+            Err(reason) => PersistenceBarrier::missing_identity(reason),
         }
     }
 
@@ -483,72 +541,135 @@ impl IntentPersistenceFence {
             }
         }
     }
+    /// Waits asynchronously until every individual sequence in `seqs` is durably committed to
+    /// SQLite WAL. Strictly fails if ANY sequence failed, was evicted, or is zero.
+    pub async fn wait_persisted_seqs(&self, seqs: &[u64]) -> Result<(), String> {
+        {
+            let state = self.rx.borrow();
+            if let Some(res) = state.evaluate_seqs(seqs) {
+                return res;
+            }
+        }
+        let mut rx = self.rx.clone();
+        loop {
+            {
+                let state = rx.borrow_and_update();
+                if let Some(res) = state.evaluate_seqs(seqs) {
+                    return res;
+                }
+            }
+            if rx.changed().await.is_err() {
+                let state = rx.borrow();
+                if let Some(res) = state.evaluate_seqs(seqs) {
+                    return res;
+                }
+                return Err(
+                    "intent database writer stopped before committing order intent".to_owned(),
+                );
+            }
+        }
+    }
 }
 
-/// Persistence barrier carrying an un-evictable proof once its `(start_seq..=end_seq)` order
-/// group has been verified as durably committed to SQLite WAL.
-///
-/// Once [`Self::wait`] succeeds, `verified` is latched to `true` across all clones of the barrier
-/// (e.g. a `NormalTpsl` parent and its staged TP/SL children). Long-resting children dispatched
-/// after more than [`MAX_FAILED_SEQ_RANGES`] unrelated transient DB write failures therefore
-/// retain their already-verified durability proof instead of being falsely rejected by evicted
-/// failure-history watermarks, while unverified barriers continue to strictly enforce the live
-/// persistence fence.
+#[derive(Clone, Debug)]
+enum BarrierTarget {
+    /// Every sequence in `seqs` must be durably committed to SQLite WAL; once verified,
+    /// `verified` latches to `true` across all clones (un-evictable durability proof).
+    Sequences {
+        fence: IntentPersistenceFence,
+        seqs: Arc<[u64]>,
+        verified: Arc<AtomicBool>,
+    },
+    /// Already restored from SQLite on disk during startup recovery.
+    AlreadyVerified,
+    /// Fail-closed: one or more order identities lacked a persistence sequence mapping.
+    MissingIdentity(Arc<str>),
+}
+
+/// Three-state persistence barrier distinguishing:
+/// 1. Confirmed durable commit (with un-evictable verified proof latch across clones),
+/// 2. Confirmed write failure (explicit error),
+/// 3. Missing/unknown CID identity (fail-closed rejection, never substituting another order's seq).
 #[derive(Clone, Debug)]
 pub struct PersistenceBarrier {
-    fence: IntentPersistenceFence,
-    start_seq: u64,
-    end_seq: u64,
-    verified: Arc<AtomicBool>,
+    target: BarrierTarget,
 }
 
 impl PersistenceBarrier {
-    /// Creates a new unverified barrier for `start_seq..=end_seq`.
+    /// Creates a new unverified barrier guarding the contiguous range `start_seq..=end_seq`.
     #[must_use]
     pub fn new(fence: IntentPersistenceFence, start_seq: u64, end_seq: u64) -> Self {
+        if end_seq == 0 {
+            return Self::already_verified();
+        }
+        let start = start_seq.min(end_seq);
+        let end = start_seq.max(end_seq);
+        let seqs: Vec<u64> = (start..=end).collect();
+        Self::for_sequences(fence, seqs)
+    }
+
+    /// Creates a new unverified barrier guarding every exact sequence in `seqs`.
+    #[must_use]
+    pub fn for_sequences(fence: IntentPersistenceFence, seqs: Vec<u64>) -> Self {
+        if seqs.is_empty() {
+            return Self::missing_identity(
+                "missing SQLite intent persistence tracking: empty sequence set",
+            );
+        }
         Self {
-            fence,
-            start_seq,
-            end_seq,
-            verified: Arc::new(AtomicBool::new(end_seq == 0)),
+            target: BarrierTarget::Sequences {
+                fence,
+                seqs: Arc::from(seqs),
+                verified: Arc::new(AtomicBool::new(false)),
+            },
+        }
+    }
+
+    /// Creates a fail-closed barrier for missing/evicted CID persistence tracking.
+    #[must_use]
+    pub fn missing_identity(reason: impl Into<String>) -> Self {
+        Self {
+            target: BarrierTarget::MissingIdentity(Arc::from(reason.into())),
         }
     }
 
     /// Creates a barrier for intents already restored from SQLite on disk during startup recovery.
     #[must_use]
-    pub fn already_verified(fence: IntentPersistenceFence) -> Self {
+    pub fn already_verified() -> Self {
         Self {
-            fence,
-            start_seq: 0,
-            end_seq: 0,
-            verified: Arc::new(AtomicBool::new(true)),
+            target: BarrierTarget::AlreadyVerified,
         }
     }
 
-    /// Returns `true` if this barrier's sequence range has already been verified as durably
-    /// committed to SQLite WAL.
+    /// Returns `true` if this barrier has already been verified as durably committed to SQLite.
     #[must_use]
     pub fn is_verified(&self) -> bool {
-        self.verified.load(Ordering::Acquire)
-    }
-
-    /// Returns the `(start_seq, end_seq)` sequence range guarded by this barrier.
-    #[must_use]
-    pub const fn seq_range(&self) -> (u64, u64) {
-        (self.start_seq, self.end_seq)
-    }
-
-    /// Waits until the guarded order group is durably committed to SQLite WAL, latching
-    /// `verified = true` upon success.
-    pub async fn wait(&self) -> Result<(), String> {
-        if self.verified.load(Ordering::Acquire) {
-            return Ok(());
+        match &self.target {
+            BarrierTarget::Sequences { verified, .. } => verified.load(Ordering::Acquire),
+            BarrierTarget::AlreadyVerified => true,
+            BarrierTarget::MissingIdentity(_) => false,
         }
-        self.fence
-            .wait_persisted_range(self.start_seq, self.end_seq)
-            .await?;
-        self.verified.store(true, Ordering::Release);
-        Ok(())
+    }
+
+    /// Waits until every guarded order leg is durably committed to SQLite WAL, latching
+    /// `verified = true` upon success, or returning `Err` on failure or missing identity.
+    pub async fn wait(&self) -> Result<(), String> {
+        match &self.target {
+            BarrierTarget::AlreadyVerified => Ok(()),
+            BarrierTarget::MissingIdentity(reason) => Err(reason.to_string()),
+            BarrierTarget::Sequences {
+                fence,
+                seqs,
+                verified,
+            } => {
+                if verified.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                fence.wait_persisted_seqs(seqs).await?;
+                verified.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
     }
 }
 

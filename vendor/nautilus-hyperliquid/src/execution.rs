@@ -362,7 +362,7 @@ impl HyperliquidExecutionClient {
             let restored_barrier = self
                 .intent_persistence_fence
                 .as_ref()
-                .map(|fence| PersistenceBarrier::already_verified(fence.clone()));
+                .map(|_| PersistenceBarrier::already_verified());
             let (staged_children, active_children): (Vec<_>, Vec<_>) = orders
                 .drain(..)
                 .zip(requests.drain(..))
@@ -591,8 +591,7 @@ impl HyperliquidExecutionClient {
                 ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
         }
         if let Some(fence) = &self.intent_persistence_fence {
-            let (start_seq, end_seq) = fence.resolve_order_seq_range(client_order_ids);
-            ws_client = ws_client.with_persistence_fence(fence.clone(), start_seq, end_seq);
+            ws_client = ws_client.with_persistence_barriers([fence.resolve_barrier(client_order_ids)]);
         }
         ws_client
     }
@@ -1597,10 +1596,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let all_cids: Vec<ClientOrderId> =
             valid_orders.iter().map(Order::client_order_id).collect();
-        let group_persistence_barrier = self.intent_persistence_fence.as_ref().map(|fence| {
-            let (start_seq, end_seq) = fence.resolve_order_seq_range(&all_cids);
-            PersistenceBarrier::new(fence.clone(), start_seq, end_seq)
-        });
+        let group_persistence_barrier = self
+            .intent_persistence_fence
+            .as_ref()
+            .map(|fence| fence.resolve_barrier(&all_cids));
 
         let (submission_grouping, staged_children) =
             if grouping == HyperliquidExchangeGrouping::NormalTpsl {

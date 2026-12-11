@@ -2420,7 +2420,7 @@ mod tests {
             db.add_order(&sl, None).unwrap();
             db.add_order(&tp, None).unwrap();
         }
-        let (cross_start, cross_end) = fence.resolve_order_seq_range(&[
+        let cross_barrier = fence.resolve_barrier(&[
             parent.client_order_id(),
             sl.client_order_id(),
             tp.client_order_id(),
@@ -2438,7 +2438,7 @@ mod tests {
         db.add_order(&raw_parent, None).unwrap();
         db.add_order(&raw_sl, None).unwrap();
         db.add_order(&raw_tp, None).unwrap();
-        let (raw_start, raw_end) = fence.resolve_order_seq_range(&[
+        let raw_barrier = fence.resolve_barrier(&[
             raw_parent.client_order_id(),
             raw_sl.client_order_id(),
             raw_tp.client_order_id(),
@@ -2454,13 +2454,11 @@ mod tests {
 
         // Both cross-boundary OrderLists MUST fail atomically across their entire seq ranges!
         assert!(
-            rt.block_on(fence.wait_persisted_range(cross_start, cross_end))
-                .is_err(),
+            rt.block_on(cross_barrier.wait()).is_err(),
             "staged cross-64 OrderList must fail fence"
         );
         assert!(
-            rt.block_on(fence.wait_persisted_range(raw_start, raw_end))
-                .is_err(),
+            rt.block_on(raw_barrier.wait()).is_err(),
             "raw cross-64 OrderList must fail fence"
         );
         // Trailing healthy order MUST still commit cleanly!
@@ -2488,6 +2486,78 @@ mod tests {
         }
         assert!(intents.iter().any(|id| id == "VELO-POST-TAIL"));
         assert_eq!(intents.len(), 1 + 63 + 62 + 1);
+    }
+
+    #[test]
+    fn persistence_barrier_fails_closed_on_missing_or_evicted_failed_cids() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (fence, writer) = IntentPersistenceFence::new();
+
+        // 1. Record a failed order CID, then record 16,500 subsequent committed orders to trigger
+        //    `order_seqs` eviction of processed entries, and commit the latest unrelated order.
+        let failed_cid = ClientOrderId::from("VELO-EVICTED-FAILED-CID");
+        let failed_seq = fence.allocate_seq();
+        fence.record_order_seq(failed_cid, failed_seq);
+        writer.mark_failed(failed_seq, "simulated disk full on old order");
+
+        for i in 0..16_500u64 {
+            let cid = ClientOrderId::from(format!("VELO-OK-{i}").as_str());
+            let seq = fence.allocate_seq();
+            fence.record_order_seq(cid, seq);
+            writer.mark_committed(seq);
+        }
+
+        // Even though `failed_cid` was evicted from `order_seqs` and newer orders committed
+        // cleanly, resolving `failed_cid` MUST fail closed (never substituting latest committed seq)!
+        let evicted_barrier = fence.resolve_barrier(&[failed_cid]);
+        let evicted_err = rt
+            .block_on(evicted_barrier.wait())
+            .expect_err("evicted failed CID must NEVER pass via another order's committed seq");
+        assert!(
+            evicted_err.contains("missing SQLite intent persistence tracking"),
+            "unexpected evicted CID error: {evicted_err}"
+        );
+
+        // 2. Single order with missing CID mapping -> fail closed!
+        let unknown_single = ClientOrderId::from("VELO-NEVER-RECORDED-SINGLE");
+        let single_barrier = fence.resolve_barrier(&[unknown_single]);
+        assert!(
+            rt.block_on(single_barrier.wait()).is_err(),
+            "single order missing from persistence tracker must fail closed"
+        );
+
+        // 3. Multi-leg order list where leg 0 is committed but leg 1 is missing -> ENTIRE list
+        //    MUST fail closed (every leg must have its own verified persistence tracking)!
+        let known_leg = ClientOrderId::from("VELO-KNOWN-LEG-0");
+        let known_seq = fence.allocate_seq();
+        fence.record_order_seq(known_leg, known_seq);
+        writer.mark_committed(known_seq);
+
+        let missing_leg = ClientOrderId::from("VELO-MISSING-LEG-1");
+        let list_barrier = fence.resolve_barrier(&[known_leg, missing_leg]);
+        let list_err = rt
+            .block_on(list_barrier.wait())
+            .expect_err("order list with ANY missing leg CID must fail closed");
+        assert!(
+            list_err.contains("VELO-MISSING-LEG-1"),
+            "error should identify missing leg CID, got: {list_err}"
+        );
+
+        // 4. Known committed single/multi-leg still passes cleanly.
+        let ok_a = ClientOrderId::from("VELO-LIST-OK-A");
+        let ok_b = ClientOrderId::from("VELO-LIST-OK-B");
+        let seq_a = fence.allocate_seq();
+        let seq_b = fence.allocate_seq();
+        fence.record_order_seq(ok_a, seq_a);
+        fence.record_order_seq(ok_b, seq_b);
+        writer.mark_committed(seq_b);
+        let ok_barrier = fence.resolve_barrier(&[ok_a, ok_b]);
+        rt.block_on(ok_barrier.wait())
+            .expect("order list with all legs committed must pass barrier");
+        assert!(ok_barrier.is_verified());
     }
 
     #[test]
