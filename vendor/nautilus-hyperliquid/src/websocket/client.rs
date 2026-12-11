@@ -187,6 +187,7 @@ pub struct HyperliquidWebSocketClient {
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
     state_callback: Option<StateCallback>,
+    persistence_barriers: Vec<crate::velo::PersistenceBarrier>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -229,6 +230,7 @@ impl Clone for HyperliquidWebSocketClient {
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
             state_callback: self.state_callback.clone(),
+            persistence_barriers: self.persistence_barriers.clone(),
         }
     }
 }
@@ -312,6 +314,7 @@ impl HyperliquidWebSocketClient {
             socket_sink: None,
             socket_control: None,
             state_callback: None,
+            persistence_barriers: Vec::new(),
         }
     }
 
@@ -319,6 +322,33 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub fn with_state_sink(mut self, state_sink: SocketStateSink) -> Self {
         self.socket_sink = Some(state_sink);
+        self
+    }
+
+    /// Attaches a pre-dispatch SQLite intent persistence barrier that must commit
+    /// `start_seq..=end_seq` before this client writes an order action frame to the WebSocket.
+    #[must_use]
+    pub fn with_persistence_fence(
+        mut self,
+        fence: crate::velo::IntentPersistenceFence,
+        start_seq: u64,
+        end_seq: u64,
+    ) -> Self {
+        self.persistence_barriers
+            .push(crate::velo::PersistenceBarrier::new(
+                fence, start_seq, end_seq,
+            ));
+        self
+    }
+
+    /// Attaches one or more shared [`crate::velo::PersistenceBarrier`]s whose verified proof
+    /// persists across clones (e.g. from a `NormalTpsl` parent to its staged TP/SL children).
+    #[must_use]
+    pub fn with_persistence_barriers(
+        mut self,
+        barriers: impl IntoIterator<Item = crate::velo::PersistenceBarrier>,
+    ) -> Self {
+        self.persistence_barriers.extend(barriers);
         self
     }
 
@@ -854,6 +884,13 @@ impl HyperliquidWebSocketClient {
         let payload = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
+        for barrier in &self.persistence_barriers {
+            barrier.wait().await.map_err(|reason| {
+                PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
+                    "Order intent persistence failed: {reason}"
+                )))
+            })?;
+        }
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }

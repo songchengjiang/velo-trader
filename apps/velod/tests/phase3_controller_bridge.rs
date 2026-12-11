@@ -357,6 +357,8 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             max_order_notional: None,
             max_market_exposure: None,
             clear_risk_limits: false,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
         };
 
         let host = LiveNodeHost::build(&registry, cfg).unwrap();

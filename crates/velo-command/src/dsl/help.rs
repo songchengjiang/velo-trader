@@ -177,6 +177,15 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         ],
     },
     CommandHelp {
+        name: ActionKind::Resolve.as_str(),
+        syntax: "resolve twap <attempt-seq> <twap-id|none> [for <symbol>]",
+        description: "Explicitly resolve an unconfirmed OutcomeUnknown native TWAP attempt shown in `query pending` after operator verification against `query twap`. Pass the verified venue TWAP ID to bind it into tracked lifecycle/position-sync settlement, or `none` to confirm the venue never accepted the attempt.",
+        examples: &[
+            "resolve twap 1 123456",
+            "resolve twap 1 none",
+        ],
+    },
+    CommandHelp {
         name: ActionKind::Halt.as_str(),
         syntax: "halt",
         description: "Pause exposure-increasing Velo commands for the configured Hyperliquid account. Queries, cancellations, and reduce-only commands remain available.",

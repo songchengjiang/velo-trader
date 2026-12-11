@@ -284,7 +284,7 @@ strat stop <run-id>
 
 `strat stop` 会让 `order_preview` 按提交回执中的交易所订单 ID 检查并尝试撤销本次运行的挂单。已结束的委托记录交易所状态。Paper 只记录模拟提交。若提交结果未知且缺少已确认的交易所订单 ID，或交易所未确认撤单，宿主仍会退出，`strat stop` 返回 `strategy_stop_failed`。用 `query order <order-id> for btc` 核对已知委托的交易所状态，仍在挂单时可用 `cancel <order-id> for btc` 撤销。
 
-下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`twap` 和 `trailing`。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
+下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`batch`、`twap` 和 `trailing`。`batch` 将 1–50 笔独立订单打包为单条 WebSocket 批量动作发送（仅消耗 1 枚 WS 速率令牌），但各腿在交易所独立撮合或拒单（非全有或全无原子成交）；批量止损腿必须显式指定 `amount`（需要动态整仓止损时使用单笔 `ctx.trade.stop` 并省略 `amount`），批量市价腿的 `slippage_bps` 与单笔一致限制为 `0..=10000` bps 并按滑点上限计入本地敞口预算。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
 
 一次回调正常结束后，在线和 Paper 模式会并发派发已就绪的交易。回放模式按请求顺序串行派发，保持模拟盘口深度的分配顺序。同一实例最多有 8 笔未完成的请求，包括等依赖和等场所回执的请求。要让第二笔等第一笔成功返回，在第二笔的选项中传入 `after: first`，其中 `first` 是同一实例里 `ctx.trade` 直接返回的 Promise。
 
@@ -293,7 +293,7 @@ const first = ctx.trade.limit({ side: "BUY", price: firstPrice, amount: "0.001" 
 const second = ctx.trade.limit({ side: "BUY", price: secondPrice, amount: "0.001", after: first });
 ```
 
-限价单已挂单即可满足依赖。要根据实际成交派发后续委托，可以在 `on_order_event` 收到对应的 `OrderFilled` 后提交。依赖失败、结果未知或批量请求只部分成功时，后续请求返回 `strategy_trade_dependency_failed`。等待交易所回执期间，策略可继续接收行情。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
+限价单已挂单即可满足依赖。要根据实际成交派发后续委托，可以在 `on_order_event` 收到对应的 `OrderFilled` 后提交。依赖失败、结果未知或批量请求存在拒单、未确认或 IOC 余量被撤销（包含部分成交后余量取消的 `canceled` 腿）而未全部确认时，后续请求返回 `strategy_trade_dependency_failed`。等待交易所回执期间，策略可继续接收行情。暂停会拒绝尚未派发的请求，已派发的请求继续由服务跟踪。收到 `order_outcome_unknown` 时，使用错误中的委托标识及订单查询核对结果。[交易类型定义](packages/strategy-sdk/index.ts)
 
 Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分别收到 `execution_disconnected` 或 `execution_recovering`，包括减仓、平仓和改单或保护单替换。订阅行情回调或指标输入的 TS 实例在行情流断开时也会收到 `strategy_market_disconnected`。TS Promise 拒绝携带对应的 `request_id`。排队的未发送委托在连接丢失时作废，恢复后仅接受新请求。已交给传输层且结果未知的请求沿用原标识对账。普通撤单仍沿用其独立回执。
 
@@ -436,7 +436,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 测试网下单模式在启动目录的 `.velo-testnet.sqlite3` 按账户保存订单意图与成交。普通成功回执由独立写入器保存到 `.velo-testnet.sqlite3-receipts`。主网使用同样的文件布局，文件名前缀为 `.velo-mainnet`。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
-`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求，最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 和追踪止损在场所返回 ID 前使用本地请求编号，可在所列市场用 `query twap` 或 `query history for <symbol>` 核对。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
+`query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求（含普通 CLOID 委托与 `TWAP-UNKNOWN-<seq>` 未确认原生 TWAP 尝试），最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 在场所线缆上不携带 `cloid`，丢失回执（`OutcomeUnknown`）后服务会保守保留未知敞口而绝不启发式自动认领或篡改 SQLite；操作者在所列市场用 `query twap`（或 `query history for <symbol>`）人工核对场所结果后，使用 `resolve twap <seq> <venue-twap-id>` 绑定已确认的真实 TWAP ID（随后按正常终态 + 静默权威仓位同步释放），或使用 `resolve twap <seq> none` 显式确认场所未受理后核销未知预留并标记 SQLite 终态。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
 
 ### 开仓限额与账户暂停
 
@@ -472,7 +472,7 @@ cargo run --locked -p velod -- --environment mainnet --execute
 
 启动时会在主网核对钱包授权。等 `velod` 输出 `mainnet_execution_ready` 后，CLI 可直接运行 `query balance`、`query positions`、`query orders` 等账户查询。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态存入 `.velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
 
-主网和测试网的每个 `velod` 执行通道默认最多有 24 个 WS 交易 POST 等待回执，可在启动时用 `--ws-action-inflight <1–100>` 调整。CLI 和所有策略实例共享窗口。一个批量下单、改单或撤单的 WS POST 占一个名额，原生 TWAP、追踪止损及保证金操作的 WS POST 也计入。场所的 100 笔路由上限与消息限速继续独立生效。每个线上 TS 实例最多缓冲 128 个待处理交易，等待 `after` 的交易在依赖成功后才可申请 WS 名额。执行通道待发队列满或等待超时会明确返回未发送。断线时旧连接的待发请求会被拒绝，已发但回执不明的订单按原标识对账。
+主网和测试网的每个 `velod` 执行通道默认最多有 24 个 WS 交易 POST 等待回执，可在启动时用 `--ws-action-inflight <1–100>`（或环境变量 `VELO_WS_ACTION_INFLIGHT`）调整；在 20ms 及以上实盘网络 RTT 的高频并发场景中，可按 `目标吞吐 × RTT` 调高至如 `64` 槽（不超过场所 100 在途上限）以避免窗口成为瓶颈。本地风控提交速率上限默认为 `100/00:00:01`（按**订单腿数**统一计数：单笔、`close`、`close all` 逐仓平仓、原生 `twap` 均计 1 腿，批量 `SubmitOrderList` 按实际腿数 N 腿计入，避免批下单或特殊入口绕过提交速率限额），改单速率默认同样为 `100/00:00:01`，可通过 `--max-order-submit-rate`（`VELO_MAX_ORDER_SUBMIT_RATE`）与 `--max-order-modify-rate`（`VELO_MAX_ORDER_MODIFY_RATE`）按 `<limit>/<HH:MM:SS>` 格式调整；若高频批量策略需要更高稳态订单腿吞吐（例如 10 笔/批 × 33 批/秒 ≈ 333 腿/秒），请同步调高 `--max-order-submit-rate`（如 `400/00:00:01`）。CLI 和所有策略实例共享窗口。一个批量下单（如 TS 策略 `ctx.trade.batch({ orders })` 经 `SubmitOrderList` 打包为单条 WS `order` 动作）、改单或撤单的 WS POST 仅占 1 个名额并消耗 1 枚场所 2,000 msg/min 消息令牌，原生 TWAP、追踪止损及保证金操作的 WS POST 也计入。场所的 100 笔路由上限与消息限速继续独立生效。每个线上 TS 实例最多缓冲 128 个待处理交易，等待 `after` 的交易在依赖成功后才可申请 WS 名额。执行通道待发队列满或等待超时会明确返回未发送。断线时旧连接的待发请求会被拒绝，已发但回执不明的订单按原标识对账。
 
 已发送或写出结果不确定的 POST 在调用方回执超时后继续占用原名额，直到收到对应的场所回执或原连接代次结束。窗口里若全是这类请求，后续请求继续等待各自的发送截止时间。
 

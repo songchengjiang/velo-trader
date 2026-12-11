@@ -240,6 +240,20 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::ReplayStatus(status) => write_replay_status(output, status),
         ExchangeResult::BacktestStatus(status) => write_backtest_status(output, status),
         ExchangeResult::Order(report) => write_order(output, "Order Receipt", report),
+        ExchangeResult::OrderBatch(batch) => table(
+            output,
+            "Order Batch Receipt",
+            ["Instrument", "Accepted", "Filled", "Denied", "Rejected", "Unknown"],
+            [[
+                batch.instrument.to_string(),
+                batch.accepted.to_string(),
+                batch.filled.to_string(),
+                batch.denied.to_string(),
+                batch.rejected.to_string(),
+                batch.unknown.to_string(),
+            ]],
+            "",
+        ),
         ExchangeResult::Scale(result) => write_scale(output, result),
         ExchangeResult::ProtectedEntry(result) => write_protected_entry(output, result),
         ExchangeResult::Amend(receipt) => table(

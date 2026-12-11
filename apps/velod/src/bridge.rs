@@ -54,7 +54,7 @@ use nautilus_trading::{
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
 use tokio::sync::{mpsc, oneshot};
-use velo_command::strategy::StrategyExecutionEvent;
+use velo_command::{protocol::CommandError, strategy::StrategyExecutionEvent};
 
 use crate::{
     intent_db::VeloIntentDatabase,
@@ -81,11 +81,20 @@ pub enum BridgeMarketEvent {
     Bar(Bar),
 }
 
+/// Command rejected in backtest/replay before reaching `SimulatedExchange`
+/// (e.g. `RiskAdmissionGate` denial or `Strategy::submit_order*` failure).
+#[derive(Clone, Debug)]
+pub struct BacktestCommandRejection {
+    pub client_order_ids: Vec<ClientOrderId>,
+    pub error: CommandError,
+}
+
 /// Synchronous step frame delivered from `VeloStrategyBridge (Backtest)` to the TS runner.
 #[derive(Clone, Debug)]
 pub struct BacktestStepInput {
     pub ts_event_ns: u64,
     pub execution_events: Vec<StrategyExecutionEvent>,
+    pub rejected_commands: Vec<BacktestCommandRejection>,
     pub book_deltas: Option<Box<OrderBookDeltas>>,
     pub quote: Option<QuoteTick>,
     pub trade: Option<TradeTick>,
@@ -144,9 +153,24 @@ pub trait BacktestStepHandler: Send + 'static {
         self.on_step(input)
     }
 
+    /// Drains any commands emitted synchronously during `on_start` so the bridge can enqueue them
+    /// into `next_frame_buffer` for the first executable historical frame.
+    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+        Vec::new()
+    }
+
     /// Invoked when the backtest/replay stops so TS strategies can process any trailing events
     /// and run their `on_stop` lifecycle callback.
     fn on_finish(&mut self, _trailing_exec_events: Vec<StrategyExecutionEvent>) {}
+
+    /// Extended finish callback also delivering any trailing pre-submission command rejections.
+    fn on_finish_with_context(
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        _trailing_rejections: Vec<BacktestCommandRejection>,
+    ) {
+        self.on_finish(trailing_exec_events);
+    }
 }
 
 /// Shared metrics/inspection handle for a `VeloStrategyBridge` instance.
@@ -279,6 +303,8 @@ pub enum BridgeMode {
         pending_deltas: Option<Box<OrderBookDeltas>>,
         /// Execution events emitted during Phase A (or resting fills) awaiting Phase B delivery.
         pending_exec_events: Vec<StrategyExecutionEvent>,
+        /// Commands denied by `RiskAdmissionGate` or local submit failures awaiting Phase B delivery.
+        pending_command_rejections: Vec<BacktestCommandRejection>,
         /// Whether this strategy has faulted and should stop processing further frames.
         faulted: bool,
     },
@@ -363,6 +389,7 @@ impl VeloStrategyBridge {
                 next_frame_buffer: VecDeque::new(),
                 pending_deltas: None,
                 pending_exec_events: Vec::new(),
+                pending_command_rejections: Vec::new(),
                 faulted: false,
             },
             risk_gate,
@@ -434,6 +461,12 @@ impl VeloStrategyBridge {
         for &cid in &cids {
             receivers.push((cid, waiters.register_order(cid)));
         }
+        let _intent_list_guard = self.intent_db.as_ref().and_then(|db| {
+            orders
+                .first()
+                .and_then(Order::order_list_id)
+                .map(|list_id| db.stage_order_list(list_id, orders.len()))
+        });
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
             for cid in &cids {
                 waiters.resolve_order(
@@ -611,6 +644,16 @@ impl VeloStrategyBridge {
                     if let Err(err) = Strategy::submit_order(self, order, position_id, None, params) {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
                         self.risk_gate.release(&cid);
+                        if let BridgeMode::Backtest {
+                            pending_command_rejections,
+                            ..
+                        } = &mut self.mode
+                        {
+                            pending_command_rejections.push(BacktestCommandRejection {
+                                client_order_ids: vec![cid],
+                                error: CommandError::new("order_submit_failed", err.to_string()),
+                            });
+                        }
                     }
                 }
                 BufferedStrategyCommand::SubmitOrderList {
@@ -627,6 +670,16 @@ impl VeloStrategyBridge {
                         eprintln!("velod bridge: backtest submit_order_list failed: {err}");
                         for cid in &cids {
                             self.risk_gate.release(cid);
+                        }
+                        if let BridgeMode::Backtest {
+                            pending_command_rejections,
+                            ..
+                        } = &mut self.mode
+                        {
+                            pending_command_rejections.push(BacktestCommandRejection {
+                                client_order_ids: cids,
+                                error: CommandError::new("order_submit_failed", err.to_string()),
+                            });
                         }
                     }
                 }
@@ -691,13 +744,23 @@ impl VeloStrategyBridge {
 
         for cmd in output.commands {
             // Check & reserve risk for order-creating commands BEFORE buffering into next_frame_buffer
-            let risk_check = match &cmd {
-                BufferedStrategyCommand::SubmitOrder { risk, .. }
-                | BufferedStrategyCommand::SubmitOrderList { risk, .. } => {
+            let (risk_check, cmd_cids) = match &cmd {
+                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
                     let cache = cache_rc.borrow();
-                    self.risk_gate.admit(&cache, risk)
+                    (
+                        self.risk_gate.admit_with_leg_count(&cache, risk, 1),
+                        vec![order.client_order_id()],
+                    )
                 }
-                _ => Ok(()),
+                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
+                    let cache = cache_rc.borrow();
+                    (
+                        self.risk_gate
+                            .admit_with_leg_count(&cache, risk, orders.len()),
+                        orders.iter().map(Order::client_order_id).collect(),
+                    )
+                }
+                _ => (Ok(()), Vec::new()),
             };
             if let Err(err) = risk_check {
                 eprintln!(
@@ -705,6 +768,16 @@ impl VeloStrategyBridge {
                     self.strategy_id,
                     err.message
                 );
+                if let BridgeMode::Backtest {
+                    pending_command_rejections,
+                    ..
+                } = &mut self.mode
+                {
+                    pending_command_rejections.push(BacktestCommandRejection {
+                        client_order_ids: cmd_cids,
+                        error: err,
+                    });
+                }
                 continue;
             }
             if let BridgeMode::Backtest {
@@ -719,6 +792,48 @@ impl VeloStrategyBridge {
                     .pending_unsubmitted_commands
                     .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
             }
+        }
+    }
+
+    /// Releases every `RiskAdmissionGate` exposure reservation held by unsubmitted commands in
+    /// `next_frame_buffer` (called on stop/drop so abandoned final-frame or 0-frame commands
+    /// never leak exposure into subsequent historical runs on the same daemon).
+    fn release_buffered_backtest_reservations(&mut self) {
+        if let BridgeMode::Backtest {
+            next_frame_buffer, ..
+        } = &mut self.mode
+        {
+            for scheduled in next_frame_buffer.drain(..) {
+                match scheduled.command {
+                    BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                        self.risk_gate.release(&order.client_order_id());
+                    }
+                    BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
+                        for order in orders {
+                            self.risk_gate.release(&order.client_order_id());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Explicitly settles and tears down a mounted backtest/replay strategy when a historical run
+    /// finishes with 0 data frames (`BacktestEngine::run` / `end` never started or stopped actors).
+    pub fn finish_unstarted_backtest(&mut self) {
+        self.release_buffered_backtest_reservations();
+        if let BridgeMode::Backtest {
+            handler,
+            pending_exec_events,
+            pending_command_rejections,
+            ..
+        } = &mut self.mode
+        {
+            let _ = handler.take_startup_commands();
+            let trailing = std::mem::take(pending_exec_events);
+            let trailing_rejections = std::mem::take(pending_command_rejections);
+            handler.on_finish_with_context(trailing, trailing_rejections);
         }
     }
 }
@@ -742,6 +857,19 @@ impl DataActor for VeloStrategyBridge {
         for bar_type in self.subscriptions.bar_types.clone() {
             self.subscribe_bars(bar_type, None, None);
         }
+        let startup_cmds = match &mut self.mode {
+            BridgeMode::Backtest { handler, .. } => handler.take_startup_commands(),
+            BridgeMode::Live { .. } => Vec::new(),
+        };
+        if !startup_cmds.is_empty() {
+            self.enqueue_backtest_output(
+                0,
+                BacktestStepOutput {
+                    commands: startup_cmds,
+                    faulted: None,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -758,6 +886,7 @@ impl DataActor for VeloStrategyBridge {
                 .pending_unsubmitted_commands
                 .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
+        self.release_buffered_backtest_reservations();
 
         if is_backtest || self.subscriptions.book_deltas {
             self.unsubscribe_book_deltas(inst, None, None);
@@ -774,11 +903,13 @@ impl DataActor for VeloStrategyBridge {
         if let BridgeMode::Backtest {
             handler,
             pending_exec_events,
+            pending_command_rejections,
             ..
         } = &mut self.mode
         {
             let trailing = std::mem::take(pending_exec_events);
-            handler.on_finish(trailing);
+            let trailing_rejections = std::mem::take(pending_command_rejections);
+            handler.on_finish_with_context(trailing, trailing_rejections);
         }
         Ok(())
     }
@@ -857,6 +988,7 @@ impl DataActor for VeloStrategyBridge {
                         handler,
                         pending_deltas,
                         pending_exec_events,
+                        pending_command_rejections,
                         faulted,
                         ..
                     } => {
@@ -865,9 +997,11 @@ impl DataActor for VeloStrategyBridge {
                         }
                         let deltas_for_ts = pending_deltas.take().filter(|_| wants_deltas);
                         let exec_events = std::mem::take(pending_exec_events);
+                        let rejected_commands = std::mem::take(pending_command_rejections);
                         let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
+                            rejected_commands,
                             book_deltas: deltas_for_ts,
                             quote: wants_quotes.then_some(*quote),
                             trade: None,
@@ -912,6 +1046,7 @@ impl DataActor for VeloStrategyBridge {
                     BridgeMode::Backtest {
                         handler,
                         pending_exec_events,
+                        pending_command_rejections,
                         faulted,
                         ..
                     } => {
@@ -919,9 +1054,11 @@ impl DataActor for VeloStrategyBridge {
                             return Ok(());
                         }
                         let exec_events = std::mem::take(pending_exec_events);
+                        let rejected_commands = std::mem::take(pending_command_rejections);
                         handler.on_step(BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
+                            rejected_commands,
                             book_deltas: None,
                             quote: None,
                             trade: Some(*tick),
@@ -956,6 +1093,7 @@ impl DataActor for VeloStrategyBridge {
                     BridgeMode::Backtest {
                         handler,
                         pending_exec_events,
+                        pending_command_rejections,
                         faulted,
                         ..
                     } => {
@@ -963,9 +1101,11 @@ impl DataActor for VeloStrategyBridge {
                             return Ok(());
                         }
                         let exec_events = std::mem::take(pending_exec_events);
+                        let rejected_commands = std::mem::take(pending_command_rejections);
                         handler.on_step(BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
+                            rejected_commands,
                             book_deltas: None,
                             quote: None,
                             trade: None,
@@ -1012,8 +1152,20 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         self.risk_gate.release(&event.client_order_id);
+        let is_immediate_tif = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&event.client_order_id)
+            .is_some_and(|o| {
+                matches!(
+                    o.time_in_force(),
+                    nautilus_model::enums::TimeInForce::Ioc
+                        | nautilus_model::enums::TimeInForce::Fok
+                )
+            });
         let report = self.build_order_report(event.client_order_id);
-        if let BridgeMode::Live { waiters, .. } = &self.mode {
+        if !is_immediate_tif
+            && let BridgeMode::Live { waiters, .. } = &self.mode
+        {
             waiters.resolve_order(
                 &event.client_order_id,
                 ManualOrderAck::Accepted {
@@ -1031,30 +1183,63 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        let is_closed = DataActorNative::cache_rc(self)
+        let (is_closed, is_fully_filled, is_immediate_tif) = DataActorNative::cache_rc(self)
             .borrow()
             .order(&event.client_order_id)
-            .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
+            .map_or((false, false, false), |o| {
+                (
+                    o.status() == OrderStatus::Filled || o.is_closed(),
+                    o.status() == OrderStatus::Filled,
+                    matches!(
+                        o.time_in_force(),
+                        nautilus_model::enums::TimeInForce::Ioc
+                            | nautilus_model::enums::TimeInForce::Fok
+                    ),
+                )
+            });
         if is_closed {
             self.cleanup_terminal(&event.client_order_id);
         }
         let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(
-                &event.client_order_id,
-                ManualOrderAck::Filled {
-                    client_order_id: event.client_order_id,
-                    venue_order_id: event.venue_order_id,
-                    report,
-                },
-            );
+            if is_fully_filled {
+                waiters.resolve_order(
+                    &event.client_order_id,
+                    ManualOrderAck::Filled {
+                        client_order_id: event.client_order_id,
+                        venue_order_id: event.venue_order_id,
+                        report,
+                    },
+                );
+            } else if !is_immediate_tif {
+                // Resting order partially filled immediately: report as Accepted (working),
+                // NOT fully Filled. Immediate-TIF partial fills wait for remaining fill or
+                // terminal OrderCanceled/OrderExpired!
+                waiters.resolve_order(
+                    &event.client_order_id,
+                    ManualOrderAck::Accepted {
+                        client_order_id: event.client_order_id,
+                        venue_order_id: event.venue_order_id,
+                        report,
+                    },
+                );
+            }
         }
         self.push_execution_event(StrategyExecutionEvent::OrderFilled(event.clone()));
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
         self.cleanup_terminal(&event.client_order_id);
+        let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_order(
+                &event.client_order_id,
+                ManualOrderAck::Canceled {
+                    client_order_id: event.client_order_id,
+                    venue_order_id: event.venue_order_id,
+                    report,
+                },
+            );
             waiters.resolve_cancel(&event.client_order_id, ManualActionAck::Confirmed);
         }
         self.push_execution_event(StrategyExecutionEvent::OrderCanceled(*event));
@@ -1062,6 +1247,17 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_expired(&mut self, event: OrderExpired) {
         self.cleanup_terminal(&event.client_order_id);
+        let report = self.build_order_report(event.client_order_id);
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_order(
+                &event.client_order_id,
+                ManualOrderAck::Canceled {
+                    client_order_id: event.client_order_id,
+                    venue_order_id: event.venue_order_id,
+                    report,
+                },
+            );
+        }
     }
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
@@ -1118,3 +1314,9 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::PositionClosed(event));
     }
 });
+
+impl Drop for VeloStrategyBridge {
+    fn drop(&mut self) {
+        self.release_buffered_backtest_reservations();
+    }
+}

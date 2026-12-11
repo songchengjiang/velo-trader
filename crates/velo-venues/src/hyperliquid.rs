@@ -73,7 +73,7 @@ use crate::{
     extension::{
         VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode,
         VenuePositionDetails, VenuePositionProtectionKind, VenuePositionProtectionOrder,
-        VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
+        VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
     },
     plugin::{
         BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions, VenueLiveOptions,
@@ -189,6 +189,7 @@ impl VenuePlugin for HyperliquidPlugin {
                 gates: exec_gates.clone(),
                 handle_slot: exec_handle_slot.clone(),
                 auto_open_recovery_on_connect: opts.auto_open_recovery_on_connect,
+                intent_persistence_fence: opts.intent_persistence_fence.clone(),
             };
 
             builder = builder.add_exec_client_with_routing(
@@ -633,6 +634,7 @@ impl VenueExtension for HyperliquidExtension {
                 reduce_only: parsed.reduce_only,
                 randomize: parsed.randomize,
                 status,
+                ts_created: parsed.state_timestamp,
                 ts_event: parsed.ts_event,
             });
         }
@@ -640,6 +642,105 @@ impl VenueExtension for HyperliquidExtension {
         if let Some(limit) = limit.or(Some(RECENT_TWAP_LIMIT)) {
             history.truncate(limit);
         }
+        Ok(history)
+    }
+
+    async fn query_all_twap_history(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+        if instruments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let handle = self.require_exec_handle()?;
+        let user = &handle.account_address;
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+
+        // Sweep EVERY distinct clearinghouse dex (default `None` + all HIP-3 dexes) so HIP-3
+        // TWAPs are never omitted from account-wide reconciliation.
+        let mut dexes: std::collections::BTreeSet<Option<String>> =
+            std::collections::BTreeSet::new();
+        let mut by_coin: std::collections::HashMap<ustr::Ustr, &InstrumentAny> =
+            std::collections::HashMap::with_capacity(instruments.len());
+        for inst in instruments {
+            if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+                dexes.insert(Self::dex_for_instrument(inst));
+            }
+            by_coin.insert(inst.raw_symbol().inner(), inst);
+        }
+        if dexes.is_empty() {
+            dexes.insert(None);
+        }
+
+        let mut history = Vec::new();
+        for dex in dexes {
+            let request = InfoRequest {
+                request_type: HyperliquidInfoRequestType::TwapHistory,
+                params: InfoRequestParams::OpenOrders(OpenOrdersParams {
+                    user: user.clone(),
+                    dex,
+                }),
+            };
+            let response = handle
+                .send_info_request_raw(&request)
+                .await
+                .map_err(map_transport_error)?;
+            let rows: Vec<WsTwapHistoryData> =
+                serde_json::from_value(response).map_err(|e| VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: format!("Malformed TWAP history response: {e}"),
+                })?;
+            for row in &rows {
+                if !row.state.user.eq_ignore_ascii_case(user) {
+                    return Err(VenueError::InvalidSnapshot {
+                        venue: *HYPERLIQUID_VENUE,
+                        message: "The venue returned TWAP history for a different account"
+                            .to_owned(),
+                    });
+                }
+                let Some(&instrument) = by_coin.get(&row.state.coin) else {
+                    continue;
+                };
+                let parsed = parse_ws_twap_history_row(row, user, true, Some(instrument), ts_init)
+                    .map_err(|e| VenueError::InvalidSnapshot {
+                        venue: *HYPERLIQUID_VENUE,
+                        message: format!("Could not parse TWAP history row: {e}"),
+                    })?;
+                let status = match parsed.status {
+                    HyperliquidTwapStatus::Activated => VenueTwapStatus::Activated,
+                    HyperliquidTwapStatus::Finished => VenueTwapStatus::Finished,
+                    HyperliquidTwapStatus::Terminated => VenueTwapStatus::Terminated,
+                    HyperliquidTwapStatus::Error => VenueTwapStatus::Error,
+                    HyperliquidTwapStatus::Unknown => VenueTwapStatus::Unknown,
+                };
+                let quantity = Quantity::from_decimal_dp(parsed.size, instrument.size_precision())
+                    .map_err(|e| VenueError::InvalidSnapshot {
+                        venue: *HYPERLIQUID_VENUE,
+                        message: format!("Invalid TWAP size: {e}"),
+                    })?;
+                let executed_qty =
+                    Quantity::from_decimal_dp(parsed.executed_size, instrument.size_precision())
+                        .map_err(|e| VenueError::InvalidSnapshot {
+                            venue: *HYPERLIQUID_VENUE,
+                            message: format!("Invalid TWAP executed size: {e}"),
+                        })?;
+                history.push(VenueTwapHistoryEntry {
+                    twap_id: parsed.twap_id,
+                    instrument_id: parsed.instrument_id.unwrap_or_else(|| instrument.id()),
+                    side: parsed.side,
+                    quantity,
+                    executed_qty,
+                    executed_notional: parsed.executed_notional,
+                    minutes: parsed.minutes,
+                    reduce_only: parsed.reduce_only,
+                    randomize: parsed.randomize,
+                    status,
+                    ts_created: parsed.state_timestamp,
+                    ts_event: parsed.ts_event,
+                });
+            }
+        }
+        history.sort_by_key(|entry| Reverse(entry.ts_event));
         Ok(history)
     }
 
@@ -794,75 +895,131 @@ impl VenueExtension for HyperliquidExtension {
         instrument: Option<&InstrumentAny>,
         instruments: &[InstrumentAny],
     ) -> VenueResult<Vec<VenuePositionDetails>> {
-        let handle = self.require_exec_handle()?;
-        let dex = instrument.and_then(Self::dex_for_instrument);
-        let raw_state = match dex.as_deref() {
-            Some(dex) => handle
-                .http_client
-                .info_clearinghouse_state_for_dex(&handle.account_address, Some(dex))
-                .await
-                .map_err(map_transport_error)?,
-            None => handle
-                .http_client
-                .info_clearinghouse_state(&handle.account_address)
-                .await
-                .map_err(map_transport_error)?,
-        };
-        let state: ClearinghouseState =
-            serde_json::from_value(raw_state).map_err(|e| VenueError::InvalidSnapshot {
-                venue: *HYPERLIQUID_VENUE,
-                message: format!("Malformed clearinghouseState: {e}"),
-            })?;
-        let ts_init = get_atomic_clock_realtime().get_time_ns();
-        let mut details = Vec::new();
-        for asset_pos in &state.asset_positions {
-            let pos = &asset_pos.position;
-            let matched = instrument
-                .filter(|inst| inst.raw_symbol().as_str() == pos.coin)
-                .or_else(|| {
-                    instruments
-                        .iter()
-                        .find(|inst| inst.raw_symbol().as_str() == pos.coin)
-                });
-            let Some(inst) = matched else {
-                continue;
+        if let Some(inst) = instrument {
+            let handle = self.require_exec_handle()?;
+            let dex = Self::dex_for_instrument(inst);
+            let raw_state = match dex.as_deref() {
+                Some(dex) => handle
+                    .http_client
+                    .info_clearinghouse_state_for_dex(&handle.account_address, Some(dex))
+                    .await
+                    .map_err(map_transport_error)?,
+                None => handle
+                    .http_client
+                    .info_clearinghouse_state(&handle.account_address)
+                    .await
+                    .map_err(map_transport_error)?,
             };
-            if instrument.is_some() && inst.raw_symbol().as_str() != pos.coin {
-                continue;
-            }
-            let asset_pos_json =
-                serde_json::to_value(asset_pos).map_err(|e| VenueError::InvalidSnapshot {
+            let state = parse_valid_clearinghouse_state(raw_state).map_err(|message| {
+                VenueError::InvalidSnapshot {
                     venue: *HYPERLIQUID_VENUE,
-                    message: format!("Could not serialize position snapshot: {e}"),
-                })?;
-            let report =
-                parse_position_status_report(&asset_pos_json, inst, handle.account_id, ts_init)
-                    .map_err(|e| VenueError::InvalidSnapshot {
-                        venue: *HYPERLIQUID_VENUE,
-                        message: format!("Could not parse position report: {e}"),
-                    })?;
-            let unrealized_pnl = Money::from_decimal(pos.unrealized_pnl, Currency::USDC()).ok();
-            let margin_used = Money::from_decimal(pos.margin_used, Currency::USDC()).ok();
-            let mode = match pos.leverage.leverage_type {
-                HyperliquidLeverageType::Cross => Some(VenueMarginMode::Cross),
-                HyperliquidLeverageType::Isolated => Some(VenueMarginMode::Isolated),
-                HyperliquidLeverageType::Unknown => None,
-            };
-            let leverage = Some(pos.leverage.value);
-            let mark_price = (!pos.szi.is_zero())
-                .then(|| (pos.position_value / pos.szi.abs()).normalize())
-                .and_then(|px| Price::from_decimal_dp(px, inst.price_precision()).ok());
+                    message,
+                }
+            })?;
+            let ts_init = get_atomic_clock_realtime().get_time_ns();
+            return parse_clearinghouse_position_details(
+                &state,
+                Some(inst),
+                instruments,
+                handle.account_id,
+                ts_init,
+            )
+            .map(|(details, _)| details);
+        }
 
-            details.push(VenuePositionDetails {
-                position: report,
-                mark_price,
-                unrealized_pnl,
-                margin_used,
-                leverage,
-                mode,
+        // Account-wide query: sweep ALL clearinghouses (default + HIP-3) and fail if any fails!
+        let snapshot = self.query_all_position_snapshots(instruments).await?;
+        if !snapshot.failed_clearinghouses.is_empty() {
+            return Err(VenueError::Transport {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!(
+                    "Incomplete position snapshot; failed clearinghouses: {}",
+                    snapshot.failed_clearinghouses.join(", ")
+                ),
             });
         }
-        Ok(details)
+        Ok(snapshot.positions)
+    }
+
+    async fn query_all_position_snapshots(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<VenuePositionSnapshot> {
+        let handle = self.require_exec_handle()?;
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+
+        // Group all perpetual instruments by clearinghouse dex (`None` for default perps,
+        // `Some(dex)` for every HIP-3 dex). Always include default `None` when any perp exists.
+        let mut by_dex: std::collections::BTreeMap<Option<String>, Vec<&InstrumentAny>> =
+            std::collections::BTreeMap::new();
+        for inst in instruments {
+            if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+                by_dex
+                    .entry(Self::dex_for_instrument(inst))
+                    .or_default()
+                    .push(inst);
+            }
+        }
+        if by_dex.is_empty() {
+            by_dex.insert(None, Vec::new());
+        }
+
+        let mut snapshot = VenuePositionSnapshot::default();
+        for (dex, ch_instruments) in by_dex {
+            let ch_label = dex.clone().unwrap_or_else(|| "default".to_owned());
+            let raw_res = match dex.as_deref() {
+                Some(d) => {
+                    handle
+                        .http_client
+                        .info_clearinghouse_state_for_dex(&handle.account_address, Some(d))
+                        .await
+                }
+                None => {
+                    handle
+                        .http_client
+                        .info_clearinghouse_state(&handle.account_address)
+                        .await
+                }
+            };
+            let raw_state = match raw_res {
+                Ok(v) => v,
+                Err(_) => {
+                    snapshot.failed_clearinghouses.push(ch_label);
+                    continue;
+                }
+            };
+            let state = match parse_valid_clearinghouse_state(raw_state) {
+                Ok(s) => s,
+                Err(_) => {
+                    snapshot.failed_clearinghouses.push(ch_label);
+                    continue;
+                }
+            };
+            let ch_slice: Vec<InstrumentAny> = ch_instruments.iter().copied().cloned().collect();
+            match parse_clearinghouse_position_details(
+                &state,
+                None,
+                &ch_slice,
+                handle.account_id,
+                ts_init,
+            ) {
+                Ok((details, complete)) => {
+                    snapshot.positions.extend(details);
+                    if complete {
+                        for inst in ch_instruments {
+                            snapshot.covered_instruments.insert(inst.id());
+                        }
+                    } else {
+                        snapshot.failed_clearinghouses.push(ch_label);
+                    }
+                }
+                Err(_) => {
+                    snapshot.failed_clearinghouses.push(ch_label);
+                }
+            }
+        }
+
+        Ok(snapshot)
     }
 
     async fn query_quote(&self, instrument: &InstrumentAny) -> VenueResult<QuoteTick> {
@@ -995,6 +1152,24 @@ fn check_margin_update(
     }
 }
 
+/// Validates that a raw `clearinghouseState` JSON payload is a genuine clearinghouse snapshot
+/// (an object containing an `"assetPositions"` array and no `"error"` field) before deserializing.
+/// Because `ClearinghouseState` fields use `#[serde(default)]`, an error payload like
+/// `{"error": "..."}` would otherwise deserialize as an empty position list and falsely mark
+/// the clearinghouse flat!
+fn parse_valid_clearinghouse_state(raw_state: Value) -> Result<ClearinghouseState, String> {
+    let Some(obj) = raw_state.as_object() else {
+        return Err("clearinghouseState response is not a JSON object".to_owned());
+    };
+    if let Some(err) = obj.get("error") {
+        return Err(format!("clearinghouseState returned venue error: {err}"));
+    }
+    if !obj.get("assetPositions").is_some_and(Value::is_array) {
+        return Err("clearinghouseState response missing assetPositions array".to_owned());
+    }
+    serde_json::from_value(raw_state).map_err(|e| format!("Malformed clearinghouseState: {e}"))
+}
+
 fn native_order_size(
     instrument: &InstrumentAny,
     side: OrderSide,
@@ -1086,6 +1261,70 @@ fn decimal_to_price(dec: Decimal, precision: u8) -> VenueResult<Price> {
         venue: *HYPERLIQUID_VENUE,
         message: format!("Price precision error: {e}"),
     })
+}
+
+fn parse_clearinghouse_position_details(
+    state: &ClearinghouseState,
+    instrument: Option<&InstrumentAny>,
+    instruments: &[InstrumentAny],
+    account_id: AccountId,
+    ts_init: nautilus_core::UnixNanos,
+) -> VenueResult<(Vec<VenuePositionDetails>, bool)> {
+    let mut details = Vec::new();
+    let mut complete = true;
+    for asset_pos in &state.asset_positions {
+        let pos = &asset_pos.position;
+        let matched = instrument
+            .filter(|inst| inst.raw_symbol().as_str() == pos.coin)
+            .or_else(|| {
+                instruments
+                    .iter()
+                    .find(|inst| inst.raw_symbol().as_str() == pos.coin)
+            });
+        let Some(inst) = matched else {
+            if instrument.is_none() && !pos.szi.is_zero() {
+                // Unknown non-zero position on this clearinghouse -> cannot claim full coverage!
+                complete = false;
+            }
+            continue;
+        };
+        if instrument.is_some() && inst.raw_symbol().as_str() != pos.coin {
+            continue;
+        }
+        let asset_pos_json =
+            serde_json::to_value(asset_pos).map_err(|e| VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!("Could not serialize position snapshot: {e}"),
+            })?;
+        let report =
+            parse_position_status_report(&asset_pos_json, inst, account_id, ts_init).map_err(
+                |e| VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: format!("Could not parse position report: {e}"),
+                },
+            )?;
+        let unrealized_pnl = Money::from_decimal(pos.unrealized_pnl, Currency::USDC()).ok();
+        let margin_used = Money::from_decimal(pos.margin_used, Currency::USDC()).ok();
+        let mode = match pos.leverage.leverage_type {
+            HyperliquidLeverageType::Cross => Some(VenueMarginMode::Cross),
+            HyperliquidLeverageType::Isolated => Some(VenueMarginMode::Isolated),
+            HyperliquidLeverageType::Unknown => None,
+        };
+        let leverage = Some(pos.leverage.value);
+        let mark_price = (!pos.szi.is_zero())
+            .then(|| (pos.position_value / pos.szi.abs()).normalize())
+            .and_then(|px| Price::from_decimal_dp(px, inst.price_precision()).ok());
+
+        details.push(VenuePositionDetails {
+            position: report,
+            mark_price,
+            unrealized_pnl,
+            margin_used,
+            leverage,
+            mode,
+        });
+    }
+    Ok((details, complete))
 }
 
 fn decimal_to_qty(dec: Decimal, precision: u8) -> VenueResult<Quantity> {

@@ -368,8 +368,10 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
 
     // Pre-mount all strategies BEFORE feeding any data -> ZERO missed frames (including Frame 0)!
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
+    let mut mounted_strategy_ids = Vec::with_capacity(cfg.strategies.len());
     for strat in cfg.strategies {
         telemetries.push(strat.telemetry.clone());
+        mounted_strategy_ids.push(strat.strategy_id);
         let bridge = VeloStrategyBridge::new_backtest(
             strat.strategy_id,
             strat.subscriptions,
@@ -518,6 +520,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                 .map_err(|e| CommandError::new("strategy_attach_failed", e.to_string()));
                             if res.is_ok() {
                                 telemetries.push(telemetry);
+                                mounted_strategy_ids.push(id);
                                 if ran_any_chunk
                                     && let Some(mut actor) =
                                         try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
@@ -611,6 +614,16 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
 
     if ran_any_chunk {
         engine.end()?;
+    } else {
+        // 0-frame historical run: `BacktestEngine` never started/stopped mounted strategies, so
+        // explicitly fail & settle any `on_start` trades, release reservations, and stop TS hosts.
+        for strategy_id in &mounted_strategy_ids {
+            if let Some(mut bridge) =
+                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+            {
+                bridge.finish_unstarted_backtest();
+            }
+        }
     }
 
     let final_snap = capture_snapshot(

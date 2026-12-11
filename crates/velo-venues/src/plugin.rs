@@ -2,7 +2,7 @@
 
 use std::{fmt::Debug, sync::Arc};
 
-use nautilus_hyperliquid::websocket::OrderGate;
+use nautilus_hyperliquid::{velo::IntentPersistenceFence, websocket::OrderGate};
 use nautilus_live::node::LiveNodeBuilder;
 use nautilus_model::{
     enums::{AccountType, BookType, OmsType},
@@ -57,6 +57,7 @@ pub struct VenueLiveOptions {
     pub normalize_prices: bool,
     pub include_builder_attribution: bool,
     pub auto_open_recovery_on_connect: bool,
+    pub intent_persistence_fence: Option<IntentPersistenceFence>,
 }
 
 impl Default for VenueLiveOptions {
@@ -75,6 +76,7 @@ impl Default for VenueLiveOptions {
             normalize_prices: false,
             include_builder_attribution: false,
             auto_open_recovery_on_connect: false,
+            intent_persistence_fence: None,
         }
     }
 }

@@ -155,6 +155,46 @@ impl<'a> Parser<'a> {
             ActionKind::Cancel => Action::Cancel {
                 order_id: self.order_id()?,
             },
+            ActionKind::Resolve => {
+                if !self.accept("twap") {
+                    return Err(self.expected("twap <attempt-seq> <twap-id|none>"));
+                }
+                let seq_tok = self.next("a positive native attempt sequence")?;
+                let attempt_seq = seq_tok
+                    .text
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&seq| seq > 0 && seq_tok.kind == Kind::Number(Unit::Scalar))
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            seq_tok.start,
+                            "Expected a positive native attempt sequence",
+                        )
+                    })?;
+                let twap_id = if self.accept("none") {
+                    None
+                } else {
+                    let id_tok = self.next("a positive TWAP ID or `none`")?;
+                    let parsed = id_tok
+                        .text
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&id| id > 0 && id_tok.kind == Kind::Number(Unit::Scalar))
+                        .ok_or_else(|| {
+                            DslError::new(
+                                "invalid_argument",
+                                id_tok.start,
+                                "Expected a positive TWAP ID or `none`",
+                            )
+                        })?;
+                    Some(parsed)
+                };
+                Action::ResolveTwap {
+                    attempt_seq,
+                    twap_id,
+                }
+            }
             ActionKind::Halt => {
                 self.expect_end()?;
                 Action::Halt

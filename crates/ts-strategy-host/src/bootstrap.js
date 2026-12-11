@@ -238,6 +238,69 @@
     return trade;
   }
 
+  const batchOrderFields = freeze({
+    __proto__: null,
+    market: ["side", "amount", "slippage_bps", "reduce_only"],
+    limit: ["side", "amount", "price", "tif", "reduce_only"],
+    stop: ["side", "amount", "trigger", "limit_price", "reduce_only"],
+    take: ["side", "amount", "trigger", "limit_price", "reduce_only"],
+  });
+
+  function batchTradePayload(options) {
+    requireObject(options, "Strategy batch trade options");
+    const supplied = keys(options);
+    for (let i = 0; i < supplied.length; i++) {
+      const field = supplied[i];
+      if (field !== "orders" && field !== "after") {
+        throw new ErrorType(`Unknown strategy trade option: ${field}`);
+      }
+    }
+    const rawOrders = options.orders;
+    if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
+      throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
+    }
+    const orders = setPrototypeOf([], null);
+    for (let i = 0; i < rawOrders.length; i++) {
+      const item = rawOrders[i];
+      requireObject(item, `Strategy batch order[${i}]`);
+      const kind = item.kind;
+      const fields = typeof kind === "string" ? batchOrderFields[kind] : undefined;
+      if (fields === undefined) {
+        throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
+      }
+      const orderKeys = keys(item);
+      for (let j = 0; j < orderKeys.length; j++) {
+        const field = orderKeys[j];
+        if (field !== "kind" && !apply(arrayIncludes, fields, [field])) {
+          throw new ErrorType(`Unknown strategy batch order option: ${field}`);
+        }
+      }
+      const leg = create(null);
+      leg.kind = kind;
+      for (let j = 0; j < fields.length; j++) {
+        const field = fields[j];
+        const value = item[field];
+        if (value === undefined) continue;
+        if (typeof value !== "boolean" && typeof value !== "string" && !isFiniteNumber(value)) {
+          throw new ErrorType(`Invalid strategy batch order option: ${field}`);
+        }
+        leg[field] = value;
+      }
+      validateInteger(leg.slippage_bps, "batch trade slippage_bps");
+      if (leg.slippage_bps !== undefined && (leg.slippage_bps < 0 || leg.slippage_bps > 10000)) {
+        throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
+      }
+      if (kind === "stop" && (leg.amount === undefined || String(leg.amount).trim() === "")) {
+        throw new ErrorType("Strategy batch stop order requires an explicit amount");
+      }
+      apply(arrayPush, orders, [leg]);
+    }
+    const trade = create(null);
+    trade.kind = "batch";
+    trade.orders = orders;
+    return trade;
+  }
+
   return function prepare(namespace, maxPendingTrades) {
     const strategy = namespace.default;
     if (strategy === null || typeof strategy !== "object") {
@@ -370,6 +433,30 @@
         apply(promiseThen, promise, [undefined, ignore]);
         return promise;
       }
+      function submitBatchTrade(options) {
+        const record = { id: 0, state: "failed" };
+        const promise = new PromiseType((resolve, reject) => {
+          if (!active) {
+            throw new StrategyError("Strategy trades require the current callback context");
+          }
+          if (name === "on_stop") {
+            throw new StrategyError("Strategy on_stop may only cancel a specific order");
+          }
+          const trade = stringify(batchTradePayload(options));
+          const after = tradeDependency(options?.after);
+          if (pendingTradeCount >= maxPendingTrades) {
+            throw new StrategyError(`At most ${maxPendingTrades} strategy trades may be pending`);
+          }
+          const id = tradeOp(trade, after);
+          record.id = id;
+          record.state = "pending";
+          pendingTrades[id] = { resolve, reject, record };
+          pendingTradeCount++;
+        });
+        apply(weakMapSet, tradePromises, [promise, record]);
+        apply(promiseThen, promise, [undefined, ignore]);
+        return promise;
+      }
       const ctx = create(null);
       ctx.log = log;
       ctx.indicators = indicators.reads;
@@ -396,6 +483,7 @@
         stop: (options) => submitTrade("stop", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
         take: (options) => submitTrade("take", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
         scale: (options) => submitTrade("scale", ["side", "amount", "slices", "from", "to", "cubic", "reduce_only"], options),
+        batch: (options) => submitBatchTrade(options),
         twap: (options) => submitTrade("twap", ["side", "amount", "minutes", "randomize", "reduce_only"], options),
         trailing: (options) => submitTrade("trailing", ["side", "amount", "distance", "activation_price", "reduce_only"], options),
         cancel: (options) => submitTrade("cancel", ["order_id"], options),
