@@ -1,6 +1,10 @@
 use std::{
     env, fs, io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -151,7 +155,7 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    match std::os::unix::net::UnixStream::connect(path) {
+    match probe_unix_socket_nonblocking(path) {
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
             if socket_identity(path)? == identity {
                 return fs::remove_file(path);
@@ -161,10 +165,72 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
                 "IPC endpoint changed while checking it",
             ))
         }
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                || error.raw_os_error() == Some(libc::EINPROGRESS) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "IPC socket already has a listener",
+            ))
+        }
         Err(error) => Err(error),
-        Ok(_) => Err(io::Error::new(
+        Ok(()) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "IPC socket already has a listener",
         )),
+    }
+}
+
+/// Performs a non-blocking `AF_UNIX` connect probe so stale-socket checks never stall behind a
+/// full accept queue while holding the parent directory lock.
+fn probe_unix_socket_nonblocking(path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is a plain C struct safe to zero-initialize.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC socket path exceeds sockaddr_un length limit",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as libc::c_char;
+    }
+
+    // SAFETY: AF_UNIX/SOCK_STREAM socket creation returns a fresh fd or -1.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned by `socket` and is exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // SAFETY: Setting FD_CLOEXEC and O_NONBLOCK on our owned socket fd is valid on all Unix OSes.
+    unsafe {
+        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: `addr` is properly initialized and nul-terminated with length `addr_len`.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }

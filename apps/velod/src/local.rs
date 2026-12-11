@@ -187,13 +187,19 @@ async fn serve(
         Ok(Ok(None)) | Err(_) => return,
     };
 
-    let _command_permit = tokio::select! {
-        biased;
-        _ = stop_accepting.changed() => return,
-        acquired = timeout(FRAME_TIMEOUT, command_permits.acquire()) => match acquired {
-            Ok(Ok(permit)) => permit,
-            _ => return,
-        },
+    // Never park DSL commands waiting for a command permit while holding one of the reserved
+    // connection/control admission slots; reject overflow immediately so DaemonInfo/Shutdown
+    // remain guaranteed admission under full 32-command saturation.
+    let Ok(_command_permit) = command_permits.try_acquire() else {
+        let reply = Reply::CommandError {
+            error: CommandError::new(
+                "too_many_requests",
+                "velod is busy processing the maximum number of concurrent commands; retry shortly",
+            ),
+        };
+        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+        reports.send(Report::Command(reply));
+        return;
     };
 
     let mut reply = match dispatch_request(request, environment, backend, supervisor).await {

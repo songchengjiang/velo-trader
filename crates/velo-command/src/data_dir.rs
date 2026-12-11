@@ -409,24 +409,9 @@ pub fn rotate_log_if_needed(log_path: &Path, max_bytes: u64) -> io::Result<bool>
             ),
         ));
     }
-    #[cfg(unix)]
-    {
-        // POSIX rename atomically replaces any existing `.1` backup without removing it first.
-        fs::rename(log_path, &backup_path)?;
-    }
-    #[cfg(not(unix))]
-    {
-        // On Windows, `fs::rename` uses MoveFileExW(MOVEFILE_REPLACE_EXISTING); fall back to
-        // removing the existing backup only if rename reports a conflict while holding the lock.
-        if let Err(error) = fs::rename(log_path, &backup_path) {
-            if backup_path.exists() {
-                let _ = fs::remove_file(&backup_path);
-                fs::rename(log_path, &backup_path)?;
-            } else {
-                return Err(error);
-            }
-        }
-    }
+    // POSIX rename and Windows MoveFileExW(MOVEFILE_REPLACE_EXISTING) atomically replace any
+    // existing `.1` backup without removing it first, preserving the backup if rename fails.
+    fs::rename(log_path, &backup_path)?;
     Ok(true)
 }
 

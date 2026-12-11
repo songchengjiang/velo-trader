@@ -711,12 +711,28 @@ fn concurrent_cold_start_converges_on_a_single_velod() {
     }
     let paper_winner = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
     let expected_pid = format!("pid={}", paper_winner.pid);
+    let mut started_count = 0;
+    let mut already_running_count = 0;
     for out in &outputs {
         assert!(
             out.contains(&expected_pid),
             "every concurrent starter should converge on {expected_pid}, got: {out}"
         );
+        if out.contains("started velod") {
+            started_count += 1;
+        }
+        if out.contains("is already running") {
+            already_running_count += 1;
+        }
     }
+    assert_eq!(
+        started_count, 1,
+        "exactly one concurrent launcher should report starting the daemon: {outputs:?}"
+    );
+    assert_eq!(
+        already_running_count, 2,
+        "remaining concurrent launchers should converge as already running: {outputs:?}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1135,6 +1151,153 @@ fn concurrent_cold_start_serializes_log_rotation_with_existing_backup() {
     assert!(
         fs::metadata(&log_path).unwrap().len() < DEFAULT_LOG_ROTATE_BYTES,
         "active log file should be freshly created after serialized rotation"
+    );
+}
+
+#[test]
+fn separate_argv_stop_order_dsl_routes_to_dsl_without_stopping_daemon() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("stop-dsl");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Paper]);
+
+    let started = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "paper", "--offline"],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let original_pid = query_daemon_info_blocking(Environment::Paper, &ns)
+        .unwrap()
+        .pid;
+
+    for argv in [
+        &[
+            "--environment",
+            "paper",
+            "--instrument",
+            "BTC",
+            "stop",
+            "sell",
+            "0.01",
+            "at",
+            "49000",
+        ][..],
+        &[
+            "--environment",
+            "paper",
+            "--instrument",
+            "BTC",
+            "stop",
+            "buy",
+            "0.01",
+            "at",
+            "51000",
+        ][..],
+    ] {
+        let out = run_velo(&ns, data_dir.path(), argv);
+        assert!(
+            out.status.success(),
+            "DSL stop order {argv:?} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("ok (simulated)") && stdout.contains("stop "),
+            "expected simulated DSL stop order output for {argv:?}, got:\n{stdout}"
+        );
+    }
+
+    // Daemon must remain alive with the exact same PID after DSL stop orders!
+    assert_eq!(
+        query_daemon_info_blocking(Environment::Paper, &ns)
+            .unwrap()
+            .pid,
+        original_pid
+    );
+}
+
+#[test]
+fn concurrent_cold_start_spawns_only_one_daemon_process() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("single-spawn");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Replay]);
+
+    let spawn_log = data_dir.path().join("spawn-count.log");
+    let real_velod = env!("CARGO_BIN_EXE_velod");
+    #[cfg(windows)]
+    let wrapper_path = {
+        let path = data_dir.path().join("count-velod.cmd");
+        fs::write(
+            &path,
+            format!(
+                "@echo off\r\necho spawn>>\"{}\"\r\n\"{}\" %*\r\n",
+                spawn_log.display(),
+                real_velod
+            ),
+        )
+        .unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let wrapper_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data_dir.path().join("count-velod.sh");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho spawn >> \"{}\"\nexec \"{}\" \"$@\"\n",
+                spawn_log.display(),
+                real_velod
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let ns = ns.clone();
+        let data_dir = data_dir.path().to_path_buf();
+        let wrapper = wrapper_path.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            velo_cmd(&ns, &data_dir)
+                .env("VELO_DAEMON_BIN", &wrapper)
+                .args(["--environment", "replay", "replay status"])
+                .stdin(Stdio::null())
+                .output()
+                .expect("run velo")
+        }));
+    }
+    for handle in handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent cold-start failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Replay idle"));
+    }
+
+    let spawns: Vec<String> = fs::read_to_string(&spawn_log)
+        .expect("spawn count log should exist")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        spawns.len(),
+        1,
+        "holding the launch lock until bind must spawn exactly 1 daemon across concurrent launchers, got: {spawns:?}"
     );
 }
 

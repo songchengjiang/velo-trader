@@ -325,25 +325,58 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_connections() {
+async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_without_starvation() {
     LocalSet::new()
         .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture_path = dir.path().join("saturate.parquet");
+            write_replay_fixture(&fixture_path);
+
             let reporter = Reporter::start().unwrap();
             let reports = reporter.sender();
-            let environment = Environment::Paper;
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let environment = Environment::Replay;
+            let jobs = Arc::new(
+                BacktestJobManager::new(environment, registry, true, reports.clone(), None, None)
+                    .unwrap(),
+            );
+            let instrument = jobs.resolve_instrument("BTC").unwrap();
+            let (at_stop, entered_stop) = oneshot::channel();
+            let (complete_stop, finish_signal) = mpsc::channel();
+            jobs.mount_strategy(MountedBacktestStrategy {
+                strategy_id: StrategyId::from("REPLAY-SATURATE-TEST"),
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: instrument.id(),
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: vec![],
+                },
+                handler: Box::new(ReplayStopFixture {
+                    instrument,
+                    entry: Some(compile("buy 0.1").unwrap()),
+                    on_stop: Some(at_stop),
+                    complete_stop: finish_signal,
+                }),
+                telemetry: BridgeTelemetry::default(),
+            })
+            .await
+            .unwrap();
+
+            let backend = LocalBackend::Historical(Arc::clone(&jobs));
             let endpoint = Endpoint::with_namespace(
                 environment,
-                &format!("local-shutdown-{}", std::process::id()),
+                &format!("local-saturate-32-{}", std::process::id()),
             )
             .unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
             let expected_info = DaemonInfo {
                 pid: std::process::id(),
                 environment,
-                execute_enabled: false,
-                offline: true,
+                execute_enabled: true,
+                offline: false,
                 book_feed: "l2Book".into(),
-                log_path: Some("velod-paper.log".into()),
+                log_path: Some("velod-replay.log".into()),
                 max_order_notional: None,
                 max_market_exposure: None,
                 max_order_submit_rate: Some("100/00:00:01".into()),
@@ -353,12 +386,13 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
 
             let server = tokio::task::spawn_local({
                 let info = expected_info.clone();
+                let backend = backend.clone();
                 async move {
                     run(
                         &mut listener,
                         environment,
                         std::future::pending(),
-                        LocalBackend::OfflinePaperFixture,
+                        backend,
                         reports,
                         info,
                     )
@@ -366,12 +400,71 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
                 }
             });
 
-            // Occupy ALL 32 DSL slots simultaneously to verify control requests are never starved.
-            let mut occupied_clients = Vec::new();
+            // Start the replay job and wait until the strategy opens its position so `replay stop`
+            // blocks inside `ReplayStopFixture::on_finish`.
+            for expr in [
+                format!(
+                    "replay input \"{}\" from 1000 to 61000 speed 1",
+                    fixture_path.display()
+                ),
+                "replay start".to_owned(),
+            ] {
+                let mut client = connect(&endpoint).await.unwrap();
+                write_frame(&mut client, &replay_request(expr))
+                    .await
+                    .unwrap();
+                let reply: Reply = timeout(FRAME_TIMEOUT, read_frame(&mut client))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(reply, Reply::CommandResult { .. }), "{reply:?}");
+            }
+            timeout(FRAME_TIMEOUT, async {
+                loop {
+                    if jobs.latest_snapshot().await.positions.len() == 1 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Saturate ALL 32 DSL `command_permits` with 32 real in-flight `replay stop` requests.
+            let mut in_flight = Vec::with_capacity(MAX_CONNECTIONS);
             for _ in 0..MAX_CONNECTIONS {
-                occupied_clients.push(connect(&endpoint).await.unwrap());
+                let mut client = connect(&endpoint).await.unwrap();
+                write_frame(&mut client, &replay_request("replay stop"))
+                    .await
+                    .unwrap();
+                in_flight.push(client);
+            }
+            timeout(FRAME_TIMEOUT, entered_stop).await.unwrap().unwrap();
+            // Let all 32 spawned local tasks read their frame and acquire all 32 command permits.
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
             }
 
+            // Overflow DSL requests (more than the 8 reserved control slots) must fail fast with
+            // `too_many_requests` rather than occupying reserved control slots.
+            for _ in 0..(MAX_CONTROL_CONNECTIONS + 4) {
+                let mut overflow = connect(&endpoint).await.unwrap();
+                write_frame(&mut overflow, &replay_request("query instruments"))
+                    .await
+                    .unwrap();
+                let reply: Reply = timeout(FRAME_TIMEOUT, read_frame(&mut overflow))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let Reply::CommandError { error } = reply else {
+                    panic!("expected too_many_requests under 32 occupied permits, got {reply:?}");
+                };
+                assert_eq!(error.code, "too_many_requests");
+            }
+
+            // DaemonInfo must still succeed promptly while all 32 DSL permits remain occupied.
             let mut info_client = connect(&endpoint).await.unwrap();
             write_frame(
                 &mut info_client,
@@ -389,17 +482,8 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
             };
             assert_eq!(info, expected_info);
 
-            let mut cmd_client = connect(&endpoint).await.unwrap();
-            write_frame(&mut cmd_client, &replay_request("query instruments"))
-                .await
-                .unwrap();
-            let cmd_reply: Reply = timeout(FRAME_TIMEOUT, read_frame(&mut cmd_client))
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert!(matches!(cmd_reply, Reply::CommandResult { .. }));
-
+            // Shutdown must also be admitted and acknowledge immediately while all 32 DSL permits
+            // are occupied.
             let mut shutdown_client = connect(&endpoint).await.unwrap();
             write_frame(
                 &mut shutdown_client,
@@ -414,10 +498,11 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
                 .unwrap();
             assert!(matches!(ack, Reply::ShutdownAck));
 
-            // Server must exit promptly without deadlocking on permits held by 32 occupied clients.
+            // Release the blocked strategy finish so the 32 in-flight commands complete and drain.
+            complete_stop.send(()).unwrap();
             let run_result = timeout(FRAME_TIMEOUT, server).await.unwrap().unwrap();
             assert!(run_result.is_ok(), "{run_result:?}");
-            drop((occupied_clients, info_client, cmd_client, shutdown_client));
+            drop((in_flight, info_client, shutdown_client));
         })
         .await;
 }

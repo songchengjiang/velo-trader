@@ -146,6 +146,29 @@ pub enum DaemonProbe {
     NotRunning,
 }
 
+/// Returns true only when `command[1..]` after `stop` consists solely of `velo stop` CLI options.
+/// Any positional DSL token (such as `buy`, `sell`, `0.01`, `at`, `49000`) routes to the `stop`
+/// order DSL command instead of daemon shutdown.
+fn is_daemon_stop_invocation(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--environment" {
+            index += 1;
+            if index < args.len() {
+                index += 1;
+            }
+        } else if arg.starts_with("--environment=")
+            || matches!(arg, "-h" | "--help" | "-V" | "--version")
+        {
+            index += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// Attempts to parse top-level CLI-only control subcommands (`velo start|stop|status`).
 /// Returns `Ok(None)` when `command` is a regular DSL command rather than a control subcommand.
 pub fn parse_control_command(
@@ -157,6 +180,9 @@ pub fn parse_control_command(
         return Ok(None);
     };
     if !matches!(first, "start" | "stop" | "status") {
+        return Ok(None);
+    }
+    if first == "stop" && !is_daemon_stop_invocation(&command[1..]) {
         return Ok(None);
     }
     if has_session_flags {
@@ -297,8 +323,9 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     args
 }
 
-/// Normalizes a positive/non-negative base-10 decimal string for exact value comparison
-/// (e.g., `"100"`, `"100.00"`, `"0100.0"` all normalize to `"100"`).
+/// Normalizes a positive/non-negative base-10 decimal string (including optional `_` thousand
+/// separators accepted by `Decimal::from_str_exact`) for exact value comparison
+/// (e.g., `"1_000"`, `"1000"`, `"1000.00"` all normalize to `"1000"`).
 fn normalize_decimal_str(input: &str) -> Option<String> {
     let trimmed = input.trim();
     let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
@@ -314,19 +341,23 @@ fn normalize_decimal_str(input: &str) -> Option<String> {
         }
         None => (unsigned, ""),
     };
-    if (int_raw.is_empty() && frac_raw.is_empty())
-        || !int_raw.bytes().all(|b| b.is_ascii_digit())
-        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    if !int_raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
     {
         return None;
     }
-    let int_trimmed = int_raw.trim_start_matches('0');
+    let int_digits: String = int_raw.chars().filter(|&c| c != '_').collect();
+    let frac_digits: String = frac_raw.chars().filter(|&c| c != '_').collect();
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return None;
+    }
+    let int_trimmed = int_digits.trim_start_matches('0');
     let int_norm = if int_trimmed.is_empty() {
         "0"
     } else {
         int_trimmed
     };
-    let frac_norm = frac_raw.trim_end_matches('0');
+    let frac_norm = frac_digits.trim_end_matches('0');
     if frac_norm.is_empty() {
         Some(int_norm.to_owned())
     } else {
@@ -454,6 +485,22 @@ pub async fn run_control(command: ControlCommand) -> Result<ExitCode, Box<dyn Er
     }
 }
 
+/// Evaluates a resolved `velo start` outcome. Skips the already-running compatibility check when
+/// `spawned_pid == Some(info.pid)` (the daemon this `velo start` process just spawned, e.g. with
+/// `--clear-risk-limits`), returning `Ok(true)` for a freshly started child or `Ok(false)` when
+/// converging on a compatible pre-existing / concurrent-winner daemon.
+fn finalize_start_outcome(
+    info: &DaemonInfo,
+    args: &StartArgs,
+    spawned_pid: Option<u32>,
+) -> io::Result<bool> {
+    if spawned_pid == Some(info.pid) {
+        return Ok(true);
+    }
+    check_start_compatibility(info, args)?;
+    Ok(false)
+}
+
 async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(args.environment)?;
     match probe_or_wait_for_existing(&endpoint, args.environment, PROBE_ATTEMPT_TIMEOUT).await? {
@@ -485,8 +532,8 @@ async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
         DaemonProbe::NotRunning => {}
     }
 
-    let (info, already_running) = spawn_or_converge(&endpoint, &args).await?;
-    let info = match info {
+    let (probe, spawned_pid) = spawn_or_converge(&endpoint, &args).await?;
+    let info = match probe {
         DaemonProbe::Ready(info) => info,
         DaemonProbe::LegacyReady => {
             return Err(io::Error::new(
@@ -506,10 +553,10 @@ async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
             .into());
         }
     };
-    check_start_compatibility(&info, &args)?;
+    let freshly_started = finalize_start_outcome(&info, &args, spawned_pid)?;
 
     let mut stdout = io::stdout().lock();
-    if already_running {
+    if !freshly_started {
         writeln!(
             stdout,
             "velo: velod ({}) is already running (pid={}, execute={}, offline={}, book_feed={})",
@@ -534,20 +581,43 @@ async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
 
 async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(args.environment)?;
-    let stopped = send_shutdown(&endpoint, CONTROL_TIMEOUT).await?;
-    if !stopped {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "velo: velod ({}) is not running", args.environment)?;
-        stdout.flush()?;
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    wait_for_endpoint_release(&endpoint, args.environment, DAEMON_STOP_TIMEOUT).await?;
-
+    let stopped = stop_daemon_on_endpoint(&endpoint, args.environment).await?;
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "velo: stopped velod ({})", args.environment)?;
+    if stopped {
+        writeln!(stdout, "velo: stopped velod ({})", args.environment)?;
+    } else {
+        writeln!(stdout, "velo: velod ({}) is not running", args.environment)?;
+    }
     stdout.flush()?;
     Ok(ExitCode::SUCCESS)
+}
+
+async fn stop_daemon_on_endpoint(
+    endpoint: &Endpoint,
+    environment: Environment,
+) -> io::Result<bool> {
+    // Wait for application-level readiness via DaemonInfo before sending Shutdown so we never
+    // queue a Shutdown frame into an unaccepted backlog while LiveNode is still initializing.
+    match probe_or_wait_for_existing(endpoint, environment, PROBE_ATTEMPT_TIMEOUT).await? {
+        DaemonProbe::NotRunning => return Ok(false),
+        DaemonProbe::LegacyReady => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "an older velod ({environment}) is running and does not support IPC shutdown; stop it directly with a signal"
+                ),
+            ));
+        }
+        DaemonProbe::Ready(_) => {}
+    }
+
+    let stopped = send_shutdown(endpoint, CONTROL_TIMEOUT).await?;
+    if !stopped {
+        return Ok(false);
+    }
+
+    wait_for_endpoint_release(endpoint, environment, DAEMON_STOP_TIMEOUT).await?;
+    Ok(true)
 }
 
 async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
@@ -588,11 +658,17 @@ pub async fn ensure_ready_for_command(environment: Environment) -> Result<(), io
 }
 
 /// Serializes the final endpoint check + log rotation + detached spawn behind a cross-process
-/// advisory file lock so concurrent launchers never clobber `.1` backups or rename open logs.
+/// advisory file lock, holding the lock until the spawned child either binds its IPC endpoint
+/// or exits early so concurrent launchers converge cleanly without spawning duplicate daemons.
+/// Returns `(probe, spawned_pid)` where `spawned_pid` is `Some(pid)` only when this process
+/// spawned the child itself.
 async fn spawn_or_converge(
     endpoint: &Endpoint,
     spec: &StartArgs,
-) -> io::Result<(DaemonProbe, bool)> {
+) -> io::Result<(DaemonProbe, Option<u32>)> {
+    const BIND_WAIT_BUDGET: Duration = Duration::from_secs(3);
+    const BIND_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
     for attempt in 0..2 {
         let env = spec.environment;
         let lock = tokio::task::spawn_blocking(move || acquire_daemon_launch_lock(env))
@@ -603,11 +679,26 @@ async fn spawn_or_converge(
             drop(lock);
             match wait_for_existing_ready(endpoint, env).await? {
                 DaemonProbe::NotRunning if attempt == 0 => continue,
-                probe => return Ok((probe, true)),
+                probe => return Ok((probe, None)),
             }
         }
 
         let (mut child, log_path, log_start_offset) = spawn_detached_velod(spec)?;
+        let spawned_pid = child.id();
+
+        // Keep holding the launch lock briefly until the child either binds its IPC endpoint
+        // or exits early so concurrent launchers see `endpoint_in_use == true` and avoid
+        // spawning duplicate daemons.
+        let bind_deadline = Instant::now() + BIND_WAIT_BUDGET;
+        while Instant::now() < bind_deadline {
+            if endpoint_in_use(endpoint).await.unwrap_or(false) {
+                break;
+            }
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            sleep(BIND_POLL_INTERVAL).await;
+        }
         drop(lock);
 
         let info = wait_for_daemon_ready(
@@ -619,7 +710,7 @@ async fn spawn_or_converge(
             DAEMON_READY_TIMEOUT,
         )
         .await?;
-        return Ok((info, false));
+        return Ok((info, Some(spawned_pid)));
     }
 
     Err(io::Error::other(format!(
@@ -706,6 +797,7 @@ fn is_transient_startup_probe_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
@@ -1277,9 +1369,48 @@ mod tests {
             );
         }
 
+        // Separate argv tokens for DSL `stop buy` / `stop sell` orders must NEVER be intercepted
+        // as daemon stop, including when `--instrument` or `--workdir` is set.
+        for argv in [
+            vec!["velo", "stop", "sell", "0.01", "at", "49000"],
+            vec![
+                "velo",
+                "--instrument",
+                "BTC",
+                "stop",
+                "buy",
+                "0.01",
+                "at",
+                "51000",
+            ],
+            vec![
+                "velo",
+                "--workdir",
+                "my-workspace",
+                "stop",
+                "sell",
+                "0.01",
+                "at",
+                "49000",
+            ],
+            vec!["velo", "stop", "sell", "at", "$entry", "--edge"],
+        ] {
+            let opts = Options::try_parse_from(&argv).unwrap();
+            let parsed = parse_control_command(
+                opts.environment,
+                opts.instrument.is_some() || opts.workdir.is_some(),
+                &opts.command,
+            )
+            .unwrap();
+            assert!(
+                parsed.is_none(),
+                "expected DSL stop order {argv:?} to bypass daemon stop, got {parsed:?}"
+            );
+        }
+
         // Regular DSL commands are not intercepted.
         assert!(
-            parse_control_command(None, false, &["query", "status"].map(str::to_owned),)
+            parse_control_command(None, false, &["query", "status"].map(str::to_owned))
                 .unwrap()
                 .is_none()
         );
@@ -1305,10 +1436,17 @@ mod tests {
         base.execute = true;
         assert!(check_start_compatibility(&running, &base).is_ok());
 
-        // Normalized decimal matches ("100.00" == "100", "500.5" == "500.50") succeed.
+        // Normalized decimal matches (including `_` thousand separators) succeed.
+        assert_eq!(normalize_decimal_str("1_000"), Some("1000".into()));
+        assert_eq!(
+            normalize_decimal_str("1_000_000.5_0"),
+            Some("1000000.5".into())
+        );
+        assert_eq!(normalize_decimal_str("_"), None);
+
         let mut normalized_match = base.clone();
-        normalized_match.max_order_notional = Some("100.00".into());
-        normalized_match.max_market_exposure = Some("0500.5".into());
+        normalized_match.max_order_notional = Some("1_00.00".into());
+        normalized_match.max_market_exposure = Some("05_00.5_0".into());
         normalized_match.max_order_submit_rate = Some("100/00:00:01".into());
         normalized_match.max_order_modify_rate = Some("100/00:00:01".into());
         normalized_match.ws_action_inflight = Some(24);
@@ -1540,6 +1678,138 @@ mod tests {
             result.is_err(),
             "clean EOF while listener remains bound must not succeed as ShutdownAck: {result:?}"
         );
+        let _listener = server.await.unwrap();
+    }
+
+    #[test]
+    fn cold_start_with_clear_risk_limits_accepts_own_spawned_child_but_rejects_already_running() {
+        let running = DaemonInfo {
+            pid: 55555,
+            environment: Environment::Testnet,
+            execute_enabled: true,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: Some(24),
+        };
+        let mut clear_args = auto_start_spec(Environment::Testnet);
+        clear_args.execute = true;
+        clear_args.clear_risk_limits = true;
+
+        // Cold start: our own freshly spawned child (matching PID) succeeds cleanly.
+        assert!(finalize_start_outcome(&running, &clear_args, Some(55555)).unwrap());
+
+        // Second start against an already-running daemon (None or another PID) still refuses.
+        let err_existing = finalize_start_outcome(&running, &clear_args, None).unwrap_err();
+        assert!(
+            err_existing.to_string().contains("--clear-risk-limits"),
+            "{err_existing}"
+        );
+        let err_winner = finalize_start_outcome(&running, &clear_args, Some(99999)).unwrap_err();
+        assert!(
+            err_winner.to_string().contains("--clear-risk-limits"),
+            "{err_winner}"
+        );
+
+        // `WouldBlock` is classified as a transient startup probe error.
+        assert!(is_transient_startup_probe_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_daemon_waits_for_delayed_readiness_before_sending_shutdown() {
+        use velo_command::ipc::LocalListener;
+
+        let ns = format!("cli-stop-delayed-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Delay past PROBE_ATTEMPT_TIMEOUT (500ms) before accepting.
+            sleep(Duration::from_millis(750)).await;
+            let info_reply = Reply::DaemonInfo {
+                info: DaemonInfo {
+                    pid: 77777,
+                    environment: Environment::Testnet,
+                    execute_enabled: false,
+                    offline: true,
+                    book_feed: "l2Book".into(),
+                    log_path: None,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    max_order_submit_rate: None,
+                    max_order_modify_rate: None,
+                    ws_action_inflight: None,
+                },
+            };
+            let mut saw_info = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                match read_frame::<_, IpcRequest>(&mut stream).await {
+                    Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo))) => {
+                        if write_frame(&mut stream, &info_reply).await.is_ok() {
+                            saw_info = true;
+                        }
+                    }
+                    Ok(Some(IpcRequest::Control(ControlRequest::Shutdown))) => {
+                        assert!(
+                            saw_info,
+                            "Shutdown must not be sent before DaemonInfo confirms readiness"
+                        );
+                        write_frame(&mut stream, &Reply::ShutdownAck).await.unwrap();
+                        drop(stream);
+                        drop(listener);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("delayed listener never received Shutdown after DaemonInfo");
+        });
+
+        let stopped = stop_daemon_on_endpoint(&endpoint, Environment::Testnet)
+            .await
+            .expect("stop should wait cleanly for delayed readiness and then stop");
+        assert!(stopped);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_daemon_rejects_legacy_daemon_without_sending_shutdown() {
+        use velo_command::ipc::LocalListener;
+
+        let ns = format!("cli-stop-legacy-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let req: IpcRequest = read_frame(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(
+                req,
+                IpcRequest::Control(ControlRequest::DaemonInfo)
+            ));
+            let reply = Reply::CommandError {
+                error: CommandError::new("invalid_frame", "IPC frame payload is malformed"),
+            };
+            write_frame(&mut stream, &reply).await.unwrap();
+            listener
+        });
+
+        let err = stop_daemon_on_endpoint(&endpoint, Environment::Paper)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("older velod"), "{err}");
         let _listener = server.await.unwrap();
     }
 }
