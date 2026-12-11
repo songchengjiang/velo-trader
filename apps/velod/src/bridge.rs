@@ -794,6 +794,48 @@ impl VeloStrategyBridge {
             }
         }
     }
+
+    /// Releases every `RiskAdmissionGate` exposure reservation held by unsubmitted commands in
+    /// `next_frame_buffer` (called on stop/drop so abandoned final-frame or 0-frame commands
+    /// never leak exposure into subsequent historical runs on the same daemon).
+    fn release_buffered_backtest_reservations(&mut self) {
+        if let BridgeMode::Backtest {
+            next_frame_buffer, ..
+        } = &mut self.mode
+        {
+            for scheduled in next_frame_buffer.drain(..) {
+                match scheduled.command {
+                    BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                        self.risk_gate.release(&order.client_order_id());
+                    }
+                    BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
+                        for order in orders {
+                            self.risk_gate.release(&order.client_order_id());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Explicitly settles and tears down a mounted backtest/replay strategy when a historical run
+    /// finishes with 0 data frames (`BacktestEngine::run` / `end` never started or stopped actors).
+    pub fn finish_unstarted_backtest(&mut self) {
+        self.release_buffered_backtest_reservations();
+        if let BridgeMode::Backtest {
+            handler,
+            pending_exec_events,
+            pending_command_rejections,
+            ..
+        } = &mut self.mode
+        {
+            let _ = handler.take_startup_commands();
+            let trailing = std::mem::take(pending_exec_events);
+            let trailing_rejections = std::mem::take(pending_command_rejections);
+            handler.on_finish_with_context(trailing, trailing_rejections);
+        }
+    }
 }
 
 impl DataActor for VeloStrategyBridge {
@@ -844,6 +886,7 @@ impl DataActor for VeloStrategyBridge {
                 .pending_unsubmitted_commands
                 .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
+        self.release_buffered_backtest_reservations();
 
         if is_backtest || self.subscriptions.book_deltas {
             self.unsubscribe_book_deltas(inst, None, None);
@@ -1215,3 +1258,9 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::PositionClosed(event));
     }
 });
+
+impl Drop for VeloStrategyBridge {
+    fn drop(&mut self) {
+        self.release_buffered_backtest_reservations();
+    }
+}

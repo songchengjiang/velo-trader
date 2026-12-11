@@ -1352,3 +1352,198 @@ export default VeloStrategy({
     );
     rp.stop();
 }
+
+#[test]
+fn e2e_consecutive_backtest_runs_release_final_frame_risk_reservations_and_settle_zero_frame_on_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // Strategy 1: Emits $1.00 buy on Frame 0 (fills) and $2.00 buy on Frame 2 (final frame ->
+    // abandoned in `next_frame_buffer`!). Under `--max-market-exposure 2.5`:
+    //   - Run 1 fills Frame 0 ($1.00) and abandons Frame 2 ($2.00 reservation MUST be released!).
+    //   - Run 2 on the SAME daemon emits $2.00 on Frame 0 -> MUST SUCCEED (would fail with
+    //     `risk_market_limit` if Run 1 leaked its $2.00 final-frame reservation!).
+    fs::write(
+        strat_dir.join("final_frame_leak_check.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let n = 0;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    n += 1;
+    if (n === 1) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.01000" })
+        .then(() => ctx.log("frame1_ok"))
+        .catch((err) => ctx.log(`frame1_err ${err?.code}`));
+    }
+    if (n === 3) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.01400" })
+        .then(() => ctx.log("frame3_unexpected_ok"))
+        .catch((err) => ctx.log(`frame3_failed code=${err?.code}`));
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        strat_dir.join("run2_fresh_open.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    ctx.trade
+      .market({ side: "BUY", amount: "0.02000" })
+      .then(() => ctx.log("run2_open_ok"))
+      .catch((err) => ctx.log(`run2_open_err ${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Strategy 2: Emits an `on_start` limit batch + `after` dependent order on a 0-frame run!
+    fs::write(
+        strat_dir.join("zero_frame_on_start.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    const startBatch = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "0.02000", price: "105" },
+      ],
+    });
+    startBatch
+      .then(() => ctx.log("zero_start_unexpected_ok"))
+      .catch((err) => ctx.log(`zero_start_failed code=${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.01000", after: startBatch })
+      .then(() => ctx.log("zero_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`zero_dep_failed code=${err?.code}`));
+  },
+  on_quote(_ctx, _quote) {},
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("consecutive_and_zero.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+        ],
+    );
+
+    // 1. Consecutive Backtest runs on the SAME daemon with tight `--max-market-exposure 2.5`:
+    let bt = E2eDaemon::spawn(
+        Environment::Backtest,
+        &["--execute", "--max-market-exposure", "2.5"],
+        Some(&strat_dir),
+        &[],
+    );
+    bt.cli("bt account balance 10000");
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, s1) = bt.cli("strat start final_frame_leak_check for btc");
+    let run1_id = s1["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let done1 = bt.event("backtest_finished");
+    assert_eq!(done1["status"]["state"], "completed", "{done1}");
+    assert_eq!(done1["summary"]["fills_count"], 1, "{done1}");
+    let r1 = bt.strategy_until(&run1_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "frame3_failed code=backtest_ended_unsubmitted"))
+    });
+    assert_eq!(r1["state"], "stopped");
+
+    // 2. Zero-frame run on the SAME daemon (time window outside Parquet range -> 0 frames!):
+    //    `on_start` batch + `after` dep MUST settle with explicit failures & leak 0 reservations!
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0 + 10_000,
+        T0 + 20_000
+    ));
+    let (_, s_zero) = bt.cli("strat start zero_frame_on_start for btc");
+    let zero_id = s_zero["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let done_zero = bt.event("backtest_finished");
+    assert_eq!(done_zero["status"]["state"], "completed", "{done_zero}");
+    assert_eq!(done_zero["summary"]["fills_count"], 0, "{done_zero}");
+    let r_zero = bt.strategy_until(&zero_id, |r| {
+        r["state"] == "stopped"
+            && r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "zero_dep_failed code=trade_dependency_failed")
+            })
+    });
+    let zero_logs: Vec<&str> = r_zero["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        zero_logs.contains(&"zero_start_failed code=backtest_ended_unsubmitted"),
+        "0-frame run must fail unsettled on_start trade explicitly: {zero_logs:?}"
+    );
+    assert!(
+        zero_logs.contains(&"zero_dep_failed code=trade_dependency_failed"),
+        "0-frame run must cascade failure to after-dependent trade: {zero_logs:?}"
+    );
+    assert!(!zero_logs.contains(&"zero_start_unexpected_ok"), "{zero_logs:?}");
+
+    // 3. Second real Backtest run on the SAME daemon (`0.02 BTC = $2.01 <= $2.50`):
+    //    MUST succeed — proving ZERO leaked RiskAdmissionGate reservations from Run 1 or 0-frame run!
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, s2) = bt.cli("strat start run2_fresh_open for btc");
+    let run2_id = s2["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let done2 = bt.event("backtest_finished");
+    assert_eq!(done2["status"]["state"], "completed", "{done2}");
+    assert_eq!(
+        done2["summary"]["fills_count"], 1,
+        "Run 2 must fill without false risk_market_limit from leaked Run 1 / 0-frame reservations"
+    );
+    let r2 = bt.strategy_until(&run2_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "run2_open_ok"))
+    });
+    assert_eq!(r2["state"], "stopped");
+    bt.stop();
+}
