@@ -84,6 +84,7 @@ struct MockVenueState {
     reject_price_exact: Mutex<Option<String>>,
     fill_first_non_trigger_order: AtomicBool,
     ws_broadcast: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
+    twap_history: Mutex<Vec<Value>>,
 }
 
 impl MockVenueState {
@@ -103,6 +104,7 @@ impl MockVenueState {
             reject_price_exact: Mutex::new(None),
             fill_first_non_trigger_order: AtomicBool::new(false),
             ws_broadcast: Mutex::new(Some(tx)),
+            twap_history: Mutex::new(Vec::new()),
         })
     }
 
@@ -314,8 +316,21 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                         "balances": []
                     }),
                     "userAbstraction" => json!("disabled"),
-                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" | "twapHistory" => {
+                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
                         json!([])
+                    }
+                    "twapHistory" => {
+                        let req_user = req_json
+                            .get("user")
+                            .and_then(Value::as_str)
+                            .unwrap_or("0x0000000000000000000000000000000000000001");
+                        let mut rows = state.twap_history.lock().unwrap().clone();
+                        for row in &mut rows {
+                            if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut) {
+                                st.insert("user".to_owned(), json!(req_user));
+                            }
+                        }
+                        Value::Array(rows)
                     }
                     "l2Book" => json!({
                         "coin": req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC"),
@@ -2416,6 +2431,131 @@ fn normal_tpsl_children_still_dispatch_after_260_unrelated_sqlite_failures_evict
                 .await
                 .unwrap()
                 .expect("NormalTpsl bracket command must complete cleanly once staged children ACK");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn opening_native_twap_holds_exposure_until_terminal_while_reduce_only_succeeds() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("native_twap_exposure.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        // Existing mock position = 0.1 BTC @ ~50,000 = $5,000 observed exposure.
+        // Set max_market_exposure = $30,000 -> $25,000 remaining headroom!
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Opening TWAP #1: 0.4 BTC @ 50,000 = $20,000 ($5k + $20k = $25k <= $30k) -> OK!
+            let twap1_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+            let twap1_res = ctx
+                .execute_manual_command(&twap1_cmd, Some("BTC"))
+                .await
+                .expect("first opening TWAP within exposure limit must succeed");
+            let twap1_id = match twap1_res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 2. Immediately submit Opening TWAP #2: 0.2 BTC @ 50,000 = $10,000.
+            //    Total = $5k + $20k (reserved TWAP #1) + $10k = $35k > $30k -> MUST BE REJECTED!
+            let twap2_cmd = parse_command("twap buy 0.2 over 5").unwrap();
+            let err2 = ctx
+                .execute_manual_command(&twap2_cmd, Some("BTC"))
+                .await
+                .expect_err("second concurrent opening TWAP exceeding max_market_exposure must be denied");
+            assert_eq!(err2.code, "risk_market_limit", "got: {err2:?}");
+            assert_eq!(
+                ctx.recovery_status().native_unconfirmed_count,
+                0,
+                "rejected TWAP must not leave a stale pending native attempt"
+            );
+
+            // 3. Reduce-only TWAP MUST still succeed while opening exposure is reserved, and must
+            //    not leak any exposure reservation.
+            let reduce_cmd = parse_command("twap sell 0.05 over 5 reduce").unwrap();
+            let reduce_res = ctx
+                .execute_manual_command(&reduce_cmd, Some("BTC"))
+                .await
+                .expect("reduce-only TWAP must succeed even near max_market_exposure");
+            assert!(matches!(
+                reduce_res.exchange,
+                Some(ExchangeResult::TwapPlaced(p)) if p.reduce_only
+            ));
+
+            // 4. Cancel TWAP #1 -> releases its $20,000 reservation -> Opening TWAP #2 ($10k) succeeds!
+            let cancel1_cmd = parse_command(&format!("cancel twap {twap1_id}")).unwrap();
+            ctx.execute_manual_command(&cancel1_cmd, Some("BTC"))
+                .await
+                .expect("cancel twap 1 must succeed");
+            let twap2_res = ctx
+                .execute_manual_command(&twap2_cmd, Some("BTC"))
+                .await
+                .expect("opening TWAP #2 must succeed after TWAP #1 is canceled and released");
+            let twap2_id = match twap2_res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 5. While TWAP #2 ($10k) is running, Opening TWAP #3 ($20k) exceeds $30k ($5k+$10k+$20k=$35k).
+            let err3 = ctx
+                .execute_manual_command(&twap1_cmd, Some("BTC"))
+                .await
+                .expect_err("TWAP #3 must be rejected while TWAP #2 holds $10k reservation");
+            assert_eq!(err3.code, "risk_market_limit", "got: {err3:?}");
+
+            // 6. Once venue `twapHistory` reports TWAP #2 reached terminal `finished`, reconciliation
+            //    releases TWAP #2's reservation and Opening TWAP #3 ($20k) succeeds!
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.2",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": {
+                    "status": "finished",
+                    "description": ""
+                },
+                "time": 1_700_000_300_000u64,
+                "twapId": twap2_id
+            }));
+            let twap3_res = ctx
+                .execute_manual_command(&twap1_cmd, Some("BTC"))
+                .await
+                .expect("TWAP #3 must succeed after TWAP #2 reaches terminal finished in twapHistory");
+            assert!(matches!(
+                twap3_res.exchange,
+                Some(ExchangeResult::TwapPlaced(_))
+            ));
 
             Ok(())
         })

@@ -53,6 +53,9 @@ struct RiskGateState {
     settings: AccountRiskSettings,
     /// In-flight or backtest-buffered opening reservations keyed by `(InstrumentId, ClientOrderId)`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
+    /// Initial reserved notional for each active opening native TWAP (`twap_id -> notional`) so
+    /// repeated `twapHistory` reconciliations shrink remaining notional idempotently.
+    twap_initial_notionals: HashMap<u64, Decimal>,
     /// Optional per-order-leg sliding-window submit rate limiter shared across single orders,
     /// brackets/scales, and batch `SubmitOrderList` submissions.
     submit_rate_limiter: Option<OrderSubmitRateLimiter>,
@@ -167,6 +170,7 @@ impl RiskAdmissionGate {
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
                 reservations: HashMap::new(),
+                twap_initial_notionals: HashMap::new(),
                 submit_rate_limiter: None,
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
@@ -188,6 +192,7 @@ impl RiskAdmissionGate {
                     max_market_exposure,
                 },
                 reservations: HashMap::new(),
+                twap_initial_notionals: HashMap::new(),
                 submit_rate_limiter: None,
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
@@ -338,6 +343,86 @@ impl RiskAdmissionGate {
             .expect("risk gate state poisoned")
             .reservations
             .remove(client_order_id);
+    }
+
+    /// Re-keys an admitted opening native TWAP reservation from its temporary pre-dispatch ID
+    /// to its confirmed venue `twap_id` so its exposure remains reserved until terminal state.
+    pub fn bind_native_twap(&self, temp_cid: &ClientOrderId, twap_id: u64) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if let Some((inst, notional)) = guard.reservations.remove(temp_cid) {
+            guard
+                .reservations
+                .insert(Self::native_twap_cid(twap_id), (inst, notional));
+            guard.twap_initial_notionals.insert(twap_id, notional);
+        }
+    }
+
+    /// Releases an active native TWAP exposure reservation once canceled or confirmed terminal.
+    pub fn release_native_twap(&self, twap_id: u64) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        guard.reservations.remove(&Self::native_twap_cid(twap_id));
+        guard.twap_initial_notionals.remove(&twap_id);
+    }
+
+    /// Returns `true` if any active native TWAP opening reservation exists for `instrument_id`.
+    #[must_use]
+    pub fn has_active_native_twaps(&self, instrument_id: InstrumentId) -> bool {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        guard.reservations.iter().any(|(cid, (inst, _))| {
+            *inst == instrument_id && cid.as_str().starts_with("TWAP-ID-")
+        })
+    }
+
+    /// Reconciles active native TWAP exposure reservations against venue `twapHistory` rows:
+    /// releases reservations for TWAPs that reached a known terminal state (`Finished`,
+    /// `Terminated`, `Error`) and shrinks still-running reservations by `executed_notional`
+    /// (since filled slices are already reflected in `Cache` positions).
+    pub fn reconcile_native_twap_history(
+        &self,
+        entries: &[velo_venues::VenueTwapHistoryEntry],
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let mut terminal_ids = std::collections::HashSet::new();
+        let mut executed_by_id: HashMap<u64, Decimal> = HashMap::new();
+
+        for row in entries {
+            let Some(twap_id) = row.twap_id else {
+                continue;
+            };
+            match row.status {
+                velo_venues::VenueTwapStatus::Finished
+                | velo_venues::VenueTwapStatus::Terminated
+                | velo_venues::VenueTwapStatus::Error => {
+                    terminal_ids.insert(twap_id);
+                }
+                velo_venues::VenueTwapStatus::Activated => {
+                    let entry = executed_by_id.entry(twap_id).or_insert(Decimal::ZERO);
+                    if row.executed_notional > *entry {
+                        *entry = row.executed_notional;
+                    }
+                }
+                velo_venues::VenueTwapStatus::Unknown => {}
+            }
+        }
+
+        for twap_id in terminal_ids {
+            guard.reservations.remove(&Self::native_twap_cid(twap_id));
+            guard.twap_initial_notionals.remove(&twap_id);
+        }
+        for (twap_id, executed_notional) in executed_by_id {
+            if executed_notional > Decimal::ZERO
+                && let Some(&initial_notional) = guard.twap_initial_notionals.get(&twap_id)
+                && let Some((_, reserved_notional)) =
+                    guard.reservations.get_mut(&Self::native_twap_cid(twap_id))
+            {
+                let remaining = (initial_notional - executed_notional).max(Decimal::ZERO);
+                *reserved_notional = remaining;
+            }
+        }
+    }
+
+    fn native_twap_cid(twap_id: u64) -> ClientOrderId {
+        ClientOrderId::from(format!("TWAP-ID-{twap_id}").as_str())
     }
 
     /// Checks a batch of proposed orders against `paused`, `max_order_notional`,

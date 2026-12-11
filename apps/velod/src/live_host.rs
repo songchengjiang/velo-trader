@@ -955,6 +955,7 @@ impl LiveNodeContext {
                             .await
                             .map_err(|_| CommandError::new("exchange_query_timeout", "TWAP query timed out"))?
                             .map_err(venue_err_to_cmd)?;
+                        self.risk_gate.reconcile_native_twap_history(&rows);
                         result.exchange = Some(ExchangeResult::TwapHistory(
                             rows.into_iter()
                                 .map(|r| TwapHistoryRow {
@@ -1110,6 +1111,13 @@ impl LiveNodeContext {
                     .try_make_qty_from_decimal(qty_dec, Some(true))
                     .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
 
+                // Reconcile any active opening TWAP reservations against venue history before
+                // checking `max_market_exposure` so completed/terminated TWAPs release promptly
+                // while still-running TWAPs keep their unfilled notional reserved.
+                if !command.reduce_only {
+                    self.reconcile_active_native_twaps(&inst).await;
+                }
+
                 // Check risk + per-leg submit rate limit BEFORE recording a native recovery
                 // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
                 let twap_cid = ClientOrderId::from(
@@ -1159,7 +1167,11 @@ impl LiveNodeContext {
                     .await
                 {
                     Ok(twap_id) => {
-                        self.risk_gate.release(&twap_cid);
+                        if !command.reduce_only {
+                            // Keep opening TWAP exposure reserved under `twap_id` until canceled
+                            // or confirmed terminal via `twapHistory`!
+                            self.risk_gate.bind_native_twap(&twap_cid, twap_id);
+                        }
                         if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
                             let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
                         }
@@ -1191,6 +1203,7 @@ impl LiveNodeContext {
                 ext.cancel_native_twap(&inst, *twap_id)
                     .await
                     .map_err(venue_err_to_cmd)?;
+                self.risk_gate.release_native_twap(*twap_id);
                 result.exchange = Some(ExchangeResult::TwapCancel(TwapCancelResult {
                     twap_id: *twap_id,
                 }));
@@ -1250,6 +1263,9 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
+                if risk.iter().any(|r| !r.reduce_only) {
+                    self.reconcile_active_native_twaps(&inst).await;
+                }
                 {
                     let cache = self.cache.borrow();
                     self.risk_gate.admit_with_leg_count(&cache, &risk, 1)?;
@@ -1276,6 +1292,9 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
+                if risk.iter().any(|r| !r.reduce_only) {
+                    self.reconcile_active_native_twaps(&inst).await;
+                }
                 {
                     let cache = self.cache.borrow();
                     self.risk_gate
@@ -1703,6 +1722,9 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
+                if risk.iter().any(|r| !r.reduce_only) {
+                    self.reconcile_active_native_twaps(instrument).await;
+                }
                 {
                     let cache = self.cache.borrow();
                     self.risk_gate
@@ -1822,6 +1844,9 @@ impl LiveNodeContext {
             ));
         };
 
+        if risk.iter().any(|r| !r.reduce_only) {
+            self.reconcile_active_native_twaps(instrument).await;
+        }
         {
             let cache = self.cache.borrow();
             self.risk_gate
@@ -2135,6 +2160,20 @@ impl LiveNodeContext {
         {
             ManualActionAck::Confirmed => Ok(()),
             ManualActionAck::Rejected(reason) => Err(CommandError::new("amend_rejected", reason)),
+        }
+    }
+
+    async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
+        if !self.risk_gate.has_active_native_twaps(inst.id()) {
+            return;
+        }
+        let Ok(ext) = self.require_extension(inst.id().venue) else {
+            return;
+        };
+        if let Ok(Ok(rows)) =
+            timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(inst, None)).await
+        {
+            self.risk_gate.reconcile_native_twap_history(&rows);
         }
     }
 
