@@ -23,14 +23,16 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::cache::database::CacheDatabaseAdapter;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     data::QuoteTick,
-    enums::{AccountType, OrderSide, TimeInForce, TradingState},
+    enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, TimeInForce, TradingState},
     events::{AccountState, OrderEventAny},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue},
+    instruments::Instrument,
     orders::{LimitOrder, OrderAny},
+    reports::FillReport,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -49,6 +51,7 @@ use velo_venues::{
     BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
 };
 use velod::{
+    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     intent_db::VeloIntentDatabase,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
     manual_desk::MANUAL_DESK_STRATEGY_ID,
@@ -540,7 +543,11 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                         }
                                     })
                                 }
-                                "modify" | "batchModify" => {
+                                "modify" => json!({
+                                    "status": "err",
+                                    "response": "mock amend rejection"
+                                }),
+                                "batchModify" => {
                                     json!({
                                         "status": "ok",
                                         "response": {
@@ -928,10 +935,128 @@ fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
     });
 }
 
+fn check_amend_size_targets_leaves_after_partial_fill() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            dir.path().join("intents.db"),
+            None,
+            None,
+        );
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+            let instrument = ctx.resolve_instrument("BTC").unwrap();
+            let strategy_id = StrategyId::from("VELO-AMEND-002");
+            let (market_tx, _market_rx) = mpsc::channel(1);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            ctx.attach_strategy(VeloStrategyBridge::new_live(
+                strategy_id,
+                BridgeSubscriptions {
+                    instrument_id: instrument.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: Vec::new(),
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            ))
+            .unwrap();
+            let execute = async |command: &velo_command::dsl::CompiledCommand, strategy| {
+                if strategy {
+                    ctx.execute_strategy_command(strategy_id, command, &instrument)
+                        .await
+                } else {
+                    ctx.execute_manual_command(command, Some("BTC")).await
+                }
+            };
+            let order = parse_command("limit buy 0.1 at 49000").unwrap();
+            for strategy in [false, true] {
+                let result = execute(&order, strategy).await.unwrap();
+                let Some(ExchangeResult::Order(placed)) = result.exchange else {
+                    panic!("expected accepted limit order");
+                };
+                let now = get_atomic_clock_realtime().get_time_ns();
+                let fill = FillReport::new(
+                    placed.account_id,
+                    placed.instrument_id,
+                    placed.venue_order_id,
+                    TradeId::from(format!("partial-amend-{}", placed.venue_order_id).as_str()),
+                    OrderSide::Buy,
+                    Quantity::from("0.0300"),
+                    Price::from("49000.00"),
+                    Money::new(0.0, Currency::USDC()),
+                    LiquiditySide::Maker,
+                    placed.client_order_id,
+                    None,
+                    now,
+                    now,
+                    None,
+                );
+                ctx.exec_engine.borrow_mut().reconcile_fill_report(&fill);
+                let query =
+                    parse_command(&format!("query order {}", placed.venue_order_id)).unwrap();
+                let result = ctx
+                    .execute_manual_command(&query, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::OrderStatus(Some(partial))) = result.exchange else {
+                    panic!("expected partially filled limit order");
+                };
+                assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+                assert_eq!(partial.filled_qty, Quantity::from("0.0300"));
+
+                let order_id = if strategy {
+                    placed.client_order_id.unwrap().to_string()
+                } else {
+                    placed.venue_order_id.to_string()
+                };
+                for (change, expected_size) in [("size 0.05", "0.05"), ("at 48000", "0.07")] {
+                    let amend = parse_command(&format!("amend {order_id} {change}")).unwrap();
+                    let error = execute(&amend, strategy).await.unwrap_err();
+                    assert_eq!(
+                        error.code,
+                        if strategy {
+                            "modify_rejected"
+                        } else {
+                            "amend_rejected"
+                        },
+                        "{error:?}"
+                    );
+                    let actions = state.actions();
+                    let wire = actions
+                        .iter()
+                        .rev()
+                        .find(|action| action["type"] == "modify")
+                        .unwrap();
+                    assert_eq!(wire["order"]["s"], expected_size, "{wire}");
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
 #[test]
 fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
     // Nautilus permits only one LiveNode at a time per test process.
     check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders();
+    check_amend_size_targets_leaves_after_partial_fill();
 
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join(".velo-testnet.sqlite3");

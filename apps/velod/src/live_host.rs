@@ -36,6 +36,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
+    types::Quantity,
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
@@ -1444,8 +1445,14 @@ impl LiveNodeContext {
                     .as_ref()
                     .and_then(|a| a.literal())
                     .map(|s| {
-                        s.parse::<nautilus_model::types::Quantity>()
-                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                        let remaining = s
+                            .parse::<Quantity>()
+                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                        let cache = self.cache.borrow();
+                        let order = cache.order(&cid).ok_or_else(|| {
+                            CommandError::new("order_not_found", format!("Order {cid} not found"))
+                        })?;
+                        amendment_total_quantity(&order, remaining)
                     })
                     .transpose()?;
                 let rx = {
@@ -1884,6 +1891,7 @@ impl LiveNodeContext {
                             .try_make_qty_from_decimal(d, Some(true))
                             .map_err(|e| CommandError::new("invalid_input", e.to_string()))
                     })
+                    .and_then(|remaining| amendment_total_quantity(&order, remaining))
             })
             .transpose()?;
 
@@ -2047,6 +2055,25 @@ impl LiveNodeContext {
         }
         self.close_all_positions(None).await
     }
+}
+
+fn amendment_total_quantity(
+    order: &OrderAny,
+    remaining: Quantity,
+) -> Result<Quantity, CommandError> {
+    // Nautilus modifies the total order size. The command gives the desired leaves.
+    if remaining.is_zero() {
+        return Err(CommandError::new(
+            "invalid_input",
+            "Amend size must be positive",
+        ));
+    }
+    order.filled_qty().checked_add(remaining).ok_or_else(|| {
+        CommandError::new(
+            "invalid_input",
+            "Amend size plus filled quantity is out of range",
+        )
+    })
 }
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {
