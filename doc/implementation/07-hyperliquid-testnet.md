@@ -1,6 +1,8 @@
-# 07 · 引擎动态链接与 Hyperliquid 测试网接入
+# 07 · 交易所插件隔离与 Hyperliquid 测试网接入
 
-**前置：06。** 沿用 01 的 Rust 原生动态链接。在同一条命令、风控和账本路径下接入 Hyperliquid，先验证候选发布物可以替换引擎库，再证明测试网委托可按原单号从重启中恢复。仅连接已有授权的测试网账户，主网交易、充值转账与真实收费另有发布条件。依赖项见[实施总表](README.md)、[交易适配契约](../design/execution.md)和[引擎及凭据边界](../velo_v2_0.md)第六章。
+**前置：06。** 在同一条命令、风控和账本路径下，通过 `crates/velo-venues`（`VenueRegistry` / `VenuePlugin` / `VenueExtension` / `CredentialsStore`）与 `vendor/nautilus-hyperliquid/src/velo.rs` 接入 Hyperliquid，确保测试网委托可按原 CLOID 从重启中恢复、原生 TWAP 遵循严格保守对账。仅连接已有授权的测试网账户，主网实盘交易另用独立的 `.env.mainnet` 凭据。依赖项见[实施总表](README.md)、[交易适配契约](../design/execution.md)和[引擎及凭据边界](../velo_v2_0.md)第六章。
+
+> 演进说明：原基于 `crates/engine-dylib` 动态库包装的接线方式已于 PR #4 退役；当前直接由 `apps/velod` + `crates/velo-venues` 集成锁定版 NautilusTrader `0.69.0`（`high-precision`）。
 
 ## 公开行情模拟
 
@@ -109,14 +111,13 @@ protect 50% sl 8% tp 15%
 
 ### 恢复未决委托
 
-执行模式在启动目录按账户保存订单意图和对账结果到 `.velo-testnet.sqlite3`，普通成功回执由独立写入器存入 `.velo-testnet.sqlite3-receipts`。普通委托发送前先在主库记录原 CLOID。服务启动、下单 WebSocket 重连或撤单后，通过 HTTP 按原 CLOID 跨市场对账未决委托并补查近期成交。查询到新状态时，服务输出 `order_recovered`。回执超时且暂时查不到时，保留未决记录以便继续查询，自动恢复始终使用原单号查单。原生 TWAP 和追踪止损尚无场所 ID 时，可在 `query pending` 查看保留的本地请求编号和品种，通过场所历史核对。
+执行模式通过 `VeloIntentDatabase`（内置 `rusqlite 0.44.0` / SQLite `3.55.0` WAL，仅 3 张极简表：`order_intents`、`account_risk_settings`、`native_order_attempts`）在启动目录的 `.velo-testnet.sqlite3`（主网为 `.velo-mainnet.sqlite3`）按 `account_id` 持久化预提交意图与原生扩展尝试。后台 FIFO 批量写入线程 + 独立 `PASSIVE` checkpointer 线程执行落盘，配合 `IntentPersistenceFence` / `PersistenceBarrier` 保证每笔委托（含 `NormalTpsl` 随单括号与 `SubmitOrderList` 批量单）在发往 WebSocket 前已完成 WAL 提交。服务启动、下单 WebSocket 重连或撤单后，按统一派生的 128 位 `cloid` 跨市场对账未决委托并补查近期成交，查到新状态时输出 `order_recovered`。回执超时且暂时查不到时，保留未决记录以便继续查询，自动恢复始终使用原单号查单。原生 TWAP 丢回执后在 `query pending` 显示为 `TWAP-UNKNOWN-<seq>`，由操作者对照 `query twap` 后以 `resolve twap <seq> <twap-id|none>` 显式处置。
 
 ## 构建与接线
 
-1. **复验候选发布物的动态依赖。** 在 `crates/engine-dylib/` 沿用 01 锁定的 NautilusTrader 版本。记录 `rustc -Vv`、目标三元组、`Cargo.lock`、启用特性（包含 `high-precision`）、构建配置与链接参数。检查候选 `velod` 的动态依赖，确认操作系统实际装载 `engine-dylib`。按拟交付的源码和构建说明独立重建一份兼容库，在库内部加入诊断可见的变更。停机替换后，用原候选 `velod` 启动并观察该变更，再跑同一纸面用例。保留替换前后的库哈希和同一 `velod` 的哈希。[Rust 链接规则](https://doc.rust-lang.org/reference/linkage.html) · [LGPL v3 第 4 条](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc10/LICENSE)
-2. **接入上游 Hyperliquid 适配器。** 在 `engine-dylib` 内装配 NautilusTrader `LiveNode`，注册 Hyperliquid 数据与执行客户端，接通 M2 端口。`instrument_metadata` 和公开订阅驱动 04。按客户单号查单、查询在场委托、成交流水及仓位余额驱动 06。解析测试网端点并绑定网络标识，生产配置和签名域不能混用。客户单号保存 16 字节与场所编码。账户查询使用获授权的账户地址，签名使用专属 Agent。配置中仅持有系统凭据库引用，从注册表发现的权限和环境与会话一起复核。[上游适配器说明](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [官方网络地址](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api) · [按客户单号查单](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
-3. 每个签名方共享一个持久化的 nonce 高水位分配器，挂接 05 的发送尝试事务。实际签名配置使用正式客户单号生成器。将确定拒单、限频、已受理、结果未知映射为不同事件。时钟异常、权限撤销、未知回执沿 06 的恢复流程对账。测试网请求在固定版本的序列化测试中验证 builder 字段省略；主网模式归属开关只构造离线载荷，不触发签名或发送。[API 钱包与 nonce](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets) · [上游 Builder 归属](https://nautilustrader.io/docs/latest/integrations/hyperliquid/#builder-code-attribution)
-4. 录制并脱敏真实协议的最小样本，包括合约规则、L2 双边快照、活动及撤销状态、查无单号、乱序和重复成交、手续费、拒绝、未知枚举。独立测试真实载荷解析及引擎与 Velo 领域类型之间的转换。错误码和字段路径可见。日志、崩溃报告、样本和命令行均排除私钥及可重放签名。
+1. **通过 `crates/velo-venues` 隔离场所插件。** `HyperliquidPlugin` 与 `HyperliquidExtension` 封装锁定版本 NautilusTrader `0.69.0`（`high-precision`）及 `[patch.crates-io]` `vendor/nautilus-hyperliquid`（集中于 `src/velo.rs` 的生产钩子：共享 WS `ActionWriter` 默认 24 槽可调 `1..=100`、四道 `OrderGate`、`IntentPersistenceFence`、买单签名限价上限、全仓 `PositionTpsl` 与原生 `TrailingStop`），向 `LiveNodeHost` 暴露零场所耦合的 `VenueLiveRegistration` 与 `VenueExtension`。[上游适配器说明](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [官方网络地址](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api) · [按客户单号查单](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
+2. **凭据分区与签名边界。** `CredentialsStore` 按 `(Venue, VenueEnvironment, AccountProfile)` 隔离 `.env`（测试网）与 `.env.mainnet`（主网），测试网与主网端点和签名域不可混用。客户单号由 `velo_venues::derive_cloid_hex` 确定性派生 16 字节十六进制编码。将确定拒单、限频、已受理、结果未知映射为不同事件；测试网请求在固定版本的序列化测试中验证 builder 字段省略。[API 钱包与 nonce](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets) · [上游 Builder 归属](https://nautilustrader.io/docs/latest/integrations/hyperliquid/#builder-code-attribution)
+3. **契约与集成测试。** `crates/velo-venues/tests/hyperliquid_phase1.rs` 与 `apps/velod/tests/phase2_live_node.rs` 覆盖合约规格解析、四道 `OrderGate`、共享 WS 窗口、异步持久化栅栏、全单型签发、重启对账与严格保守 TWAP 恢复。日志、崩溃报告、样本和命令行均排除私钥及可重放签名。
 
 ## 两条验收路径
 
@@ -125,11 +126,10 @@ protect 50% sl 8% tp 15%
 ```powershell
 cargo build --locked --workspace
 cargo test --locked --workspace
-cargo build --locked --workspace
 node scripts/acceptance-hyperliquid-testnet.mjs --execute --bin-dir target/debug
 ```
 
-第一次构建提供离线进程测试使用的最新 CLI。完成离线测试后重新构建在线验收所需的生产二进制。并行开展验收时，将同一次生产构建的 `velo.exe`、`velod.exe` 和 `engine_dylib.dll` 放到独立目录，并把该路径传给 `--bin-dir`。
+并行开展验收时，可将同一次构建的 `velo`（`velo.exe`）、`velod`（`velod.exe`）与 `ts-strategy-host`（`ts-strategy-host.exe`）放到独立目录，并把该路径传给 `--bin-dir`（无需额外 `engine_dylib.dll`）。
 
 在线验收先确认 BTC 永续空仓、无挂单、无活动或未确认 TWAP，并检查测试 USDC 余额。常规委托和保护单用例按委托价计算的开仓名义额各限于 30 USDC，TWAP 按提交前报价估算的名义额限于 125 USDC。只用专用测试账户，验收期间保持该账户的 BTC 订单和仓位由脚本独占管理。脚本按本次订单编号撤单，并以成交记录核对剩余仓位。只有本次订单的成交净额与仓位相符时才发送只减仓平仓单。缺少归属证据或清理失败时，脚本记录已知编号并返回失败。
 
@@ -149,7 +149,7 @@ node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.js
 
 | 路径 | 操作与通过条件 |
 | --- | --- |
-| 离线动态加载与替换 | 原候选 `velod` 装载独立重建的兼容库，启动诊断可见修改标记，纸面委托与查询结果符合预期。库缺失或出现可检测的链接不兼容时，服务未就绪，记录可见的操作系统加载错误或启动诊断，包括发生在应用入口之前的失败 |
+| 离线插件契约与架构集成 | `cargo test --locked -p velo-venues --test hyperliquid_phase1` 与 `cargo test --locked -p velod --test phase2_live_node` 通过，验证插件注册、四道 `OrderGate`、共享 WS 窗口、异步持久化栅栏与保守 TWAP 恢复 |
 | 离线领域转换与权限 | 最小正单位、负费用及整数系数超过 JS 安全整数但仍在模型范围内的值，用 NautilusTrader 类型精确回读。模型范围外的数值明确拒绝。测试网端点与其他环境凭据组合在发送前被拒 |
 | 离线异步语义 | 重放场所已受理但丢回执、成交先于委托确认、同一成交经流和查询重复到达、查询暂未找到。复用 06 的断言验证原单号、风险预占、计费与暂停条件 |
 | 在线前置 | 操作者预先选择独立测试账户，设测试名义额上限与超时，核对授权和模拟资产。须取得新鲜合约规则、盘口及期初仓位/挂单，隔离并记录本次生成的请求 ID |

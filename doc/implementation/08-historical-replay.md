@@ -1,20 +1,18 @@
 # 08 · 历史数据、确定性回放与命令行研究报告
 
-**前置阶段 06。** 本阶段计划通过离线研究工具，用同一录制、初始账户、策略输入和撮合模型复算持仓与权益。`BacktestEngine` 是原定接入路线。当前 `velo replay` 已支持 BTC 永续 Parquet 与 TS 策略，经现有 Velo 调度和场所适配器复用 Nautilus 行情及账户组件。`velo bt` 和研究报告编排仍在下文的实施计划中。[实施总览](README.md) · [行情、虚拟时钟与回测契约](../design/market-quant.md) · [账本口径](../design/execution.md)
+**前置阶段 06。** 当前已全面切换为 NautilusTrader `0.69.0` 原生 `BacktestEngine` 架构（彻底取代早期自研 `SimVenue`）：`crates/replay`（`velo-replay`）提供三层流式 Parquet 管线（`reader` → `decode` → `batch`），`apps/velod/src/backtest_host.rs` 与 `backtest_manager.rs` 在独立 OS 线程驱动 `BacktestEngine`，同时支持全速分块回测（`--environment backtest` / `backtest` / `bt`，输出 `BacktestSummary`）与倍速交互回放（`--environment replay` / `replay`）。数据集版本清单仓库与 DuckDB 分析视图保留为下文后续扩展计划。[实施总览](README.md) · [行情、虚拟时钟与回测契约](../design/market-quant.md) · [账本口径](../design/execution.md)
 
-## BTC L2 回放与在线路径审查
+## Nautilus `BacktestEngine` 历史路径与在线路径对照
 
 | 环节 | 共用计算和模型 | 输入或执行边界 |
 | --- | --- | --- |
-| 行情与盘口 | 两条路径通过 Hyperliquid 原生解析函数产生 `QuoteTick` 和 `OrderBookDeltas`，经 `MarketPublisher` 和 Nautilus `StrategyMarketBridge` 投递。模拟撮合从应用同一批增量的 Nautilus L2 `OrderBook` 取深度。 | 在线接收 WS BBO、L2、成交和 K 线。Parquet 只有 BTC L2 全量快照，BBO 来自同一行首档，源行号保留同毫秒顺序。 |
-| 时钟与策略 | 共用报价有效期规则、DataEngine、TS host、指标、指令编译和依赖回执。行情带 Nautilus `UnixNanos` 时间戳，执行回调保留报告的 `ts_init`。 | 在线按本地接收时间处理报价失效、队列和会话就绪。回放用静态 Nautilus `AtomicTime` 跟随源时间，逐帧等待策略回调和指令完成，倍速只改等待节奏。宿主超时和 JavaScript `Date.now()` 使用墙钟，策略可用事件时间复现决策。 |
-| 指令与风控 | 共用指令编译、显式数量换算、市场单价格边界、订单参数和线格式价格校验，以及 Velo 的开仓暂停、订单名义额和市场敞口规则。 | 在线从市场元数据取价格精度，在 SQLite 中预留未确认订单的敞口并与交易所对账。回放使用录制品种的价格精度，在作业内同步确认，以挂单与仓位组成敞口。在线的账户百分比和条件指令还依赖相应场所能力。 |
-| 委托、成交与回调 | 模拟委托由 Nautilus `OrderAny` 应用订单事件，状态机维护已成交量、均价和余量。双方以 `OrderStatusReport` 与 `FillReport` 进入同一个策略投影，通过 `OrderFilled` 和 Nautilus `Position` 生成订单与仓位回调。 | 在线从 Hyperliquid 接收回报与成交，并处理断线恢复、去重和委托归属。回放的报告接收时间采用源事件时间，模拟成交受下一源行、可见深度共享、严格越价和 IOC/GTC 规则约束。 |
-| 账户、保证金、费用与查询 | CLI 与 TS 的余额查询共用 `AccountState`、`AccountBalance` 和 `Money`，单笔订单、订单列表、成交和仓位查询共用 Nautilus 报告。模拟场所使用 Nautilus `AccountsManager`、`MarginAccount`、`Position` 和手续费计算入账。 | 在线查询采用 Hyperliquid 余额、价格、手续费、仓位与保证金。默认永续账户的 Nautilus 适配器将 `totalMarginUsed` 映射到初始和维持保证金字段。回放以 5 bps 主动费、1 倍持仓抵押和中间价估值，维持保证金为零。起始余额、源行和期末汇总属于回放配置及报告。 |
+| 行情与盘口 | 历史路径由 `crates/replay` 三层流式管线（`ReplayReader` `BATCH_SIZE = 1024`、`HistoricalDataDecoder` / `HyperliquidL2ParquetDecoder`、`StreamingDataBatcher`）产生标准 Nautilus `Data::Deltas` 与 `Data::Quote`，送入 `BacktestEngine`（`BookType::L2_MBP`）。 | 在线经 `LiveNode` + `velo-venues` 接收 WS BBO/L2/成交/K 线；历史 Parquet 包含 L2 全量快照，按 `[from, to)` 半开区间与源行序流式喂入。 |
+| 时钟与策略同构 | 实盘/纸面与历史模式 100% 共用同一 `VeloStrategyBridge`（`apps/velod/src/bridge.rs`）与 `VeloManualDesk`（`manual_desk.rs`）、同一 `ts-strategy-host`、指标、指令编译和 `after` 依赖链。 | 在线模式在 `LocalSet` 上由 `Controller` 热插拔挂载（`BridgeMode::Live`）；历史模式在首帧前通过 `BacktestEngine::add_strategy` 预挂载（`BridgeMode::Backtest`，零漏帧，保留并结算 `on_start` 指令与 0 帧运行），严格执行两阶段帧边界 + `NextFrameCommandBuffer` 下一帧撮合协议。 |
+| 指令与风控 | 共用无场所耦合的 `OrderPlanner`（含单笔、条件触发单、50 腿 `SubmitOrderList` 批量单与每腿 `slippage_bps`）与 `RiskAdmissionGate`（`max_order_notional`、`max_market_exposure`、`halt`/`resume`）。 | 在线经 `VeloIntentDatabase` + `IntentPersistenceFence` 异步落盘并与交易所对账；历史模式使用内存 `RiskAdmissionGate` 对 `NextFrameCommandBuffer` 缓冲指令实时预占敞口，期末释放未提交末帧指令预占并明确返回失败，绝不虚构成交。 |
+| 委托、成交与回调 | 历史与在线均由 Nautilus `ExecutionEngine` / `Cache` / `Portfolio` 驱动，原样经 `VeloStrategyBridge` 向 TS 投递 `OrderAccepted`/`OrderFilled`/`OrderCanceled`/`OrderRejected`/`OrderDenied` 与 `PositionOpened`/`PositionChanged`/`PositionClosed`。 | 历史撮合由 Nautilus `SimulatedExchange` + `MakerTakerFeeModel`（经 `VenueRegistry::build_simulated_venue` 配置 1.5 bps Maker / 5.0 bps Taker、`OmsType::Netting`、`AccountType::Margin`）驱动；回放暂停期间的回执会被缓冲，恢复后继续结算。 |
+| 账户、摘要与查询 | CLI 与 TS 共用 `AccountState`、`OrderStatusReport`、`FillReport`、`PositionStatusReport`。 | 默认初始余额 `10000 USDC`（可用 `backtest account` / `replay account balance` 覆盖）；`backtest` 完成或停止后返回 `BacktestSummary`（起止时间、帧数、余额/权益、已实现/未实现盈亏、费用、成交数、最大回撤、期末未提交指令数）。 |
 
-在线和回放的单笔订单查询均返回 `OrderStatusReport`，查无此单时返回空值。Hyperliquid 单笔订单接口未提供平均成交价，缺失的触发数据和平均成交价保留为空。标准报告的 `price` 表示限价，市场单的场所保护价格没有对应字段。查询历史成交可获得场所成交价。订单类型、有效期和减仓标记是 Nautilus 报告的必填字段，场所缺少它们或返回无法识别的类型时，查询会说明无法转换的字段。账户级查询需要按场所币种找到合约及精度，否则报告未知市场。限价与可用的取消原因保留在标准报告中，恢复与敞口对账沿用场所原始回执。
-
-锁定版本为 0.69.0。同版本 `nautilus-backtest` 的 `BacktestEngine::new` 建立自身内核，`add_venue` 创建 `SimulatedExchange`，`add_data` 和 `run` 驱动数据及命令。`SimulatedExchange::new` 接收线程本地的 `Rc<RefCell<Cache>>` 和 `Rc<RefCell<dyn Clock>>`，`send` 与 `process` 推进交易命令，L2 增量交给 `OrderMatchingEngine`。锁定的撮合引擎在处理委托时可用当前盘口立即成交，IOC 也可立即终止，回放则须先向 TS 回送受理结果，等下一源行才可尝试成交，包括同毫秒后续行。因此本入口复用 `OrderBook::get_all_crossed_levels`、`OrderAny::apply`、`AccountsManager::update_balances`、`MarginAccount` 的保证金计算和 `Position` 的估值。场所适配器仍负责模拟委托何时能吃到可见深度。下文涵盖后续数据清单、目录与研究报告工作。[NautilusTrader 0.69.0 回测源码](https://docs.rs/crate/nautilus-backtest/0.69.0/source/src/)
+历史架构与端到端回归测试覆盖于 `crates/replay/tests/step_08.rs`、`apps/velod/tests/phase4_backtest_engine.rs` 与 `apps/velod/tests/phase4_e2e_backtest_replay_paper.rs`。下文保留后续数据集清单管理与 DuckDB 历史分析的扩展规划。[NautilusTrader 0.69.0 回测源码](https://docs.rs/crate/nautilus-backtest/0.69.0/source/src/)
 
 ## 路径与数据契约
 

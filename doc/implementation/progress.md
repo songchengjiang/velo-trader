@@ -1,31 +1,52 @@
 # Velo 开发进度与证据
 
-这是开发接续登记表。当前处于第一产品阶段（单所无头 CLI）。10 签收后进入 UI 开发，14 签收后进入多交易所与云端执行开发。每次签收在对应行附上实际构建和证据。任务依赖和入口见[分步开发手册](README.md)。
+这是开发接续登记表。当前处于第一产品阶段（单所无头 CLI，M1～M7 与 M9 核心架构均已重构并合入 `main`）。阶段 10 整体验收签收后进入 M8 桌面 VeloUI（11～14）开发，14 签收后进入多交易所插件（15）与 M10 云端执行及商业云（16～17）开发。每次签收在对应行附上实际构建与可复核的证据。任务依赖和入口见[分步开发手册](README.md)。
 
 | 阶段 | 状态 | 实现版本、实际验证摘要或未决条件 |
 | --- | --- | --- |
-| 01 工程基线 | 部分验证 | Windows x64 已复验真实离线内核、金额跨进程往返和 DLL 替换。实例隔离由 IPC 端点提供。macOS 待实机验收。见[最新回归记录](#02-命令模拟与-ipc-端点) |
-| 02 本地命令与 CLI | 已通过 | Windows x64 已验证 `paper` / `testnet` 端点隔离、连续输入、12 类 DSL 动作的模拟输出、离线命令帮助和回复日志。Unix 实机待验证。见[阶段 02 最新记录](#02-cli-回复日志) |
-| 03 事务存储 | 待实施 | — |
-| 04 行情与夹具 | 待实施 | — |
-| 05 纸面交易 | 待实施 | — |
-| 06 恢复与熔断 | 部分验证 | Windows x64 已验证丢回执后按原 CLOID 恢复、开仓限额、跨客户端共享额度及暂停跨重启持久化。见[订单恢复切片](06-recovery-halt.md#测试网订单恢复切片)和[风控切片](06-recovery-halt.md#测试网风控切片) |
-| 07 HL 测试网 | 部分验证 | Windows x64 已验证限价重启查回并撤单、原生 TWAP 创建和撤销，以及随单止盈实际成交后另一腿联动撤销。见[本轮闭环验收](#07-试验账户闭环验收) |
-| 08 历史与回测 | 待实施 | — |
-| 09 策略与算法 | 待实施 | 待验证独立策略宿主以受限客户端身份连接本地 `velod`。见[阶段 09](09-strategies-algos.md) |
-| 10 完整 CLI 签收 | 待实施 | — |
-| 11 VeloUI 编译器 | 待实施 | — |
-| 12 桌面工作台 | 待实施 | — |
-| 13 工作台扩展 | 待实施 | — |
-| 14 单所 UI 签收 | 待实施 | — |
-| 15 多所适配 | 待实施 | — |
-| 16 云端执行与交接 | 待实施 | 待验收 Linux 云端 `velod`、三类客户端的认证连接与断线恢复，以及本地和云端之间的执行权交接。见[阶段 16](16-edge-execution.md) |
-| 17 云与商业 | 待实施 | — |
-| 18 全系统验收 | 待实施 | — |
+| 01 工程基线 | 已通过（架构已演进） | Rust `1.100.1` + NautilusTrader `0.69.0`（`high-precision`）锁定 workspace 与 IPC 端点互斥已验证。PR #4（`e5a6303`）已退役 `engine-dylib` 改为直接集成，PR #5（`6281fe2`）清理 `-C prefer-dynamic`；历史 Windows DLL 替换记录保留在下方归档 |
+| 02 本地命令与 CLI | 已通过 | `velo-command`（IPC v7.0）与 `velo-cli` 支持 `paper`/`testnet`/`mainnet`/`replay`/`backtest` 五环境、完整 DSL、本地别名、`--workdir` 与 `--watch` 全屏监看。见[阶段 02 记录](#02-cli-回复日志) |
+| 03 事务存储 | 部分验证 | 已落地 `VeloIntentDatabase`（实现 Nautilus `CacheDatabaseAdapter`，内置 `rusqlite 0.44.0` / SQLite `3.55.0` WAL，3 张最小表、热路径零写盘、后台 FIFO 64-op 批量写入 + 独立 `PASSIVE` checkpointer + 故障封闭 `IntentPersistenceFence`）；完整迁移/在线备份工具留待 14 发行前补齐 |
+| 04 行情与夹具 | 已通过 | Nautilus `DataEngine` + `velo-venues`（`l2Book`/`l2`、4 类市场目录、`HyperliquidDataGates` 新鲜度门控）与 `paper_sim`（`FixtureDataClientFactory` + 3-tick 确定性夹具）已整合验证 |
+| 05 纸面交易 | 已通过 | `LiveNode` + `VeloPaperExecClientFactory`（`SimulatedExchange` + `BacktestExecutionClient`）+ `VeloManualDesk` + `RiskAdmissionGate` 同构闭环已由 `phase4_paper_node` 与 `phase4_e2e_backtest_replay_paper` 覆盖 |
+| 06 恢复与熔断 | 已通过（核心闭环） | 已落地统一 128-bit `cloid` 派生与重启恢复、`IntentPersistenceFence` / `PersistenceBarrier` 异步栅栏、按腿数计数的提交速率限额、买单签名限价上限、`halt`/`resume` 联动 `opening_gate` + `RiskEngine::TradingState::Reducing`、保守原生 TWAP 因果快照对账 + HIP-3 全清算所覆盖 + `resolve twap` 显式处置；见[PR #5 架构演进](#pr-5-高频执行优化与严格保守对账)与[历史切片](#06-开仓限额与暂停) |
+| 07 HL 测试网与主网 | 部分验证 | `crates/velo-venues` 插件隔离层 + `vendor/nautilus-hyperliquid/src/velo.rs` 钩子已落地并支持测试网/主网多市场、共享 WS 窗口（可配 `1..=100`）、全单型与扩展操作；历史实盘闭环见[本轮闭环验收](#07-试验账户闭环验收)，架构重构后的新一轮在线测试网全量复验待执行 |
+| 08 历史与回测 | 已通过（核心引擎） | 已落地 `crates/replay` 三层流式 Parquet 管线与独立 OS 线程 Nautilus `BacktestEngine`（`BacktestHost` + `BacktestJobManager`），支持全速 `backtest`（含 `BacktestSummary`）与倍速 `replay`、两阶段帧边界 + `NextFrameCommandBuffer` 与期末防虚构成交；由 `phase4_backtest_engine`、`phase4_e2e_backtest_replay_paper`、`step_08` 覆盖；数据集清单版本库与 DuckDB 分析留待后续扩展 |
+| 09 策略与算法 | 部分验证 | 已落地独立 `ts-strategy-host`（V8 + Oxc + `nautilus-indicators`）、`@velo/strategy-sdk`、`VeloStrategyBridge`（`Controller` 热插拔 + `BacktestEngine` 预挂载）与 `VeloStrategySupervisor`，支持四类行情、自定义指标、同步 `ctx.query`、异步 `ctx.trade`（含 1–50 腿 `batch` 与 `after` 依赖）及订单/仓位回调；本地 `smart-orders`（Chase/Swarm）、热调参 `strat set`、`handover` 与参数寻优 `opt` 待实施 |
+| 10 完整 CLI 签收 | 开发中 | 各单模块与跨模式集成测试（`step_01`、`step_02`、`hyperliquid_phase1`、`phase2_live_node`、`phase3_controller_bridge`、`phase4_*`、`step_08`）已就位；待完成统一无头签收清单（`step_10`）与最新基线在线复验 |
+| 11 VeloUI 编译器 | 待实施 | 规划中（M8 未启动） |
+| 12 桌面工作台 | 待实施 | 规划中（M8 未启动） |
+| 13 工作台扩展 | 待实施 | 规划中（M8 未启动） |
+| 14 单所 UI 签收 | 待实施 | 规划中（M8 未启动） |
+| 15 多所适配 | 待实施 | 规划中（`crates/velo-venues` 插件抽象已就绪，Bybit/Binance 插件待 14 签收后实施） |
+| 16 云端执行与交接 | 待实施 | 规划中（M10 未启动）。待验收 Linux 云端 `velod`、TLS 1.3 远程连接与执行权交接。见[阶段 16](16-edge-execution.md) |
+| 17 云与商业 | 待实施 | 规划中（M10 未启动） |
+| 18 全系统验收 | 待实施 | 规划中 |
 
 使用“待实施、开发中、部分验证、已通过”四种状态。“部分验证”须列出已通过项和未通过或未执行项；“已通过”要求该阶段必交路径有可定位的运行证据。跨平台、场所、设备、部署域分别记，后续回归失败时更新对应行，并注明受影响的下游。
 
-## 一次接续记录
+## 架构演进与最新基线记录
+
+### PR #5 高频执行优化与严格保守对账
+
+- 基线：`e5a6303..6281fe2`（2026-12，PR #5 `fracto-1900/hft-perf-opt`，共 24 次提交），在不破坏 PR #4 Nautilus 原生同构架构的前提下，完成热路径延迟优化、批量提交打通与资金安全加固：
+  - **异步 SQLite 落盘与故障封闭栅栏**：`VeloIntentDatabase` 升级内置 `rusqlite = "=0.44.0"`（SQLite `3.55.0`，修复 WAL 重置缺陷），将 SQLite 写操作下沉至专用 FIFO 批量写入线程（每批至多 64 操作，`AddOrderList` 原子不拆分，`PRAGMA wal_autocheckpoint = 0`）+ 独立 `PASSIVE` checkpointer 线程；在 `vendor/nautilus-hyperliquid/src/velo.rs` 新增 `IntentPersistenceFence` / `PersistenceBarrier`，使 WAL commit 与 EIP-712 签名重叠执行，对缺失或淘汰 `ClientOrderId` 严格 fail-closed，瞬时错误按精确 `seq` 区间隔离，已验证栅栏锁存不可淘汰证明。
+  - **端到端 `SubmitOrderList` 批量提交**：打通 `@velo/strategy-sdk` `ctx.trade.batch({ orders })` → `ts-strategy-host` → `OrderPlanner` → `LiveNode` / `Paper` / `BacktestEngine` / `Replay`，支持最多 50 腿独立订单、每腿独立 `slippage_bps` 上限、`after` 依赖传播（含 IOC 余量 `canceled` 腿判定）与真实逐腿回执统计。
+  - **可配置吞吐与按腿数速率限制**：`velod` 新增 `--ws-action-inflight <1..=100>`（`VELO_WS_ACTION_INFLIGHT`，默认 24）、`--max-order-submit-rate`（`VELO_MAX_ORDER_SUBMIT_RATE`，默认 `100/00:00:01`）与 `--max-order-modify-rate`（`VELO_MAX_ORDER_MODIFY_RATE`）；提交速率按实际订单腿数统一计数（含 `close all` 逐仓平仓与 `SubmitOrderList` N 腿）。
+  - **严格保守原生 TWAP 对账与 `resolve twap`**：`RiskAdmissionGate` 与 `LiveNodeHost` 建立 `Running` / `CancelRequested` / `TerminalAwaitingPositionSync` + `StartupPositionLag` + `UnknownNativeTwap` 状态机，通过单调 `(target, state_version)` 因果快照与 `query_all_position_snapshots` 全清算所（含全部 HIP-3 dex）仓位覆盖释放预占，严禁启发式认领未知 TWAP，新增 CLI 命令 `resolve twap <seq> <twap-id|none>` 供操作者显式核销；同时引入 `PARAMS_ORDER_LIMIT_PRICE_CAP` 限制买单签名限价不超过风控批准预算。
+  - **历史回测/回放边界修复**：保留并结算 `on_start` 指令（含 0 帧运行）、缓存暂停期间回执、释放末帧未提交指令的风险预占并明确返回失败、清理过时的 `.cargo/config.toml` `-C prefer-dynamic`。
+  - 关键测试套件：`crates/velo-venues/tests/hyperliquid_phase1.rs`、`apps/velod/tests/phase2_live_node.rs`、`apps/velod/tests/phase3_controller_bridge.rs`、`apps/velod/tests/phase4_backtest_engine.rs`、`apps/velod/tests/phase4_paper_node.rs`、`apps/velod/tests/phase4_e2e_backtest_replay_paper.rs`、`crates/replay/tests/step_08.rs`、`apps/velod/tests/step_01.rs`、`apps/velod/tests/step_02.rs`。
+
+### PR #4 Nautilus 原生架构重构
+
+- 基线：`e5a6303`（2026-12，PR #4 `fracto-1900/nautilus-arch-refactor`）：
+  - **退役旧组件**：移除 `crates/engine-dylib`、`SimVenue`、`OfflineKernel`、`apps/velod/src/journal*`、`strategy/market_transport.rs`、`live/strategy_execution.rs` 及早期 Windows DLL 替换脚本 `scripts/verify-step-01-engine.ps1`。
+  - **新增多交易所插件层 `crates/velo-venues`**：以 `VenueRegistry`、`VenuePlugin`、`VenueExtension`、`CredentialsStore` 隔离 Hyperliquid 适配器，核心运行层实现零直接交易所耦合；将全部 Velo 生产钩子收敛至 `vendor/nautilus-hyperliquid/src/velo.rs`。
+  - **统一执行与策略同构**：落地单线程 `LocalSet` 托管 `LiveNodeHost`、`VeloPaperExecClientFactory`（`add_simulated_exec_client`）、独立 OS 线程 `BacktestHost` + `BacktestJobManager`、三层流式 `crates/replay`（`reader`/`decode`/`batch`）、永久 `VeloManualDesk`、同构 `VeloStrategyBridge`（`Controller` 动态热插拔 + `BacktestEngine` 两阶段帧边界与 `NextFrameCommandBuffer`）、`OrderPlanner`、`RiskAdmissionGate` 与极简 `VeloIntentDatabase`。
+
+## 历史接续与验收归档
+
+> 以下为架构重构前（阶段 01～07）保留的原始实测与验收记录，其中的 `engine-dylib`、`velo-types`、`-receipts` 与 `verify-step-01-engine.ps1` 反映当时对应提交的真实历史状态。
 
 ### Hyperliquid 主网接入
 
@@ -163,7 +184,7 @@
 
 ### 01 初版 · 2026-12-05
 
-- 初始工作树版本 `0.1.0`。入口为 `apps/cli`、`apps/velod`、`crates/engine-dylib`、`crates/velo-types` 和 [Windows 替换验收脚本](../../scripts/verify-step-01-engine.ps1)。`apps/velod/tests/step_01.rs` 可复验进程生命周期和跨进程序列化。
+- 初始工作树版本 `0.1.0`。入口为 `apps/cli`、`apps/velod`、`crates/engine-dylib`（已于 PR #4 退役）、`crates/velo-types`（已移除）和历史 Windows 替换验收脚本 `scripts/verify-step-01-engine.ps1`（已于 PR #4 移除）。`apps/velod/tests/step_01.rs` 可复验进程生命周期和跨进程序列化。
 - Windows 构建号 `26300`，目标 `x86_64-pc-windows-msvc`，SDK `10.0.26100.0`，MSVC 链接器 `14.44.35221.0`。`rustc -Vv` 报告 Rust `1.100.1`，提交 `20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`，提交日期 `2026-11-25`，LLVM `23.1.5`。NautilusTrader `0.69.0` 对应 `09d9233f940a52eeba235063367dc3338cd15313`，启用 `high-precision`。
 - `dev` 配置为 `opt-level = 2`、`debug = "line-tables-only"`、`incremental = false`。首次未优化链接触及 Windows PE 导出限制，实测优化后的 DLL 有 10,860 个导出项。构建统一使用 `-C prefer-dynamic`，PE 导入表确认 `velod.exe` 加载 `engine_dylib.dll` 和 `std-1f187c4060916d30.dll`，同时使用本机 MSVC 和 Windows 运行时。
 - 首次 `cargo generate-lockfile --offline` 成功。`cargo metadata --locked --no-deps --format-version 1` 与 `cargo fmt --all -- --check` 通过。在全新 `target/step-01-verified` 中运行 `cargo build --locked -p engine-dylib -p velod -p velo-cli` 成功。另在单独的干净目标目录运行 `cargo build --locked -p velo-cli`，确认 CLI 可独立构建，导入表无引擎 DLL。`velo --version`、`velo --help`、含空格的数据根参数和 `velod --help` 均已实测。

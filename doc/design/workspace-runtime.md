@@ -1,10 +1,10 @@
 # 命令、桌面与运行环境
 
-首期由本地 `velod` 管理一个 Hyperliquid BTC 线性永续账户。`velod` 动态链接基于 NautilusTrader 的 `engine-dylib`，操作系统在进程启动时加载引擎库。01～10 从 CLI 完成交易、研究与策略接口的无头验收，11～14 的桌面沿用同一协议。阶段 16 在云服务器运行同一套 `velod` 服务，并验证 CLI、桌面和独立策略宿主的远程接入。纸面和测试网各自绑定适配器、账本和会话。在线行情、委托发送和对账依赖当前执行域与交易所的连接。[模块总览](README.md) · [总体架构与 VeloUI 规范](../velo_v2_0.md)
+首期由本地 `velod` 管理 Hyperliquid 交易与模拟环境（`paper`、`testnet`、`mainnet`、`replay`、`backtest`）。`velod` 直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`（原 `crates/engine-dylib` 已在 PR #4 架构重构中退役），通过 `crates/velo-venues` 隔离交易所插件。01～10 从 CLI 完成交易、研究与策略接口的无头验收，11～14 的桌面（M8，规划中）沿用同一协议。阶段 16（M10，规划中）在云服务器运行同一套 `velod` 服务，并验证 CLI、桌面和独立策略宿主的远程接入。各环境拥有独立的 IPC 端点、凭据文件与 SQLite 日志。[模块总览](README.md) · [总体架构与 VeloUI 规范](../velo_v2_0.md)
 
 ## M1 命令与会话
 
-CLI、桌面 Rust 宿主和独立策略宿主共用 `velod` 的握手、会话、命令和订阅协议。握手协商协议版本、读写能力与消息长度上限。本地端点使用限当前 OS 用户的 Windows named pipe 或 Unix domain socket。阶段 16 的远程端点在 TCP 上使用 TLS 1.3，沿用同样的有界分帧。客户端校验配置中的服务身份，握手完成后再发送协议消息，关闭 TLS 早期数据。[TLS 1.3 重放规则](https://www.rfc-editor.org/rfc/rfc9846.html#section-8) · [TLS 服务身份验证](https://www.rfc-editor.org/rfc/rfc9525.html)
+CLI、`velod` 与独立策略宿主共用 `crates/velo-command` 定义的协议与有界分帧（当前本地 IPC 为 **v7.0**：8 字节小端帧头 `u32 长度 + u16 主版本 + u16 次版本`，最大 64 KiB JSON 载荷；支持最多 32 个并发本地连接与 5 秒帧超时）。本地端点使用限当前 OS 用户的 Windows named pipe 或 Unix domain socket，按 `--environment`（`paper`/`testnet`/`mainnet`/`replay`/`backtest`）与可选 `VELO_IPC_NAMESPACE` 隔离，由操作系统端点独占拒绝同环境重复实例。阶段 16 的远程端点规划在 TCP 上使用 TLS 1.3，沿用同样的有界分帧，校验服务身份并关闭 TLS 早期数据。[TLS 1.3 重放规则](https://www.rfc-editor.org/rfc/rfc9846.html#section-8) · [TLS 服务身份验证](https://www.rfc-editor.org/rfc/rfc9525.html)
 
 所有者在可信管理入口核对客户端身份、目标服务、环境、账户范围、动作与到期时间后完成配对。客户端以绑定凭据证明身份，服务端签发绑定该客户端与目标服务的可撤销会话。未配对的客户端只使用公开发现入口。OS 身份、网络接入方式及客户端自报的账户、角色或窗口标识仅作为上下文，业务授权由 `velod` 按会话和作用域判定。策略宿主以独立身份取得限定账户、品种、动作与预算的授权。
 
@@ -33,19 +33,19 @@ Tauri Rust 宿主负责连接 `velod`、管理会话和显示可信确认界面�
 
 ## M9 执行域运行、存储与诊断
 
-M9 管理单实例锁、协议端点、SQLite 连接与事务、迁移版本和备份。M4、M5 在同一账户执行器内写入业务记录，M9 不解释订单状态。密钥仅以引用进入持久化配置，交易签名由 M2 在当前执行域完成。
+M9 在 `apps/velod` 中管理单线程 `tokio::task::LocalSet` 托管运行（Task A：`LiveNode::run_with_mode(NodeRunMode::Hosted)`，`DISPATCHES_PER_YIELD = 64` 防止高频行情饿死同线程 IPC；Task B：`LocalListener` IPC + `VeloStrategySupervisor` + `Controller`；Task C：优雅停机协调器，依次停止策略、关闭 IPC、停止 `LiveNode` 并排空在途事件与落盘）、独立线程 `BacktestHost`、极简 SQLite WAL 存储（`VeloIntentDatabase`）与非阻塞 JSON 报告线程（`reporting.rs`）。密钥仅经 `CredentialsStore` 加载并在调试输出脱敏，交易签名由 M2 在当前执行域完成。
 
 | 生命周期 | 处理方式 |
 | --- | --- |
-| 启动 | 操作系统加载引擎库。`velod` 获取数据目录独占锁，初始化引擎，检查格式版本和存储健康，再开放只读状态接口。M5 核对未决请求和场所状态，M4 检查熔断与执行权，按账户开放可用操作 |
-| 停机 | 进入排空状态，停止接收新开仓和算法派单，处理在途回报，持久化未决订单与消费游标。超时退出时留下待核对清单；展示在场订单和保护单，重启从恢复流程进入 |
-| 升级与还原 | 校验安装包签名，按发行说明核对引擎库的构建配置和替换路径。排空后执行一致备份与迁移，迁移失败进入只读诊断。还原旧备份时生成新执行代次，撤销旧会话与待确认动作，M5 核对并由用户解锁后再交易 |
+| 启动 | 校验 CLI 参数（`--environment`、`--execute`/`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、风控限额）与环境变量；绑定当前用户隔离的 IPC 端点（操作系统保证单实例互斥）；装配 `LiveNodeHost` 或 `BacktestJobManager`；等待引擎就绪与启动对账（实盘模式执行 CLOID 未决单恢复与原生 TWAP / HIP-3 全清算所仓位同步），随后输出 `process_ready`（及实盘就绪事件）并开放 IPC 受理 |
+| 停机 | 收到中断信号或 `--shutdown-on-stdin-eof` 时进入排空：依次停止所有 TS 策略子进程、关闭 IPC 监听并等待在途请求结束、调用 `LiveNodeHandle::stop()` 排空引擎事件、冲刷 `VeloIntentDatabase` 后台写入与 WAL checkpoint 后正常退出 |
+| 升级与还原 | 保持 CLI、`velod` 与 `ts-strategy-host` 同版本构建（IPC v7.0）。备份与还原操作前排空在途写操作；后续多客户端与云端交接阶段（M10）还原旧备份时生成新执行代次、撤销旧会话并重新对账 |
 
-引擎库缺失、目标架构错误或导入符号不兼容时，操作系统可能在 `velod` 进入应用入口前拒绝启动。启动方记录系统加载错误和缺失的依赖，健康检查保持不可用。进程成功加载库后，由 `velod` 报告引擎初始化错误和业务只读状态。[Rust 动态链接](https://doc.rust-lang.org/reference/linkage.html)
+进程初始化失败（无效配置、凭据缺失、IPC 端点占用、引擎或执行通道启动失败）时，`velod` 向标准错误输出结构化错误码（如 `invalid_execution_environment`、`ipc_setup_failed`、`testnet_execution_init_failed`、`mainnet_execution_init_failed`）并以非零退出码终止，不输出 `process_ready`。
 
-健康接口返回服务身份、进程可达性及权限范围内的账户交易就绪状态。记录从命令受理、事务提交、签名发送至场所回执的各段耗时，关联请求 ID、客户单号和对账差异。跟踪行情年龄、队列峰值、最老未知订单年龄和磁盘余量。诊断包授权导出，使用账户别名，排除凭据、签名载荷和原始私有报文。
+健康与状态查询（`query status`、`query pending`、`query risk`、`strat status`、`backtest status`、`replay status`）覆盖执行连接、对账状态、未确认委托与 `TWAP-UNKNOWN-<seq>` 尝试、风控暂停/限额、策略回调计数及故障日志。`reporting.rs` 使用独立有界队列线程输出 JSON 事件，stdout 持续阻塞时按队列边界丢弃并记录 `output_dropped`，不阻塞交易主循环。
 
-## M10 云端执行与商业云
+## M10 云端执行与商业云（规划中）
 
 云端执行节点部署 `velod`，在该执行域运行 M1、M2～M5 和 M9，配有独立的持久数据目录和用户授权的可撤销交易身份。交易凭据留在执行域。策略宿主可以与 `velod` 同机以独立进程运行，也可从另一台机器通过受授权会话接入。需要在客户端离线期间持续执行的计划由执行域内的 M6 调度器运行，受批准的计划版本、预算和期限约束。行情、预算或存储失效时停止新增风险。
 
@@ -57,7 +57,7 @@ M9 管理单实例锁、协议端点、SQLite 连接与事务、迁移版本和�
 
 | 场景 | 通过条件 |
 | --- | --- |
-| CLI · 停止服务，用独立重建的兼容引擎库替换发行库，再启动原版 `velod` | `velod` 完成引擎初始化并通过离线冒烟。记录 DLL 的来源和实际加载结果 |
+| CLI · 启动 `velod` 并验证单实例互斥、同构执行与优雅停机 | `velod` 完成 `LiveNode`/`BacktestEngine` 初始化、拒绝同环境重复实例，断线或重启后按 CLOID / `resolve twap` 恢复状态 |
 | CLI · 从首次配对到重启均使用终端，在原请求 ID 下查回已发送的测试网委托 | 单独构建 CLI、服务与所需无头组件即可完成全程；撤单有独立请求和核实的终态 |
 | CLI · 迁移中断并还原早于某笔成交的备份 | 健康接口显示恢复中，旧请求无法新增订单，已成交事实经场所核对入账一次 |
 | 单所 UI · 关闭桌面后用已配对的 CLI 查询同一笔测试网委托 | 原请求可追踪，场所订单数不因关闭窗口增加 |

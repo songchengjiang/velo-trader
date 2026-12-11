@@ -1,28 +1,33 @@
 # Velo
 
-Velo 的首个交付目标是单交易所的本地命令行工具。`velod` 是无头 Rust 服务，在构建时动态链接 `engine-dylib`，由独立的 Rust 动态库提供 NautilusTrader 内核。开发顺序、分发方式和当前实现状态分别见 [分步开发手册](doc/implementation/README.md)、[总体设计第 6.1 节](doc/velo_v2_0.md#61-nautilustrader-内核rust-动态链接与分发) 和 [开发进度](doc/implementation/progress.md)。
+Velo 的首个交付目标是单交易所的本地命令行工具。`velod` 是无头 Rust 服务，直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`，通过 `crates/velo-venues` 隔离交易所插件并驱动 `Live`、`Paper`、`Backtest` 与 `Replay` 全模式同构执行。开发顺序、架构设计与当前实现状态分别见 [分步开发手册](doc/implementation/README.md)、[模块架构总览](doc/design/README.md)、[总体设计第 6.1 节](doc/velo_v2_0.md#61-nautilustrader-内核集成与分发) 和 [开发进度](doc/implementation/progress.md)。
 
-阶段 02 通过本地 IPC 将 CLI 命令发给 `velod`，由服务终端输出模拟结果。阶段 16 将同一 `velod` 服务部署到 Linux 云主机，验收 CLI、桌面和独立策略宿主通过 TLS 接入，以及本机与云端之间的账户执行权交接。[云端部署工单](doc/implementation/16-edge-execution.md)
+当前本地 IPC 使用 v7.0 协议，由 `velo` CLI 连接 `velod` 支持 `paper`、`testnet`、`mainnet`、`replay` 与 `backtest` 五种隔离环境。阶段 16 规划将同一 `velod` 服务部署到 Linux 云主机，验收 CLI、桌面和独立策略宿主通过 TLS 接入，以及本机与云端之间的账户执行权交接。[云端部署工单](doc/implementation/16-edge-execution.md)
 
 ## 构建和检查
 
-在仓库根目录运行。Rustup 通过 `rust-toolchain.toml` 使用 Rust 1.100.1。Windows 构建需要 MSVC C++ 工具和 Windows SDK。交易类型、数值范围和品种规则沿用 NautilusTrader 0.69.0 的高精度 Rust 模型。
+在仓库根目录运行。Rustup 通过 `rust-toolchain.toml` 使用 Rust 1.100.1（Edition 2024）。Windows 构建需要 MSVC C++ 工具和 Windows SDK。交易类型、数值范围和品种规则沿用 NautilusTrader `0.69.0` 的高精度 Rust 模型（`high-precision`）。
 
 ```powershell
-cargo build --locked -p velo-cli
-cargo build --locked -p engine-dylib -p velod
-cargo build --locked -p ts-strategy-host
+cargo build --locked --workspace
+cargo build --locked -p velo-cli -p velod -p ts-strategy-host
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo run --locked -p velo-cli -- --help
 cargo run --locked -p velod -- --help
 ```
 
+> 注：原 `crates/engine-dylib` 动态库包装层已在 PR #4（Nautilus 原生架构重构）退役，`velod` 与 `velo-venues` 现直接集成 NautilusTrader `0.69.0` crate；无需再单独构建或拷贝 `engine_dylib.dll`。
+
 ## 本地运行
 
-在仓库根目录打开两个 PowerShell 窗口。第一个窗口启动服务。离线 NautilusTrader 内核初始化且 IPC 端点就绪后，服务会输出 `process_ready`。
+在仓库根目录打开两个终端窗口。第一个窗口启动服务。`--environment paper` 为默认环境：默认连接 Hyperliquid 测试网公开行情并挂载本地 Nautilus `SimulatedExchange`（初始余额 `100000 USDC`）执行模拟撮合；加上 `--offline` 可进入纯离线模拟与固定 3-tick 夹具模式（或搭配 `VELO_PAPER_SIM=1` 启动离线夹具 `LiveNode` + `SimulatedExchange`）。内核初始化且 IPC 端点就绪后，服务会输出 `process_ready`。
 
 ```powershell
+# 离线 Paper 模拟（无需外部网络）
+cargo run --locked -p velod -- --offline
+
+# 在线公开行情 + 本地 Nautilus SimulatedExchange 纸面撮合
 cargo run --locked -p velod
 ```
 
@@ -63,25 +68,49 @@ cargo run --locked -p velo-cli -- help
 cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 ```
 
-两个入口默认选用离线的 `paper`。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
+两个入口默认选用 `paper` 环境（传入 `--offline` 禁用公开行情，运行离线干跑与固定夹具模式）。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket，可通过 `VELO_IPC_NAMESPACE` 隔离多实例测试端点。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
-CLI 与 `velod` 使用 IPC v7。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
+CLI 与 `velod` 使用 IPC v7.0（8 字节定长帧头 + 最大 64 KiB JSON 载荷）。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
 
-## 回放 BTC 永续 L2 行情
+## 历史回测（`backtest`）与 L2 行情回放（`replay`）
 
-在仓库根目录构建 CLI 和服务。`time` 列为 Unix 毫秒 `int64`，`levels` 列依次包含买档和卖档，每档包含 `px`、`sz` 小数字符串及 `n` 整数。输入行须按 `time` 升序排列，相同毫秒按文件行序回放。
+`backtest` 与 `replay` 共用 `crates/replay`（`velo-replay`）三层流式 Parquet 管线（`reader` → `decode` → `batch`）与 `velod` 内的 Nautilus `BacktestEngine`（`BookType::L2_MBP`，通过 `VenueRegistry::build_simulated_venue` 复用与实盘一致的净额持仓、保证金及 1.5 bps Maker / 5.0 bps Taker 费率模型）。
+
+- **`--environment backtest`**：全速分块流式回测（`backtest` / `bt` 命令），完成后输出结构化 `BacktestSummary`（起止时间、帧数、期初/期末余额与权益、已实现/未实现盈亏、总手续费、成交笔数、最大回撤、期末未提交指令数）。
+- **`--environment replay`**：按倍速节流的逐帧流式回放（`replay` 命令），支持 `pause` / `resume` / `stop` 以及交互式手工下单与 TS 策略挂载。
+
+输入 Parquet 文件的 `time` 列为 Unix 毫秒 `int64`，`levels` 列依次包含买档和卖档，每档包含 `px`、`sz` 小数字符串及 `n` 整数。输入行须按 `time` 升序排列，相同毫秒按文件行序推进。
 
 ```powershell
-cargo build --locked -p velo-cli -p velod
-$env:Path = "$(rustc --print target-libdir);$env:Path"
-.\target\debug\velod.exe --environment replay --execute
+cargo build --locked -p velo-cli -p velod -p ts-strategy-host
+
+# 全速历史回测服务
+cargo run --locked -p velod -- --environment backtest --execute
+
+# 或按倍速交互回放服务
+cargo run --locked -p velod -- --environment replay --execute
 ```
 
-在另一个 PowerShell 窗口启动客户端。
+在另一个终端窗口启动对应环境的客户端：
 
 ```powershell
-$env:Path = "$(rustc --print target-libdir);$env:Path"
-.\target\debug\velo.exe --environment replay
+# 回测客户端
+cargo run --locked -p velo-cli -- --environment backtest
+```
+
+```text
+velo> backtest input "C:\Market Data\hyperliquid-btc-perp-l2-2024-01-01-time-levels.parquet" from 1704067200000 to 1704153600000 latency 0
+velo> backtest account 10000.00
+velo> strat start observe_btc for btc
+velo> backtest start
+velo> backtest status --watch
+velo> query positions
+velo> query fills
+```
+
+```powershell
+# 回放客户端
+cargo run --locked -p velo-cli -- --environment replay
 ```
 
 ```text
@@ -94,19 +123,17 @@ velo> replay status --watch
 velo> query quote
 ```
 
-`velod` 启动时初始化本地 BTC 永续回放模块，初始状态为 `idle`。`replay input` 校验文件结构和窗口，然后进入 `ready`。`from` 包含在窗口内，`to` 排除在窗口外。将路径放在引号中，绝对路径可跨不同工作目录使用。`replay start` 才开始处理行情，命令受理后返回提示符，同一服务一次处理一个作业。回放使用本地合约信息和模拟场所，无需交易所连接或凭证。
+`velod` 启动 `backtest` 或 `replay` 时初始化 `BacktestJobManager`，初始状态为 `idle`，默认模拟初始余额为 `10000 USDC`（可通过 `backtest account [balance] [USDC] <金额>` 或 `replay account balance [USDC] <金额>` 覆盖）。`input` 校验文件结构和 `[from, to)` 左闭右开时间窗口后进入 `ready`。建议在 `backtest start` / `replay start` 前先用 `strat start` 预挂载 TS 策略，由 `BacktestEngine::add_strategy` 在首帧前装配完成以保证零漏帧（含 Frame 0 与 `on_start` 指令）。回放暂停期间也可挂载策略或受理手工委托。
 
-`replay pause` 在完整帧边界冻结行情进度；`replay resume` 从下一帧继续，等待节奏扣除暂停时间。`replay stop` 可停止运行或暂停中的作业，保留输入配置。再次 `replay start` 会从窗口起点开始。`replay status` 显示当前或最近一次作业的状态、已消费帧数、当前行情时间和失败信息。`--watch` 在作业结束后返回提示符，输入 `q` 并回车或按 Ctrl+C 也可退出观察，服务端继续运行作业。观察期间可用另一个 `velo --environment replay` 客户端控制同一个作业。
+`replay pause` 在完整帧边界冻结行情进度；`replay resume` 从下一帧继续，等待节奏扣除暂停时间，暂停期间产生的回执会被缓存不丢失。`stop` 可停止运行或暂停中的作业并保留输入配置，再次 `start` 从窗口起点按当前余额和空仓重新运行。`status --watch` 在作业结束后返回提示符，按 `q` 或 `Ctrl+C` 可退出观察而服务端继续运行。
 
-`replay account balance <金额>` 可选，用精确小数设定模拟账户的初始 USDC 额度，省略时模拟从零余额开始。每次 `replay start` 应用当前额度并从空仓开始，暂停和继续沿用当前作业的账户与委托。`replay status` 同时显示配置额度和作业实际应用的初始额度。
+历史执行路径与实盘/纸面共用同一套 `VeloManualDesk` + `VeloStrategyBridge` + `OrderPlanner` + `RiskAdmissionGate`。`BridgeMode::Backtest` 严格执行**两阶段帧边界 + `NextFrameCommandBuffer` 下一帧撮合协议**：
 
-回放支持普通 `buy`、`sell`、GTC 和 IOC 限价单、`cancel` 与 `cancel all`。市场单用在线相同的 Hyperliquid 价格边界和显式数量换算。通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 检查回报、成交、仓位与权益。`query balance` 在 CLI 和 TS 都返回标准 Nautilus 账户状态。CLI 和服务使用同一版 IPC 协议。订单及成交列表每次返回最近 40 条符合条件的记录。已有回放行情时也可在暂停期间受理委托，成交等待继续后的下一条合格行情。TS 策略可用 `strat start <策略名> for BTC` 在活动回放中启动，使用 `ctx.trade` 走同一模拟执行入口。`strat status` 可查看运行和已完成回放策略的近期回调日志。策略可订阅回放报价和盘口；K 线和公开成交订阅以及带止损止盈、FOK、TWAP、杠杆调整等其他执行命令会返回明确错误。
+- **Phase A（`on_book_deltas`）**：将上一帧（或满足可选 `latency <ms>` 延迟）缓冲在 `NextFrameCommandBuffer` 中的指令提交给应用了当前帧 L2 盘口的 `BacktestEngine` / `SimulatedExchange` 撮合，并暂存当前帧盘口增量。
+- **Phase B（`on_quote`）**：向 TS 策略同步交付 Phase A 的订单/仓位回调以及当前帧盘口与报价，并将本帧新发出的委托缓存在 `NextFrameCommandBuffer` 中等待下一帧（同时在 `RiskAdmissionGate` 预占敞口）。
+- **期末防虚构成交**：数据流结束时，留在 `NextFrameCommandBuffer` 中的末帧指令绝不提交撮合，释放对应风险预占并在摘要 `pending_unsubmitted_commands` 中如实计数。
 
-每个作业按委托受理先后分配同一快照的可见深度，买单从最低卖价开始，卖单从最高买价开始，限价约束每档成交。委托须等待提交帧之后的源文件行，即使相邻两帧的交易所毫秒相同。已经挂起的限价单需要后续可见对手价严格越过限价才能主动成交，盘口触价或同侧挂量减少不构成被动成交，post-only 单仅保留为挂单或被拒绝。IOC 余量立即取消，未成交的 GTC 余量在窗口结束或 `replay stop` 时取消。期末持仓按最后报价中间价估值。
-
-模拟场所使用 Nautilus 计算 BTC 线性永续仓位、实现盈亏和费用。历史数据缺少费率档位，每笔模拟成交按 5 bps 主动费和 USDC 精度入账。模拟账户按 1 倍名义敞口占用权益，在受理和成交时检查权益。已挂委托计入 Velo 名义敞口限额，模拟场所的抵押模型只为仓位保留资金。`velod` 的 `--max-order-notional` 和 `--max-market-exposure` 同样适用于每个回放作业，可用 `halt`、`resume` 与 `query risk` 控制作业的开仓风控。期末 `replay_finished` 报告包含账户快照、扣费后已实现盈亏、未实现盈亏和费用。回放的合约精度、估值与抵押模型基于录制和模拟假设。在线的成交、费用、标记价及账户余额来自 Hyperliquid。模型省略资金费、清算、被动排队、滑点冲击和跨快照深度持续性。
-
-回放在处理每帧前将虚拟时钟推进到源毫秒。报价缓存按该时钟计算 30 秒有效期，同毫秒的两帧之间经过 0 毫秒。`velod` 的 `replay_frame` 行情诊断中，`source_sequence` 是从 1 开始的 Parquet 行号，`quote_fresh_before_publish` 和 `quote_fresh_after_publish` 记录发布前后的缓存查询结果。
+回测与回放均支持手工与 TS 策略的市价单、GTC/IOC/ALO 限价单、条件触发单、批量 `ctx.trade.batch`（`SubmitOrderList`）、改单、`cancel` 与 `cancel all`，并通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 返回标准 Nautilus 报告与账户状态。`velod` 的 `--max-order-notional`、`--max-market-exposure`、`halt`、`resume` 与 `query risk` 同样适用于历史作业。原生 TWAP、杠杆/保证金调整等仅实盘扩展命令在历史模拟环境会返回明确不支持错误。
 
 ## 运行 TypeScript 策略
 
@@ -148,7 +175,7 @@ strat stop observe_btc
 
 用 `strat start <run-id>` 重新启动仍有记录的已停止或故障实例。启动时从原工作目录读取当前的策略文件、沿用原品种和周期，并分配新 Run ID。添加 `for <symbol>` 或 `candle <interval>` 可更换本次运行的品种或周期。Run ID 在保存它的 `velod` 进程内有效。
 
-`velod` 将适配器产生的 `QuoteTick`、`TradeTick`、`OrderBookDeltas` 和 `Bar` 依次交给 NautilusTrader `DataEngine`。TS 宿主启动时报告已定义的行情回调，`velod` 在队列入口按订阅筛选，再通过子进程管道按回调顺序转发。每个实例独立消费，分发队列最多保留 4096 条匹配的事件。某个实例落后超过队列容量时会进入 `faulted`，其他实例继续运行。行情断开时可查看状态提示，从暂停恢复后从下一条新事件开始接收。CLI 报价查询和下单换算使用带时效校验的报价缓存。
+`velod` 通过 Nautilus `LiveNode`（实盘与在线 Paper）的 `Controller` 动态热插拔挂载 `VeloStrategyBridge`，或在历史模式下通过 `BacktestEngine::add_strategy` 预挂载同一桥接策略。行情经 Nautilus `DataEngine` 分发至桥接策略，按 TS 宿主启动时上报的回调及指标订阅筛选，再通过子进程管道按回调顺序转发。每个在线实例独立消费，分发队列有界保护，慢消费者不会阻塞 `LiveNode` 事件循环；某个实例落后超限时进入 `faulted`，其他实例继续运行。行情断开时通过 `OrderGate`（`market_gate`）及时反映并阻止依赖新鲜行情的新开仓，从暂停恢复后从下一条新事件开始接收。CLI 报价查询和下单换算读取 Nautilus `Cache` 与场所扩展查询。
 
 CLI 退出后策略继续由 `velod` 管理。省略 `--workdir` 时，策略目录由 `VELO_STRATEGY_DIR` 指定，默认为 `examples/strategies`。自定义指标目录由 `VELO_INDICATOR_DIR` 指定，默认先查 `.velo/indicators`，再查 `examples/indicators`。两个默认目录存在同名指标时，沿用 `.velo/indicators` 中已注册的文件。[策略模块实施方案](doc/implementation/09-strategies-algos.md)
 
@@ -286,7 +313,7 @@ strat stop <run-id>
 
 下单方法包括 `market`、`limit`、`stop`、`take`、`scale`、`batch`、`twap` 和 `trailing`。`batch` 将 1–50 笔独立订单打包为单条 WebSocket 批量动作发送（仅消耗 1 枚 WS 速率令牌），但各腿在交易所独立撮合或拒单（非全有或全无原子成交）；批量止损腿必须显式指定 `amount`（需要动态整仓止损时使用单笔 `ctx.trade.stop` 并省略 `amount`），批量市价腿的 `slippage_bps` 与单笔一致限制为 `0..=10000` bps 并按滑点上限计入本地敞口预算。订单和仓位管理使用 `amend`、`cancel`、`cancelAll`、`cancelTwap`、`close` 和 `protect`。`cancelAll` 会撤销绑定品种的挂单，`close` 和 `protect` 操作该品种的账户净仓。
 
-一次回调正常结束后，在线和 Paper 模式会并发派发已就绪的交易。回放模式按请求顺序串行派发，保持模拟盘口深度的分配顺序。同一实例最多有 8 笔未完成的请求，包括等依赖和等场所回执的请求。要让第二笔等第一笔成功返回，在第二笔的选项中传入 `after: first`，其中 `first` 是同一实例里 `ctx.trade` 直接返回的 Promise。
+一次回调正常结束后，在线和 Paper 模式会并发派发已就绪的交易（线上单实例默认最多缓冲 128 个待处理请求，模拟模式默认 8 个，可通过 `VELO_STRATEGY_PENDING_TRADES` 调整）。回测和回放模式按请求顺序串行派发并缓冲至下一帧，保持模拟盘口深度的确定性分配。要让第二笔等第一笔成功返回，在第二笔的选项中传入 `after: first`，其中 `first` 是同一实例里 `ctx.trade` 直接返回的 Promise。
 
 ```typescript
 const first = ctx.trade.limit({ side: "BUY", price: firstPrice, amount: "0.001" });
@@ -299,7 +326,7 @@ Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分
 
 ### 订单和仓位回调
 
-以 `--execute` 运行 Hyperliquid 时，策略实例通过同步的 `on_order_event` 接收订单事件，通过同步的 `on_position_event` 接收仓位事件。所有事件都按运行 ID 和绑定品种路由，在对应回调里按 `event.type` 区分。
+在实盘（`testnet` / `mainnet` `--execute`）、在线 `paper` 以及 `backtest` / `replay` 模式下，策略实例均通过同一 `VeloStrategyBridge` 接收 Nautilus 原生执行回调：同步的 `on_order_event` 接收订单事件，同步的 `on_position_event` 接收仓位事件。所有事件都按运行 ID（`StrategyId`）和绑定品种路由，在对应回调里按 `event.type` 区分。
 
 | `event.type` | 触发条件 |
 | --- | --- |
@@ -313,7 +340,7 @@ Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分
 
 例如，在 `on_order_event(ctx, event)` 中用 `if (event.type === "OrderFilled")` 收窄类型后，就能读取本次成交的 `event.last_qty` 和 `event.last_px`。价格、数量、纳秒时间和 ID 使用字符串。公开行情 `on_trade` 接收市场成交流。`ctx.query.positions()` 查询账户仓位，仓位回调反映该次运行从已归属成交推导的仓位。[SDK 事件类型](packages/strategy-sdk/index.ts)
 
-策略暂停时跳过回调，服务继续更新该实例的成交与仓位状态。重连时按成交 ID 去重，现有近期成交核对可以补入新发现的成交，这些 `OrderFilled` 的 `reconciliation` 为 `true`。回调范围取决于交易所提供的委托标识与私有报告。TWAP、交易所原生追踪委托、无法归属的账户和手工成交、Paper 模拟回执没有这条事件路径。[事件来源和限制](doc/implementation/09-strategies-algos.md#订单与仓位事件)
+策略暂停时跳过回调，服务继续更新该实例的成交与仓位状态，回放/回测中暂停期间的订单回执会保留并在恢复后结算。重连时按成交 ID 去重，现有近期成交核对可以补入新发现的成交，这些 `OrderFilled` 的 `reconciliation` 为 `true`。回调范围取决于交易所提供的委托标识与私有报告。TWAP、交易所原生追踪委托以及无法归属的外部手工成交没有这条策略事件路径。[事件来源和限制](doc/implementation/09-strategies-algos.md#订单与仓位事件)
 
 ## Hyperliquid 测试网行情模拟
 
@@ -403,7 +430,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 | 追踪止损 | `trailing sell 0.01 by 1.5% activate 52500 reduce` 提交永续只减仓追踪止损。回撤可用百分比或绝对价差，激活价可省略 |
 | 订单历史 | `query history` 在当前查询范围内显示最近最多 50 条委托，`query history for BTC` 指定 BTC |
 
-阶梯限价按数量步长分配合约数量。填写报价币名义金额（如 `300$`）时，预算先按档数均分，再按各档价格和数量步长向下取整。CLI 逐档显示成交量、拒单或未确认状态。遇到未确认项，可在所选市场用 `query order <CLOID>` 核对。[阶梯限价规则](doc/implementation/07-hyperliquid-testnet.md#阶梯限价与-twap-管理)
+阶梯限价按数量步长分配合约数量。填写报价币名义金额（如 `300$`）时，预算先按档数均分，再按各档价格和数量步长向下取整。CLI 逐档显示成交量、拒单或未确认状态。遇到未确认项，可在所选市场用 `query order <CLOID>` 核对。[阶梯限价规则](doc/implementation/07-hyperliquid-testnet.md#阶梯限价原生-twap-与追踪止损)
 
 原生 TWAP 回执返回 TWAP ID。用 `query twap` 查询所选市场的 TWAP，用 `cancel twap <TWAP ID>` 撤销。追踪止损回执返回普通订单号，可用 `query order <OID>` 和 `cancel <OID>` 管理。两种委托都接受显式数量、报价币金额或百分比。金额在提交时按买一或卖一换算为固定数量，实际成交额随执行价格变化。[原生 TWAP 与追踪止损](doc/implementation/07-hyperliquid-testnet.md#阶梯限价原生-twap-与追踪止损)
 
@@ -434,7 +461,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 变更杠杆或保证金方式后，CLI 分别显示请求值和从交易所回读的值。回执显示 `Pending` 时，可用 `query leverage` 核对。[仓位和账户操作](doc/implementation/07-hyperliquid-testnet.md#仓位和账户操作)
 
-测试网下单模式在启动目录的 `.velo-testnet.sqlite3` 按账户保存订单意图与成交。普通成功回执由独立写入器保存到 `.velo-testnet.sqlite3-receipts`。主网使用同样的文件布局，文件名前缀为 `.velo-mainnet`。服务重启和下单 WebSocket 重连后按原 CLOID 查询未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
+测试网下单模式通过实现 Nautilus `CacheDatabaseAdapter` 的极简 SQLite WAL 存储（`VeloIntentDatabase`，内置 `rusqlite 0.44.0` / SQLite `3.55.0`），在启动目录的 `.velo-testnet.sqlite3` 按 `account_id` 隔离维护 3 张最小表（`order_intents`、`account_risk_settings`、`native_order_attempts`）。主网使用同样的文件布局（`.velo-mainnet.sqlite3`）。热路径的行情、仓位与订单状态更新零写盘，由专用后台 FIFO 批量写入线程与独立后台 `PASSIVE` checkpoint 线程落盘，并通过 `IntentPersistenceFence` / `PersistenceBarrier` 异步栅栏保证每笔订单（含 `NormalTpsl` 随单保护与 `SubmitOrderList` 批量单）在发出 WS 帧前其预提交意图已持久化，同时与 EIP-712 签名重叠执行。服务重启和下单 WebSocket 重连后按统一派生的 128 位 `cloid` 核对未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
 `query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求（含普通 CLOID 委托与 `TWAP-UNKNOWN-<seq>` 未确认原生 TWAP 尝试），最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 在场所线缆上不携带 `cloid`，丢失回执（`OutcomeUnknown`）后服务会保守保留未知敞口而绝不启发式自动认领或篡改 SQLite；操作者在所列市场用 `query twap`（或 `query history for <symbol>`）人工核对场所结果后，使用 `resolve twap <seq> <venue-twap-id>` 绑定已确认的真实 TWAP ID（随后按正常终态 + 静默权威仓位同步释放），或使用 `resolve twap <seq> none` 显式确认场所未受理后核销未知预留并标记 SQLite 终态。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
 
@@ -476,12 +503,21 @@ cargo run --locked -p velod -- --environment mainnet --execute
 
 已发送或写出结果不确定的 POST 在调用方回执超时后继续占用原名额，直到收到对应的场所回执或原连接代次结束。窗口里若全是这类请求，后续请求继续等待各自的发送截止时间。
 
-## Windows 引擎替换验收
+## 工作区架构与集成测试
 
-`velod.exe` 在启动时加载 `engine_dylib.dll` 和锁定工具链的 Rust 标准库 DLL。`cargo run` 会配置开发环境的库搜索路径。直接启动构建产物时，将其所需的 DLL 放在同一目录。
+当前 Cargo workspace 包含 6 个核心成员 crate 与 1 个 patched 上游适配层：
+
+- `apps/cli`（`velo-cli` / `velo`）：交互式 REPL、单次命令、本地别名与 `--watch` 全屏监看客户端。
+- `apps/velod`（`velod`）：基于单线程 `LocalSet` 托管 Nautilus `LiveNode` 与独立线程 `BacktestEngine` 的无头交易服务，内置 `live_host`、`paper_sim`、`backtest_host`、`backtest_manager`、`bridge`、`strategy_supervisor`、`manual_desk`、`order_planner`、`risk_gate`、`intent_db` 等核心模块。
+- `crates/velo-command`：DSL 词法/语法解析器、IPC v7.0 分帧与当前用户本地传输、命令/策略/工作区协议。
+- `crates/velo-venues`：多交易所插件隔离层（`VenueRegistry` / `VenuePlugin` / `VenueExtension` / `CredentialsStore`），当前内置 `HyperliquidPlugin` 与 `HyperliquidExtension`。
+- `crates/replay`（`velo-replay`）：`backtest` 与 `replay` 共用的三层流式历史数据管线（`reader` / `decode` / `batch`）。
+- `crates/ts-strategy-host` + `packages/strategy-sdk`：基于 `deno_core`（V8）+ `oxc` + `nautilus-indicators` 的独立 TypeScript 策略与指标运行宿主。
+- `vendor/nautilus-hyperliquid`：基于锁定版 `nautilus-hyperliquid = 0.69.0` 的本地 patch（集中于 `src/velo.rs` 钩子：共享 WS 窗口、四道 `OrderGate`、异步 `IntentPersistenceFence` / `PersistenceBarrier`、全仓 `PositionTpsl`、原生 `TrailingStop` 与买单签名限价上限）。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-step-01-engine.ps1
+# 运行全工作区单元测试与集成测试（含 phase1/2/3/4 架构集成与 E2E 回归）
+cargo test --locked --workspace
 ```
 
-脚本在带空格的临时路径运行服务，以相同工具链和锁文件独立构建一个带新标识的引擎，再用原服务验证替换、缺库和无效库。脚本输出包含产物哈希、动态依赖、服务输出和退出码的验收记录。依赖已缓存时可加 `-Offline`。各平台的实测结果见[开发进度](doc/implementation/progress.md)。
+各阶段架构演进与验收实测记录见 [开发进度](doc/implementation/progress.md)。

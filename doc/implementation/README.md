@@ -14,15 +14,15 @@
 
 | 工单 | 前置 | 开发完成时应能演示 |
 | --- | --- | --- |
-| [01 工程基线与上游模型](01-foundation.md) | 无 | 从干净检出构建 CLI、服务和 Rust 引擎动态库，在 Windows 上用同一份 `velod.exe` 验证真实离线内核启动和兼容 DLL 替换，同时验证精确金额跨接口往返及 IPC 端点互斥 |
-| [02 本地 CLI 命令与服务输出](02-command-session.md) | 01 | CLI 通过本地 IPC 连续发送 DSL 命令，`velod` 输出类型化模拟结果或结构化错误，简单数值限价附固定 BTC 永续的金额换算 |
-| [03 本地事务、迁移与备份](03-storage.md) | 01 | 在真实 SQLite 文件中写入、回滚、迁移、备份、从副本还原，并验证单写入者 |
-| [04 合约、行情与录制夹具](04-market-fixtures.md) | 01 | 用离线事件建立盘口，断开后标过期，重连后忽略旧订阅，复现一份固定输入 |
-| [05 纸面交易与账本](05-paper-execution.md) | 02、03、04 | 从 CLI 完成限价委托、部分成交、撤余量和平仓；重复请求只记一次 |
-| [06 对账、熔断与故障恢复](06-recovery-halt.md) | 05 | 在发送与回报之间终止进程，重启查回原单；旧备份重放、乱序回报均不造成重复下单 |
-| [07 引擎适配与 Hyperliquid 测试网](07-hyperliquid-testnet.md) | 06 | 记录包含 Hyperliquid 适配器的动态库来源并复验替换，用测试账户验证行情、委托、查单和撤单，分别保存离线与在线证据 |
-| [08 历史数据与确定性回放](08-historical-replay.md) | 06 | 从 CLI 选择录制、运行回测或倍速回放，读取订单、费用、仓位和权益报告 |
-| [09 策略宿主与算法执行](09-strategies-algos.md) | 08 | 独立策略宿主以受限客户端身份连接 `velod`。在终端启停策略、热调参、执行拆单和参数寻优，核对父单预算与子单结果 |
+| [01 工程基线与上游模型](01-foundation.md) | 无 | 从干净检出构建 CLI、服务与 NautilusTrader `0.69.0`（`high-precision`）内核，验证精确金额跨接口往返及 IPC 端点互斥（注：初始阶段曾验证 `engine-dylib` 替换，PR #4 已重构为直接集成） |
+| [02 本地 CLI 命令与服务输出](02-command-session.md) | 01 | CLI 通过本地 IPC 发送 DSL 命令，`velod` 输出类型化结果或结构化错误，支持交互 REPL、别名与离线帮助 |
+| [03 本地事务、迁移与备份](03-storage.md) | 01 | 在真实 SQLite WAL 中落盘、单写者并发隔离与故障恢复（当前实盘意图/风控/TWAP 尝试已落地于 `VeloIntentDatabase`；完整迁移备份体系待后续扩展） |
+| [04 合约、行情与录制夹具](04-market-fixtures.md) | 01 | 建立盘口、行情新鲜度门控（`market_gate`）与离线夹具（`paper_sim`） |
+| [05 纸面交易与账本](05-paper-execution.md) | 02、03、04 | 在线 `paper`（`LiveNode` + `VeloPaperExecClientFactory` / `SimulatedExchange`）与离线夹具闭环：下单、成交、撤单、改单与仓位查询 |
+| [06 对账、熔断与故障恢复](06-recovery-halt.md) | 05 | 丢回执与重启按 CLOID 恢复、`IntentPersistenceFence` 故障封闭栅栏、保守原生 TWAP 对账与 `resolve twap`、`halt`/`resume` 持久化与限额控制 |
+| [07 引擎适配与 Hyperliquid 测试网](07-hyperliquid-testnet.md) | 06 | 通过 `crates/velo-venues` + `vendor/nautilus-hyperliquid/src/velo.rs` 接入 Hyperliquid 测试网与主网，覆盖多市场目录、下单/改单/撤单/保护单/TWAP/追踪止损与账户查询 |
+| [08 历史数据与确定性回放](08-historical-replay.md) | 06 | 通过 `crates/replay` 三层流式 Parquet 管线与 Nautilus `BacktestEngine` 运行全速 `backtest`（含 `BacktestSummary`）与倍速 `replay` |
+| [09 策略宿主与算法执行](09-strategies-algos.md) | 08 | 独立 `ts-strategy-host`（V8 + Oxc + `nautilus-indicators`）经 `VeloStrategyBridge` 同构接入 Live/Paper/Backtest/Replay，支持 `ctx.query`/`ctx.trade`（含 50 腿 `batch` 与 `after` 依赖）；本地算法调度与 `opt` 寻优待扩展 |
 | [10 完整 CLI 验收与交付](10-cli-acceptance.md) | 07、09 | 从干净数据目录、通过真实 CLI 完成交易与研究，输出可重复的运行、恢复和诊断记录 |
 | [11 VeloUI 编译器与草稿](11-veloui-compiler.md) | 10 | 从 Rust 类型导出 Schema，示例 YAML 完成往返校验，非法布局给出字段路径，草稿预览无交易副作用 |
 | [12 桌面执行工作台](12-desktop-workstation.md) | 11 | 从桌面看行情、预演和发送纸面单，用 CLI 查回同一单，重载布局不改变挂单 |
@@ -43,9 +43,9 @@
 
 ## 共同工程约定
 
-- **命名与运行入口。** Cargo workspace 根在仓库根目录。`apps/cli` 包名 `velo-cli`、二进制 `velo`。`apps/velod` 的包名和二进制均为 `velod`，同一服务可按目标平台构建后部署到本机或云服务器。CLI、桌面 Rust 壳和获准的策略宿主通过共同的命令与订阅协议连接活动的 `velod`。本地 IPC 按 OS 用户与 `paper` 或 `testnet` 环境选择端点，默认使用 `paper`。涉及持久化的测试创建独立数据目录。
-- **引擎构建。** `crates/engine-dylib` 的包名为 `engine-dylib`，构建类型为 Rust `dylib`。`velod` 在构建时链接该库，启动时由操作系统加载。发布每个目标时记录 Rust 工具链、目标平台、锁文件、依赖特性及构建参数，检查最终可执行文件的动态依赖。库替换验证使用原版可执行文件和独立重建的兼容库。[Rust 动态链接](https://doc.rust-lang.org/reference/linkage.html)
-- **传输和接口版本。** 阶段 02 用有界本地 IPC 传输命令和离线结果。接通账户写操作后，跨进程请求保留 `scope=(environment,venue,account)`、`owner_epoch`、`request_id`、截止时间和数据类型版本。一个意图可产生多笔订单，各自有稳定 `client_order_id`。行情代次、账户修订号及策略运行版本分别维护。阶段 16 接入 TCP 上的 TLS 1.3，核验服务端身份和已配对的应用客户端身份。交易数值沿用 NautilusTrader 高精度模型及其十进制字符串序列化，保留精确值和 `Money` 的币种。[命令与运行设计](../design/workspace-runtime.md)
+- **命名与运行入口。** Cargo workspace 根在仓库根目录，当前包含 6 个成员 crate：`apps/cli`（`velo-cli` / `velo`）、`apps/velod`（`velod`）、`crates/velo-command`、`crates/velo-venues`、`crates/replay`（`velo-replay`）、`crates/ts-strategy-host`，以及通过 `[patch.crates-io]` 引入的 `vendor/nautilus-hyperliquid`。本地 IPC 按 OS 用户与 `--environment`（`paper`、`testnet`、`mainnet`、`replay`、`backtest`，默认 `paper`）及可选 `VELO_IPC_NAMESPACE` 选择端点。涉及持久化的测试创建独立数据目录。
+- **引擎构建与架构演进。** `apps/velod` 与 `crates/velo-venues` 直接集成锁定版本 NautilusTrader `=0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`，核心运行层零直接 Hyperliquid 耦合。历史阶段 01 曾使用 `crates/engine-dylib`（`dylib`）验证独立替换流程；该 crate 与 `-C prefer-dynamic` 已在 PR #4/PR #5 中退役清理。对外分发时随同提供锁定版本信息、`Cargo.lock` 与 `vendor/nautilus-hyperliquid` 补丁源码。[总体设计第 6.1 节](../velo_v2_0.md#61-nautilustrader-内核集成与分发)
+- **传输和接口版本。** 本地 IPC 使用 `crates/velo-command` 定义的 **v7.0**（8 字节定长头 + 最大 64 KiB JSON 载荷）。策略子进程沿用相同帧格式传输行情、订单/仓位回调与交易请求。交易数值沿用 NautilusTrader 高精度模型及其十进制字符串序列化，保留精确值和 `Money` 的币种。阶段 16 规划在 TCP 上接入 TLS 1.3，核验服务端与配对客户端身份。[命令与运行设计](../design/workspace-runtime.md)
 - **一笔账的判据。** 共用纸面用例从 1,000.00 USDC、零仓位开始。买 0.010 BTC，限价 50,000，按该价成交 0.004 BTC，费用 0.10；撤余量 0.006。此时仓位 +0.004 BTC，抵押余额 999.90 USDC，无活动单或该单预占。随后按 51,000 卖出 0.004 BTC，费用 0.10，无资金费或其他流水。最终净仓为零，毛收益 4.00，抵押余额 1,003.80 USDC。保留成交唯一键，重复投递后结果应相同。测试中的报价和费用仅为夹具值。
 - **测试命令。** 每个工单要求开发者随实现建立列出的测试目标或 npm 脚本。从仓库根运行，工作目录例外在工单内说明。首次引入或修改依赖时生成并审查锁文件；随后使用 `--locked` 或 `npm ci` 复验。离线用例指运行不连接交易所，依赖缓存准备好后可用 Cargo 的 `--frozen` 核实构建也无需网络。[Cargo 测试与锁文件](https://doc.rust-lang.org/cargo/commands/cargo-test.html)
 - **分支与兼容。** 优先交付可演示的纵向切片。并行阶段对唯一键、协议或数据表的新要求，应在同一变更中更新拥有者的类型、消费方、迁移和回归样例。旧数据、旧客户端或旧代次不能安全处理时，返回带版本信息的拒绝并保留原始数据。

@@ -1,25 +1,25 @@
 # Velo 技术方案与模块划分
 
-Velo 划分为 **10 个逻辑模块**。第一个独立交付物是单场所本地 CLI。`velod` 在构建时动态链接 `engine-dylib`，进程启动时由操作系统加载该 Rust 动态库。NautilusTrader 提供行情、订单生命周期、基础风控、组合状态与模拟执行。M1～M7 和 M9 在这套引擎上提供授权、命令受理、事务预占、账户投影、策略和恢复。CLI 验收通过后开发 M8 桌面工作台，工作台通过单所验收后再扩展 M2 的场所与 M10 的云端执行。同一个 `apps/velod` 服务可部署在本机或云服务器，CLI、桌面壳和策略宿主通过共同的命令与订阅协议连接当前执行域。
+Velo 划分为 **10 个逻辑模块**。第一个独立交付物是单场所本地 CLI。`velod` 是无头 Rust 服务，直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`（原 `crates/engine-dylib` 动态库包装层已在 PR #4 架构重构中退役），通过 `crates/velo-venues` 隔离交易所插件，并在 `Live`、`Paper`、`Backtest`、`Replay` 四种模式下提供 100% 同构的执行与策略桥接。NautilusTrader 提供行情、订单生命周期、基础风控、组合状态与模拟执行；M1～M7 和 M9 在这套引擎上提供命令受理、意图落盘与异步持久化栅栏、风控闸门、策略宿主、历史管线与恢复对账。CLI 验收通过后开发 M8 桌面工作台，工作台通过单所验收后再扩展 M2 的多交易所插件与 M10 的云端执行。同一个 `apps/velod` 服务可部署在本机或云服务器，CLI、桌面壳和策略宿主通过共同的命令与订阅协议连接当前执行域。
 
-单场所范围为一个 Hyperliquid 测试账户、BTC 线性永续、独立纸面环境和本地执行。各里程碑按实际运行证据签收，主网、收费和远程签名各有独立启用条件。[产品目标、DSL、VeloUI Schema 与原型约束](../velo_v2_0.md)
+单场所基线覆盖 Hyperliquid 测试网与主网多市场（标准永续、HIP-3 永续、现货与结果市场）、独立 `paper`（在线公开行情 + 本地 `SimulatedExchange`）以及 `backtest` / `replay` 历史引擎。各里程碑按实际运行证据签收，桌面工作台、多所插件与云端执行各有独立启用条件。[产品目标、DSL、VeloUI Schema 与原型约束](../velo_v2_0.md)
 
 从空仓库实施时，按[AI 分步开发手册](../implementation/README.md)选择工单。每份工单给出前置依赖、实现顺序和独立验收入口；当前完成情况见[实施进度](../implementation/progress.md)。
 
 ## 模块职责与交付边界
 
-| 模块 | 负责的决策与数据 | 对其他模块交付什么 | 首次交付范围 |
+| 模块 | 负责的决策与数据 | 对其他模块交付什么 | 当前落点与交付边界 |
 | --- | --- | --- | --- |
-| M1 命令与会话 | 解析 DSL、识别调用者、确定账户和权限、绑定人工确认 | 类型化命令、不可变的请求上下文，以及与传输层独立的预演、提交、查询和订阅协议 | 阶段 02 通过本地 IPC 发送 CLI 命令，由服务终端输出离线求值结果。账户授权随写操作接入 |
-| M2 交易所适配与签名 | 注册 NautilusTrader 客户端、发现原生能力、映射标识、管理签名与限频 | 公私有数据流、下单/撤单/查单端口、可区分拒绝与结果未知的回报 | 上游模拟场所、Hyperliquid 测试网、兼容引擎库替换验证 |
-| M3 合约与行情 | 使用上游品种模型和盘口数据，维护 Velo 的元数据版本、行情时效和订阅代次 | 带元数据版本的合约、盘口快照、失效通知、展示帧 | 一个永续品种的 L2 与图表所需数据 |
-| M4 风控与订单执行 | 受理意图、串行预占额度、执行账户熔断并经引擎风控和执行组件派发 | 预演、受理结果、稳定客户单号、订单状态与剩余预占 | 限价单、撤单、只减仓路径、熔断与未知订单 |
-| M5 账户账本与对账 | 根据引擎与场所事件持久化成交、费用、仓位与余额投影，核对恢复差异 | 已入账事实、账户修订号、余额和持仓快照、对账差异 | 期初建账、流式更新、断线和进程重启恢复 |
-| M6 策略与算法 | 管理策略版本、参数、计时器及 TWAP/Chase 等父单调度计划 | 带预算和期限的交易意图、运行状态、可恢复的计划进度 | 阶段 09 由独立策略宿主使用受限会话连接本地 `velod`，通过 CLI 验证策略启停、查询、热调参、算法执行和参数寻优 |
-| M7 历史数据、回放与回测 | 记录输入和缺口，配置上游回测引擎的虚拟时间与撮合模型 | 版本化数据清单、可重复试验、订单/成交轨迹与结果摘要 | 阶段 04 提供夹具，08 交付历史数据、确定性回放与无头回测，09 接入用户策略 |
-| M8 桌面与 VeloUI | 编译布局、绑定组件和订阅、展示状态，接收用户操作 | 经 M1 授权的交互命令、行情图、订单和持仓工作台 | 阶段 10 签收后开发 Schema、模板与桌面，并在 14 验收单所发行版本 |
-| M9 本地运行、存储与可观测性 | 管理进程生命周期、数据库连接、迁移、备份、资源配额与诊断 | 事务执行、持久化游标、只读快照、健康与故障记录 | 单实例服务、SQLite WAL、安装升级、恢复演练 |
-| M10 云端执行与商业云 | 云端 `velod` 接管获授权账户的执行权。商业云独立负责身份、模板同步与费用结算 | 可远程连接的执行域，以及独立启用的商业服务接口 | 单所 UI 签收后，阶段 16 验证云端执行与本地交接，阶段 17 验证商业云 |
+| M1 命令与会话 | 解析 DSL、编解码 IPC v7.0、维护工作区策略/指标发现与命令帮助 | 类型化 `CompiledCommand`、结构化 `Request`/`Reply` 及策略宿主协议 | 已落地于 `crates/velo-command` 与 `apps/cli`；支持 `paper`/`testnet`/`mainnet`/`replay`/`backtest` 五环境 |
+| M2 交易所适配与签名 | 隔离场所插件注册、凭据分区、共享 WS 动作窗口、四道 `OrderGate` 与场所扩展操作 | `VenueRegistry`、`VenuePlugin`、`VenueExtension`、`CredentialsStore` 与一致的 `SimulatedVenueConfig` | 已落地于 `crates/velo-venues` 与 `vendor/nautilus-hyperliquid/src/velo.rs`（当前内置 Hyperliquid，多所待 M15 扩展） |
+| M3 合约与行情 | 使用 Nautilus `DataEngine`、`Cache` 和场所 `DataClient` 维护品种目录、L2 盘口与行情新鲜度门控 | 品种规格、`QuoteTick`/`TradeTick`/`OrderBookDeltas`/`Bar` 与 `market_gate` | 已落地于 Nautilus `DataEngine` + `velo-venues` + `velod::live_host` / `paper_sim` |
+| M4 风控与订单执行 | 无场所耦合的订单编排、单笔/品种敞口与腿数速率限额、账户 `halt`/`resume` 熔断、统一手动与策略执行入口 | `OrderPlanner`、`RiskAdmissionGate`、`VeloManualDesk`、`SubmitOrder`/`SubmitOrderList` | 已落地于 `apps/velod/src/{order_planner,risk_gate,manual_desk,live_host}.rs` |
+| M5 账户账本与对账 | 极简 SQLite WAL 预提交意图持久化、异步持久化栅栏、重启 CLOID 与原生 TWAP 因果快照对账 | `VeloIntentDatabase`（3 张最小表，热路径零写盘）、`IntentPersistenceFence` / `PersistenceBarrier`、恢复状态 | 已落地于 `apps/velod/src/{intent_db,live_host,risk_gate}.rs` 与 `nautilus-hyperliquid::velo` |
+| M6 策略与算法 | 独立 V8（`deno_core`）+ Oxc 策略/指标宿主、Nautilus 原生指标、同步查询与异步批量交易 | `VeloStrategyBridge`（`Controller` 热插拔 / `BacktestEngine` 预挂载）、`VeloStrategySupervisor`、`@velo/strategy-sdk` | 已落地于 `crates/ts-strategy-host`、`packages/strategy-sdk`、`apps/velod/src/{bridge,strategy_supervisor}.rs`；本地 `smart-orders` 规划后续扩展 |
+| M7 历史数据、回放与回测 | 三层流式 Parquet 管线、Nautilus `BacktestEngine` 两阶段帧边界与 `NextFrameCommandBuffer` 下一帧撮合 | 全速 `backtest`（含 `BacktestSummary`）与倍速交互 `replay` | 已落地于 `crates/replay`（`velo-replay`）与 `apps/velod/src/{backtest_host,backtest_manager}.rs` |
+| M8 桌面与 VeloUI | 编译布局、绑定组件和订阅、展示状态，接收用户操作 | 经 M1 授权的交互命令、行情图、订单和持仓工作台 | **规划中（未启动）**：阶段 10 签收后进入 11～14 开发 |
+| M9 本地运行、存储与可观测性 | 单线程 `LocalSet` 托管生命周期、IPC 端点隔离、非阻塞 JSON 报告、SQLite WAL 后台写入与 checkpoint | `velod` 进程宿主、后台写入/checkpoint 线程、优雅停机排空 | 已落地于 `apps/velod/src/{main,local,reporting,intent_db}.rs` |
+| M10 云端执行与商业云 | 云端 `velod` 接管获授权账户的执行权；商业云独立负责身份、模板同步与费用结算 | 可远程 TLS 连接的执行域及独立商业服务接口 | **规划中（未启动）**：阶段 14 单所 UI 签收后进入 16～17 开发 |
 
 三份详细设计覆盖上述十个模块。做账户写入时从交易执行篇开始，做数据或桌面时可直接进入对应分册。
 
@@ -29,42 +29,48 @@ Velo 划分为 **10 个逻辑模块**。第一个独立交付物是单场所本�
 
 ## 进程与依赖
 
-下图表示运行时调用与数据流。M4、M5 间的双向业务协作由一个账户执行器编排：成交可同时改变仓位和剩余预占，两项变更必须一起提交。SQLite 同一时刻只允许一个写事务，首期用一个本地写入器，网络等待和历史查询放在事务之外。[SQLite 事务语义](https://www.sqlite.org/lang_transaction.html)
+下图表示当前 `velod` 架构的运行时调用与数据流。实盘（`testnet`/`mainnet`）与在线 `paper` 在单线程 `tokio::task::LocalSet` 上由 `LiveNodeHost` 托管 Nautilus `LiveNode`（`NodeRunMode::Hosted`），`VeloManualDesk` 与通过 `Controller` 动态热插拔的 `VeloStrategyBridge` 走完全一致的 `OrderPlanner` → `RiskAdmissionGate` → `RiskEngine` → `ExecutionEngine` 链路；历史 `backtest` 与 `replay` 在独立 OS 线程由 `BacktestHost` 托管 Nautilus `BacktestEngine`，共用 `velo-replay` 三层流式管线与相同的 `VeloManualDesk` / `VeloStrategyBridge`。[SQLite WAL 语义](https://www.sqlite.org/wal.html)
 
 ```mermaid
 flowchart LR
-    CLI["velo CLI"] <-->|"本地 IPC / 远程 TLS"| C["velod · M1 命令、会话与订阅"]
-    UI["M8 桌面 Rust 壳"] <-->|"同一协议"| C
-    S["M6 策略宿主"] <-->|"受限会话"| C
-    C -->|"预演 / 提交"| O["M4 风控与执行"]
-    O -->|"持久化后交给引擎"| N["NautilusTrader\n行情 / 风控 / 执行 / 组合"]
-    N <-->|"注册客户端 / 回报"| A["M2 场所适配与签名"]
-    A <-->|"行情 / 交易 API"| V["测试网或纸面场所"]
-    N -->|"行情和合约规则"| B["M3 合约与行情"]
-    N -->|"订单、成交和资金回报"| X["账户执行器"]
-    X --> O
-    X --> L["M5 账本与对账"]
-    O --> DB["M9 本地事务存储"]
-    L --> DB
-    B -->|"定点快照"| O
-    B -->|"行情与展示帧"| C
-    L -->|"已提交账户投影"| C
-    B --> H["M7 录制与回放"]
-    H -->|"历史事件与虚拟时间"| S
+    CLI["apps/cli (velo)"] <-->|"IPC v7.0 (Named Pipe / Unix Socket)"| IPC["velod::local + command"]
+    UI["M8 桌面壳 (规划中)"] -.->|"同一协议"| IPC
+    TS["crates/ts-strategy-host\nV8 (deno_core) + Oxc + Indicators"] <-->|"子进程管道 (framed JSON)"| SUP["velod::strategy_supervisor"]
+
+    subgraph LivePath["Live / Paper (LocalSet · LiveNodeHost)"]
+        IPC --> PLAN["velod::order_planner\n+ risk_gate (RiskAdmissionGate)"]
+        SUP <-->|"Controller 动态热插拔"| BR_L["VeloStrategyBridge (Live)"]
+        PLAN --> DESK["VeloManualDesk (VELO-MANUAL-001)"]
+        DESK --> N_LIVE["Nautilus LiveNode\nDataEngine / RiskEngine / ExecEngine / Cache / Portfolio"]
+        BR_L <--> N_LIVE
+        N_LIVE -->|"CacheDatabaseAdapter (热路径零写盘)"| IDB["velod::intent_db\n后台 FIFO 批量写入 + WAL Checkpointer"]
+        IDB -.->|"IntentPersistenceFence\n(WAL Commit 与 EIP-712 重叠)"| VEN
+        N_LIVE <-->|"DataClient / ExecClient / OrderGates"| VEN["crates/velo-venues\nVenueRegistry / HyperliquidPlugin + Extension\n(vendor/nautilus-hyperliquid/src/velo.rs)"]
+        N_LIVE <-->|"Paper: add_simulated_exec_client"| PSIM["velod::paper_sim\nVeloPaperExecClientFactory (SimulatedExchange)"]
+    end
+
+    subgraph HistPath["Backtest / Replay (独立 OS 线程 · BacktestHost)"]
+        RPL["crates/replay (velo-replay)\nreader -> decode -> batch"] -->|"Data::Deltas + Data::Quote"| N_BT["Nautilus BacktestEngine\n(SimulatedExchange · L2_MBP)"]
+        N_BT <-->|"两阶段帧边界 + NextFrameCommandBuffer"| BR_BT["VeloStrategyBridge (Backtest)"]
+        IPC --> BTM["velod::backtest_manager"] --> N_BT
+        SUP <-->|"同步步进 TsBacktestStepHandler"| BR_BT
+    end
+
+    VEN <-->|"HTTP / WebSocket (共享 ActionWriter)"| EX["Hyperliquid Testnet / Mainnet"]
 ```
 
 | 部署单元 | 包含的逻辑与故障影响 |
 | --- | --- |
-| 本机或云端 `velod` | 同一服务通过 `engine-dylib` 的 Rust 接口调用 NautilusTrader，装配 M1 服务端、M2～M5 和 M9。账户执行器在服务内串行工作，M4 与 M5 通过同一事务更新持久化状态。活动执行域持有账本写入权和该域的交易凭据。服务退出后，场所仍可能有活动单。 |
-| `velo` CLI、Tauri 桌面壳与 WebView | CLI 和 Tauri Rust 壳通过显式选择的服务端点连接或重连。WebView 从桌面壳接收获准展示的数据。 |
-| 策略、回测和受限查询进程 | 策略宿主作为独立客户端，使用限定账户和能力的会话连接 `velod`，可以与服务同机或分机运行。研究进程使用同源 NautilusTrader 回测引擎、独立纸面账本和虚拟时钟，查询进程读取已发布的快照。 |
-| `edge-executor` 与 `cloud-api` | `edge-executor` 可辅助云端 `velod` 的部署和进程监管，交易命令和账户执行由 `velod` 处理。`cloud-api` 单独提供商业服务。执行域切换遵循显式交接流程。 |
+| 本机或云端 `velod` | 直接集成 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`，装配 `live_host`、`paper_sim`、`backtest_host`、`backtest_manager`、`bridge`、`strategy_supervisor`、`manual_desk`、`order_planner`、`risk_gate`、`intent_db`、`local`、`command`、`reporting`，并通过 `velo-venues` 接入交易所插件。实盘与在线 Paper 运行在单线程 `LocalSet`（`DISPATCHES_PER_YIELD = 64` 防止高频行情饿死 IPC），历史回测/回放运行在独立 OS 线程。服务退出后，场所仍可能有活动单，重启通过 SQLite `order_intents` 与 `native_order_attempts` 对账恢复。 |
+| `velo` CLI（及规划中的 M8 桌面壳） | `apps/cli` 通过显式 `--environment` 连接对应本地 IPC 端点，支持交互 REPL、本地别名、单次脚本调用与 `--watch` 全屏监看。后续 Tauri 桌面壳沿用同一协议。 |
+| `ts-strategy-host` 策略子进程 | `crates/ts-strategy-host` 为每个运行实例提供独立的 V8 + Oxc 沙箱与 `nautilus-indicators`，通过 `packages/strategy-sdk`（`@velo/strategy-sdk`）暴露同步查询、指标与异步交易 API（含 `ctx.trade.batch`），与 `velod` 进程及交易凭据严格隔离。 |
+| `edge-executor` 与 `cloud-api`（规划中） | 阶段 16～17 规划：`edge-executor` 辅助云端 `velod` 部署与监管，`cloud-api` 独立提供商业服务，执行权切换遵循显式交接流程。 |
 
-阶段 02 通过系统本地 IPC 交付并验证离线命令的请求与结果。接通账户执行后，客户端使用同一协议版本、命令封套和订阅游标，重连按原 `request_id` 查询，并按游标续订或重新取快照。阶段 09 验证独立策略客户端，阶段 16 在 TCP 上接入 TLS 1.3，验证服务端身份和配对的应用客户端身份。连接端点切换和账户执行权交接各有独立流程。[命令与运行设计](workspace-runtime.md) · [云端执行验收](../implementation/16-edge-execution.md)
+当前本地通信使用 `crates/velo-command` 定义的 IPC v7.0（8 字节定长头 + 最大 64 KiB JSON 帧），按当前 OS 用户与 `--environment`（及可选 `VELO_IPC_NAMESPACE`）隔离 Windows named pipe 或 Unix domain socket。阶段 16 规划在 TCP 上接入 TLS 1.3，沿用同样的有界分帧与协议模型。[命令与运行设计](workspace-runtime.md) · [云端执行验收](../implementation/16-edge-execution.md)
 
-`crates/engine-dylib` 集成锁定版本的 NautilusTrader 内核，提供 `velod` 所需的 Rust 接口。交易标识、价格、数量、金额与品种规则来自同一版本的 `nautilus-model`。配套构建固定 Rust 工具链、目标平台、依赖锁文件与启用特性。兼容性以使用原版 `velod` 运行独立重建的替换库为准。阶段 01 验证离线内核和库替换，阶段 07 在接入测试网适配器后复验，阶段 14 用正式候选安装包重复验证。[总体设计第 6.1 节](../velo_v2_0.md#61-nautilustrader-内核rust-动态链接与分发)
+`velod` 与 `velo-venues` 直接通过 Cargo 依赖锁定版本的 NautilusTrader `=0.69.0`（`high-precision`），通过 `[patch.crates-io]` 引入 `vendor/nautilus-hyperliquid`（Velo 生产钩子集中于 `src/velo.rs`）。交易标识、价格、数量、金额与品种规则统一复用 `nautilus-model`。历史阶段 01 曾通过 `crates/engine-dylib` 验证独立动态库边界；PR #4 将引擎整合进 `velod` + `velo-venues` 原生依赖并退役 `engine-dylib`，大幅简化构建、调试并消除跨 dylib 胶水层。对外分发时的上游源码与许可边界见[总体设计第 6.1 节](../velo_v2_0.md#61-nautilustrader-内核集成与分发)。
 
-首期 M3、M4、M5 可分别落在 `velod` 的 `market`、`execution`、`ledger` 模块，由账户执行器组合调用。存储模块提供事务机制，业务模块定义表的语义和变更规则。M6 的 TS 宿主及 `smart-orders` 负责计划，子单实际发送和预算扣占统一归 M4。M7 的录制器复用 M3 的事件格式，完整回测作业在研究进程运行。
+模块映射上，核心运行层（`apps/velod`、`apps/cli`、`crates/velo-command`、`crates/ts-strategy-host`）均**零直接依赖 Hyperliquid**，所有交易所能力均经 `crates/velo-venues` 的 `VenueRegistry`、`VenuePlugin`、`VenueExtension` 注入；`crates/replay` 保持纯流式 Parquet 解码与分块，不耦合任何具体执行线程。
 
 ## 跨模块契约
 
@@ -95,4 +101,4 @@ flowchart LR
 | 11～14 · 单所 UI | 10 通过后依次开发 VeloUI Schema 与模板、桌面组件、工作台扩展，再验证安装、升级和设备表现。UI 复用 CLI 已验证的协议和风控。 | 两个客户端查到同一账户修订；草稿预览零发单，慢窗口可恢复。14 的候选包在声明支持的设备和场所范围内具备可重放证据。 |
 | 15～18 · 多场所、云端执行与综合交付 | 14 通过后，15 的多交易所和 16 的云端连接及执行权交接可分别推进。17 在 15 后验租户、模板同步和费用结算，18 汇总已验收能力。 | 分场所列出能力与对账结果。在 Linux 云服务器上验证三类客户端的连接与重连，并核对本地和云端交接时的单一写入权。收费核对到授权与成交。18 用同一版本重跑跨模块剧本。 |
 
-CLI 阶段先用目标 OS 的命令行验证动态库加载与替换、交易所能力、终端预演与恢复。桌面设备的刷新、渲染和安装体验留到阶段 11～14 测量。90 天可作工期复盘窗口，是否进入下一阶段取决于 10 和 14 的签收结果。[交易执行设计](execution.md) · [路线图与验收指标](../velo_v2_0.md)
+CLI 阶段在目标 OS 的命令行验证 Nautilus 原生引擎集成、交易所能力、终端预演、风控对账与策略/回测闭环。桌面设备的刷新、渲染和安装体验留到阶段 11～14 测量。90 天可作工期复盘窗口，是否进入下一阶段取决于 10 和 14 的签收结果。[交易执行设计](execution.md) · [路线图与验收指标](../velo_v2_0.md)

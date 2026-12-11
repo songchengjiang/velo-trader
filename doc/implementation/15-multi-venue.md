@@ -4,7 +4,7 @@
 
 ## 开发任务
 
-1. **先做能力清单与录制样本。** 在 `crates/engine-dylib` 接入锁定版本的 NautilusTrader 适配器，并在 `apps/velod` 的场所注册表及测试夹具中增加两个场所。对锁定版本记下测试环境地址、鉴权方式、客户单号约束、精度/最小名义额、合约乘数、结算币、持仓模式、只减仓限制、私有回报键、分页与限频口径。每项关联官方接口和样本日期。能力探测或权限核验失败的账户保持只读；测试使用专门的交易凭据并排除划转、提现权限。[Bybit 下单规范](https://bybit-exchange.github.io/docs/v5/order/create-order) · [Binance USDⓈ-M 下单规范](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order)
+1. **先做能力清单与录制样本。** 在 `crates/velo-venues` 中接入锁定版本的 NautilusTrader Bybit/Binance 适配器，分别实现 `VenuePlugin` 与 `VenueExtension` 并在 `VenueRegistry::with_defaults` 注册，核心运行层（`velod`/`cli`/`velo-command`/`ts-strategy-host`）保持零直接交易所耦合。对锁定版本记下测试环境地址、鉴权方式、客户单号约束、精度/最小名义额、合约乘数、结算币、持仓模式、只减仓限制、私有回报键、分页与限频口径。每项关联官方接口和样本日期。能力探测或权限核验失败的账户保持只读；测试使用专门的交易凭据并排除划转、提现权限。[Bybit 下单规范](https://bybit-exchange.github.io/docs/v5/order/create-order) · [Binance USDⓈ-M 下单规范](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order)
 2. **复用领域模型，隔离协议差异。** M2 实现订阅/快照、发单、撤单、按客户单号查单和历史回补，输出类型化结果及原始错误码。M3 保存独立的品种版本，按场所规则同步盘口。M4 的额度、M5 的账本/游标均绑定 `(environment, venue, account)`；产品和持仓方向由合约与订单字段表达。首次先交付一种经验证的持仓模式，其他模式显式报不支持。对人工补单、强平、资金费和不同币种手续费单独归类；无稳定标识的事实保留待核对，禁止随意拼接时间戳去重。
 3. **区分网络确认与订单事实。** 明确拒绝进入拒单分支；异步受理后继续等待订单流、查单和成交。限频队列为撤单、减仓和对账留出预算。断线先恢复私有订阅并缓冲回报，再用重叠分页回补。核清该场所账户后单独恢复，另一个健康账户继续运行。Broker 标识、结算单与商业合同留给 17。
 4. **实现跨所视图与对冲接口。** 汇总页显示每条腿的场所、账户、原始数量、乘数、净基础币敞口、结算资产以及数据年龄。抵押品可用额留在所属账户；需要统一计价时显式给出汇率和时间。对冲父任务固定两边作用域、方向、最大残差与时限，每条腿使用独立稳定请求键。若一腿部分成交、另一腿拒绝，返回已知实仓、在途量和残余敞口；补单前须核清未知单并重新执行该账户风控。

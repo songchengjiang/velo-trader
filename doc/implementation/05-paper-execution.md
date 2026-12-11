@@ -1,6 +1,6 @@
 # 05 · 从 CLI 到纸面订单、风控和账户账本
 
-**前置：02、03、04。** 通过真实 CLI、本地服务和 `engine-dylib` 内的 NautilusTrader 模拟组件，用独立纸面账户跑完“预演 → 下单 → 部分成交 → 撤余 → 平仓”。复用 02 的本地 IPC 和命令解析、03 的 SQLite 事务、04 的定点行情。随账户写操作接通实际需要的授权与确认。接口和表的业务语义见[交易执行设计](../design/execution.md)，推进规则见[实施总表](README.md)。
+**前置：02、03、04。** 通过真实 CLI、`velod` 与内置 NautilusTrader 模拟组件（`apps/velod/src/paper_sim.rs` 中的 `VeloPaperExecClientFactory`，经 `LiveNodeBuilder::add_simulated_exec_client` 挂载 `SimulatedExchange` + `BacktestExecutionClient`），用独立纸面账户跑完“预演 → 下单 → 部分成交 → 撤余 → 平仓”。当前架构实现覆盖于 `apps/velod/tests/phase4_paper_node.rs` 与 `apps/velod/tests/phase4_e2e_backtest_replay_paper.rs`。接口和表的业务语义见[交易执行设计](../design/execution.md)，推进规则见[实施总表](README.md)。
 
 ## 实现顺序
 
