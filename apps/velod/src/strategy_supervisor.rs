@@ -71,7 +71,7 @@ use velo_command::{
 };
 
 use velod::{
-    backtest_host::MountedBacktestStrategy,
+    backtest_host::{MountedBacktestStrategy, validate_historical_instrument},
     bridge::{
         BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeLiveWaiters,
         BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, BufferedStrategyCommand,
@@ -1975,6 +1975,21 @@ fn answer_backtest_query(
     cache: Option<&Cache>,
     _jobs: Option<&BacktestJobManager>,
 ) -> Result<Value, CommandError> {
+    let selector = match &query {
+        StrategyQuery::Quote { instrument }
+        | StrategyQuery::Instrument { instrument }
+        | StrategyQuery::Balance { instrument }
+        | StrategyQuery::Positions { instrument }
+        | StrategyQuery::Orders { instrument }
+        | StrategyQuery::Order { instrument, .. }
+        | StrategyQuery::History { instrument }
+        | StrategyQuery::Fills { instrument, .. } => instrument.as_deref(),
+        _ => None,
+    };
+    if let Some(selector) = selector {
+        validate_historical_instrument(instrument, selector)?;
+    }
+
     let mut data = match query {
         StrategyQuery::Instrument { .. } => serde_json::to_value(instrument_to_info(instrument)),
         StrategyQuery::Instruments { .. } => serde_json::to_value(InstrumentPage {

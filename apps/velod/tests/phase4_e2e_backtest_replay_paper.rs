@@ -313,6 +313,69 @@ fn e2e_historical_equal_bounds_select_zero_frames() {
 }
 
 #[test]
+fn e2e_historical_queries_reject_other_instruments() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("selectors.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log(ctx.query.instrument().instrument);
+    ctx.log(ctx.query.instrument("btc").instrument);
+    ctx.log(ctx.query.instrument("BTC-USD-PERP.HYPERLIQUID").instrument);
+    const queries = {
+      instrument: () => ctx.query.instrument("ETH"),
+      quote: () => ctx.query.quote("ETH"),
+      balance: () => ctx.query.balance("ETH"),
+      positions: () => ctx.query.positions("ETH"),
+      orders: () => ctx.query.orders("ETH"),
+      order: () => ctx.query.order("123", "ETH"),
+      history: () => ctx.query.history("ETH"),
+      fills: () => ctx.query.fills({ instrument: "ETH" }),
+    };
+    for (const [name, query] of Object.entries(queries)) {
+      try {
+        query();
+        ctx.log(name + ": returned data");
+      } catch (error) {
+        ctx.log(name + ": " + error.code);
+      }
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    for environment in [Environment::Backtest, Environment::Replay] {
+        let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
+        let (_, start) = daemon.cli("strat start selectors for btc");
+        assert_eq!(
+            start["result"]["exchange"]["data"][0]["recent_logs"],
+            serde_json::json!([
+                "BTC-USD-PERP.HYPERLIQUID",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "instrument: unknown_instrument",
+                "quote: unknown_instrument",
+                "balance: unknown_instrument",
+                "positions: unknown_instrument",
+                "orders: unknown_instrument",
+                "order: unknown_instrument",
+                "history: unknown_instrument",
+                "fills: unknown_instrument",
+            ]),
+            "{environment}: {start}",
+        );
+        daemon.cli("query orders for btc");
+        daemon.cli_error("query orders for ETH", "unknown_instrument");
+        daemon.stop();
+    }
+}
+
+#[test]
 fn e2e_backtest_premount_strict_next_frame_same_ms_final_frame_and_queries() {
     const T0: i64 = 1_704_083_259_443;
     let dir = tempfile::tempdir().unwrap();
