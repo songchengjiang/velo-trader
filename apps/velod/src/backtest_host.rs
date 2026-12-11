@@ -12,7 +12,9 @@
 //!   `MessageBus`, communicating with the async daemon via channels and snapshots.
 
 use std::{
+    cell::Cell,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,14 +26,17 @@ use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
     engine::BacktestEngine,
 };
-use nautilus_common::actor::registry::try_get_actor_unchecked;
+use nautilus_common::{
+    actor::registry::try_get_actor_unchecked,
+    msgbus::{self, TypedHandler, switchboard},
+};
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
     enums::{BookType, OrderSide, PositionSide},
     events::AccountState,
-    identifiers::{AccountId, ClientOrderId, StrategyId, TraderId, Venue, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -384,8 +389,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut total_frames = 0u64;
     let mut first_time_ms: Option<u64> = None;
     let mut last_time_ms: Option<u64> = None;
-    let mut peak_equity = cfg.initial_balance.as_decimal();
-    let mut max_drawdown = Decimal::ZERO;
+    let max_drawdown = track_drawdown(&engine, instrument.id(), cfg.initial_balance.as_decimal());
     let mut stopped_reply: Option<oneshot::Sender<Result<BacktestStatus, CommandError>>> = None;
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
@@ -445,7 +449,6 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 engine.clear_data();
                 ran_any_chunk = true;
 
-                update_drawdown(&engine, venue, &mut peak_equity, &mut max_drawdown);
                 status_tx.send_modify(|s| {
                     s.frames = total_frames;
                     s.time_ms = last_time_ms;
@@ -579,7 +582,6 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 engine.clear_data();
                 ran_any_chunk = true;
 
-                update_drawdown(&engine, venue, &mut peak_equity, &mut max_drawdown);
                 let live_snap = capture_snapshot(
                     &engine,
                     venue,
@@ -588,7 +590,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     first_time_ms,
                     last_time_ms,
                     total_frames,
-                    max_drawdown,
+                    max_drawdown.get(),
                     &telemetries,
                 );
                 *snapshot.lock().unwrap() = live_snap;
@@ -614,7 +616,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         first_time_ms,
         last_time_ms,
         total_frames,
-        max_drawdown,
+        max_drawdown.get(),
         &telemetries,
     );
     let summary = final_snap.summary.clone();
@@ -652,33 +654,43 @@ fn to_replay_status(s: &BacktestStatus) -> ReplayStatus {
     }
 }
 
-fn update_drawdown(
+fn track_drawdown(
     engine: &BacktestEngine,
-    venue: Venue,
-    peak_equity: &mut Decimal,
-    max_drawdown: &mut Decimal,
-) {
-    let kernel = engine.kernel();
-    let cache = kernel.cache.borrow();
-    if let Some(account) = cache.account_for_venue(&venue) {
-        let total = account
-            .balance_total(Some(Currency::USDC()))
-            .map_or(Decimal::ZERO, |m| m.as_decimal());
-        let unreal = kernel
-            .portfolio
+    instrument_id: InstrumentId,
+    initial_equity: Decimal,
+) -> Rc<Cell<Decimal>> {
+    let cache = engine.kernel().cache.clone();
+    let portfolio = engine.kernel().portfolio.clone();
+    let peak_equity = Cell::new(initial_equity);
+    let max_drawdown = Rc::new(Cell::new(Decimal::ZERO));
+    let drawdown = max_drawdown.clone();
+    let venue = instrument_id.venue;
+    let currency = Currency::USDC();
+    let handler = TypedHandler::from(move |_: &QuoteTick| {
+        let Some(total) = cache.borrow().account_for_venue(&venue).map(|account| {
+            account
+                .balance_total(Some(currency))
+                .map_or(Decimal::ZERO, |m| m.as_decimal())
+        }) else {
+            return;
+        };
+        let unreal = portfolio
             .borrow_mut()
             .unrealized_pnls(&venue, None, None)
-            .and_then(|map| map.get(&Currency::USDC()).copied())
+            .and_then(|map| map.get(&currency).copied())
             .map_or(Decimal::ZERO, |m| m.as_decimal());
         let equity = total + unreal;
-        if equity > *peak_equity {
-            *peak_equity = equity;
-        }
-        let dd = (*peak_equity - equity).max(Decimal::ZERO);
-        if dd > *max_drawdown {
-            *max_drawdown = dd;
-        }
-    }
+        let peak = peak_equity.get().max(equity);
+        peak_equity.set(peak);
+        drawdown.set(drawdown.get().max(peak - equity));
+    });
+    // Each quote follows its book and runs after the portfolio's priority-10 quote handler.
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(instrument_id).into(),
+        handler,
+        None,
+    );
+    max_drawdown
 }
 
 #[expect(clippy::too_many_arguments)]

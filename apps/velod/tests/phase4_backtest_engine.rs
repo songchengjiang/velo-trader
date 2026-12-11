@@ -391,6 +391,69 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
     assert_eq!(snap.positions[0].quantity.as_decimal().normalize(), Decimal::new(4, 1));
 }
 
+#[test]
+fn backtest_drawdown_counts_intrachunk_price_changes() {
+    let dir = TempDir::new().unwrap();
+    let parquet = write_l2_parquet(
+        dir.path(),
+        "drawdown.parquet",
+        &[
+            (1000, "50000.0", "50001.0"),
+            (1500, "50000.0", "50001.0"),
+            (2000, "60000.0", "60001.0"),
+            (2000, "40000.0", "40001.0"),
+            (2500, "50000.0", "50001.0"),
+        ],
+    );
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument_id = decoder.instrument().id();
+    let trader_id = TraderId::from("TRADER-001");
+    let strategy_id = StrategyId::from("VELO-BT-DD");
+    let handler = ScriptedStrategy {
+        trader_id,
+        strategy_id,
+        instrument_id,
+        seen_frames: Arc::default(),
+        seen_fills: Arc::default(),
+        orders_on_frame: vec![(0, "ORD-DD".to_owned(), "0.1".to_owned(), Decimal::from(5001))],
+        frame_idx: 0,
+    };
+    let mut handle = BacktestHostHandle::spawn(
+        &VenueRegistry::with_defaults(),
+        decoder,
+        BacktestRunConfig {
+            job_id: 3,
+            trader_id,
+            venue: instrument_id.venue,
+            parquet_path: parquet,
+            from_ms: 1000,
+            to_ms: 3000,
+            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch { chunk_frames: 5 },
+            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            strategies: vec![MountedBacktestStrategy {
+                strategy_id,
+                subscriptions: BridgeSubscriptions {
+                    instrument_id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: vec![],
+                },
+                handler: Box::new(handler),
+                telemetry: BridgeTelemetry::default(),
+            }],
+        },
+    )
+    .unwrap();
+    let status = handle.wait_blocking();
+    assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+    let summary = status.summary.unwrap();
+    assert_eq!(summary.fill_count, 1);
+    assert_eq!(summary.max_drawdown, Decimal::from(2000));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() {
     let dir = TempDir::new().unwrap();
