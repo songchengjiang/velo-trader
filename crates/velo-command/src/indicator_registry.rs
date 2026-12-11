@@ -29,6 +29,10 @@ pub fn valid_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, b'-' | b'_'))
 }
 
+pub fn modules_in_directory(directory: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    typescript_files(directory, valid_name)
+}
+
 pub fn available_modules(workdir: Option<&Path>) -> io::Result<Vec<(String, PathBuf)>> {
     if let Some(root) = workdir {
         return typescript_files(&workspace_subdirectory(root, "indicators")?, valid_name);

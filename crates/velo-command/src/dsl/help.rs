@@ -180,10 +180,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         name: ActionKind::Resolve.as_str(),
         syntax: "resolve twap <attempt-seq> <twap-id|none> [for <symbol>]",
         description: "Explicitly resolve an unconfirmed OutcomeUnknown native TWAP attempt shown in `query pending` after operator verification against `query twap`. Pass the verified venue TWAP ID to bind it into tracked lifecycle/position-sync settlement, or `none` to confirm the venue never accepted the attempt.",
-        examples: &[
-            "resolve twap 1 123456",
-            "resolve twap 1 none",
-        ],
+        examples: &["resolve twap 1 123456", "resolve twap 1 none"],
     },
     CommandHelp {
         name: ActionKind::Halt.as_str(),
@@ -285,19 +282,6 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
             "replay account balance 10000.00",
             "replay status",
             "replay status --watch",
-        ],
-    },
-    CommandHelp {
-        name: ActionKind::Backtest.as_str(),
-        syntax: "backtest|bt input \"<Parquet path>\" [from|--from] <unix-ms> [to|--to] <unix-ms> [latency <ms>] | backtest account [balance] [USDC] <amount> | backtest <start|stop> | backtest status [--watch]",
-        description: "Configure and run a full-speed deterministic Nautilus BacktestEngine run against historical L2 Parquet data. Pre-mount TS strategies with strat start before running backtest start for zero missed frames.",
-        examples: &[
-            r#"backtest input "C:\Market Data\btc.parquet" from 1704067200000 to 1704153600000"#,
-            "backtest account 10000.00",
-            "backtest start",
-            "backtest stop",
-            "backtest status",
-            "backtest status --watch",
         ],
     },
     CommandHelp {

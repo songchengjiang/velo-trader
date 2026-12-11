@@ -26,15 +26,18 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    fmt,
+    fmt, io,
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use nautilus_common::actor::{DataActor, DataActorNative};
+use nautilus_common::{
+    actor::{DataActor, DataActorNative},
+    cache::Cache,
+};
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
@@ -139,7 +142,7 @@ pub struct BacktestStepOutput {
 }
 
 /// Synchronous callback interface driving a TS strategy (or test double) from `BridgeMode::Backtest`.
-pub trait BacktestStepHandler: Send + 'static {
+pub trait BacktestStepHandler: 'static {
     /// Processes one synchronous frame and returns commands to buffer for the next frame.
     fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput;
 
@@ -148,7 +151,7 @@ pub trait BacktestStepHandler: Send + 'static {
     fn on_step_with_cache(
         &mut self,
         input: BacktestStepInput,
-        _cache: &nautilus_common::cache::Cache,
+        _cache: &Cache,
     ) -> BacktestStepOutput {
         self.on_step(input)
     }
@@ -170,6 +173,26 @@ pub trait BacktestStepHandler: Send + 'static {
         _trailing_rejections: Vec<BacktestCommandRejection>,
     ) {
         self.on_finish(trailing_exec_events);
+    }
+}
+
+/// Single-init factory constructed on the caller's thread (`Send`) and invoked once on
+/// `BacktestEngine`'s dedicated OS thread to build a `!Send` [`BacktestStepHandler`]
+/// (such as an in-process V8 runtime) alongside its [`BridgeSubscriptions`].
+pub trait BacktestStepHandlerFactory: Send + 'static {
+    fn build_on_engine_thread(
+        self: Box<Self>,
+        cache_rc: Rc<RefCell<Cache>>,
+    ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)>;
+
+    /// Engine-thread entry point that also provides the host's external cancellation flag.
+    /// Defaults to delegating to [`Self::build_on_engine_thread`].
+    fn build_on_engine_thread_with_stop_flag(
+        self: Box<Self>,
+        cache_rc: Rc<RefCell<Cache>>,
+        _stop_flag: Arc<AtomicBool>,
+    ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
+        self.build_on_engine_thread(cache_rc)
     }
 }
 
@@ -1044,6 +1067,7 @@ impl DataActor for VeloStrategyBridge {
                     return Ok(());
                 }
                 let ts_ns = tick.ts_event.as_u64();
+                let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
                         handler,
@@ -1057,7 +1081,7 @@ impl DataActor for VeloStrategyBridge {
                         }
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
-                        handler.on_step(BacktestStepInput {
+                        let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
                             rejected_commands,
@@ -1065,7 +1089,9 @@ impl DataActor for VeloStrategyBridge {
                             quote: None,
                             trade: Some(*tick),
                             bar: None,
-                        })
+                        };
+                        let cache_ref = cache_rc.borrow();
+                        handler.on_step_with_cache(input, &cache_ref)
                     }
                     BridgeMode::Live { .. } => return Ok(()),
                 };
@@ -1091,6 +1117,7 @@ impl DataActor for VeloStrategyBridge {
             }
             BridgeMode::Backtest { .. } => {
                 let ts_ns = bar.ts_event.as_u64();
+                let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
                         handler,
@@ -1104,7 +1131,7 @@ impl DataActor for VeloStrategyBridge {
                         }
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
-                        handler.on_step(BacktestStepInput {
+                        let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
                             rejected_commands,
@@ -1112,7 +1139,9 @@ impl DataActor for VeloStrategyBridge {
                             quote: None,
                             trade: None,
                             bar: Some(*bar),
-                        })
+                        };
+                        let cache_ref = cache_rc.borrow();
+                        handler.on_step_with_cache(input, &cache_ref)
                     }
                     BridgeMode::Live { .. } => return Ok(()),
                 };

@@ -1,6 +1,6 @@
-mod backtest_manager;
 mod command;
 mod local;
+mod replay_manager;
 mod reporting;
 mod strategy_supervisor;
 
@@ -37,15 +37,15 @@ use velod::{
 };
 
 use crate::{
-    backtest_manager::BacktestJobManager,
     local::LocalBackend,
+    replay_manager::ReplayJobManager,
     reporting::{Reporter, report},
 };
 
 #[derive(Parser)]
 #[command(version, about = "Run the local Velo trading service")]
 struct Args {
-    /// Select the isolated environment (paper, testnet, mainnet, replay, or backtest).
+    /// Select the isolated environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     environment: Environment,
 
@@ -53,7 +53,7 @@ struct Args {
     #[arg(long)]
     offline: bool,
 
-    /// Enable exchange execution in testnet/mainnet or job submission in replay/backtest.
+    /// Enable exchange execution in testnet or mainnet.
     #[arg(long, conflicts_with = "offline")]
     execute: bool,
 
@@ -98,7 +98,7 @@ fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
 enum RunError {
     #[error("could not initialize historical engine: {0}")]
     Historical(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("--execute requires --environment testnet, mainnet, replay, or backtest")]
+    #[error("--execute requires --environment testnet, mainnet, or replay")]
     ExecutionEnvironment,
     #[error("--clear-risk-limits requires a live account with persisted limits")]
     ReplayClearRiskLimits,
@@ -159,7 +159,7 @@ fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
     match environment {
         Environment::Testnet => Some(VenueEnvironment::Testnet),
         Environment::Mainnet => Some(VenueEnvironment::Mainnet),
-        Environment::Paper | Environment::Replay | Environment::Backtest => None,
+        Environment::Paper | Environment::Replay => None,
     }
 }
 
@@ -304,11 +304,7 @@ fn run(args: Args) -> Result<(), RunError> {
     let registry = Arc::new(VenueRegistry::with_defaults());
     let primary_venue = registry.default_venue();
 
-    if matches!(
-        args.environment,
-        Environment::Replay | Environment::Backtest
-    ) && args.clear_risk_limits
-    {
+    if args.environment == Environment::Replay && args.clear_risk_limits {
         return Err(RunError::ReplayClearRiskLimits);
     }
 
@@ -326,11 +322,7 @@ fn run(args: Args) -> Result<(), RunError> {
     let max_order_modify_rate =
         resolve_rate_limit(args.max_order_modify_rate, "VELO_MAX_ORDER_MODIFY_RATE")?;
 
-    let credentials = if args.execute
-        && !matches!(
-            args.environment,
-            Environment::Replay | Environment::Backtest
-        ) {
+    let credentials = if args.execute && args.environment != Environment::Replay {
         let env = live_env.ok_or(RunError::ExecutionEnvironment)?;
         let creds = CredentialsStore::new()
             .load(primary_venue, env, &AccountProfile::default())
@@ -343,7 +335,7 @@ fn run(args: Args) -> Result<(), RunError> {
     let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let uses_live_node = match args.environment {
-        Environment::Backtest | Environment::Replay => false,
+        Environment::Replay => false,
         Environment::Paper => !args.offline || paper_fixture_sim,
         Environment::Testnet | Environment::Mainnet => !args.offline,
     };
@@ -390,12 +382,10 @@ fn run(args: Args) -> Result<(), RunError> {
         let shutdown = wait_for_shutdown(signals, stdin_eof);
 
         match args.environment {
-            Environment::Backtest | Environment::Replay => {
+            Environment::Replay => {
                 let jobs = Arc::new(
-                    BacktestJobManager::new(
-                        args.environment,
+                    ReplayJobManager::new(
                         Arc::clone(&registry),
-                        args.execute,
                         reports.clone(),
                         args.max_order_notional,
                         args.max_market_exposure,

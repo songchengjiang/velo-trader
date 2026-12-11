@@ -125,7 +125,7 @@ pub(crate) fn unconfigured_account(environment: Environment, action: &str) -> Co
     let code = match environment {
         Environment::Mainnet => "mainnet_account_not_configured",
         Environment::Testnet => "testnet_account_not_configured",
-        Environment::Paper | Environment::Replay | Environment::Backtest => {
+        Environment::Paper | Environment::Replay => {
             return CommandError::new(
                 "account_not_configured",
                 "Account queries require an exchange account connection",

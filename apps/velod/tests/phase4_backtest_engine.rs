@@ -48,6 +48,7 @@ use velo_venues::{
 use velod::{
     backtest_host::{
         BacktestHostHandle, BacktestRunConfig, BacktestRunMode, MountedBacktestStrategy,
+        MountedHandler,
     },
     bridge::{
         BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeSubscriptions,
@@ -125,9 +126,7 @@ fn write_l2_parquet(dir: &Path, name: &str, rows: &[(i64, &str, &str)]) -> PathB
             sb.field_builder::<StringBuilder>(1)
                 .unwrap()
                 .append_value("5.00000");
-            sb.field_builder::<Int32Builder>(2)
-                .unwrap()
-                .append_value(1);
+            sb.field_builder::<Int32Builder>(2).unwrap().append_value(1);
             sb.append(true);
             side.append(true);
         }
@@ -141,9 +140,7 @@ fn write_l2_parquet(dir: &Path, name: &str, rows: &[(i64, &str, &str)]) -> PathB
             sb.field_builder::<StringBuilder>(1)
                 .unwrap()
                 .append_value("5.00000");
-            sb.field_builder::<Int32Builder>(2)
-                .unwrap()
-                .append_value(1);
+            sb.field_builder::<Int32Builder>(2).unwrap().append_value(1);
             sb.append(true);
             side.append(true);
         }
@@ -151,13 +148,19 @@ fn write_l2_parquet(dir: &Path, name: &str, rows: &[(i64, &str, &str)]) -> PathB
     }
 
     let levels_arr = row_b.finish();
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(times), Arc::new(levels_arr)])
-        .unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(times), Arc::new(levels_arr)],
+    )
+    .unwrap();
     let file = File::create(&path).unwrap();
     let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let _ = (StringArray::from(Vec::<&str>::new()), StructArray::new_empty_fields(0, None));
+    let _ = (
+        StringArray::from(Vec::<&str>::new()),
+        StructArray::new_empty_fields(0, None),
+    );
     path
 }
 
@@ -225,7 +228,9 @@ impl BacktestStepHandler for ScriptedStrategy {
                     .push((fill.client_order_id.to_string(), fill.last_px.as_decimal()));
             }
         }
-        let ask_px = input.quote.map_or(Decimal::ZERO, |q| q.ask_price.as_decimal());
+        let ask_px = input
+            .quote
+            .map_or(Decimal::ZERO, |q| q.ask_price.as_decimal());
         self.seen_frames
             .lock()
             .unwrap()
@@ -290,21 +295,52 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
         seen_frames: Arc::clone(&seen_frames),
         seen_fills: Arc::clone(&seen_fills),
         orders_on_frame: vec![
-            (0, "ORD-F0".to_owned(), "0.10000".to_owned(), Decimal::from(5_000)),
-            (1, "ORD-CROSSBATCH".to_owned(), "0.10000".to_owned(), Decimal::from(5_000)),
-            (2, "ORD-SAMEMS".to_owned(), "0.10000".to_owned(), Decimal::from(5_000)),
+            (
+                0,
+                "ORD-F0".to_owned(),
+                "0.10000".to_owned(),
+                Decimal::from(5_000),
+            ),
+            (
+                1,
+                "ORD-CROSSBATCH".to_owned(),
+                "0.10000".to_owned(),
+                Decimal::from(5_000),
+            ),
+            (
+                2,
+                "ORD-SAMEMS".to_owned(),
+                "0.10000".to_owned(),
+                Decimal::from(5_000),
+            ),
             // At frame 3, existing open position is 0.3 BTC (~15,000 USD). With max_market_exposure = 22,000:
             // ORD-RISK1 (5,000 -> total 20,000 <= 22,000) is ADMITTED and reserved;
             // ORD-RISK2 (5,000 -> total 25,000 > 22,000) MUST BE DENIED by RiskAdmissionGate reservation!
-            (3, "ORD-RISK1".to_owned(), "0.10000".to_owned(), Decimal::from(5_000)),
-            (3, "ORD-RISK2".to_owned(), "0.10000".to_owned(), Decimal::from(5_000)),
-            (5, "ORD-FINAL".to_owned(), "0.01000".to_owned(), Decimal::from(500)),
+            (
+                3,
+                "ORD-RISK1".to_owned(),
+                "0.10000".to_owned(),
+                Decimal::from(5_000),
+            ),
+            (
+                3,
+                "ORD-RISK2".to_owned(),
+                "0.10000".to_owned(),
+                Decimal::from(5_000),
+            ),
+            (
+                5,
+                "ORD-FINAL".to_owned(),
+                "0.01000".to_owned(),
+                Decimal::from(500),
+            ),
         ],
         frame_idx: 0,
     };
 
     let registry = VenueRegistry::with_defaults();
-    let risk_gate = RiskAdmissionGate::in_memory(Some(Decimal::from(10_000)), Some(Decimal::from(22_000)));
+    let risk_gate =
+        RiskAdmissionGate::in_memory(Some(Decimal::from(10_000)), Some(Decimal::from(22_000)));
     let telemetry = BridgeTelemetry::default();
 
     let mut handle = BacktestHostHandle::spawn(
@@ -323,14 +359,16 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
             risk_gate,
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: strat_id,
-                subscriptions: BridgeSubscriptions {
-                    instrument_id: inst_id,
-                    quotes: true,
-                    trades: false,
-                    book_deltas: true,
-                    bar_types: vec![],
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id: inst_id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                    handler: Box::new(handler),
                 },
-                handler: Box::new(handler),
                 telemetry: telemetry.clone(),
             }],
         },
@@ -385,14 +423,19 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
     assert_eq!(strat_fills.len(), 4);
 
     // 4. Verify Final-Frame unsubmitted command is counted and NEVER phantom-filled!
-    let summary = final_status.summary.expect("BacktestSummary must be populated");
+    let summary = final_status
+        .summary
+        .expect("BacktestSummary must be populated");
     assert_eq!(summary.frames, 6);
     assert_eq!(summary.fill_count, 4);
     assert_eq!(summary.pending_unsubmitted_commands, 1);
     assert!(summary.final_balance.is_some());
     assert!(summary.final_equity.is_some());
     assert_eq!(snap.positions.len(), 1);
-    assert_eq!(snap.positions[0].quantity.as_decimal().normalize(), Decimal::new(4, 1));
+    assert_eq!(
+        snap.positions[0].quantity.as_decimal().normalize(),
+        Decimal::new(4, 1)
+    );
 }
 
 #[test]
@@ -526,14 +569,16 @@ fn run_drawdown_fixture(
             risk_gate: RiskAdmissionGate::in_memory(None, None),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id,
-                subscriptions: BridgeSubscriptions {
-                    instrument_id,
-                    quotes: true,
-                    trades: false,
-                    book_deltas: true,
-                    bar_types: vec![],
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                    handler: Box::new(handler),
                 },
-                handler: Box::new(handler),
                 telemetry: BridgeTelemetry::default(),
             }],
         },
@@ -616,9 +661,10 @@ async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() 
     let resumed = handle.resume().await.unwrap();
     assert_eq!(resumed.state, ReplayState::Running);
 
-    let final_status = tokio::task::spawn_blocking(move || (handle.wait_blocking(), handle.snapshot()))
-        .await
-        .unwrap();
+    let final_status =
+        tokio::task::spawn_blocking(move || (handle.wait_blocking(), handle.snapshot()))
+            .await
+            .unwrap();
     assert_eq!(final_status.0.state, ReplayState::Completed);
     assert_eq!(final_status.0.frames, 5);
     assert!(
@@ -756,14 +802,16 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
             risk_gate: RiskAdmissionGate::in_memory(None, None),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: sid,
-                subscriptions: BridgeSubscriptions {
-                    instrument_id: inst_id,
-                    quotes: true,
-                    trades: false,
-                    book_deltas: true,
-                    bar_types: vec![],
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id: inst_id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                    handler: Box::new(handler),
                 },
-                handler: Box::new(handler),
                 telemetry: BridgeTelemetry::default(),
             }],
         },

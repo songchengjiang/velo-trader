@@ -98,6 +98,73 @@ pub fn stage_source(name: &str, workdir: Option<&Path>) -> io::Result<(StagedStr
     Ok((staged, format!("{:x}", Sha256::digest(bytes))))
 }
 
+/// Reads, validates (256 KiB cap), hashes (SHA-256), and stages a direct strategy `.ts` file
+/// path and an optional custom indicators directory for headless `velo-runner run`.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if `source_path` is not a readable regular file, exceeds
+/// [`MAX_SOURCE_BYTES`], or if `indicators_dir` is provided and cannot be read/validated.
+pub fn stage_strategy_file(
+    source_path: &Path,
+    indicators_dir: Option<&Path>,
+) -> io::Result<(StagedStrategy, String)> {
+    let path = source_path.canonicalize()?;
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Strategy source is not a regular file: {}", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    File::open(&path)?
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Strategy source exceeds 256 KiB",
+        ));
+    }
+    let mut source = tempfile::Builder::new()
+        .prefix("velo-strategy-")
+        .suffix(".ts")
+        .tempfile()?;
+    source.write_all(&bytes)?;
+    source.flush()?;
+
+    let indicators = if let Some(dir) = indicators_dir {
+        let canonical = dir.canonicalize()?;
+        if !canonical.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Indicators path is not a directory: {}",
+                    canonical.display()
+                ),
+            ));
+        }
+        let modules = indicator_registry::modules_in_directory(&canonical)?;
+        if modules.is_empty() {
+            None
+        } else {
+            let snapshot = tempfile::Builder::new()
+                .prefix("velo-indicators-")
+                .tempdir()?;
+            for (name, mod_path) in modules {
+                let module = indicator_registry::read_module(&mod_path)?;
+                fs::write(snapshot.path().join(format!("{name}.ts")), module)?;
+            }
+            Some(snapshot)
+        }
+    } else {
+        None
+    };
+
+    let staged = StagedStrategy { source, indicators };
+    Ok((staged, format!("{:x}", Sha256::digest(bytes))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

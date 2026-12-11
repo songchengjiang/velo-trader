@@ -1,8 +1,11 @@
-//! Unified job manager for `--environment backtest` and `--environment replay`,
-//! backed by Nautilus `BacktestEngine` ([`crate::backtest_host::BacktestHostHandle`]).
+//! Replay job manager for `--environment replay`, backed by Nautilus `BacktestEngine`
+//! ([`velod::backtest_host::BacktestHostHandle`]).
 //!
 //! Zero direct Hyperliquid coupling: resolves simulated venue configuration through
 //! [`velo_venues::VenueRegistry`] and historical decoders through [`velo_replay::default_decoder_for_venue`].
+//!
+//! Local `replay` operates strictly on local Parquet data with zero exchange connection or capital
+//! risk, so it does not require `--execute`.
 
 use std::{
     path::{Path, PathBuf},
@@ -20,20 +23,19 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::sync::Mutex;
 use velo_command::{
-    dsl::{BacktestCommand, BacktestInput, CompiledCommand, ReplayCommand, ReplayInput},
+    dsl::{CompiledCommand, ReplayCommand, ReplayInput},
     protocol::{
-        BacktestStatus, CommandError, CommandResult, Environment, ExchangeResult, InstrumentInfo,
-        InstrumentPage, MarketProduct, PendingOrders, RecoveryState, RecoveryStatus, ReplayState,
-        ReplayStatus,
+        CommandError, CommandResult, Environment, ExchangeResult, InstrumentInfo, InstrumentPage,
+        MarketProduct, PendingOrders, RecoveryState, RecoveryStatus, ReplayState, ReplayStatus,
     },
 };
-use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader};
+use velo_replay::ReplayReader;
 use velo_venues::VenueRegistry;
 
 use velod::{
     backtest_host::{
-        BacktestHostHandle, BacktestRunConfig, BacktestRunMode, BacktestSnapshot,
-        MountedBacktestStrategy, validate_historical_instrument,
+        BacktestHostHandle, BacktestRunConfig, BacktestRunMode, BacktestRunStatus,
+        BacktestSnapshot, MountedBacktestStrategy, validate_historical_instrument,
     },
     risk_gate::RiskAdmissionGate,
 };
@@ -48,25 +50,22 @@ struct ConfiguredInput {
     from_ms: u64,
     to_ms: u64,
     speed: Decimal,
-    latency_ms: u64,
 }
 
 struct InnerState {
     input: Option<ConfiguredInput>,
     initial_balance: Money,
     active: Option<Arc<BacktestHostHandle>>,
-    last_status: Option<BacktestStatus>,
+    last_status: Option<BacktestRunStatus>,
     last_snapshot: Option<BacktestSnapshot>,
     pre_mounted: Vec<MountedBacktestStrategy>,
 }
 
-/// Manages configured inputs, pre-mounted TS strategies, active `BacktestEngine` jobs,
-/// and cached snapshots for `--environment backtest` and `--environment replay`.
-pub struct BacktestJobManager {
-    environment: Environment,
+/// Manages configured inputs, pre-mounted TS strategies, active `BacktestEngine` replay jobs,
+/// and cached snapshots for `--environment replay`.
+pub struct ReplayJobManager {
     venue: Venue,
     registry: Arc<VenueRegistry>,
-    execute_enabled: bool,
     reports: Reports,
     risk_gate: Arc<RiskAdmissionGate>,
     default_instrument: InstrumentAny,
@@ -74,11 +73,9 @@ pub struct BacktestJobManager {
     state: Mutex<InnerState>,
 }
 
-impl BacktestJobManager {
+impl ReplayJobManager {
     pub fn new(
-        environment: Environment,
         registry: Arc<VenueRegistry>,
-        execute_enabled: bool,
         reports: Reports,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
@@ -92,10 +89,8 @@ impl BacktestJobManager {
             max_market_exposure,
         ));
         Ok(Self {
-            environment,
             venue,
             registry,
-            execute_enabled,
             reports,
             risk_gate,
             default_instrument,
@@ -117,8 +112,8 @@ impl BacktestJobManager {
         Ok(self.default_instrument.clone())
     }
 
-    /// Mounts a TS strategy either into the pre-mount queue (before `start`, zero missed frames)
-    /// or dynamically into an active/paused replay engine.
+    /// Mounts a TS strategy either into the pre-mount queue (before `replay start`, zero missed
+    /// frames) or dynamically into an active/paused replay engine.
     pub async fn mount_strategy(
         &self,
         strategy: MountedBacktestStrategy,
@@ -144,23 +139,6 @@ impl BacktestJobManager {
         Ok(())
     }
 
-    /// Handles `backtest ...` / `bt ...` commands (`--environment backtest`).
-    pub async fn handle_backtest(
-        &self,
-        command: &BacktestCommand,
-    ) -> Result<BacktestStatus, CommandError> {
-        match command {
-            BacktestCommand::Input { spec } => self.configure_backtest_input(spec).await,
-            BacktestCommand::Account { balance_usdc } => {
-                self.configure_balance(*balance_usdc).await?;
-                Ok(self.current_backtest_status().await)
-            }
-            BacktestCommand::Start => self.start_job(false).await,
-            BacktestCommand::Stop => self.stop_job().await,
-            BacktestCommand::Status { .. } => Ok(self.current_backtest_status().await),
-        }
-    }
-
     /// Handles `replay ...` commands (`--environment replay`).
     pub async fn handle_replay(
         &self,
@@ -169,89 +147,36 @@ impl BacktestJobManager {
         match command {
             ReplayCommand::Status { .. } => Ok(self.current_replay_status().await),
             ReplayCommand::Input { spec } => {
-                self.require_replay_execute()?;
                 let st = self.configure_replay_input(spec).await?;
                 Ok(to_replay_status(&st))
             }
             ReplayCommand::Account { balance_usdc } => {
-                self.require_replay_execute()?;
                 self.configure_balance(*balance_usdc).await?;
                 Ok(self.current_replay_status().await)
             }
             ReplayCommand::Start => {
-                self.require_replay_execute()?;
-                let st = self.start_job(true).await?;
+                let st = self.start_job().await?;
                 Ok(to_replay_status(&st))
             }
             ReplayCommand::Pause => {
-                self.require_replay_execute()?;
                 let handle = self.active_handle().await?;
                 handle.pause().await
             }
             ReplayCommand::Resume => {
-                self.require_replay_execute()?;
                 let handle = self.active_handle().await?;
                 handle.resume().await
             }
             ReplayCommand::Stop => {
-                self.require_replay_execute()?;
                 let st = self.stop_job().await?;
                 Ok(to_replay_status(&st))
             }
         }
     }
 
-    fn require_replay_execute(&self) -> Result<(), CommandError> {
-        if self.environment == Environment::Replay && !self.execute_enabled {
-            return Err(CommandError::new(
-                "replay_execution_disabled",
-                "Start velod with --environment replay --execute to run replay jobs",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn configure_backtest_input(
-        &self,
-        input: &BacktestInput,
-    ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to)
-            .await?;
-        let mut st = self.state.lock().await;
-        if let Some(active) = &st.active
-            && matches!(
-                active.backtest_status().state,
-                ReplayState::Running | ReplayState::Paused
-            )
-        {
-            return Err(CommandError::new(
-                "backtest_already_running",
-                "Stop the running backtest before changing its input",
-            ));
-        }
-        st.input = Some(ConfiguredInput {
-            path: input.path.clone(),
-            from_ms: input.from,
-            to_ms: input.to,
-            speed: Decimal::ONE,
-            latency_ms: input.latency_ms,
-        });
-        Ok(BacktestStatus {
-            state: ReplayState::Idle,
-            job_id: None,
-            frames: 0,
-            time_ms: None,
-            error: None,
-            configured_initial_balance: Some(st.initial_balance),
-            job_initial_balance: None,
-            summary: None,
-        })
-    }
-
     async fn configure_replay_input(
         &self,
         input: &ReplayInput,
-    ) -> Result<BacktestStatus, CommandError> {
+    ) -> Result<BacktestRunStatus, CommandError> {
         self.validate_input(&input.path, input.from, input.to)
             .await?;
         if input.speed <= Decimal::ZERO {
@@ -277,15 +202,14 @@ impl BacktestJobManager {
             from_ms: input.from,
             to_ms: input.to,
             speed: input.speed,
-            latency_ms: 0,
         });
         st.active = None;
         st.last_status = None;
         st.last_snapshot = None;
-        Ok(BacktestStatus {
+        Ok(BacktestRunStatus {
             state: ReplayState::Ready,
             configured_initial_balance: Some(st.initial_balance),
-            ..BacktestStatus::default()
+            ..BacktestRunStatus::default()
         })
     }
 
@@ -336,34 +260,22 @@ impl BacktestJobManager {
         Ok(())
     }
 
-    async fn start_job(&self, replay_mode: bool) -> Result<BacktestStatus, CommandError> {
+    async fn start_job(&self) -> Result<BacktestRunStatus, CommandError> {
         let (input, initial_balance, strategies) = {
             let mut st = self.state.lock().await;
             if let Some(active) = &st.active {
                 let s = active.backtest_status();
                 if matches!(s.state, ReplayState::Running | ReplayState::Paused) {
                     return Err(CommandError::new(
-                        if replay_mode {
-                            "replay_already_running"
-                        } else {
-                            "backtest_already_running"
-                        },
-                        "A job is already active; stop it before starting another",
+                        "replay_already_running",
+                        "A replay job is already active; stop it before starting another",
                     ));
                 }
             }
             let input = st.input.clone().ok_or_else(|| {
                 CommandError::new(
-                    if replay_mode {
-                        "replay_input_required"
-                    } else {
-                        "backtest_input_required"
-                    },
-                    if replay_mode {
-                        "Configure an input Parquet file with `replay input <path> from <ms> to <ms>` first"
-                    } else {
-                        "Configure an input Parquet file with `backtest input <path> from <ms> to <ms>` first"
-                    },
+                    "replay_input_required",
+                    "Configure an input Parquet file with `replay input <path> from <ms> to <ms>` first",
                 )
             })?;
             let strategies = std::mem::take(&mut st.pre_mounted);
@@ -373,35 +285,23 @@ impl BacktestJobManager {
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let decoder = velo_replay::default_decoder_for_venue(self.venue)
             .map_err(|e| CommandError::new("replay_init_failed", e.to_string()))?;
-        let mode = if replay_mode {
-            BacktestRunMode::Replay { speed: input.speed }
-        } else {
-            BacktestRunMode::Batch {
-                chunk_frames: DEFAULT_CHUNK_FRAMES,
-            }
-        };
-        let trader_id = TraderId::from(if replay_mode {
-            "TRADER-REPLAY"
-        } else {
-            "TRADER-BT"
-        });
         let run_cfg = BacktestRunConfig {
             job_id,
-            trader_id,
+            trader_id: TraderId::from("TRADER-REPLAY"),
             venue: self.venue,
             parquet_path: input.path,
             from_ms: input.from_ms,
             to_ms: input.to_ms,
             initial_balance,
-            mode,
+            mode: BacktestRunMode::Replay { speed: input.speed },
             risk_gate: (*self.risk_gate).clone(),
             strategies,
-            latency_ms: input.latency_ms,
+            latency_ms: 0,
         };
 
         let handle = Arc::new(
             BacktestHostHandle::spawn(&self.registry, decoder, run_cfg)
-                .map_err(|e| CommandError::new("backtest_start_failed", e.to_string()))?,
+                .map_err(|e| CommandError::new("replay_start_failed", e.to_string()))?,
         );
         let initial_status = handle.backtest_status();
         let mut status_rx = handle.subscribe_status();
@@ -412,10 +312,9 @@ impl BacktestJobManager {
             st.last_snapshot = Some(handle.snapshot());
         }
 
-        // Spawn a lightweight completion watcher to report `replay_finished` / `backtest_finished`.
+        // Spawn a lightweight completion watcher to report `replay_finished`.
         let reports = self.reports.clone();
         let handle_watch = Arc::clone(&handle);
-        let env = self.environment;
         tokio::task::spawn_local(async move {
             loop {
                 let s = status_rx.borrow().clone();
@@ -424,23 +323,13 @@ impl BacktestJobManager {
                     ReplayState::Completed | ReplayState::Stopped | ReplayState::Failed
                 ) {
                     let snap = handle_watch.snapshot();
-                    let event_name = if env == Environment::Replay {
-                        "replay_finished"
-                    } else {
-                        "backtest_finished"
-                    };
-                    let net_pnl_money = Money::from_decimal(
-                        snap.summary.realized_pnl,
-                        Currency::USDC(),
-                    )
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|_| format!("{} USDC", snap.summary.realized_pnl));
-                    let comm_money = Money::from_decimal(
-                        snap.summary.total_fees,
-                        Currency::USDC(),
-                    )
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|_| format!("{} USDC", snap.summary.total_fees));
+                    let net_pnl_money =
+                        Money::from_decimal(snap.summary.realized_pnl, Currency::USDC())
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|_| format!("{} USDC", snap.summary.realized_pnl));
+                    let comm_money = Money::from_decimal(snap.summary.total_fees, Currency::USDC())
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|_| format!("{} USDC", snap.summary.total_fees));
                     let summary_json = serde_json::json!({
                         "account": snap.account,
                         "net_realized_pnl": net_pnl_money,
@@ -451,9 +340,8 @@ impl BacktestJobManager {
                         "pending_unsubmitted_commands": snap.summary.pending_unsubmitted_commands,
                     });
                     let payload = serde_json::json!({
-                        "event": event_name,
+                        "event": "replay_finished",
                         "status": to_replay_status(&s),
-                        "backtest_status": s,
                         "summary": summary_json,
                     });
                     reports.send(Report::Replay(payload));
@@ -468,13 +356,13 @@ impl BacktestJobManager {
         Ok(initial_status)
     }
 
-    async fn stop_job(&self) -> Result<BacktestStatus, CommandError> {
+    async fn stop_job(&self) -> Result<BacktestRunStatus, CommandError> {
         let active = {
             let st = self.state.lock().await;
             st.active.clone()
         };
         let Some(handle) = active else {
-            return Ok(self.current_backtest_status().await);
+            return Ok(self.current_status().await);
         };
         // The handle already retains its terminal snapshot. A new input can replace it
         // before this stop reply returns to its caller.
@@ -483,12 +371,12 @@ impl BacktestJobManager {
 
     async fn active_handle(&self) -> Result<Arc<BacktestHostHandle>, CommandError> {
         let st = self.state.lock().await;
-        st.active.clone().ok_or_else(|| {
-            CommandError::new("replay_not_active", "No active replay or backtest job")
-        })
+        st.active
+            .clone()
+            .ok_or_else(|| CommandError::new("replay_not_active", "No active replay job"))
     }
 
-    async fn current_backtest_status(&self) -> BacktestStatus {
+    async fn current_status(&self) -> BacktestRunStatus {
         let mut st = self.state.lock().await;
         if let Some(handle) = &st.active {
             let mut s = handle.backtest_status();
@@ -502,19 +390,19 @@ impl BacktestJobManager {
             s.configured_initial_balance = Some(st.initial_balance);
             return s;
         }
-        BacktestStatus {
-            state: if self.environment == Environment::Replay && st.input.is_some() {
+        BacktestRunStatus {
+            state: if st.input.is_some() {
                 ReplayState::Ready
             } else {
                 ReplayState::Idle
             },
             configured_initial_balance: Some(st.initial_balance),
-            ..BacktestStatus::default()
+            ..BacktestRunStatus::default()
         }
     }
 
     async fn current_replay_status(&self) -> ReplayStatus {
-        let st = self.current_backtest_status().await;
+        let st = self.current_status().await;
         to_replay_status(&st)
     }
 
@@ -524,10 +412,12 @@ impl BacktestJobManager {
         if let Some(handle) = &st.active {
             return handle.snapshot();
         }
-        st.last_snapshot.clone().unwrap_or_else(|| BacktestSnapshot {
-            instrument: Some(self.default_instrument.clone()),
-            ..BacktestSnapshot::default()
-        })
+        st.last_snapshot
+            .clone()
+            .unwrap_or_else(|| BacktestSnapshot {
+                instrument: Some(self.default_instrument.clone()),
+                ..BacktestSnapshot::default()
+            })
     }
 
     /// Executes a CLI/strategy `query` or `use` or manual replay trading command.
@@ -620,7 +510,7 @@ impl BacktestJobManager {
                         let account = snap.account.ok_or_else(|| {
                             CommandError::new(
                                 "account_not_configured",
-                                "Start a backtest or replay job to initialize the simulated account",
+                                "Start a replay job to initialize the simulated account",
                             )
                         })?;
                         result.exchange = Some(ExchangeResult::Account(account));
@@ -654,8 +544,7 @@ impl BacktestJobManager {
                         })?;
                         let found = snap.orders.into_iter().find(|o| {
                             o.venue_order_id.as_str() == id
-                                || o.client_order_id
-                                    .is_some_and(|cid| cid.as_str() == id)
+                                || o.client_order_id.is_some_and(|cid| cid.as_str() == id)
                         });
                         result.exchange = Some(ExchangeResult::OrderStatus(found));
                     }
@@ -694,7 +583,10 @@ impl BacktestJobManager {
                     other => {
                         return Err(CommandError::new(
                             "unsupported_query",
-                            format!("Unsupported query target {other:?} in {}", self.environment),
+                            format!(
+                                "Unsupported query target {other:?} in {}",
+                                Environment::Replay
+                            ),
                         ));
                     }
                 }
@@ -719,7 +611,7 @@ impl BacktestJobManager {
     }
 }
 
-fn to_replay_status(s: &BacktestStatus) -> ReplayStatus {
+fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
     ReplayStatus {
         state: s.state,
         job_id: s.job_id,

@@ -12,7 +12,7 @@ fn backtest_shorthand_takes_precedence_over_saved_aliases() {
         Command::new(env!("CARGO_BIN_EXE_velo"))
             .env("VELO_ALIASES_FILE", &aliases)
             .env("VELO_IPC_NAMESPACE", &namespace)
-            .args(["--environment", "backtest", expression])
+            .args(["--environment", "paper", expression])
             .output()
             .unwrap()
     };
@@ -22,12 +22,19 @@ fn backtest_shorthand_takes_precedence_over_saved_aliases() {
         r#"{"bt":"query risk","peek":"query instruments"}"#,
     )
     .unwrap();
-    let canonical = cli("backtest status");
-    let shorthand = cli("bt status");
-    assert_eq!(shorthand.status, canonical.status);
-    assert_eq!(
-        String::from_utf8(shorthand.stderr).unwrap(),
-        String::from_utf8(canonical.stderr).unwrap(),
+
+    // Interactive `--environment backtest` is removed and guides users to `velo backtest run`.
+    let removed_env = Command::new(env!("CARGO_BIN_EXE_velo"))
+        .env("VELO_ALIASES_FILE", &aliases)
+        .env("VELO_IPC_NAMESPACE", &namespace)
+        .args(["--environment", "backtest", "query risk"])
+        .output()
+        .unwrap();
+    assert!(!removed_env.status.success());
+    assert!(
+        String::from_utf8(removed_env.stderr)
+            .unwrap()
+            .contains("velo backtest run")
     );
 
     let rejected = cli("alias Bt query risk");

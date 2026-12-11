@@ -191,7 +191,7 @@ pub fn legacy_cwd_intent_db_path(cwd: &Path, environment: Environment) -> Option
     match environment {
         Environment::Testnet => Some(cwd.join(".velo-testnet.sqlite3")),
         Environment::Mainnet => Some(cwd.join(".velo-mainnet.sqlite3")),
-        Environment::Paper | Environment::Replay | Environment::Backtest => None,
+        Environment::Paper | Environment::Replay => None,
     }
 }
 

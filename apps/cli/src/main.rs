@@ -5,10 +5,12 @@ mod output;
 mod strategy_watch;
 
 use std::{
+    env,
     error::Error,
+    ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
@@ -19,8 +21,8 @@ use nautilus_model::enums::OrderStatus;
 use tokio::{sync::oneshot, time::timeout};
 use velo_command::{
     dsl::{
-        Action, BacktestCommand, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand,
-        compile, help_for_expression,
+        Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand, compile,
+        help_for_expression,
     },
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
@@ -70,12 +72,97 @@ pub(crate) struct Options {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    match try_backtest_passthrough(env::args_os().skip(1)) {
+        Ok(Some(code)) => return code,
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("velo: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     match run(Options::parse()).await {
         Ok(status) => status,
         Err(error) => {
             eprintln!("velo: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn try_backtest_passthrough(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Option<ExitCode>, Box<dyn Error>> {
+    let Some(first) = args.next() else {
+        return Ok(None);
+    };
+    if first != "backtest" && first != "bt" {
+        return Ok(None);
+    }
+    match args.next() {
+        Some(sub) if sub == "run" => {
+            let runner = resolve_velo_runner()?;
+            let status = Command::new(&runner)
+                .arg("run")
+                .args(args)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("failed to execute {}: {err}", runner.display()),
+                    )
+                })?;
+            Ok(Some(exit_code_from_status(status)))
+        }
+        Some(sub) if sub == "-h" || sub == "--help" => {
+            println!(
+                "Run a stateless headless parallel backtest via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n\nRun `velo backtest run --help` for full option details."
+            );
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        _ => {
+            eprintln!(
+                "velo: interactive backtest mode has been removed; use `velo backtest run ...` (or `velo bt run ...`). Run `velo backtest run --help` for options."
+            );
+            Ok(Some(ExitCode::FAILURE))
+        }
+    }
+}
+
+fn resolve_velo_runner() -> io::Result<PathBuf> {
+    if let Some(explicit) = env::var_os("VELO_RUNNER").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("VELO_RUNNER points to missing binary: {}", path.display()),
+        ));
+    }
+    let current = env::current_exe()?;
+    let sibling = current.with_file_name(format!("velo-runner{}", env::consts::EXE_SUFFIX));
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "Expected {}. Run 'cargo build --locked -p velo-runner' with the same target directory and profile as velo, or set VELO_RUNNER.",
+            sibling.display()
+        ),
+    ))
+}
+
+fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
+    if status.success() {
+        return ExitCode::SUCCESS;
+    }
+    match status.code().and_then(|c| u8::try_from(c).ok()) {
+        Some(code) if code != 0 => ExitCode::from(code),
+        _ => ExitCode::FAILURE,
     }
 }
 
@@ -343,18 +430,6 @@ async fn execute(
     {
         return Ok(Some(WatchCommand::Replay));
     }
-    if matches!(verb, Some("backtest" | "bt"))
-        && compile(expression).is_ok_and(|command| {
-            matches!(
-                command.action,
-                Action::Backtest {
-                    command: BacktestCommand::Status { watch: true }
-                }
-            )
-        })
-    {
-        return Ok(Some(WatchCommand::Backtest));
-    }
     let reply = match send_command(
         environment,
         expression,
@@ -429,7 +504,6 @@ async fn execute(
 enum WatchCommand {
     Strategy(String),
     Replay,
-    Backtest,
 }
 
 async fn run_watch(
@@ -457,12 +531,6 @@ async fn run_watch(
             _ = interrupt.recv() => Ok(()),
             result = strategy_watch::quit_from_line_input(input) => Ok(result?),
             result = watch_replay(environment, workdir) => result,
-        },
-        WatchCommand::Backtest => tokio::select! {
-            biased;
-            _ = interrupt.recv() => Ok(()),
-            result = strategy_watch::quit_from_line_input(input) => Ok(result?),
-            result = watch_backtest(environment, workdir) => result,
         },
     }
 }
@@ -515,63 +583,6 @@ async fn watch_replay(
             let mut stdout = io::stdout().lock();
             writeln!(stdout, "velo: ok | replay status --watch")?;
             output::write_replay_status(&mut stdout, &status)?;
-            stdout.flush()?;
-        }
-        if !status.state.is_active() {
-            return Ok(());
-        }
-        previous = Some(status);
-    }
-}
-
-async fn watch_backtest(
-    environment: Environment,
-    workdir: Option<&Path>,
-) -> Result<(), Box<dyn Error>> {
-    const EXPRESSION: &str = "backtest status";
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut previous: Option<velo_command::protocol::BacktestStatus> = None;
-    loop {
-        interval.tick().await;
-        let reply = send_command(
-            environment,
-            EXPRESSION,
-            None,
-            workdir,
-            command_timeout(environment, EXPRESSION),
-        )
-        .await?;
-        let status = match reply {
-            Reply::CommandResult { result, .. } => match result.exchange {
-                Some(ExchangeResult::BacktestStatus(status)) => status,
-                _ => return Err(io::Error::other("velod did not return backtest status").into()),
-            },
-            Reply::CommandError { error } => {
-                return Err(terminal_command_error(environment, error).into());
-            }
-            Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "velod returned an unexpected control reply",
-                )
-                .into());
-            }
-        };
-        if previous
-            .as_ref()
-            .is_some_and(|last| last.job_id != status.job_id)
-        {
-            writeln!(
-                io::stdout(),
-                "velo: backtest job changed. Run backtest status for the latest job."
-            )?;
-            return Ok(());
-        }
-        if previous.as_ref() != Some(&status) {
-            let mut stdout = io::stdout().lock();
-            writeln!(stdout, "velo: ok | backtest status --watch")?;
-            output::write_backtest_status(&mut stdout, &status)?;
             stdout.flush()?;
         }
         if !status.state.is_active() {

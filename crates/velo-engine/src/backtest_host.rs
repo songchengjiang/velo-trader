@@ -50,8 +50,8 @@ use ustr::Ustr;
 use velo_command::{
     dsl::{Action, CompiledCommand},
     protocol::{
-        BacktestStatus, BacktestSummary, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
-        CancelResult, CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus,
+        BacktestSummary, CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult,
+        CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus,
     },
 };
 use velo_replay::{
@@ -63,27 +63,55 @@ use velo_venues::{
 };
 
 use crate::{
-    bridge::{BacktestStepHandler, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
+    bridge::{
+        BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry,
+        VeloStrategyBridge,
+    },
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
     risk_gate::RiskAdmissionGate,
 };
 
+/// Status snapshot of a running or completed [`BacktestHostHandle`] job.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct BacktestRunStatus {
+    pub state: ReplayState,
+    pub job_id: Option<u64>,
+    pub frames: u64,
+    pub time_ms: Option<u64>,
+    pub error: Option<String>,
+    pub configured_initial_balance: Option<Money>,
+    pub job_initial_balance: Option<Money>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<BacktestSummary>,
+}
+
 /// Execution mode for [`BacktestHost`].
 #[derive(Clone, Debug)]
 pub enum BacktestRunMode {
-    /// Full-speed streaming chunked execution (`--environment backtest`).
+    /// Full-speed streaming chunked execution (`velo-runner run`).
     Batch { chunk_frames: usize },
     /// Wall-clock paced 1-frame streaming execution with interactive pause/resume/manual orders
-    /// (`--environment replay`).
+    /// (`velod --environment replay`).
     Replay { speed: Decimal },
+}
+
+/// Strategy handler representation attached to a [`MountedBacktestStrategy`].
+pub enum MountedHandler {
+    /// Pre-constructed `Send` handler (used by `velod` `replay` subprocess hosts and test doubles).
+    Ready {
+        subscriptions: BridgeSubscriptions,
+        handler: Box<dyn BacktestStepHandler + Send>,
+    },
+    /// Single-init factory constructed on `BacktestEngine`'s dedicated OS thread
+    /// (used by in-process V8 `velo-runner run`).
+    Factory(Box<dyn BacktestStepHandlerFactory>),
 }
 
 /// Pre-mounted TS strategy specification attached before `BacktestEngine` starts.
 pub struct MountedBacktestStrategy {
     pub strategy_id: StrategyId,
-    pub subscriptions: BridgeSubscriptions,
-    pub handler: Box<dyn BacktestStepHandler>,
+    pub handler: MountedHandler,
     pub telemetry: BridgeTelemetry,
 }
 
@@ -123,7 +151,7 @@ pub enum BacktestControl {
         reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
     },
     Stop {
-        reply: oneshot::Sender<Result<BacktestStatus, CommandError>>,
+        reply: oneshot::Sender<Result<BacktestRunStatus, CommandError>>,
     },
     AttachStrategy {
         strategy: MountedBacktestStrategy,
@@ -139,7 +167,7 @@ pub enum BacktestControl {
 /// Handle to a running or completed `BacktestEngine` job on its dedicated OS thread.
 pub struct BacktestHostHandle {
     pub job_id: u64,
-    status_rx: watch::Receiver<BacktestStatus>,
+    status_rx: watch::Receiver<BacktestRunStatus>,
     snapshot: Arc<Mutex<BacktestSnapshot>>,
     control_tx: mpsc::UnboundedSender<BacktestControl>,
     stop_flag: Arc<AtomicBool>,
@@ -162,6 +190,17 @@ impl BacktestHostHandle {
         decoder: D,
         cfg: BacktestRunConfig,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_stop_flag(registry, decoder, cfg, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Spawns a new `BacktestEngine` job sharing a caller-supplied external cancellation flag
+    /// (observed by both the engine loop and in-process V8 strategy watchdogs).
+    pub fn spawn_with_stop_flag<D: HistoricalDataDecoder + 'static>(
+        registry: &VenueRegistry,
+        decoder: D,
+        cfg: BacktestRunConfig,
+        stop_flag: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self> {
         let venue_cfg =
             registry
                 .get(&cfg.venue)?
@@ -171,7 +210,7 @@ impl BacktestHostHandle {
                     book_type: BookType::L2_MBP,
                 })?;
 
-        let initial_status = BacktestStatus {
+        let initial_status = BacktestRunStatus {
             state: ReplayState::Running,
             job_id: Some(cfg.job_id),
             frames: 0,
@@ -191,7 +230,6 @@ impl BacktestHostHandle {
             ..BacktestSnapshot::default()
         }));
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let stop_flag = Arc::new(AtomicBool::new(false));
 
         let snap_clone = Arc::clone(&snapshot);
         let stop_clone = Arc::clone(&stop_flag);
@@ -227,13 +265,20 @@ impl BacktestHostHandle {
         })
     }
 
+    /// Returns a clone of the shared cancellation flag observed by this engine host and any
+    /// in-process strategy watchdogs.
     #[must_use]
-    pub fn subscribe_status(&self) -> watch::Receiver<BacktestStatus> {
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_flag)
+    }
+
+    #[must_use]
+    pub fn subscribe_status(&self) -> watch::Receiver<BacktestRunStatus> {
         self.status_rx.clone()
     }
 
     #[must_use]
-    pub fn backtest_status(&self) -> BacktestStatus {
+    pub fn backtest_status(&self) -> BacktestRunStatus {
         self.status_rx.borrow().clone()
     }
 
@@ -278,7 +323,7 @@ impl BacktestHostHandle {
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
     }
 
-    pub async fn stop(&self) -> Result<BacktestStatus, CommandError> {
+    pub async fn stop(&self) -> Result<BacktestRunStatus, CommandError> {
         self.stop_flag.store(true, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         if self
@@ -324,8 +369,8 @@ impl BacktestHostHandle {
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
     }
 
-    /// Blocks until the engine thread finishes and returns the final [`BacktestStatus`].
-    pub fn wait_blocking(&mut self) -> BacktestStatus {
+    /// Blocks until the engine thread finishes and returns the final [`BacktestRunStatus`].
+    pub fn wait_blocking(&mut self) -> BacktestRunStatus {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -337,7 +382,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     sim_cfg: VeloSimulatedVenueConfig,
     decoder: D,
     cfg: BacktestRunConfig,
-    status_tx: &watch::Sender<BacktestStatus>,
+    status_tx: &watch::Sender<BacktestRunStatus>,
     snapshot: &Arc<Mutex<BacktestSnapshot>>,
     mut control_rx: mpsc::UnboundedReceiver<BacktestControl>,
     stop_flag: &Arc<AtomicBool>,
@@ -346,6 +391,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         .trader_id(cfg.trader_id)
         .load_state(false)
         .save_state(false)
+        .bypass_logging(true)
         .build();
     let mut engine = BacktestEngine::new(engine_cfg)?;
     let venue = sim_cfg.venue;
@@ -376,12 +422,22 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
     let mut mounted_strategy_ids = Vec::with_capacity(cfg.strategies.len());
     for strat in cfg.strategies {
+        let (handler, subscriptions) = match strat.handler {
+            MountedHandler::Ready {
+                subscriptions,
+                handler,
+            } => (handler as Box<dyn BacktestStepHandler>, subscriptions),
+            MountedHandler::Factory(factory) => {
+                let cache_rc = engine.kernel().cache.clone();
+                factory.build_on_engine_thread_with_stop_flag(cache_rc, Arc::clone(stop_flag))?
+            }
+        };
         telemetries.push(strat.telemetry.clone());
         mounted_strategy_ids.push(strat.strategy_id);
         let bridge = VeloStrategyBridge::new_backtest(
             strat.strategy_id,
-            strat.subscriptions,
-            strat.handler,
+            subscriptions,
+            handler,
             cfg.latency_ms,
             cfg.risk_gate.clone(),
             strat.telemetry,
@@ -400,7 +456,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut first_time_ms: Option<u64> = None;
     let mut last_time_ms: Option<u64> = None;
     let max_drawdown = track_drawdown(&engine, instrument.id(), cfg.initial_balance.as_decimal());
-    let mut stopped_reply: Option<oneshot::Sender<Result<BacktestStatus, CommandError>>> = None;
+    let mut stopped_reply: Option<oneshot::Sender<Result<BacktestRunStatus, CommandError>>> = None;
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
 
@@ -513,17 +569,42 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                         BacktestControl::AttachStrategy { strategy, reply } => {
                             let id = strategy.strategy_id;
                             let telemetry = strategy.telemetry.clone();
-                            let bridge = VeloStrategyBridge::new_backtest(
-                                id,
-                                strategy.subscriptions,
-                                strategy.handler,
-                                cfg.latency_ms,
-                                cfg.risk_gate.clone(),
-                                telemetry.clone(),
-                            );
-                            let res = engine.add_strategy(bridge).map_err(|e| {
-                                CommandError::new("strategy_attach_failed", e.to_string())
-                            });
+                            let built = match strategy.handler {
+                                MountedHandler::Ready {
+                                    subscriptions,
+                                    handler,
+                                } => Ok((handler as Box<dyn BacktestStepHandler>, subscriptions)),
+                                MountedHandler::Factory(factory) => {
+                                    let cache_rc = engine.kernel().cache.clone();
+                                    factory
+                                        .build_on_engine_thread_with_stop_flag(
+                                            cache_rc,
+                                            Arc::clone(stop_flag),
+                                        )
+                                        .map_err(|e| {
+                                            CommandError::new(
+                                                "strategy_attach_failed",
+                                                e.to_string(),
+                                            )
+                                        })
+                                }
+                            };
+                            let res = match built {
+                                Ok((handler, subscriptions)) => {
+                                    let bridge = VeloStrategyBridge::new_backtest(
+                                        id,
+                                        subscriptions,
+                                        handler,
+                                        cfg.latency_ms,
+                                        cfg.risk_gate.clone(),
+                                        telemetry.clone(),
+                                    );
+                                    engine.add_strategy(bridge).map_err(|e| {
+                                        CommandError::new("strategy_attach_failed", e.to_string())
+                                    })
+                                }
+                                Err(err) => Err(err),
+                            };
                             if res.is_ok() {
                                 telemetries.push(telemetry);
                                 mounted_strategy_ids.push(id);
@@ -666,7 +747,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     Ok(())
 }
 
-fn to_replay_status(s: &BacktestStatus) -> ReplayStatus {
+fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
     ReplayStatus {
         state: s.state,
         job_id: s.job_id,

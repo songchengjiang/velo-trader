@@ -36,6 +36,7 @@ use velo_command::{
 
 use crate::{
     channel::SharedChannel,
+    guard::{DEFAULT_HEAP_LIMIT_BYTES, GuardFault, RuntimeGuard, RuntimeGuardConfig},
     indicators::{IndicatorRegistry, Input},
 };
 
@@ -46,7 +47,7 @@ const INDICATOR_IMPORT: &str = "@velo/indicators/";
 const INDICATOR_MODULE: &str = "velo:indicator/";
 const SDK_SOURCE: &str = include_str!("../../../packages/strategy-sdk/index.ts");
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
-const HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const HEAP_LIMIT_BYTES: usize = DEFAULT_HEAP_LIMIT_BYTES;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[op2]
@@ -114,11 +115,117 @@ deno_core::extension!(
     ]
 );
 
-pub struct StrategyRuntime {
-    invoke: v8::Global<v8::Function>,
+/// RAII wrapper ensuring `RuntimeGuard` (watchdog thread + V8 near-heap-limit callback)
+/// is always torn down BEFORE `JsRuntime` is dropped — including on early init errors or unwinds.
+///
+/// Also manages V8 per-thread isolate enter/exit balance so multiple `StrategyRuntime` instances
+/// (multi-strategy headless backtest) can safely coexist, interleave callbacks, and drop in any
+/// order on the same `BacktestEngine` OS thread.
+struct GuardedJsRuntime {
     runtime: JsRuntime,
+    guard: Option<RuntimeGuard>,
+    entered: bool,
+}
+
+impl GuardedJsRuntime {
+    fn new(mut runtime: JsRuntime, config: Option<&RuntimeGuardConfig>) -> Result<Self, String> {
+        let guard = match config {
+            Some(cfg) => Some(RuntimeGuard::install(runtime.v8_isolate(), cfg)?),
+            None => None,
+        };
+        // `JsRuntime::try_new` creates an `OwnedIsolate`, which calls `isolate.enter()` once.
+        Ok(Self {
+            runtime,
+            guard,
+            entered: true,
+        })
+    }
+
+    fn enter(&mut self) {
+        if !self.entered {
+            // SAFETY: `GuardedJsRuntime` is `!Send` (single-threaded V8 isolate affinity) and
+            // balances every `enter()` with a matching `exit()` when idle or during `OwnedIsolate::drop`.
+            unsafe {
+                self.runtime.v8_isolate().enter();
+            }
+            self.entered = true;
+        }
+    }
+
+    fn exit(&mut self) {
+        if self.entered {
+            // SAFETY: Balances the prior `enter()` for this isolate on the current thread.
+            unsafe {
+                self.runtime.v8_isolate().exit();
+            }
+            self.entered = false;
+        }
+    }
+
+    fn js(&mut self) -> &mut JsRuntime {
+        &mut self.runtime
+    }
+
+    fn guard_fault(&self) -> Option<GuardFault> {
+        self.guard.as_ref().and_then(RuntimeGuard::fault)
+    }
+
+    fn check_preconditions(&mut self) -> Result<(), String> {
+        if let Some(guard) = &mut self.guard {
+            guard
+                .check_preconditions()
+                .map_err(|fault| fault.message().to_owned())?;
+        }
+        Ok(())
+    }
+
+    fn enter_start(&mut self) -> Option<u64> {
+        self.guard.as_mut().map(|g| {
+            let timeout = g.start_timeout();
+            g.enter(timeout)
+        })
+    }
+
+    fn enter_callback(&mut self) -> Option<u64> {
+        self.guard.as_mut().map(|g| {
+            let timeout = g.callback_timeout();
+            g.enter(timeout)
+        })
+    }
+
+    fn leave(&mut self, token: Option<u64>) -> Option<GuardFault> {
+        match (self.guard.as_mut(), token) {
+            (Some(guard), Some(gen_token)) => guard.leave(gen_token),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for GuardedJsRuntime {
+    fn drop(&mut self) {
+        // Re-enter this isolate if currently exited so V8 near-heap-limit unregistration and
+        // `OwnedIsolate::drop`'s `exit()` assertion succeed regardless of drop order.
+        self.enter();
+        if let Some(guard) = self.guard.take() {
+            guard.teardown(self.runtime.v8_isolate());
+        }
+        // Leave `entered == true`; `OwnedIsolate::drop` performs the final `isolate.exit()`.
+    }
+}
+
+pub struct StrategyRuntime {
+    // Field order matters: `invoke` (v8::Global) MUST drop before `runtime` (GuardedJsRuntime).
+    invoke: Option<v8::Global<v8::Function>>,
+    runtime: GuardedJsRuntime,
     native_declarations: BTreeMap<String, Value>,
     pub execution_callbacks: bool,
+}
+
+impl Drop for StrategyRuntime {
+    fn drop(&mut self) {
+        self.runtime.enter();
+        drop(self.invoke.take());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -143,99 +250,147 @@ impl StrategyRuntime {
         ),
         String,
     > {
+        Self::new_with_guard(path, source, channel, indicators, None).await
+    }
+
+    pub async fn new_with_guard(
+        path: &Path,
+        source: &str,
+        channel: Option<SharedChannel>,
+        indicators: Option<PathBuf>,
+        guard_config: Option<RuntimeGuardConfig>,
+    ) -> Result<
+        (
+            Self,
+            StrategyMarketCallbacks,
+            StrategyIndicatorSubscriptions,
+        ),
+        String,
+    > {
         let source = transpile(path, source)?;
         let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE)?;
-        let mut runtime = JsRuntime::try_new(RuntimeOptions {
+        let heap_limit_bytes = guard_config
+            .as_ref()
+            .map_or(HEAP_LIMIT_BYTES, |cfg| cfg.heap_limit_bytes);
+        let raw_runtime = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
             extensions: vec![strategy_ops::init()],
-            create_params: Some(v8::CreateParams::default().heap_limits(0, HEAP_LIMIT_BYTES)),
+            create_params: Some(v8::CreateParams::default().heap_limits(0, heap_limit_bytes)),
             ..Default::default()
         })
         .map_err(|error| error.to_string())?;
+        let mut runtime = GuardedJsRuntime::new(raw_runtime, guard_config.as_ref())?;
         let pending_trade_limit = channel.as_ref().map_or(SIMULATED_PENDING_TRADES, |ch| {
             ch.borrow().pending_trade_limit()
         });
+        let pending_trade_limit = u32::try_from(pending_trade_limit)
+            .map_err(|_| format!("Pending trade limit exceeds u32::MAX: {pending_trade_limit}"))?;
         if let Some(channel) = channel {
-            runtime.op_state().borrow_mut().put(channel);
+            runtime.js().op_state().borrow_mut().put(channel);
         }
         runtime
+            .js()
             .op_state()
             .borrow_mut()
             .put(NativeIndicators::default());
-        let bootstrap = runtime
-            .execute_script("velo:bootstrap", BOOTSTRAP)
-            .map_err(|error| error.to_string())?;
-        let bootstrap = as_function(&mut runtime, bootstrap)?;
 
-        let specifier =
-            ModuleSpecifier::parse(STRATEGY_MODULE).map_err(|error| error.to_string())?;
-        let entry = runtime
-            .load_main_es_module_from_code(&specifier, source)
-            .await
-            .map_err(|error| error.to_string())?;
-        let evaluation = runtime.mod_evaluate(entry);
-        runtime
-            .with_event_loop_promise(evaluation, PollEventLoopOptions::default())
-            .await
-            .map_err(|error| error.to_string())?;
-        let namespace = runtime
-            .get_module_namespace(entry)
-            .map_err(|error| error.to_string())?;
-        let args = {
-            deno_core::scope!(scope, &mut runtime);
-            let namespace = v8::Local::new(scope, namespace);
-            let trade_limit = v8::Integer::new_from_unsigned(scope, pending_trade_limit as u32);
-            [
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(namespace)),
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(trade_limit)),
-            ]
-        };
-        let prepared = runtime
-            .call_with_args(&bootstrap, &args)
-            .await
-            .map_err(|error| error.to_string())?;
-        let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) = {
-            deno_core::scope!(scope, &mut runtime);
-            let prepared = v8::Local::new(scope, prepared);
-            let prepared =
-                v8::Local::<v8::Array>::try_from(prepared).map_err(|error| error.to_string())?;
-            let invoke = prepared
-                .get_index(scope, 0)
-                .ok_or("Missing strategy dispatcher")?;
-            let invoke =
-                v8::Local::<v8::Function>::try_from(invoke).map_err(|error| error.to_string())?;
-            let callbacks = prepared
-                .get_index(scope, 1)
-                .ok_or("Missing strategy market callbacks")?;
-            let callbacks =
-                serde_v8::from_v8(scope, callbacks).map_err(|error| error.to_string())?;
-            let subscriptions = prepared
-                .get_index(scope, 2)
-                .ok_or("Missing strategy indicator subscriptions")?;
-            let subscriptions =
-                serde_v8::from_v8(scope, subscriptions).map_err(|error| error.to_string())?;
-            let native = prepared
-                .get_index(scope, 3)
-                .ok_or("Missing native indicator declarations")?;
-            let native = v8::Local::<v8::String>::try_from(native)
-                .map_err(|error| error.to_string())?
-                .to_rust_string_lossy(scope);
-            let native_declarations =
-                serde_json::from_str(&native).map_err(|error| error.to_string())?;
-            let execution_callbacks = prepared
-                .get_index(scope, 4)
-                .is_some_and(|value| value.is_true());
-            (
-                v8::Global::new(scope, invoke),
+        runtime.check_preconditions()?;
+        let guard_token = runtime.enter_start();
+        let init_result = async {
+            let bootstrap = runtime
+                .js()
+                .execute_script("velo:bootstrap", BOOTSTRAP)
+                .map_err(|error| error.to_string())?;
+            let bootstrap = as_function(runtime.js(), bootstrap)?;
+
+            let specifier =
+                ModuleSpecifier::parse(STRATEGY_MODULE).map_err(|error| error.to_string())?;
+            let entry = runtime
+                .js()
+                .load_main_es_module_from_code(&specifier, source)
+                .await
+                .map_err(|error| error.to_string())?;
+            let evaluation = runtime.js().mod_evaluate(entry);
+            runtime
+                .js()
+                .with_event_loop_promise(evaluation, PollEventLoopOptions::default())
+                .await
+                .map_err(|error| error.to_string())?;
+            let namespace = runtime
+                .js()
+                .get_module_namespace(entry)
+                .map_err(|error| error.to_string())?;
+            let args = {
+                deno_core::scope!(scope, runtime.js());
+                let namespace = v8::Local::new(scope, namespace);
+                let trade_limit = v8::Integer::new_from_unsigned(scope, pending_trade_limit);
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(namespace)),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(trade_limit)),
+                ]
+            };
+            let prepared = runtime
+                .js()
+                .call_with_args(&bootstrap, &args)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) = {
+                deno_core::scope!(scope, runtime.js());
+                let prepared = v8::Local::new(scope, prepared);
+                let prepared = v8::Local::<v8::Array>::try_from(prepared)
+                    .map_err(|error| error.to_string())?;
+                let invoke = prepared
+                    .get_index(scope, 0)
+                    .ok_or("Missing strategy dispatcher")?;
+                let invoke = v8::Local::<v8::Function>::try_from(invoke)
+                    .map_err(|error| error.to_string())?;
+                let callbacks = prepared
+                    .get_index(scope, 1)
+                    .ok_or("Missing strategy market callbacks")?;
+                let callbacks =
+                    serde_v8::from_v8(scope, callbacks).map_err(|error| error.to_string())?;
+                let subscriptions = prepared
+                    .get_index(scope, 2)
+                    .ok_or("Missing strategy indicator subscriptions")?;
+                let subscriptions =
+                    serde_v8::from_v8(scope, subscriptions).map_err(|error| error.to_string())?;
+                let native = prepared
+                    .get_index(scope, 3)
+                    .ok_or("Missing native indicator declarations")?;
+                let native = v8::Local::<v8::String>::try_from(native)
+                    .map_err(|error| error.to_string())?
+                    .to_rust_string_lossy(scope);
+                let native_declarations =
+                    serde_json::from_str(&native).map_err(|error| error.to_string())?;
+                let execution_callbacks = prepared
+                    .get_index(scope, 4)
+                    .is_some_and(|value| value.is_true());
+                (
+                    v8::Global::new(scope, invoke),
+                    callbacks,
+                    subscriptions,
+                    native_declarations,
+                    execution_callbacks,
+                )
+            };
+            Ok::<_, String>((
+                invoke,
                 callbacks,
                 subscriptions,
                 native_declarations,
                 execution_callbacks,
-            )
-        };
+            ))
+        }
+        .await;
+        if let Some(fault) = runtime.leave(guard_token) {
+            return Err(fault.message().to_owned());
+        }
+        let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) =
+            init_result?;
+        runtime.exit();
         Ok((
             Self {
-                invoke,
+                invoke: Some(invoke),
                 runtime,
                 native_declarations,
                 execution_callbacks,
@@ -243,6 +398,19 @@ impl StrategyRuntime {
             callbacks,
             subscriptions,
         ))
+    }
+
+    /// Returns the execution guard fault if OOM, callback timeout, or external cancellation fired.
+    #[must_use]
+    pub fn guard_fault(&self) -> Option<GuardFault> {
+        self.runtime.guard_fault()
+    }
+
+    /// Returns `true` if V8 triggered the near-heap-limit soft OOM interrupt.
+    /// When `true`, callers MUST skip `on_stop` and never invoke JS again on this isolate.
+    #[must_use]
+    pub fn is_oom(&self) -> bool {
+        self.guard_fault() == Some(GuardFault::OutOfMemory)
     }
 
     pub async fn start(
@@ -267,28 +435,35 @@ impl StrategyRuntime {
                 .map_err(|error| format!("Indicator '{name}': {error}"))?;
             indicators.aliases.insert(name, id);
         }
-        self.runtime.op_state().borrow_mut().put(indicators);
+        self.runtime.enter();
+        let res = async {
+            self.runtime.js().op_state().borrow_mut().put(indicators);
+            self.runtime.check_preconditions()?;
 
-        let args = {
-            deno_core::scope!(scope, &mut self.runtime);
-            let hook =
-                v8::String::new(scope, "on_start").ok_or("Could not allocate startup hook name")?;
-            let event = v8::undefined(scope);
-            let details = serde_v8::to_v8(
-                scope,
-                serde_json::json!({
-                    "bar_type": bar_type,
-                    "indicator_bars": indicator_bars,
-                }),
-            )
-            .map_err(|error| error.to_string())?;
-            [
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(event)),
-                v8::Global::new(scope, details),
-            ]
-        };
-        self.call_logs(&args).await
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook = v8::String::new(scope, "on_start")
+                    .ok_or("Could not allocate startup hook name")?;
+                let event = v8::undefined(scope);
+                let details = serde_v8::to_v8(
+                    scope,
+                    serde_json::json!({
+                        "bar_type": bar_type,
+                        "indicator_bars": indicator_bars,
+                    }),
+                )
+                .map_err(|error| error.to_string())?;
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(event)),
+                    v8::Global::new(scope, details),
+                ]
+            };
+            self.call_logs_with_budget(&args, true).await
+        }
+        .await;
+        self.runtime.exit();
+        res
     }
 
     pub async fn invoke(
@@ -296,23 +471,30 @@ impl StrategyRuntime {
         hook: &str,
         event: Option<MarketEvent<'_>>,
     ) -> Result<Vec<String>, String> {
-        let args = {
-            deno_core::scope!(scope, &mut self.runtime);
-            let hook = v8::String::new(scope, hook).ok_or("Could not allocate hook name")?;
-            let argument = match event {
-                Some(MarketEvent::Quote(tick)) => serde_v8::to_v8(scope, tick),
-                Some(MarketEvent::Trade(tick)) => serde_v8::to_v8(scope, tick),
-                Some(MarketEvent::BookDeltas(deltas)) => serde_v8::to_v8(scope, deltas),
-                Some(MarketEvent::Bar(bar)) => serde_v8::to_v8(scope, bar),
-                None => Ok(v8::undefined(scope).into()),
-            }
-            .map_err(|error| error.to_string())?;
-            [
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                v8::Global::new(scope, argument),
-            ]
-        };
-        self.call_logs(&args).await
+        self.runtime.enter();
+        let res = async {
+            self.runtime.check_preconditions()?;
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook = v8::String::new(scope, hook).ok_or("Could not allocate hook name")?;
+                let argument = match event {
+                    Some(MarketEvent::Quote(tick)) => serde_v8::to_v8(scope, tick),
+                    Some(MarketEvent::Trade(tick)) => serde_v8::to_v8(scope, tick),
+                    Some(MarketEvent::BookDeltas(deltas)) => serde_v8::to_v8(scope, deltas),
+                    Some(MarketEvent::Bar(bar)) => serde_v8::to_v8(scope, bar),
+                    None => Ok(v8::undefined(scope).into()),
+                }
+                .map_err(|error| error.to_string())?;
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, argument),
+                ]
+            };
+            self.call_logs_with_budget(&args, hook == "on_start").await
+        }
+        .await;
+        self.runtime.exit();
+        res
     }
 
     pub async fn invoke_market(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
@@ -323,6 +505,7 @@ impl StrategyRuntime {
             MarketEvent::Bar(bar) => ("on_bar", Input::Bar(bar)),
         };
         self.runtime
+            .js()
             .op_state()
             .borrow_mut()
             .borrow_mut::<NativeIndicators>()
@@ -335,16 +518,24 @@ impl StrategyRuntime {
         &mut self,
         event: &StrategyExecutionEvent,
     ) -> Result<Vec<String>, String> {
-        let args = {
-            deno_core::scope!(scope, &mut self.runtime);
-            let hook = v8::String::new(scope, "execution").ok_or("Could not allocate hook name")?;
-            let event = serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?;
-            [
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                v8::Global::new(scope, event),
-            ]
-        };
-        self.call_logs(&args).await
+        self.runtime.enter();
+        let res = async {
+            self.runtime.check_preconditions()?;
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook =
+                    v8::String::new(scope, "execution").ok_or("Could not allocate hook name")?;
+                let event = serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?;
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, event),
+                ]
+            };
+            self.call_logs_with_budget(&args, false).await
+        }
+        .await;
+        self.runtime.exit();
+        res
     }
 
     pub async fn complete_trade(
@@ -352,27 +543,53 @@ impl StrategyRuntime {
         id: u32,
         result: &StrategyTradeResult,
     ) -> Result<Vec<String>, String> {
-        let args = {
-            deno_core::scope!(scope, &mut self.runtime);
-            let hook = v8::undefined(scope);
-            let id = v8::Integer::new_from_unsigned(scope, id);
-            let result = serde_v8::to_v8(scope, result).map_err(|error| error.to_string())?;
-            [
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                v8::Global::new(scope, v8::Local::<v8::Value>::from(id)),
-                v8::Global::new(scope, result),
-            ]
-        };
-        self.call_logs(&args).await
+        self.runtime.enter();
+        let res = async {
+            self.runtime.check_preconditions()?;
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook = v8::undefined(scope);
+                let id = v8::Integer::new_from_unsigned(scope, id);
+                let result = serde_v8::to_v8(scope, result).map_err(|error| error.to_string())?;
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(id)),
+                    v8::Global::new(scope, result),
+                ]
+            };
+            self.call_logs_with_budget(&args, false).await
+        }
+        .await;
+        self.runtime.exit();
+        res
     }
 
-    async fn call_logs(&mut self, args: &[v8::Global<v8::Value>]) -> Result<Vec<String>, String> {
+    async fn call_logs_with_budget(
+        &mut self,
+        args: &[v8::Global<v8::Value>],
+        is_start: bool,
+    ) -> Result<Vec<String>, String> {
+        self.runtime.check_preconditions()?;
+        let invoke = self
+            .invoke
+            .as_ref()
+            .ok_or_else(|| "Strategy dispatcher has been dropped".to_owned())?;
+        let guard_token = if is_start {
+            self.runtime.enter_start()
+        } else {
+            self.runtime.enter_callback()
+        };
         let result = self
             .runtime
-            .call_with_args(&self.invoke, args)
+            .js()
+            .call_with_args(invoke, args)
             .await
-            .map_err(|error| error.to_string())?;
-        deno_core::scope!(scope, &mut self.runtime);
+            .map_err(|error| error.to_string());
+        if let Some(fault) = self.runtime.leave(guard_token) {
+            return Err(fault.message().to_owned());
+        }
+        let result = result?;
+        deno_core::scope!(scope, self.runtime.js());
         let logs = v8::Local::new(scope, result);
         serde_v8::from_v8(scope, logs).map_err(|error| error.to_string())
     }
@@ -1066,8 +1283,8 @@ mod tests {
         let invoke = as_function(&mut runtime, invoke).unwrap();
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
-            invoke,
-            runtime,
+            invoke: Some(invoke),
+            runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
 
@@ -1165,8 +1382,8 @@ mod tests {
         let invoke = as_function(&mut runtime, invoke).unwrap();
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
-            invoke,
-            runtime,
+            invoke: Some(invoke),
+            runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
 
@@ -1247,8 +1464,8 @@ mod tests {
         let invoke = as_function(&mut runtime, invoke).unwrap();
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
-            invoke,
-            runtime,
+            invoke: Some(invoke),
+            runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
 
@@ -1349,8 +1566,8 @@ mod tests {
         let invoke = as_function(&mut js, invoke).unwrap();
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
-            invoke,
-            runtime: js,
+            invoke: Some(invoke),
+            runtime: GuardedJsRuntime::new(js, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
         let logs = runtime.invoke("on_start", None).await.unwrap();
