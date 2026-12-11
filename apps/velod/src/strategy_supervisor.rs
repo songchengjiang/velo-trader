@@ -150,10 +150,79 @@ pub struct VeloStrategySupervisor {
 }
 
 #[derive(Default)]
+struct StartupCancel {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StartupCancel {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+struct PendingReplayStart {
+    cancel: Arc<StartupCancel>,
+    done: oneshot::Receiver<()>,
+}
+
+struct NotifyOnDrop(Option<oneshot::Sender<()>>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+struct CancelOnDrop {
+    cancel: Arc<StartupCancel>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancel: Arc<StartupCancel>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
 struct RunRegistry {
     entries: VecDeque<ManagedRun>,
     stopped: VecDeque<StoppedRun>,
     finished: VecDeque<u128>,
+    pending_replay_starts: BTreeMap<u128, PendingReplayStart>,
     last_started: u128,
     closing: bool,
 }
@@ -240,11 +309,19 @@ impl VeloStrategySupervisor {
     }
 
     pub async fn shutdown(&self) {
-        let entries = {
+        let (entries, pending_replays) = {
             let mut runs = self.runs.lock().await;
             runs.closing = true;
-            std::mem::take(&mut runs.entries)
+            (
+                std::mem::take(&mut runs.entries),
+                std::mem::take(&mut runs.pending_replay_starts),
+            )
         };
+        let mut pending_done = Vec::with_capacity(pending_replays.len());
+        for (_, pending) in pending_replays {
+            pending.cancel.cancel();
+            pending_done.push(pending.done);
+        }
         let mut supervisors = Vec::new();
         for mut run in entries {
             if let Some(tx) = run.shutdown.take() {
@@ -264,6 +341,13 @@ impl VeloStrategySupervisor {
             for supervisor in supervisors {
                 supervisor.abort();
             }
+        }
+        if !pending_done.is_empty() {
+            let _ = timeout(
+                CALLBACK_TIMEOUT + Duration::from_secs(1),
+                join_all(pending_done),
+            )
+            .await;
         }
     }
 
@@ -520,116 +604,37 @@ impl VeloStrategySupervisor {
 
         match &self.backend {
             SupervisorBackend::Backtest { jobs, .. } => {
-                // Historical backtest / replay: initialize host synchronously & mount into BacktestJobManager
-                let (status_tx, status_rx) = watch::channel(initial.clone());
-                let paused = Arc::new(AtomicBool::new(false));
+                // Historical backtest / replay: initialize host on a helper OS thread & mount into BacktestJobManager
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let pending_limit = self.backend.pending_trade_limit();
-
                 let environment = self.backend.environment();
-                let (spawn_tx, spawn_rx) = oneshot::channel();
                 let host_bin_clone = host_bin.clone();
                 let instrument_clone = instrument.clone();
-                let status_tx_clone = status_tx.clone();
-                let paused_clone = Arc::clone(&paused);
-                std::thread::Builder::new()
-                    .name("velo-strat-spawn".into())
-                    .spawn(move || {
-                        let res = SubprocessBacktestStepHandler::spawn_and_start(
-                            &host_bin_clone,
-                            environment,
-                            staged,
-                            strategy_id,
-                            instrument_clone,
-                            pending_limit,
-                            status_tx_clone,
-                            paused_clone,
-                        );
-                        let _ = spawn_tx.send(res);
-                    })
-                    .map_err(|e| error("strategy_start_failed", e.to_string()))?;
-                let (handler, subscriptions) = spawn_rx
-                    .await
-                    .map_err(|_| {
-                        error(
-                            "strategy_start_failed",
-                            "Strategy host startup thread exited unexpectedly",
-                        )
-                    })?
-                    .map_err(|e| error("strategy_start_failed", e.to_string()))?;
 
-                let telemetry = BridgeTelemetry::default();
-                let mounted = MountedBacktestStrategy {
-                    strategy_id,
-                    subscriptions,
-                    handler: Box::new(handler),
-                    telemetry,
-                };
-                jobs.mount_strategy(mounted).await?;
-
-                let (commands, mut cmd_rx) = mpsc::channel::<Control>(8);
-                let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-                let paused_ctrl = Arc::clone(&paused);
-                let status_ctrl = status_tx.clone();
-                let runs_weak = Rc::downgrade(&self.runs);
-                let supervisor = tokio::task::spawn_local(async move {
-                    loop {
-                        tokio::select! {
-                            _ = &mut shutdown_rx => {
-                                status_ctrl.send_modify(|s| {
-                                    if is_active(s.state) {
-                                        s.state = StrategyState::Stopped;
-                                    }
-                                });
-                                break;
-                            }
-                            ctrl = cmd_rx.recv() => {
-                                let Some(Control { action, reply }) = ctrl else { break };
-                                let cur = status_ctrl.borrow().state;
-                                match action {
-                                    ControlAction::Pause if cur == StrategyState::Running => {
-                                        paused_ctrl.store(true, Ordering::Release);
-                                        status_ctrl.send_modify(|s| s.state = StrategyState::Paused);
-                                        let _ = reply.send(Ok(status_ctrl.borrow().clone()));
-                                    }
-                                    ControlAction::Resume if cur == StrategyState::Paused => {
-                                        paused_ctrl.store(false, Ordering::Release);
-                                        status_ctrl.send_modify(|s| s.state = StrategyState::Running);
-                                        let _ = reply.send(Ok(status_ctrl.borrow().clone()));
-                                    }
-                                    ControlAction::Stop => {
-                                        paused_ctrl.store(true, Ordering::Release);
-                                        status_ctrl.send_modify(|s| s.state = StrategyState::Stopped);
-                                        let st = status_ctrl.borrow().clone();
-                                        let _ = reply.send(Ok(st.clone()));
-                                        if let Some(runs) = runs_weak.upgrade() {
-                                            runs.lock().await.record_stop(started, &st, true);
-                                        }
-                                        break;
-                                    }
-                                    _ => {
-                                        let _ = reply.send(Err(error(
-                                            "invalid_strategy_state",
-                                            "This control does not apply to the current strategy state",
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-
-                let current = status_rx.borrow().clone();
-                self.runs.lock().await.entries.push_front(ManagedRun {
+                self.start_replay_run(
+                    jobs,
                     started,
-                    candle_interval: candle_interval.map(str::to_owned),
-                    workdir: resolved_workdir,
-                    status: status_rx,
-                    commands,
-                    shutdown: Some(shutdown_tx),
-                    supervisor: Some(supervisor),
-                });
-                Ok(current)
+                    initial,
+                    candle_interval,
+                    resolved_workdir,
+                    strategy_id,
+                    move |status_tx, paused, cancel| {
+                        let (handler, subscriptions) =
+                            SubprocessBacktestStepHandler::spawn_and_start(
+                                &host_bin_clone,
+                                environment,
+                                staged,
+                                strategy_id,
+                                instrument_clone,
+                                pending_limit,
+                                status_tx,
+                                paused,
+                                Some(cancel),
+                            )?;
+                        Ok((Box::new(handler), subscriptions))
+                    },
+                )
+                .await
             }
             SupervisorBackend::Live { .. } | SupervisorBackend::OfflinePaperFixture => {
                 let (status_tx, status_rx) = watch::channel(initial.clone());
@@ -669,6 +674,176 @@ impl VeloStrategySupervisor {
                 unreachable!("rejected in resolve_instrument")
             }
         }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn start_replay_run<F>(
+        &self,
+        jobs: &Arc<BacktestJobManager>,
+        started: u128,
+        initial: StrategyStatus,
+        candle_interval: Option<&str>,
+        resolved_workdir: Option<PathBuf>,
+        strategy_id: StrategyId,
+        spawn_fn: F,
+    ) -> Result<StrategyStatus, CommandError>
+    where
+        F: FnOnce(
+                watch::Sender<StrategyStatus>,
+                Arc<AtomicBool>,
+                Arc<StartupCancel>,
+            )
+                -> io::Result<(Box<dyn BacktestStepHandler + Send>, BridgeSubscriptions)>
+            + Send
+            + 'static,
+    {
+        let (status_tx, status_rx) = watch::channel(initial);
+        let paused = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(StartupCancel::default());
+        let (done_tx, done_rx) = oneshot::channel();
+
+        {
+            let mut runs = self.runs.lock().await;
+            if runs.closing {
+                return Err(error(
+                    "strategy_control_unavailable",
+                    "The service is shutting down",
+                ));
+            }
+            runs.pending_replay_starts.insert(
+                started,
+                PendingReplayStart {
+                    cancel: Arc::clone(&cancel),
+                    done: done_rx,
+                },
+            );
+        }
+
+        let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
+        let (spawn_tx, spawn_rx) = oneshot::channel();
+        let status_tx_clone = status_tx.clone();
+        let paused_clone = Arc::clone(&paused);
+        let cancel_clone = Arc::clone(&cancel);
+        let spawn_thread = std::thread::Builder::new()
+            .name("velo-strat-spawn".into())
+            .spawn(move || {
+                let _done_guard = NotifyOnDrop(Some(done_tx));
+                let res = spawn_fn(status_tx_clone, paused_clone, cancel_clone);
+                let _ = spawn_tx.send(res);
+            });
+        if let Err(err) = spawn_thread {
+            cancel_guard.disarm();
+            self.runs
+                .lock()
+                .await
+                .pending_replay_starts
+                .remove(&started);
+            return Err(error("strategy_start_failed", err.to_string()));
+        }
+
+        let spawn_result = spawn_rx.await;
+        cancel_guard.disarm();
+
+        // Hold `runs` lock across the closing check, mounting into `jobs`, and inserting into
+        // `runs.entries` so `shutdown()` can never race past a returning replay startup.
+        let mut runs = self.runs.lock().await;
+        runs.pending_replay_starts.remove(&started);
+        if runs.closing || cancel.is_cancelled() {
+            // Explicitly drop any constructed handler before returning so no child or strategy
+            // is ever mounted or published as Running after shutdown begins.
+            drop(spawn_result);
+            return Err(error(
+                "strategy_control_unavailable",
+                "The service is shutting down",
+            ));
+        }
+
+        let (handler, subscriptions) = spawn_result
+            .map_err(|_| {
+                error(
+                    "strategy_start_failed",
+                    "Strategy host startup thread exited unexpectedly",
+                )
+            })?
+            .map_err(|e| error("strategy_start_failed", e.to_string()))?;
+
+        let telemetry = BridgeTelemetry::default();
+        let mounted = MountedBacktestStrategy {
+            strategy_id,
+            subscriptions,
+            handler,
+            telemetry,
+        };
+        jobs.mount_strategy(mounted).await?;
+
+        status_tx.send_modify(|s| {
+            s.state = StrategyState::Running;
+            s.candle_interval = None;
+        });
+
+        let (commands, mut cmd_rx) = mpsc::channel::<Control>(8);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let paused_ctrl = Arc::clone(&paused);
+        let status_ctrl = status_tx.clone();
+        let runs_weak = Rc::downgrade(&self.runs);
+        let supervisor = tokio::task::spawn_local(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        status_ctrl.send_modify(|s| {
+                            if is_active(s.state) {
+                                s.state = StrategyState::Stopped;
+                            }
+                        });
+                        break;
+                    }
+                    ctrl = cmd_rx.recv() => {
+                        let Some(Control { action, reply }) = ctrl else { break };
+                        let cur = status_ctrl.borrow().state;
+                        match action {
+                            ControlAction::Pause if cur == StrategyState::Running => {
+                                paused_ctrl.store(true, Ordering::Release);
+                                status_ctrl.send_modify(|s| s.state = StrategyState::Paused);
+                                let _ = reply.send(Ok(status_ctrl.borrow().clone()));
+                            }
+                            ControlAction::Resume if cur == StrategyState::Paused => {
+                                paused_ctrl.store(false, Ordering::Release);
+                                status_ctrl.send_modify(|s| s.state = StrategyState::Running);
+                                let _ = reply.send(Ok(status_ctrl.borrow().clone()));
+                            }
+                            ControlAction::Stop => {
+                                paused_ctrl.store(true, Ordering::Release);
+                                status_ctrl.send_modify(|s| s.state = StrategyState::Stopped);
+                                let st = status_ctrl.borrow().clone();
+                                let _ = reply.send(Ok(st.clone()));
+                                if let Some(runs) = runs_weak.upgrade() {
+                                    runs.lock().await.record_stop(started, &st, true);
+                                }
+                                break;
+                            }
+                            _ => {
+                                let _ = reply.send(Err(error(
+                                    "invalid_strategy_state",
+                                    "This control does not apply to the current strategy state",
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let current = status_rx.borrow().clone();
+        runs.entries.push_front(ManagedRun {
+            started,
+            candle_interval: candle_interval.map(str::to_owned),
+            workdir: resolved_workdir,
+            status: status_rx,
+            commands,
+            shutdown: Some(shutdown_tx),
+            supervisor: Some(supervisor),
+        });
+        Ok(current)
     }
 
     async fn control(
@@ -1233,7 +1408,14 @@ async fn spawn_and_handshake(
     source_path: &Path,
     indicators_path: Option<&Path>,
     pending_trade_limit: usize,
+    cancel: Option<Arc<StartupCancel>>,
 ) -> io::Result<WireHostHandshake> {
+    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "The service is shutting down",
+        ));
+    }
     let endpoint = next_strategy_endpoint(environment)?;
     let token = generate_wire_token();
     let listener = LocalListener::bind(&endpoint)?;
@@ -1247,13 +1429,14 @@ async fn spawn_and_handshake(
         &token,
     );
     let child = command.spawn()?;
-    complete_host_handshake(child, listener, token).await
+    complete_host_handshake(child, listener, token, cancel).await
 }
 
 async fn complete_host_handshake(
     mut child: Child,
     mut listener: LocalListener,
     token: [u8; WIRE_TOKEN_BYTES],
+    cancel: Option<Arc<StartupCancel>>,
 ) -> io::Result<WireHostHandshake> {
     let now = Instant::now();
     let connect_deadline = now + HOST_CONNECT_TIMEOUT;
@@ -1298,6 +1481,19 @@ async fn complete_host_handshake(
                     "Strategy host exited during startup ({status})"
                 )));
             }
+            _ = async {
+                if let Some(cancel) = &cancel {
+                    cancel.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                kill_child(&mut child).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "The service is shutting down",
+                ));
+            }
         }
     };
 
@@ -1305,38 +1501,55 @@ async fn complete_host_handshake(
     let mut reader = AsyncWireReader::new(read_half);
     let writer = AsyncWireWriter::new(write_half);
 
-    let ready = tokio::select! {
-        biased;
-        res = timeout_at(start_deadline, reader.read_reply()) => {
-            match res {
-                Ok(Ok(Some(reply))) => reply,
-                Ok(Ok(None)) => {
-                    kill_child(&mut child).await;
-                    return Err(io::Error::other("Strategy host exited during startup"));
-                }
-                Ok(Err(err)) => {
-                    kill_child(&mut child).await;
-                    return Err(io::Error::other(err));
-                }
-                Err(_) => {
-                    kill_child(&mut child).await;
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Strategy host startup timed out",
-                    ));
+    let ready = {
+        let read_ready = reader.read_reply();
+        tokio::pin!(read_ready);
+        tokio::select! {
+            biased;
+            res = timeout_at(start_deadline, &mut read_ready) => {
+                match res {
+                    Ok(Ok(Some(reply))) => reply,
+                    Ok(Ok(None)) => {
+                        kill_child(&mut child).await;
+                        return Err(io::Error::other("Strategy host exited during startup"));
+                    }
+                    Ok(Err(err)) => {
+                        kill_child(&mut child).await;
+                        return Err(io::Error::other(err));
+                    }
+                    Err(_) => {
+                        kill_child(&mut child).await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Strategy host startup timed out",
+                        ));
+                    }
                 }
             }
-        }
-        exit = child.wait() => {
-            if let Ok(Ok(Some(WireReply::Failed { message }))) =
-                timeout(Duration::from_millis(200), reader.read_reply()).await
-            {
-                return Err(io::Error::other(message));
+            exit = child.wait() => {
+                if let Ok(Ok(Some(WireReply::Failed { message }))) =
+                    timeout(Duration::from_millis(200), &mut read_ready).await
+                {
+                    return Err(io::Error::other(message));
+                }
+                let status = exit?;
+                return Err(io::Error::other(format!(
+                    "Strategy host exited during startup ({status})"
+                )));
             }
-            let status = exit?;
-            return Err(io::Error::other(format!(
-                "Strategy host exited during startup ({status})"
-            )));
+            _ = async {
+                if let Some(cancel) = &cancel {
+                    cancel.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                kill_child(&mut child).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "The service is shutting down",
+                ));
+            }
         }
     };
 
@@ -1396,6 +1609,7 @@ impl AsyncHost {
             source.source.path(),
             source.indicators.as_ref().map(|dir| dir.path()),
             backend.pending_trade_limit(),
+            None,
         )
         .await?;
         let host = Self {
@@ -1862,7 +2076,14 @@ impl SubprocessBacktestStepHandler {
         pending_limit: usize,
         status_tx: watch::Sender<StrategyStatus>,
         paused: Arc<AtomicBool>,
+        cancel: Option<Arc<StartupCancel>>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "The service is shutting down",
+            ));
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1872,7 +2093,15 @@ impl SubprocessBacktestStepHandler {
             staged.source.path(),
             staged.indicators.as_ref().map(|dir| dir.path()),
             pending_limit,
+            cancel.clone(),
         ))?;
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            drop(handshake);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "The service is shutting down",
+            ));
+        }
 
         let callbacks = handshake.callbacks;
         let indicators = handshake.indicators;
@@ -1919,11 +2148,18 @@ impl SubprocessBacktestStepHandler {
             None,
             0,
         )?;
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "The service is shutting down",
+            ));
+        }
         handler.core.set_startup_commands(start_cmds);
+        // Record startup logs inside `handler.core` while keeping state `Starting`;
+        // `start_replay_run` transitions to `Running` only after verifying `!closing` and mounting.
         handler
             .core
             .publish_status(&handler.status_tx, start_logs, |s| {
-                s.state = StrategyState::Running;
                 s.candle_interval = None;
             });
 
@@ -2838,7 +3074,7 @@ mod tests {
         let child = cmd.spawn().unwrap();
 
         let started = StdInstant::now();
-        let err = match complete_host_handshake(child, listener, token).await {
+        let err = match complete_host_handshake(child, listener, token, None).await {
             Ok(_) => panic!("early crashing child must fail handshake"),
             Err(err) => err,
         };
@@ -2876,7 +3112,7 @@ mod tests {
         let child = cmd.spawn().unwrap();
 
         let started = StdInstant::now();
-        let err = match complete_host_handshake(child, listener, token).await {
+        let err = match complete_host_handshake(child, listener, token, None).await {
             Ok(_) => panic!("wrong token must be rejected"),
             Err(err) => err,
         };
@@ -2911,7 +3147,7 @@ mod tests {
         ]);
         let child = cmd.spawn().unwrap();
 
-        let mut hs = complete_host_handshake(child, listener, token)
+        let mut hs = complete_host_handshake(child, listener, token, None)
             .await
             .expect("handshake should succeed despite child stdout noise");
         assert!(hs.callbacks.quote);
@@ -2952,5 +3188,214 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    #[ignore]
+    fn child_slow_ready_helper() {
+        let raw_ep = env::var(STRATEGY_ENDPOINT_ENV).expect("endpoint env");
+        let token_hex = env::var(STRATEGY_TOKEN_ENV).expect("token env");
+        let ep = Endpoint::from_raw_name(raw_ep).expect("valid raw endpoint");
+        let token = decode_token_hex(&token_hex).expect("valid token hex");
+        let mut stream = connect_sync(&ep).expect("connect_sync");
+        stream.write_all(&token).expect("write token");
+        stream.flush().expect("flush token");
+        // Stall before Ready until killed by parent shutdown.
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn replay_shutdown_during_in_flight_startup_prevents_mount_and_kills_child() {
+        struct DropTrackerHandler {
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl BacktestStepHandler for DropTrackerHandler {
+            fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+                BacktestStepOutput::default()
+            }
+        }
+
+        impl Drop for DropTrackerHandler {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
+            let reporter = crate::reporting::Reporter::start().unwrap();
+            let jobs = Arc::new(
+                BacktestJobManager::new(
+                    Environment::Replay,
+                    registry,
+                    true,
+                    reporter.sender(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
+                environment: Environment::Replay,
+                jobs: Arc::clone(&jobs),
+            }));
+
+            let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let make_initial = |run_id: &str| StrategyStatus {
+                name: "slow_replay".into(),
+                instrument_id: Some(instrument_id),
+                run_id: run_id.into(),
+                version: "v1".into(),
+                state: StrategyState::Starting,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 0,
+                candle_interval: None,
+                recent_logs: Vec::new(),
+                last_error: None,
+            };
+
+            // Case A: Real child process mid-handshake when shutdown() fires -> interrupted fast,
+            // child killed & reaped, nothing mounted or published as Running.
+            let (child_spawned_tx, child_spawned_rx) = oneshot::channel::<u32>();
+            let exe = env::current_exe().unwrap();
+            let sup_a = Rc::clone(&supervisor);
+            let jobs_a = Arc::clone(&jobs);
+            let initial_a = make_initial("1-1000000000000000001");
+            let start_a = tokio::task::spawn_local(async move {
+                sup_a
+                    .start_replay_run(
+                        &jobs_a,
+                        1,
+                        initial_a,
+                        None,
+                        None,
+                        StrategyId::from("VELO-STRAT-SHUTDOWN-A"),
+                        move |_status_tx, _paused, cancel| {
+                            let inner_rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()?;
+                            inner_rt.block_on(async move {
+                                let endpoint = next_strategy_endpoint(Environment::Replay)?;
+                                let token = generate_wire_token();
+                                let listener = LocalListener::bind(&endpoint)?;
+                                let mut cmd = build_strategy_host_command(
+                                    &exe,
+                                    Path::new("unused.ts"),
+                                    None,
+                                    SIMULATED_PENDING_TRADES,
+                                    &endpoint,
+                                    &token,
+                                );
+                                cmd.args([
+                                    "--exact",
+                                    "strategy_supervisor::tests::child_slow_ready_helper",
+                                    "--ignored",
+                                ]);
+                                let child = cmd.spawn()?;
+                                let pid = child.id().unwrap_or(0);
+                                let _ = child_spawned_tx.send(pid);
+                                let _ =
+                                    complete_host_handshake(child, listener, token, Some(cancel))
+                                        .await?;
+                                unreachable!("cancelled handshake must not succeed")
+                            })
+                        },
+                    )
+                    .await
+            });
+
+            // Wait until the child is spawned and inside the handshake.
+            let child_pid = timeout(Duration::from_secs(2), child_spawned_rx)
+                .await
+                .expect("child spawn timeout")
+                .unwrap();
+            assert_ne!(child_pid, 0);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Case B: Startup thread that ignores cancellation and returns a ready handler
+            // right after shutdown() sets closing = true -> handler must be dropped, never mounted.
+            let dropped_b = Arc::new(AtomicBool::new(false));
+            let dropped_b_clone = Arc::clone(&dropped_b);
+            let (entered_b_tx, entered_b_rx) = oneshot::channel::<()>();
+            let (release_b_tx, release_b_rx) = std::sync::mpsc::channel::<()>();
+            let sup_b = Rc::clone(&supervisor);
+            let jobs_b = Arc::clone(&jobs);
+            let initial_b = make_initial("1-1000000000000000002");
+            let start_b = tokio::task::spawn_local(async move {
+                sup_b
+                    .start_replay_run(
+                        &jobs_b,
+                        2,
+                        initial_b,
+                        None,
+                        None,
+                        StrategyId::from("VELO-STRAT-SHUTDOWN-B"),
+                        move |_status_tx, _paused, _cancel| {
+                            let _ = entered_b_tx.send(());
+                            let _ = release_b_rx.recv();
+                            Ok((
+                                Box::new(DropTrackerHandler {
+                                    dropped: dropped_b_clone,
+                                }),
+                                BridgeSubscriptions {
+                                    instrument_id,
+                                    quotes: true,
+                                    trades: false,
+                                    book_deltas: true,
+                                    bar_types: vec![],
+                                },
+                            ))
+                        },
+                    )
+                    .await
+            });
+            timeout(Duration::from_secs(2), entered_b_rx)
+                .await
+                .expect("case B thread start timeout")
+                .unwrap();
+
+            // Release Case B shortly after shutdown() begins so it returns right into the closing check.
+            let release_task = tokio::task::spawn_local(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = release_b_tx.send(());
+            });
+
+            let shutdown_started = StdInstant::now();
+            supervisor.shutdown().await;
+            let shutdown_elapsed = shutdown_started.elapsed();
+            assert!(
+                shutdown_elapsed < Duration::from_secs(2),
+                "shutdown waited too long for cancelled replay starts: {shutdown_elapsed:?}"
+            );
+            release_task.await.unwrap();
+
+            let err_a = start_a.await.unwrap().unwrap_err();
+            assert_eq!(err_a.code, "strategy_control_unavailable");
+
+            let err_b = start_b.await.unwrap().unwrap_err();
+            assert_eq!(err_b.code, "strategy_control_unavailable");
+            assert!(
+                dropped_b.load(Ordering::Acquire),
+                "returning handler after shutdown must be dropped, not mounted into BacktestJobManager"
+            );
+
+            // Verify zero strategies are registered or published as Running.
+            let statuses = supervisor
+                .handle(&StrategyCommand::Status { target: None }, None, None, None)
+                .await
+                .unwrap();
+            assert!(
+                statuses.is_empty(),
+                "expected no strategy statuses after shutdown, got {statuses:?}"
+            );
+        }));
     }
 }

@@ -26,20 +26,7 @@ use velo_command::{
 };
 
 fn velo_runner_bin() -> PathBuf {
-    if let Some(explicit) = env::var_os("VELO_RUNNER") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return p;
-        }
-    }
-    let velod = PathBuf::from(env!("CARGO_BIN_EXE_velod"));
-    let runner = velod.with_file_name(format!("velo-runner{}", env::consts::EXE_SUFFIX));
-    assert!(
-        runner.is_file(),
-        "Expected {} to exist. Run `cargo build --locked --workspace --bins` before integration tests.",
-        runner.display()
-    );
-    runner
+    PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
 }
 
 #[tokio::test(flavor = "current_thread")]

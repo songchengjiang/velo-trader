@@ -406,4 +406,52 @@ mod tests {
 
         client_handle.join().unwrap();
     }
+
+    #[test]
+    fn connect_sync_works_inside_tokio_runtime_without_io_driver() {
+        use std::io::{Read as _, Write as _};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let namespace = format!("sync-no-io-rt-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let raw_name = endpoint.name().to_owned();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                ready_tx.send(()).unwrap();
+                let mut conn = listener.accept().await.unwrap();
+                drop(listener);
+                let mut buf = [0u8; 4];
+                conn.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                conn.write_all(b"pong").await.unwrap();
+                conn.flush().await.unwrap();
+            });
+        });
+
+        ready_rx.recv().unwrap();
+
+        // Runtime intentionally constructed WITHOUT `.enable_io()`.
+        let no_io_rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        no_io_rt.block_on(async move {
+            let ep = Endpoint::from_raw_name(raw_name).unwrap();
+            let mut client = connect_sync(&ep).unwrap();
+            client.write_all(b"ping").unwrap();
+            client.flush().unwrap();
+            let mut reply = [0u8; 4];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"pong");
+        });
+
+        server_thread.join().unwrap();
+    }
 }

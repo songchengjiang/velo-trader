@@ -320,6 +320,8 @@ pub fn encode_request_frame(
     buf.clear();
     buf.resize(WIRE_HEADER_BYTES, 0);
 
+    let mut pending_bind: Option<(InstrumentId, Vec<BarType>)> = None;
+
     let (msg_type, flags) = match request {
         WireRequest::Start {
             instrument_id,
@@ -337,7 +339,7 @@ pub fn encode_request_frame(
                 bar_type_table: bar_type_table.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
-            context.bind(*instrument_id, bar_type_table.clone());
+            pending_bind = Some((*instrument_id, bar_type_table.clone()));
             (TYPE_START, FLAG_MSGPACK)
         }
         WireRequest::Quote(quote) => {
@@ -409,7 +411,11 @@ pub fn encode_request_frame(
         WireRequest::FinishStop => (TYPE_FINISH_STOP, FLAG_COMPACT),
     };
 
-    finalize_header(buf, msg_type, flags)
+    finalize_header(buf, msg_type, flags)?;
+    if let Some((instrument_id, bar_type_table)) = pending_bind {
+        context.bind(instrument_id, bar_type_table);
+    }
+    Ok(())
 }
 
 /// Encodes a [`WireReply`] (including its 8-byte header) into `buf`.
@@ -499,6 +505,22 @@ fn parse_header(header: [u8; WIRE_HEADER_BYTES]) -> Result<(u8, u8, usize), Wire
     Ok((msg_type, flags, length))
 }
 
+fn decode_msgpack_exact<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, WireError> {
+    let mut cursor = io::Cursor::new(payload);
+    let value = {
+        let mut de = rmp_serde::Deserializer::new(&mut cursor);
+        T::deserialize(&mut de)?
+    };
+    if cursor.position() as usize != payload.len() {
+        return Err(WireError::InvalidPayload(format!(
+            "trailing bytes in MessagePack payload: consumed {}, total {}",
+            cursor.position(),
+            payload.len()
+        )));
+    }
+    Ok(value)
+}
+
 /// Decodes a [`WireRequest`] from validated header fields and payload bytes.
 pub fn decode_request_payload(
     msg_type: u8,
@@ -536,9 +558,23 @@ pub fn decode_request_payload(
         }
         TYPE_START => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireStartPayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireStartPayload = decode_msgpack_exact(payload)?;
             if parsed.bar_type_table.len() > usize::from(u16::MAX) {
                 return Err(WireError::Protocol("bar_type_table exceeds u16::MAX"));
+            }
+            let expected_table = build_bar_type_table(parsed.bar_type, &parsed.indicator_bars);
+            if parsed.bar_type_table != expected_table {
+                return Err(WireError::InvalidPayload(
+                    "Start bar_type_table does not match bar_type and indicator_bars".to_owned(),
+                ));
+            }
+            for &bar_type in &parsed.bar_type_table {
+                if bar_type.instrument_id() != parsed.instrument_id {
+                    return Err(WireError::InstrumentMismatch {
+                        expected: parsed.instrument_id,
+                        actual: bar_type.instrument_id(),
+                    });
+                }
             }
             context.bind(parsed.instrument_id, parsed.bar_type_table.clone());
             Ok(WireRequest::Start {
@@ -550,12 +586,12 @@ pub fn decode_request_payload(
         }
         TYPE_EXECUTION => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let execution: StrategyExecutionEvent = rmp_serde::from_slice(payload)?;
+            let execution: StrategyExecutionEvent = decode_msgpack_exact(payload)?;
             Ok(WireRequest::Execution(Box::new(execution)))
         }
         TYPE_QUERY_RESULT => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireQueryResultPayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireQueryResultPayload = decode_msgpack_exact(payload)?;
             Ok(WireRequest::QueryResult {
                 id: parsed.id,
                 result: parsed.result,
@@ -563,7 +599,7 @@ pub fn decode_request_payload(
         }
         TYPE_TRADE_RESULT => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireTradeResultPayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireTradeResultPayload = decode_msgpack_exact(payload)?;
             Ok(WireRequest::TradeResult {
                 id: parsed.id,
                 result: parsed.result,
@@ -597,12 +633,12 @@ pub fn decode_reply_payload(
         }
         TYPE_COMPLETED_WITH_LOGS => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let logs: Vec<String> = rmp_serde::from_slice(payload)?;
+            let logs: Vec<String> = decode_msgpack_exact(payload)?;
             Ok(WireReply::Completed { logs })
         }
         TYPE_READY => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireReadyPayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireReadyPayload = decode_msgpack_exact(payload)?;
             Ok(WireReply::Ready {
                 callbacks: parsed.callbacks,
                 indicators: parsed.indicators,
@@ -611,7 +647,7 @@ pub fn decode_reply_payload(
         }
         TYPE_QUERY => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireQueryPayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireQueryPayload = decode_msgpack_exact(payload)?;
             Ok(WireReply::Query {
                 id: parsed.id,
                 query: parsed.query,
@@ -619,7 +655,7 @@ pub fn decode_reply_payload(
         }
         TYPE_TRADE => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireTradePayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireTradePayload = decode_msgpack_exact(payload)?;
             Ok(WireReply::Trade {
                 id: parsed.id,
                 trade: parsed.trade,
@@ -628,7 +664,7 @@ pub fn decode_reply_payload(
         }
         TYPE_FAILED => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireFailedPayload = rmp_serde::from_slice(payload)?;
+            let parsed: WireFailedPayload = decode_msgpack_exact(payload)?;
             Ok(WireReply::Failed {
                 message: parsed.message,
             })
@@ -1041,6 +1077,15 @@ fn decode_bar_payload(context: &WireContext, payload: &[u8]) -> Result<Bar, Wire
     let ts_event = cur.read_u64()?.into();
     let ts_init = cur.read_u64()?.into();
     cur.finish()?;
+    if open.precision != high.precision
+        || high.precision != low.precision
+        || low.precision != close.precision
+    {
+        return Err(WireError::InvalidPayload(format!(
+            "Bar OHLC price precisions must match (open={}, high={}, low={}, close={})",
+            open.precision, high.precision, low.precision, close.precision
+        )));
+    }
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
         .map_err(|e| WireError::InvalidPayload(e.to_string()))
 }
@@ -2209,5 +2254,285 @@ mod tests {
         );
         assert_eq!(reader.read_request().await.unwrap(), None);
         write_task.await.unwrap();
+    }
+
+    #[test]
+    fn oversized_start_does_not_mutate_encoder_context() {
+        let existing_id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let existing_bt =
+            BarType::from_str("ETH-USD-PERP.HYPERLIQUID-1-MINUTE-MID-EXTERNAL").unwrap();
+        let mut ctx = WireContext::default();
+        ctx.bind(existing_id, vec![existing_bt]);
+        let before = ctx.clone();
+
+        // Construct an oversized Start (> 4 MiB) via huge indicator_bars keys.
+        let bt = sample_bar_type("1-MINUTE");
+        let mut indicator_bars = BTreeMap::new();
+        indicator_bars.insert("k".repeat(MAX_WIRE_FRAME_BYTES + 128), bt);
+        let req = WireRequest::Start {
+            instrument_id: btc_id(),
+            bar_type: Some(bt),
+            indicator_bars,
+            bar_type_table: vec![bt],
+        };
+
+        let mut buf = Vec::new();
+        let err = encode_request_frame(&mut buf, &req, &mut ctx).unwrap_err();
+        assert!(matches!(err, WireError::FrameTooLarge { .. }));
+        assert_eq!(
+            ctx, before,
+            "rejected oversized Start must not mutate WireContext"
+        );
+    }
+
+    #[test]
+    fn invalid_or_foreign_bar_type_table_rejected_without_mutating_decoder_context() {
+        let bt1 = sample_bar_type("1-MINUTE");
+        let bt5 = sample_bar_type("5-MINUTE");
+        let foreign_bt =
+            BarType::from_str("ETH-USD-PERP.HYPERLIQUID-1-MINUTE-MID-EXTERNAL").unwrap();
+
+        let existing_id = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
+        let mut reader_ctx = WireContext::default();
+        reader_ctx.bind(existing_id, vec![]);
+        let before = reader_ctx.clone();
+
+        // 1. Mismatched bar_type_table (wrong order relative to build_bar_type_table).
+        let mut indicator_bars = BTreeMap::new();
+        indicator_bars.insert("5m".into(), bt5);
+        let wrong_order = WireStartPayload {
+            instrument_id: btc_id(),
+            bar_type: Some(bt1),
+            indicator_bars: indicator_bars.clone(),
+            bar_type_table: vec![bt5, bt1],
+        };
+        let payload = rmp_serde::to_vec_named(&wrong_order).unwrap();
+        let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
+            .unwrap_err();
+        assert!(matches!(err, WireError::InvalidPayload(_)));
+        assert_eq!(reader_ctx, before);
+
+        // 2. Missing entry in bar_type_table.
+        let missing_entry = WireStartPayload {
+            instrument_id: btc_id(),
+            bar_type: Some(bt1),
+            indicator_bars,
+            bar_type_table: vec![bt1],
+        };
+        let payload = rmp_serde::to_vec_named(&missing_entry).unwrap();
+        let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
+            .unwrap_err();
+        assert!(matches!(err, WireError::InvalidPayload(_)));
+        assert_eq!(reader_ctx, before);
+
+        // 3. Foreign-instrument BarType in bar_type_table.
+        let mut foreign_bars = BTreeMap::new();
+        foreign_bars.insert("1m".into(), foreign_bt);
+        let foreign_start = WireStartPayload {
+            instrument_id: btc_id(),
+            bar_type: None,
+            indicator_bars: foreign_bars,
+            bar_type_table: vec![foreign_bt],
+        };
+        let payload = rmp_serde::to_vec_named(&foreign_start).unwrap();
+        let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
+            .unwrap_err();
+        assert!(matches!(err, WireError::InstrumentMismatch { .. }));
+        assert_eq!(reader_ctx, before);
+    }
+
+    #[test]
+    fn bar_mixed_ohlc_precision_rejected_without_panicking() {
+        let bt = sample_bar_type("1-MINUTE");
+        let mut writer_ctx = WireContext::default();
+        let mut reader_ctx = WireContext::default();
+        writer_ctx.bind(btc_id(), vec![bt]);
+        reader_ctx.bind(btc_id(), vec![bt]);
+
+        let bar = Bar::new(
+            bt,
+            Price::from("50000.0"),
+            Price::from("50200.5"),
+            Price::from("49950.0"),
+            Price::from("50100.2"),
+            Quantity::from("12.34"),
+            200u64.into(),
+            201u64.into(),
+        );
+        let mut raw = Vec::new();
+        encode_request_frame(&mut raw, &WireRequest::Bar(bar), &mut writer_ctx).unwrap();
+
+        // Corrupt `high.precision` byte: header(8) + bar_type_idx(2) + open(17) + high.raw(16) = 43.
+        raw[WIRE_HEADER_BYTES + 2 + 17 + 16] = 2;
+        let err =
+            decode_request_payload(raw[2], raw[3], &raw[WIRE_HEADER_BYTES..], &mut reader_ctx)
+                .unwrap_err();
+        assert!(
+            matches!(err, WireError::InvalidPayload(ref msg) if msg.contains("precisions must match")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn msgpack_control_frames_reject_trailing_bytes() {
+        let mut ctx = WireContext::default();
+        let mut raw = Vec::new();
+
+        // Request: Start with 1 trailing byte
+        let start = WireRequest::Start {
+            instrument_id: btc_id(),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: vec![],
+        };
+        encode_request_frame(&mut raw, &start, &mut ctx).unwrap();
+        raw.push(0x00);
+        let mut decode_ctx = WireContext::default();
+        let err =
+            decode_request_payload(raw[2], raw[3], &raw[WIRE_HEADER_BYTES..], &mut decode_ctx)
+                .unwrap_err();
+        assert!(
+            matches!(err, WireError::InvalidPayload(ref msg) if msg.contains("trailing bytes"))
+        );
+        assert_eq!(decode_ctx.instrument_id, None);
+
+        // Request: QueryResult with trailing bytes
+        let qres = WireRequest::QueryResult {
+            id: 1,
+            result: StrategyQueryResult::Ok {
+                data: json!({"ok": true}),
+            },
+        };
+        encode_request_frame(&mut raw, &qres, &mut ctx).unwrap();
+        raw.extend_from_slice(&[0x01, 0x02]);
+        let err =
+            decode_request_payload(raw[2], raw[3], &raw[WIRE_HEADER_BYTES..], &mut decode_ctx)
+                .unwrap_err();
+        assert!(
+            matches!(err, WireError::InvalidPayload(ref msg) if msg.contains("trailing bytes"))
+        );
+
+        // Reply: Failed with trailing byte
+        encode_reply_frame(
+            &mut raw,
+            &WireReply::Failed {
+                message: "boom".into(),
+            },
+        )
+        .unwrap();
+        raw.push(0xFF);
+        let err = decode_reply_payload(raw[2], raw[3], &raw[WIRE_HEADER_BYTES..]).unwrap_err();
+        assert!(
+            matches!(err, WireError::InvalidPayload(ref msg) if msg.contains("trailing bytes"))
+        );
+
+        // Reply: CompletedWithLogs with trailing byte
+        encode_reply_frame(
+            &mut raw,
+            &WireReply::Completed {
+                logs: vec!["hi".into()],
+            },
+        )
+        .unwrap();
+        raw.push(0x42);
+        let err = decode_reply_payload(raw[2], raw[3], &raw[WIRE_HEADER_BYTES..]).unwrap_err();
+        assert!(
+            matches!(err, WireError::InvalidPayload(ref msg) if msg.contains("trailing bytes"))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncated_headers_and_bodies_return_unexpected_eof() {
+        let mut valid_frame = Vec::new();
+        encode_reply_frame(
+            &mut valid_frame,
+            &WireReply::Failed {
+                message: "hello world".into(),
+            },
+        )
+        .unwrap();
+        assert!(valid_frame.len() > WIRE_HEADER_BYTES + 4);
+
+        // Truncated header (1..7 bytes) and truncated body (header + partial payload)
+        for cut in [1usize, 3, 7, WIRE_HEADER_BYTES, valid_frame.len() - 1] {
+            let slice = &valid_frame[..cut];
+
+            let mut sync_reader = SyncWireReader::new(slice);
+            let sync_err = sync_reader.read_reply().unwrap_err();
+            assert!(
+                matches!(sync_err, WireError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof),
+                "sync cut={cut}: got {sync_err:?}"
+            );
+
+            let mut async_reader = AsyncWireReader::new(slice);
+            let async_err = async_reader.read_reply().await.unwrap_err();
+            assert!(
+                matches!(async_err, WireError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof),
+                "async cut={cut}: got {async_err:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn max_wire_frame_bytes_boundary_accepts_exact_limit_and_rejects_limit_plus_one() {
+        // Measure MessagePack overhead for WireReply::Failed { message } with a 4-byte str32 header
+        // (strings >= 65536 bytes always use str32 = 5-byte prefix: 0xdb + 4-byte len).
+        let probe_len = 70_000usize;
+        let mut probe_buf = Vec::new();
+        encode_reply_frame(
+            &mut probe_buf,
+            &WireReply::Failed {
+                message: "a".repeat(probe_len),
+            },
+        )
+        .unwrap();
+        let overhead = (probe_buf.len() - WIRE_HEADER_BYTES) - probe_len;
+
+        // 1. Exact MAX_WIRE_FRAME_BYTES payload must succeed (both encode and decode).
+        let exact_msg = "x".repeat(MAX_WIRE_FRAME_BYTES - overhead);
+        let exact_reply = WireReply::Failed { message: exact_msg };
+        let mut exact_buf = Vec::new();
+        encode_reply_frame(&mut exact_buf, &exact_reply).unwrap();
+        assert_eq!(exact_buf.len() - WIRE_HEADER_BYTES, MAX_WIRE_FRAME_BYTES);
+
+        let mut sync_reader = SyncWireReader::new(&exact_buf[..]);
+        assert_eq!(sync_reader.read_reply().unwrap(), Some(exact_reply.clone()));
+
+        let mut async_reader = AsyncWireReader::new(&exact_buf[..]);
+        assert_eq!(
+            async_reader.read_reply().await.unwrap(),
+            Some(exact_reply.clone())
+        );
+
+        // 2. MAX_WIRE_FRAME_BYTES + 1 payload must fail on encode with FrameTooLarge.
+        let over_reply = WireReply::Failed {
+            message: "x".repeat(MAX_WIRE_FRAME_BYTES - overhead + 1),
+        };
+        let mut over_buf = Vec::new();
+        let encode_err = encode_reply_frame(&mut over_buf, &over_reply).unwrap_err();
+        assert!(matches!(
+            encode_err,
+            WireError::FrameTooLarge { length } if length == MAX_WIRE_FRAME_BYTES + 1
+        ));
+
+        // 3. Header claiming MAX_WIRE_FRAME_BYTES + 1 must fail before reading body.
+        let mut bad_header = [0u8; WIRE_HEADER_BYTES];
+        bad_header[0] = WIRE_MAGIC;
+        bad_header[1] = WIRE_VERSION;
+        bad_header[2] = TYPE_FAILED;
+        bad_header[3] = FLAG_MSGPACK;
+        bad_header[4..8].copy_from_slice(&((MAX_WIRE_FRAME_BYTES + 1) as u32).to_le_bytes());
+
+        let mut sync_reader = SyncWireReader::new(&bad_header[..]);
+        assert!(matches!(
+            sync_reader.read_reply(),
+            Err(WireError::FrameTooLarge { length }) if length == MAX_WIRE_FRAME_BYTES + 1
+        ));
+
+        let mut async_reader = AsyncWireReader::new(&bad_header[..]);
+        assert!(matches!(
+            async_reader.read_reply().await,
+            Err(WireError::FrameTooLarge { length }) if length == MAX_WIRE_FRAME_BYTES + 1
+        ));
     }
 }

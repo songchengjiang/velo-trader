@@ -1,6 +1,9 @@
 use std::{
     env, fs, io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -63,25 +66,68 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
 
 pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path(endpoint, false)?)?;
-    stream.set_nonblocking(true)?;
-    let stream = match tokio::runtime::Handle::try_current() {
-        Ok(_) => {
-            let async_stream = UnixStream::from_std(stream)?;
-            verify_peer(&async_stream)?;
-            async_stream.into_std()?
-        }
-        Err(_) => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .build()?;
-            let _guard = runtime.enter();
-            let async_stream = UnixStream::from_std(stream)?;
-            verify_peer(&async_stream)?;
-            async_stream.into_std()?
-        }
-    };
-    stream.set_nonblocking(false)?;
+    verify_sync_peer(&stream)?;
     Ok(stream)
+}
+
+fn verify_sync_peer(socket: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    if sync_peer_uid(socket)? != current_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC peer belongs to a different OS user",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sync_peer_uid(socket: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `socket` owns a valid Unix domain socket fd, `cred` is writable for `len` bytes,
+    // and `len` is initialized to `size_of::<libc::ucred>()`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected SO_PEERCRED credential length",
+        ));
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn sync_peer_uid(socket: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `socket` owns a valid Unix domain socket fd and `euid`/`egid` are valid out pointers.
+    let rc = unsafe { libc::getpeereid(socket.as_raw_fd(), &mut euid, &mut egid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(euid)
 }
 
 fn current_uid() -> u32 {
