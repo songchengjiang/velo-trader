@@ -15,7 +15,7 @@
 //!    `CryptoPerpetual.info["maxLeverage"]`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -27,13 +27,13 @@ use dashmap::DashMap;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId},
     instruments::Instrument,
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
     types::{Price, Quantity},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -295,11 +295,65 @@ impl HyperliquidExecutionHandleSlot {
 }
 
 /// Committed persistence state published by the background intent database writer.
+/// Maximum number of recent failed sequence ranges retained for per-order error isolation.
+const MAX_FAILED_SEQ_RANGES: usize = 256;
+
+/// Maximum number of pending `ClientOrderId -> seq` entries cached before opportunistic pruning.
+const MAX_TRACKED_ORDER_SEQS: usize = 4_096;
+
+/// Contiguous sequence range of SQLite intent writes that failed to commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedSeqRange {
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub error: Arc<str>,
+}
+
+/// Watermark published by the background SQLite intent writer thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PersistenceWatermark {
+    /// Highest sequence number completely processed by the writer (committed OR failed).
+    pub processed_seq: u64,
+    /// Highest sequence number durably committed to SQLite WAL.
     pub committed_seq: u64,
-    pub failed_at_seq: Option<u64>,
-    pub last_error: Option<Arc<str>>,
+    /// Bounded history of failed sequence ranges so transient SQLite failures reject ONLY the
+    /// affected orders/batches and never permanently poison subsequent recovered orders.
+    pub failed_ranges: Arc<Vec<FailedSeqRange>>,
+    /// If `failed_ranges` ever overflows [`MAX_FAILED_SEQ_RANGES`], any sequence `<=` this
+    /// watermark conservatively fails rather than silently succeeding.
+    pub evicted_failed_through_seq: u64,
+}
+
+impl PersistenceWatermark {
+    fn evaluate_range(&self, start_seq: u64, end_seq: u64) -> Option<Result<(), String>> {
+        if end_seq == 0 {
+            return Some(Ok(()));
+        }
+        let start = start_seq.min(end_seq);
+        if let Some(failed) = self
+            .failed_ranges
+            .iter()
+            .rev()
+            .find(|r| r.start_seq <= end_seq && r.end_seq >= start)
+        {
+            return Some(Err(failed.error.to_string()));
+        }
+        if start <= self.evicted_failed_through_seq {
+            return Some(Err(
+                "order intent persistence failure history overflowed; refusing dispatch"
+                    .to_owned(),
+            ));
+        }
+        if self.processed_seq >= end_seq {
+            if self.committed_seq >= end_seq {
+                return Some(Ok(()));
+            }
+            return Some(Err(
+                "order intent was not durably committed to SQLite".to_owned(),
+            ));
+        }
+        None
+    }
 }
 
 /// Lightweight async persistence fence shared between `VeloIntentDatabase` (on `LocalSet` +
@@ -307,11 +361,14 @@ pub struct PersistenceWatermark {
 /// runtime).
 ///
 /// Guarantees that every order's pre-submission SQLite intent commits before its WS frame is
-/// dispatched, while overlapping SQLite WAL commit with EIP-712 signing off `LocalSet`.
+/// dispatched, while overlapping SQLite WAL commit with EIP-712 signing off `LocalSet` and
+/// isolating transient write failures to the affected sequence range so recovered orders
+/// (including `reduce-only` exits) can proceed normally.
 #[derive(Clone, Debug)]
 pub struct IntentPersistenceFence {
     enqueued_seq: Arc<AtomicU64>,
     rx: tokio::sync::watch::Receiver<PersistenceWatermark>,
+    order_seqs: Arc<Mutex<HashMap<ClientOrderId, u64>>>,
 }
 
 /// Write-side controller owned by the dedicated background SQLite writer thread.
@@ -328,6 +385,7 @@ impl IntentPersistenceFence {
         let fence = Self {
             enqueued_seq: Arc::new(AtomicU64::new(0)),
             rx,
+            order_seqs: Arc::new(Mutex::new(HashMap::new())),
         };
         (fence, IntentPersistenceWriter { tx })
     }
@@ -336,6 +394,38 @@ impl IntentPersistenceFence {
     #[must_use]
     pub fn allocate_seq(&self) -> u64 {
         self.enqueued_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Associates a `ClientOrderId` with the exact sequence number allocated by `add_order`.
+    pub fn record_order_seq(&self, client_order_id: ClientOrderId, seq: u64) {
+        let mut map = self.order_seqs.lock();
+        if map.len() >= MAX_TRACKED_ORDER_SEQS {
+            let processed = self.rx.borrow().processed_seq;
+            map.retain(|_, s| *s > processed);
+        }
+        map.insert(client_order_id, seq);
+    }
+
+    /// Resolves and consumes the exact `(start_seq, end_seq)` range for a set of orders.
+    ///
+    /// Falls back to `(current_seq, current_seq)` when no order-specific sequence was recorded.
+    #[must_use]
+    pub fn resolve_order_seq_range(&self, client_order_ids: &[ClientOrderId]) -> (u64, u64) {
+        let mut map = self.order_seqs.lock();
+        let mut min_seq = u64::MAX;
+        let mut max_seq = 0u64;
+        for cid in client_order_ids {
+            if let Some(seq) = map.remove(cid) {
+                min_seq = min_seq.min(seq);
+                max_seq = max_seq.max(seq);
+            }
+        }
+        if max_seq > 0 {
+            (min_seq, max_seq)
+        } else {
+            let cur = self.current_seq();
+            (cur, cur)
+        }
     }
 
     /// Captures the highest intent write sequence number enqueued so far.
@@ -350,59 +440,42 @@ impl IntentPersistenceFence {
         self.rx.borrow().committed_seq
     }
 
-    /// Waits asynchronously until `target_seq` is durably committed to SQLite WAL.
+    /// Waits asynchronously until the exact sequence `target_seq` is durably committed to SQLite WAL.
     ///
-    /// Returns `Err(reason)` if persistence fails at or before `target_seq`, or if the writer
-    /// shuts down before committing `target_seq`.
+    /// Returns `Err(reason)` if `target_seq` failed to persist or if the writer stopped before
+    /// committing it. Transient failures at earlier sequence numbers do NOT fail `target_seq`.
     pub async fn wait_persisted(&self, target_seq: u64) -> Result<(), String> {
-        if target_seq == 0 {
+        self.wait_persisted_range(target_seq, target_seq).await
+    }
+
+    /// Waits asynchronously until every sequence in `start_seq..=end_seq` is durably committed to
+    /// SQLite WAL.
+    ///
+    /// Returns `Err(reason)` if ANY sequence in `start_seq..=end_seq` failed to persist, or if the
+    /// writer stops before processing `end_seq`. Failures strictly before `start_seq` do not block
+    /// recovered writes in `start_seq..=end_seq`.
+    pub async fn wait_persisted_range(&self, start_seq: u64, end_seq: u64) -> Result<(), String> {
+        if end_seq == 0 {
             return Ok(());
         }
         {
             let state = self.rx.borrow();
-            if let Some(fail_seq) = state.failed_at_seq
-                && fail_seq <= target_seq
-            {
-                return Err(state
-                    .last_error
-                    .as_deref()
-                    .unwrap_or("intent persistence failed")
-                    .to_owned());
-            }
-            if state.committed_seq >= target_seq {
-                return Ok(());
+            if let Some(res) = state.evaluate_range(start_seq, end_seq) {
+                return res;
             }
         }
         let mut rx = self.rx.clone();
         loop {
             {
                 let state = rx.borrow_and_update();
-                if let Some(fail_seq) = state.failed_at_seq
-                    && fail_seq <= target_seq
-                {
-                    return Err(state
-                        .last_error
-                        .as_deref()
-                        .unwrap_or("intent persistence failed")
-                        .to_owned());
-                }
-                if state.committed_seq >= target_seq {
-                    return Ok(());
+                if let Some(res) = state.evaluate_range(start_seq, end_seq) {
+                    return res;
                 }
             }
             if rx.changed().await.is_err() {
                 let state = rx.borrow();
-                if let Some(fail_seq) = state.failed_at_seq
-                    && fail_seq <= target_seq
-                {
-                    return Err(state
-                        .last_error
-                        .as_deref()
-                        .unwrap_or("intent persistence failed")
-                        .to_owned());
-                }
-                if state.committed_seq >= target_seq {
-                    return Ok(());
+                if let Some(res) = state.evaluate_range(start_seq, end_seq) {
+                    return res;
                 }
                 return Err(
                     "intent database writer stopped before committing order intent".to_owned(),
@@ -416,23 +489,43 @@ impl IntentPersistenceWriter {
     /// Advances the durable watermark after a SQLite transaction commits.
     pub fn mark_committed(&self, seq: u64) {
         self.tx.send_modify(|state| {
+            if seq > state.processed_seq {
+                state.processed_seq = seq;
+            }
             if seq > state.committed_seq {
                 state.committed_seq = seq;
             }
         });
     }
 
-    /// Marks persistence as failed starting at `failed_seq`, unblocking any waiting orders with
-    /// an explicit error so they are prevented from being sent to the venue.
-    pub fn mark_failed(&self, failed_seq: u64, error: impl Into<String>) {
+    /// Records a persistence failure for the exact sequence range `start_seq..=end_seq`,
+    /// unblocking waiting orders in that range with an explicit error while allowing subsequent
+    /// recovered writes (`seq > end_seq`) to commit and pass the fence normally.
+    pub fn mark_failed_range(&self, start_seq: u64, end_seq: u64, error: impl Into<String>) {
+        let start = start_seq.min(end_seq);
+        let end = start_seq.max(end_seq);
         let msg: Arc<str> = Arc::from(error.into());
         self.tx.send_modify(|state| {
-            state.failed_at_seq = Some(match state.failed_at_seq {
-                Some(prev) => prev.min(failed_seq),
-                None => failed_seq,
+            if end > state.processed_seq {
+                state.processed_seq = end;
+            }
+            let ranges = Arc::make_mut(&mut state.failed_ranges);
+            ranges.push(FailedSeqRange {
+                start_seq: start,
+                end_seq: end,
+                error: Arc::clone(&msg),
             });
-            state.last_error = Some(Arc::clone(&msg));
+            while ranges.len() > MAX_FAILED_SEQ_RANGES {
+                let evicted = ranges.remove(0);
+                state.evicted_failed_through_seq =
+                    state.evicted_failed_through_seq.max(evicted.end_seq);
+            }
         });
+    }
+
+    /// Marks persistence as failed for a single sequence number `failed_seq`.
+    pub fn mark_failed(&self, failed_seq: u64, error: impl Into<String>) {
+        self.mark_failed_range(failed_seq, failed_seq, error);
     }
 }
 

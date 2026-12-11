@@ -574,6 +574,7 @@ impl HyperliquidExecutionClient {
         &self,
         order_guard: OrderGuard,
         opens_exposure: bool,
+        client_order_ids: &[ClientOrderId],
     ) -> HyperliquidWebSocketClient {
         let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
         if opens_exposure {
@@ -581,8 +582,8 @@ impl HyperliquidExecutionClient {
                 ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
         }
         if let Some(fence) = &self.intent_persistence_fence {
-            let target_seq = fence.current_seq();
-            ws_client = ws_client.with_persistence_fence(fence.clone(), target_seq);
+            let (start_seq, end_seq) = fence.resolve_order_seq_range(client_order_ids);
+            ws_client = ws_client.with_persistence_fence(fence.clone(), start_seq, end_seq);
         }
         ws_client
     }
@@ -1205,7 +1206,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let emitter = self.emitter.clone();
             let clock = self.clock;
-            let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
+            let ws_client = self.arm_ws_client_for_order(
+                order_guard,
+                opens_exposure,
+                &[order.client_order_id()],
+            );
             let dispatch_state = self.ws_dispatch_state.clone();
             let denied_order = order.clone();
 
@@ -1380,7 +1385,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
+        let ws_client = self.arm_ws_client_for_order(
+            order_guard,
+            opens_exposure,
+            &[order.client_order_id()],
+        );
         let cloid_hex = Ustr::from(&cloid.to_hex());
         let dispatch_state = self.ws_dispatch_state.clone();
         let nested_spawner = task_spawner.clone();
@@ -1596,7 +1605,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
+        let valid_cids: Vec<ClientOrderId> =
+            valid_orders.iter().map(Order::client_order_id).collect();
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure, &valid_cids);
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
         let builder = self.http_client.builder_attribution();

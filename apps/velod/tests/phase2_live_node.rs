@@ -1232,6 +1232,34 @@ fn persistence_fence_blocks_venue_submission_on_sqlite_write_failure() {
                 actions_before,
                 "Order with failed SQLite persistence must NEVER be sent to the venue"
             );
+
+            // Now clear the transient SQLite failure and verify BOTH a normal opening order AND a
+            // `reduce-only` exit order succeed (no permanent sticky failure lockup).
+            {
+                let raw = rusqlite::Connection::open(&db_path_trigger).unwrap();
+                raw.execute_batch("DROP TRIGGER fail_live_order_insert;")
+                    .unwrap();
+            }
+
+            let reduce_cmd = parse_command("limit sell 0.05 at 51500 reduce").unwrap();
+            let reduce_res = ctx
+                .execute_manual_command(&reduce_cmd, Some("BTC"))
+                .await
+                .expect("reduce-only order must succeed after transient SQLite recovery");
+            assert!(matches!(reduce_res.exchange, Some(ExchangeResult::Order(_))));
+
+            let normal_cmd = parse_command("limit buy 0.02 at 48600").unwrap();
+            let normal_res = ctx
+                .execute_manual_command(&normal_cmd, Some("BTC"))
+                .await
+                .expect("normal order must succeed after transient SQLite recovery");
+            assert!(matches!(normal_res.exchange, Some(ExchangeResult::Order(_))));
+
+            assert_eq!(
+                state_check.actions().len(),
+                actions_before + 2,
+                "Both recovered orders (reduce-only + normal) must reach the venue"
+            );
             Ok(())
         })
         .await

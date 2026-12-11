@@ -770,6 +770,7 @@ fn run_writer_loop(
     checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
 ) {
     let mut pending: Vec<DbCommand> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
+    let mut pending_async_error: Option<String> = None;
     let mut shutdown = false;
 
     while !shutdown {
@@ -792,14 +793,16 @@ fn run_writer_loop(
                 while i < pending.len() && is_async_batch_op(&pending[i]) {
                     i += 1;
                 }
-                commit_async_batch(
+                if let Some(err) = commit_async_batch(
                     &mut conn,
                     account_id,
                     &pending[start..i],
                     &fence_writer,
                     &committed_write_count,
                     checkpoint_notifier.as_deref(),
-                );
+                ) {
+                    pending_async_error = Some(err);
+                }
             } else {
                 // Swap out the command to move owned reply senders without shifting the vec.
                 let cmd = std::mem::replace(&mut pending[i], DbCommand::Shutdown);
@@ -816,6 +819,7 @@ fn run_writer_loop(
                         &fence_writer,
                         &committed_write_count,
                         checkpoint_notifier.as_deref(),
+                        &mut pending_async_error,
                     ),
                 }
             }
@@ -835,7 +839,7 @@ fn commit_async_batch(
     fence_writer: &IntentPersistenceWriter,
     committed_write_count: &AtomicU64,
     checkpoint_notifier: Option<&CheckpointNotifier>,
-) {
+) -> Option<String> {
     let mut min_seq = u64::MAX;
     let mut max_seq = 0u64;
     for op in ops {
@@ -847,64 +851,7 @@ fn commit_async_batch(
         max_seq = max_seq.max(seq);
     }
 
-    let result: anyhow::Result<u64> = (|| {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut count = 0u64;
-        {
-            let mut insert_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO order_intents (
-                    account_id, client_order_id, cloid, instrument_id, side, qty, price,
-                    order_type, reduce_only, client_id, order_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            let mut delete_stmt = tx.prepare_cached(
-                "DELETE FROM order_intents WHERE account_id = ?1 AND client_order_id = ?2",
-            )?;
-
-            for op in ops {
-                match op {
-                    DbCommand::AddOrder {
-                        order, client_id, ..
-                    } => {
-                        let client_order_id = order.client_order_id();
-                        let cloid = deterministic_cloid_hex(client_order_id);
-                        let price = order
-                            .price()
-                            .or_else(|| order.trigger_price())
-                            .map(|p| p.to_string());
-                        let order_json = serde_json::to_string(order.as_ref())?;
-                        insert_stmt.execute(params![
-                            account_id.as_str(),
-                            client_order_id.as_str(),
-                            cloid,
-                            order.instrument_id().to_string(),
-                            order.order_side().to_string(),
-                            order.quantity().to_string(),
-                            price,
-                            order.order_type().to_string(),
-                            i64::from(order.is_reduce_only()),
-                            client_id.map(|id| id.to_string()),
-                            order_json,
-                        ])?;
-                        count += 1;
-                    }
-                    DbCommand::DeleteOrder {
-                        client_order_id, ..
-                    } => {
-                        delete_stmt.execute(params![
-                            account_id.as_str(),
-                            client_order_id.as_str(),
-                        ])?;
-                        count += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(count)
-    })();
-
+    let result = apply_async_ops_in_tx(conn, account_id, ops);
     match result {
         Ok(count) => {
             committed_write_count.fetch_add(count, Ordering::AcqRel);
@@ -916,12 +863,108 @@ fn commit_async_batch(
             {
                 notifier.note_commits(count);
             }
+            None
+        }
+        Err(err) if ops.len() > 1 => {
+            // Isolate individual op failures so a single failing write in a co-batched slice does
+            // not poison healthy sibling writes, while still failing every op that truly failed.
+            let mut last_err = err.to_string();
+            for op in ops {
+                let seq = match op {
+                    DbCommand::AddOrder { seq, .. } | DbCommand::DeleteOrder { seq, .. } => *seq,
+                    _ => continue,
+                };
+                match apply_async_ops_in_tx(conn, account_id, std::slice::from_ref(op)) {
+                    Ok(count) => {
+                        committed_write_count.fetch_add(count, Ordering::AcqRel);
+                        fence_writer.mark_committed(seq);
+                        if let Some(notifier) = checkpoint_notifier
+                            && count > 0
+                        {
+                            notifier.note_commits(count);
+                        }
+                    }
+                    Err(op_err) => {
+                        let msg = op_err.to_string();
+                        eprintln!("velod intent_db: SQLite write failed (seq {seq}): {msg}");
+                        fence_writer.mark_failed(seq, msg.clone());
+                        last_err = msg;
+                    }
+                }
+            }
+            Some(last_err)
         }
         Err(err) => {
-            eprintln!("velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}): {err}");
-            fence_writer.mark_failed(min_seq, err.to_string());
+            let msg = err.to_string();
+            eprintln!("velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}): {msg}");
+            if max_seq > 0 {
+                fence_writer.mark_failed_range(min_seq, max_seq, msg.clone());
+            }
+            Some(msg)
         }
     }
+}
+
+fn apply_async_ops_in_tx(
+    conn: &mut Connection,
+    account_id: AccountId,
+    ops: &[DbCommand],
+) -> anyhow::Result<u64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut count = 0u64;
+    {
+        let mut insert_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO order_intents (
+                account_id, client_order_id, cloid, instrument_id, side, qty, price,
+                order_type, reduce_only, client_id, order_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        let mut delete_stmt = tx.prepare_cached(
+            "DELETE FROM order_intents WHERE account_id = ?1 AND client_order_id = ?2",
+        )?;
+
+        for op in ops {
+            match op {
+                DbCommand::AddOrder {
+                    order, client_id, ..
+                } => {
+                    let client_order_id = order.client_order_id();
+                    let cloid = deterministic_cloid_hex(client_order_id);
+                    let price = order
+                        .price()
+                        .or_else(|| order.trigger_price())
+                        .map(|p| p.to_string());
+                    let order_json = serde_json::to_string(order.as_ref())?;
+                    insert_stmt.execute(params![
+                        account_id.as_str(),
+                        client_order_id.as_str(),
+                        cloid,
+                        order.instrument_id().to_string(),
+                        order.order_side().to_string(),
+                        order.quantity().to_string(),
+                        price,
+                        order.order_type().to_string(),
+                        i64::from(order.is_reduce_only()),
+                        client_id.map(|id| id.to_string()),
+                        order_json,
+                    ])?;
+                    count += 1;
+                }
+                DbCommand::DeleteOrder {
+                    client_order_id, ..
+                } => {
+                    delete_stmt.execute(params![
+                        account_id.as_str(),
+                        client_order_id.as_str(),
+                    ])?;
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(count)
 }
 
 fn execute_single_cmd(
@@ -931,6 +974,7 @@ fn execute_single_cmd(
     fence_writer: &IntentPersistenceWriter,
     committed_write_count: &AtomicU64,
     checkpoint_notifier: Option<&CheckpointNotifier>,
+    pending_async_error: &mut Option<String>,
 ) {
     match cmd {
         DbCommand::FlushAllIntents { seq, reply } => {
@@ -954,7 +998,11 @@ fn execute_single_cmd(
             let _ = reply.send(res);
         }
         DbCommand::SyncBarrier { reply } => {
-            let _ = reply.send(Ok(()));
+            let res = match pending_async_error.take() {
+                Some(err) => Err(anyhow::anyhow!("Queued SQLite intent write failed: {err}")),
+                None => Ok(()),
+            };
+            let _ = reply.send(res);
         }
         DbCommand::SaveRiskSettings {
             seq,
@@ -1502,6 +1550,7 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
         let seq = self.inner.fence.allocate_seq();
+        self.inner.fence.record_order_seq(order.client_order_id(), seq);
         self.send_cmd(DbCommand::AddOrder {
             seq,
             order: Box::new(order.clone()),
@@ -1905,5 +1954,30 @@ mod tests {
             err.contains("simulated disk full"),
             "unexpected persistence error: {err}"
         );
+
+        // SyncBarrier (`flush_writes`) must ALSO report the queued async write failure!
+        let flush_err = db
+            .flush_writes()
+            .expect_err("flush_writes must fail when a queued async write failed");
+        assert!(
+            flush_err.to_string().contains("simulated disk full"),
+            "unexpected flush_writes error: {flush_err}"
+        );
+
+        // Remove trigger (simulating transient DB failure recovery) and verify subsequent writes
+        // commit cleanly and pass both the persistence fence and `flush_writes`.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch("DROP TRIGGER fail_order_insert;").unwrap();
+        }
+        let recovered_order = sample_limit_order("VELO-LMT-FENCE-RECOVERED");
+        db.add_order(&recovered_order, None).unwrap();
+        let recovered_seq = fence.current_seq();
+        rt.block_on(fence.wait_persisted(recovered_seq))
+            .expect("recovered write must pass persistence fence without sticky poisoning");
+        db.flush_writes()
+            .expect("flush_writes must succeed after recovery");
+        // Earlier failed seq must still report failure if queried directly.
+        assert!(rt.block_on(fence.wait_persisted(fail_seq)).is_err());
     }
 }

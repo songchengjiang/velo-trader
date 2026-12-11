@@ -187,7 +187,7 @@ pub struct HyperliquidWebSocketClient {
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
     state_callback: Option<StateCallback>,
-    persistence_fence: Option<(crate::velo::IntentPersistenceFence, u64)>,
+    persistence_fence: Option<(crate::velo::IntentPersistenceFence, u64, u64)>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -325,15 +325,16 @@ impl HyperliquidWebSocketClient {
         self
     }
 
-    /// Attaches a pre-dispatch SQLite intent persistence barrier that must commit `target_seq`
-    /// before this client writes an order action frame to the WebSocket.
+    /// Attaches a pre-dispatch SQLite intent persistence barrier that must commit
+    /// `start_seq..=end_seq` before this client writes an order action frame to the WebSocket.
     #[must_use]
     pub fn with_persistence_fence(
         mut self,
         fence: crate::velo::IntentPersistenceFence,
-        target_seq: u64,
+        start_seq: u64,
+        end_seq: u64,
     ) -> Self {
-        self.persistence_fence = Some((fence, target_seq));
+        self.persistence_fence = Some((fence, start_seq, end_seq));
         self
     }
 
@@ -869,12 +870,15 @@ impl HyperliquidWebSocketClient {
         let payload = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
-        if let Some((fence, target_seq)) = &self.persistence_fence {
-            fence.wait_persisted(*target_seq).await.map_err(|reason| {
-                PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
-                    "Order intent persistence failed: {reason}"
-                )))
-            })?;
+        if let Some((fence, start_seq, end_seq)) = &self.persistence_fence {
+            fence
+                .wait_persisted_range(*start_seq, *end_seq)
+                .await
+                .map_err(|reason| {
+                    PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
+                        "Order intent persistence failed: {reason}"
+                    )))
+                })?;
         }
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }
