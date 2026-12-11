@@ -153,6 +153,12 @@ pub trait BacktestStepHandler: Send + 'static {
         self.on_step(input)
     }
 
+    /// Drains any commands emitted synchronously during `on_start` so the bridge can enqueue them
+    /// into `next_frame_buffer` for the first executable historical frame.
+    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+        Vec::new()
+    }
+
     /// Invoked when the backtest/replay stops so TS strategies can process any trailing events
     /// and run their `on_stop` lifecycle callback.
     fn on_finish(&mut self, _trailing_exec_events: Vec<StrategyExecutionEvent>) {}
@@ -808,6 +814,19 @@ impl DataActor for VeloStrategyBridge {
         }
         for bar_type in self.subscriptions.bar_types.clone() {
             self.subscribe_bars(bar_type, None, None);
+        }
+        let startup_cmds = match &mut self.mode {
+            BridgeMode::Backtest { handler, .. } => handler.take_startup_commands(),
+            BridgeMode::Live { .. } => Vec::new(),
+        };
+        if !startup_cmds.is_empty() {
+            self.enqueue_backtest_output(
+                0,
+                BacktestStepOutput {
+                    commands: startup_cmds,
+                    faulted: None,
+                },
+            );
         }
         Ok(())
     }

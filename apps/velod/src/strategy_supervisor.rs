@@ -1549,6 +1549,7 @@ pub struct TsBacktestStepHandler {
     settled_trade_ok: BoundedTradeOutcomeHistory,
     queued_trades: VecDeque<(u32, Option<u32>, StrategyTrade)>,
     in_flight_trades: Vec<InFlightBacktestTrade>,
+    pending_startup_commands: Vec<BufferedStrategyCommand>,
     finished: bool,
 }
 
@@ -1627,11 +1628,13 @@ impl TsBacktestStepHandler {
             settled_trade_ok: BoundedTradeOutcomeHistory::new(MAX_BACKTEST_SETTLED_TRADE_HISTORY),
             queued_trades: VecDeque::new(),
             in_flight_trades: Vec::new(),
+            pending_startup_commands: Vec::new(),
             finished: false,
         };
 
-        // Run `on_start` synchronously
-        let (start_logs, _start_cmds) = handler.run_callback_sync(
+        // Run `on_start` synchronously and retain any valid startup commands so they execute on
+        // the first historical frame instead of leaving their Promises / `after` deps hanging.
+        let (start_logs, start_cmds) = handler.run_callback_sync(
             StrategyHostRequest::Start {
                 instrument_id,
                 bar_type: None,
@@ -1641,6 +1644,7 @@ impl TsBacktestStepHandler {
             Some(&jobs),
             0,
         )?;
+        handler.pending_startup_commands = start_cmds;
         publish(&handler.status_tx, &mut handler.recent_logs, start_logs, |s| {
             s.state = StrategyState::Running;
             s.candle_interval = None;
@@ -1879,6 +1883,65 @@ impl TsBacktestStepHandler {
         Ok((logs, commands))
     }
 
+    /// Explicitly fails any remaining unsubmitted in-flight or queued trades at historical run end
+    /// (e.g. final-frame commands intentionally left in `next_frame_buffer` or `on_start` commands
+    /// on a 0-frame run) so no Promise, `after` dependency, or pending-trade quota is left hanging.
+    fn fail_unsettled_on_finish(&mut self) -> io::Result<Vec<String>> {
+        let mut logs = Vec::new();
+        for _round in 0..64 {
+            if self.in_flight_trades.is_empty() && self.queued_trades.is_empty() {
+                break;
+            }
+            let remaining_in_flight = std::mem::take(&mut self.in_flight_trades);
+            for trade in remaining_in_flight {
+                self.record_settled(trade.id, false);
+                let result = if let Some(err) = trade.preflight_rejection {
+                    StrategyTradeResult::Error { error: err }
+                } else {
+                    StrategyTradeResult::Error {
+                        error: error(
+                            "backtest_ended_unsubmitted",
+                            "Historical run ended before the buffered order could be submitted",
+                        ),
+                    }
+                };
+                let follow_logs = self.exchange_sync_frame(
+                    StrategyHostRequest::TradeResult {
+                        id: trade.id,
+                        result,
+                    },
+                    None,
+                    None,
+                )?;
+                logs.extend(follow_logs);
+            }
+            while let Some((id, after, _trade)) = self.queued_trades.pop_front() {
+                self.record_settled(id, false);
+                let err = if after.is_some() {
+                    error(
+                        "trade_dependency_failed",
+                        "Dependent trade was canceled because the prerequisite trade did not succeed",
+                    )
+                } else {
+                    error(
+                        "backtest_ended_unsubmitted",
+                        "Historical run ended before the queued order could be submitted",
+                    )
+                };
+                let follow_logs = self.exchange_sync_frame(
+                    StrategyHostRequest::TradeResult {
+                        id,
+                        result: StrategyTradeResult::Error { error: err },
+                    },
+                    None,
+                    None,
+                )?;
+                logs.extend(follow_logs);
+            }
+        }
+        Ok(logs)
+    }
+
     fn run_callback_sync(
         &mut self,
         request: StrategyHostRequest,
@@ -1933,19 +1996,30 @@ impl BacktestStepHandler for TsBacktestStepHandler {
         BacktestStepOutput::default()
     }
 
+    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+        std::mem::take(&mut self.pending_startup_commands)
+    }
+
     fn on_step_with_cache(
         &mut self,
         input: BacktestStepInput,
         cache: &Cache,
     ) -> BacktestStepOutput {
-        if self.finished || self.paused.load(Ordering::Acquire) {
+        if self.finished {
             return BacktestStepOutput::default();
         }
-        let mut all_commands = Vec::new();
+        // Always record execution outcomes and preflight rejections even while paused so
+        // receipts drained from `VeloStrategyBridge` during pause are never lost and settle
+        // cleanly as soon as the strategy resumes (or finishes).
+        self.observe_outcomes(&input.rejected_commands, &input.execution_events);
+        if self.paused.load(Ordering::Acquire) {
+            return BacktestStepOutput::default();
+        }
+        let mut all_commands = std::mem::take(&mut self.pending_startup_commands);
 
         // 0. Settle any in-flight historical trades from REAL risk + simulated matching outcomes
-        //    BEFORE delivering new market events or unblocking `after`-dependent trades.
-        self.observe_outcomes(&input.rejected_commands, &input.execution_events);
+        //    (including outcomes observed during pause) BEFORE delivering new market events or
+        //    unblocking `after`-dependent trades.
         match self.settle_completed_in_flight(Some(cache), None, input.ts_event_ns) {
             Ok((logs, cmds)) => {
                 publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
@@ -2077,8 +2151,12 @@ impl BacktestStepHandler for TsBacktestStepHandler {
             return;
         }
         self.finished = true;
+        self.pending_startup_commands.clear();
         self.observe_outcomes(&trailing_rejections, &trailing_exec_events);
         if let Ok((logs, _)) = self.settle_completed_in_flight(None, None, 0) {
+            publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
+        }
+        if let Ok(logs) = self.fail_unsettled_on_finish() {
             publish(&self.status_tx, &mut self.recent_logs, logs, |_| {});
         }
         if self.execution_callbacks {

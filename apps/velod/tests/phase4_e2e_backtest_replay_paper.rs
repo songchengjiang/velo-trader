@@ -1121,3 +1121,234 @@ export default VeloStrategy({
         d_risk.stop();
     }
 }
+
+#[test]
+fn e2e_backtest_and_replay_on_start_pause_resume_and_final_frame_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // 1. `on_start` submits a valid limit batch + `after` dependent order:
+    //    startup commands must execute on Frame 0 (first executable frame) and settle cleanly,
+    //    AND on the final frame a newly emitted unsubmitted batch + `after` dep must receive
+    //    explicit failure errors when the historical run ends!
+    fs::write(
+        strat_dir.join("hist_on_start_and_final.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let quotesSeen = 0;
+export default VeloStrategy({
+  on_start(ctx) {
+    const startBatch = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "105" },
+        { kind: "limit", side: "BUY", amount: "0.02000", price: "105" },
+      ],
+    });
+    startBatch
+      .then((reply) => {
+        const d = reply.exchange?.data;
+        ctx.log(`on_start_batch filled=${d?.filled} accepted=${d?.accepted}`);
+      })
+      .catch((err) => ctx.log(`on_start_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.03000", after: startBatch })
+      .then(() => ctx.log("on_start_dep_ok"))
+      .catch((err) => ctx.log(`on_start_dep_err ${err?.code}`));
+  },
+  on_quote(ctx, _quote) {
+    quotesSeen += 1;
+    // Emit an order batch + dependent order on the 3rd (final) frame: must NOT phantom-fill,
+    // and MUST receive explicit failure errors at run finish!
+    if (quotesSeen === 3) {
+      const finalBatch = ctx.trade.batch({
+        orders: [
+          { kind: "market", side: "BUY", amount: "0.04000" },
+        ],
+      });
+      finalBatch
+        .then(() => ctx.log("final_batch_unexpected_ok"))
+        .catch((err) => ctx.log(`final_batch_failed code=${err?.code}`));
+      ctx.trade
+        .market({ side: "BUY", amount: "0.05000", after: finalBatch })
+        .then(() => ctx.log("final_dep_unexpected_ok"))
+        .catch((err) => ctx.log(`final_dep_failed code=${err?.code}`));
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_start_final = dir.path().join("hist_start_final.parquet");
+    write_l2_parquet(
+        &parquet_start_final,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+        ],
+    );
+
+    for (env, prefix, done_event, extra_input) in [
+        (Environment::Backtest, "bt", "backtest_finished", ""),
+        (Environment::Replay, "replay", "replay_finished", " speed 10"),
+    ] {
+        let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        d.cli(&format!("{prefix} account balance 10000"));
+        d.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_start_final.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_ev) = d.cli("strat start hist_on_start_and_final for btc");
+        let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d.cli(&format!("{prefix} start"));
+        let done = d.event(done_event);
+        assert_eq!(done["status"]["state"], "completed", "{done}");
+        assert_eq!(
+            done["summary"]["fills_count"], 3,
+            "{prefix}: on_start batch (2) + on_start dep (1) = 3 fills; final-frame batch must not fill"
+        );
+
+        let run = d.strategy_until(&run_id, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "final_dep_failed code=trade_dependency_failed")
+            })
+        });
+        let logs: Vec<&str> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs.contains(&"on_start_batch filled=2 accepted=0"),
+            "{prefix}: on_start batch must execute on Frame 0 and settle: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"on_start_dep_ok"),
+            "{prefix}: on_start after-dependent order must settle cleanly: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"final_batch_failed code=backtest_ended_unsubmitted"),
+            "{prefix}: final-frame unsubmitted batch must receive explicit failure: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"final_dep_failed code=trade_dependency_failed"),
+            "{prefix}: final-frame after-dependent order must cascade failure: {logs:?}"
+        );
+        assert!(!logs.contains(&"final_batch_unexpected_ok"), "{logs:?}");
+        assert!(!logs.contains(&"final_dep_unexpected_ok"), "{logs:?}");
+        d.stop();
+    }
+
+    // 2. Pause -> receipt arrives while paused -> resume settles paused receipt & unblocks `after`!
+    fs::write(
+        strat_dir.join("replay_pause_resume_receipts.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const b1 = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.01000" },
+        { kind: "market", side: "BUY", amount: "0.02000" },
+      ],
+    });
+    b1.then((reply) => {
+      const d = reply.exchange?.data;
+      ctx.log(`pause_batch_settled filled=${d?.filled} accepted=${d?.accepted}`);
+    }).catch((err) => ctx.log(`pause_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.03000", after: b1 })
+      .then(() => ctx.log("pause_dep_ok"))
+      .catch((err) => ctx.log(`pause_dep_err ${err?.code}`));
+    ctx.log("pause_test_emitted");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let parquet_pause = dir.path().join("replay_pause_receipts.parquet");
+    write_l2_parquet(
+        &parquet_pause,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 400, "100.0", "101.0"),
+            (T0 + 800, "100.0", "102.0"),
+            (T0 + 1200, "100.0", "103.0"),
+            (T0 + 1600, "100.0", "104.0"),
+        ],
+    );
+
+    let rp = E2eDaemon::spawn(Environment::Replay, &["--execute"], Some(&strat_dir), &[]);
+    rp.cli("replay account balance 10000");
+    rp.cli(&format!(
+        "replay input \"{}\" from {} to {} speed 1",
+        parquet_pause.display(),
+        T0,
+        T0 + 2000
+    ));
+    let (_, rp_start) = rp.cli("strat start replay_pause_resume_receipts for btc");
+    let rp_run_id = rp_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rp.cli("replay start");
+
+    // Wait for Frame 0 to emit batch + dep, then immediately pause strategy BEFORE Frame 1 fills it!
+    rp.strategy_until(&rp_run_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "pause_test_emitted"))
+    });
+    let (_, pause_ev) = rp.cli(&format!("strat pause {rp_run_id}"));
+    assert_eq!(pause_ev["result"]["exchange"]["data"][0]["state"], "paused");
+
+    // Let Frame 1 (+400ms) execute and deliver `b1`'s fill receipts while strategy is PAUSED!
+    std::thread::sleep(Duration::from_millis(650));
+
+    // Resume strategy -> must settle `b1`'s buffered receipt and unblock `after: b1` on Frame 2/3!
+    let (_, resume_ev) = rp.cli(&format!("strat resume {rp_run_id}"));
+    assert_eq!(resume_ev["result"]["exchange"]["data"][0]["state"], "running");
+
+    let rp_done = rp.event("replay_finished");
+    assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
+    assert_eq!(
+        rp_done["summary"]["fills_count"], 3,
+        "Replay pause/resume must settle paused batch receipt (2) and execute unblocked after-dep (1)"
+    );
+    let rp_run = rp.strategy_until(&rp_run_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "pause_dep_ok"))
+    });
+    let rp_logs: Vec<&str> = rp_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rp_logs.contains(&"pause_batch_settled filled=2 accepted=0"),
+        "Buffered pause-period batch receipt must settle upon resume: {rp_logs:?}"
+    );
+    assert!(
+        rp_logs.contains(&"pause_dep_ok"),
+        "Dependent after-order must unblock and fill upon resume: {rp_logs:?}"
+    );
+    rp.stop();
+}
