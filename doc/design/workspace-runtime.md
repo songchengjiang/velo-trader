@@ -1,10 +1,10 @@
 # 命令、桌面与运行环境
 
-首期由本地 `velod` 管理 Hyperliquid 交易与模拟环境（`paper`、`testnet`、`mainnet`、`replay`、`backtest`）。`velod` 直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`（原 `crates/engine-dylib` 已在 PR #4 架构重构中退役），通过 `crates/velo-venues` 隔离交易所插件。01～10 从 CLI 完成交易、研究与策略接口的无头验收，11～14 的桌面（M8，规划中）沿用同一协议。阶段 16（M10，规划中）在云服务器运行同一套 `velod` 服务，并验证 CLI、桌面和独立策略宿主的远程接入。各环境拥有独立的 IPC 端点、凭据文件与 SQLite 日志。[模块总览](README.md) · [总体架构与 VeloUI 规范](../velo_v2_0.md)
+首期由单入口 `velo`（`apps/cli`）托管本地单例 `velod`（`apps/velod`，零 V8），管理 Hyperliquid 实时与预演环境（`paper`、`testnet`、`mainnet`、`replay`）；离线全速并行回测由无头 `velo backtest run` / `velo bt run` 透传至唯一含 V8 的 `velo-runner`（`apps/velo-runner`）独立执行。`velod` 与 `velo-runner` 共享核心引擎库 `crates/velo-engine`，直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`（原 `crates/engine-dylib` 与 `crates/ts-strategy-host` 已退役），通过 `crates/velo-venues` 隔离交易所插件。01～10 从 CLI 完成交易、研究与策略接口的无头验收，11～14 的桌面（M8，规划中）沿用同一协议。阶段 16（M10，规划中）在云服务器运行同一套 `velod` 服务，并验证 CLI、桌面和独立策略宿主的远程接入。各环境拥有独立的 IPC 端点、凭据文件与 `<velo_data_dir>` 状态/日志路径。[模块总览](README.md) · [运行时升级设计](strategy-runtime-v2.md) · [总体架构与 VeloUI 规范](../velo_v2_0.md)
 
 ## M1 命令与会话
 
-CLI、`velod` 与独立策略宿主共用 `crates/velo-command` 定义的协议与有界分帧（当前本地 IPC 为 **v7.0**：8 字节小端帧头 `u32 长度 + u16 主版本 + u16 次版本`，最大 64 KiB JSON 载荷；支持最多 32 个并发本地连接与 5 秒帧超时）。本地端点使用限当前 OS 用户的 Windows named pipe 或 Unix domain socket，按 `--environment`（`paper`/`testnet`/`mainnet`/`replay`/`backtest`）与可选 `VELO_IPC_NAMESPACE` 隔离，由操作系统端点独占拒绝同环境重复实例。阶段 16 的远程端点规划在 TCP 上使用 TLS 1.3，沿用同样的有界分帧，校验服务身份并关闭 TLS 早期数据。[TLS 1.3 重放规则](https://www.rfc-editor.org/rfc/rfc9846.html#section-8) · [TLS 服务身份验证](https://www.rfc-editor.org/rfc/rfc9525.html)
+CLI 与 `velod` 共用 `crates/velo-command` 定义的 CLI 控制面协议（当前本地 IPC 为 **v7.0**：8 字节小端帧头 `u32 长度 + u16 主版本 + u16 次版本`，最大 64 KiB JSON 载荷；向后兼容扩展同用户控制请求 `DaemonInfo` 与防死锁 `Shutdown`；支持最多 32 个并发本地连接与 5 秒帧超时）。本地端点使用限当前 OS 用户的 Windows named pipe 或 Unix domain socket，按 `--environment`（`paper`/`testnet`/`mainnet`/`replay`）与可选 `VELO_IPC_NAMESPACE` 隔离，由操作系统端点独占拒绝同环境重复实例。`velod` 与 `velo-runner`（`VELO_RUNNER_MODE=strategy-host`）之间的策略通道采用独立的 `strategy_wire` v1 混合二进制协议（8 字节帧头、4 MiB 帧上限、一次性端点 + 32B 随机 Token、Sync/Async 分层缓冲编解码），与 CLI IPC v7.0 解耦。阶段 16 的远程端点规划在 TCP 上使用 TLS 1.3，沿用同样的有界分帧，校验服务身份并关闭 TLS 早期数据。[TLS 1.3 重放规则](https://www.rfc-editor.org/rfc/rfc9846.html#section-8) · [TLS 服务身份验证](https://www.rfc-editor.org/rfc/rfc9525.html)
 
 所有者在可信管理入口核对客户端身份、目标服务、环境、账户范围、动作与到期时间后完成配对。客户端以绑定凭据证明身份，服务端签发绑定该客户端与目标服务的可撤销会话。未配对的客户端只使用公开发现入口。OS 身份、网络接入方式及客户端自报的账户、角色或窗口标识仅作为上下文，业务授权由 `velod` 按会话和作用域判定。策略宿主以独立身份取得限定账户、品种、动作与预算的授权。
 
@@ -33,17 +33,27 @@ Tauri Rust 宿主负责连接 `velod`、管理会话和显示可信确认界面�
 
 ## M9 执行域运行、存储与诊断
 
-M9 在 `apps/velod` 中管理单线程 `tokio::task::LocalSet` 托管运行（Task A：`LiveNode::run_with_mode(NodeRunMode::Hosted)`，`DISPATCHES_PER_YIELD = 64` 防止高频行情饿死同线程 IPC；Task B：`LocalListener` IPC + `VeloStrategySupervisor` + `Controller`；Task C：优雅停机协调器，依次停止策略、关闭 IPC、停止 `LiveNode` 并排空在途事件与落盘）、独立线程 `BacktestHost`、极简 SQLite WAL 存储（`VeloIntentDatabase`）与非阻塞 JSON 报告线程（`reporting.rs`）。密钥仅经 `CredentialsStore` 加载并在调试输出脱敏，交易签名由 M2 在当前执行域完成。
+M9 覆盖**单入口 `velo` 托管生命周期**（`apps/cli/src/daemon.rs`）、**统一数据目录**（`crates/velo-command/src/data_dir.rs`）以及 `apps/velod` 的单线程 `tokio::task::LocalSet` 托管运行（Task A：`LiveNode::run_with_mode(NodeRunMode::Hosted)`，`DISPATCHES_PER_YIELD = 64` 防止高频行情饿死同线程 IPC；Task B：`LocalListener` IPC + `VeloStrategySupervisor` + `Controller`；Task C：优雅停机协调器，依次停止策略、关闭 IPC、停止 `LiveNode` 并排空在途事件与落盘）、独立线程 `BacktestHost`（`replay_manager.rs`）、极简 SQLite WAL 存储（`crates/velo-engine/src/intent_db.rs`）与非阻塞 JSON 报告线程（`reporting.rs`）。密钥仅经 `CredentialsStore` 加载并在调试输出脱敏，交易签名由 M2 在当前执行域完成。
+
+- **单入口 `velo` 与多客户端共享单例 `velod`**：
+  - 对 `paper`/`replay`/`testnet`/`mainnet`，`velo` 执行“先连后启”：优先连接同环境 `velod`；未运行时拉起同目录后台 detached 单例 `velod`（`testnet`/`mainnet` 严格以公开只读模式启动，绝不隐式开启 `--execute`；本地 `replay` 免 `--execute`），并以 `DaemonInfo` 应用层探活（上限 25s，覆盖 `LiveNode` 20s 启动窗口；同时检查 `child.try_wait()` 快速输出失败日志）。第 2..N 个 `velo` 直接附着到同一 `velod`（最多 32 并发客户端），共享风控、`halt`、策略与 `replay` 状态，各自保留独立 `use <symbol>` 选品；关闭任一 `velo` 不影响后台 `velod` 与其他窗口。
+  - 顶层控制子命令：`velo start [velod 参数]`（发现已运行实例的 `execute_enabled`/`offline`/`book_feed` 不一致时拒绝覆盖并提示先 `velo stop`）、`velo stop [--environment <env>]`（默认 `paper`，发送 `Shutdown` 并在释放 permit 后等待端点彻底释放上限 35s）、`velo status [--environment <env>]`、`velo backtest run ...` / `velo bt run ...`（透传至 `velo-runner run`）。
+  - **外置托管兼容**：`velod` 保持零新增用户 CLI 参数，继续支持 systemd、云主机或 Tauri 桌面直接托管；若已有外置 `velod` 监听同一端点，`velo` 直接附着而不重复拉起。
+- **统一持久化数据目录 `<velo_data_dir>`**：
+  - 优先读取 `VELO_DATA_DIR`，未设置时默认 Unix `~/.velo`（目录 `0o700`、文件 `0o600`）或 Windows `%LOCALAPPDATA%\velo`。
+  - **实盘 Intent DB 收口**：落盘至 `<velo_data_dir>/state/velo-<env>[.<namespace_hash>].sqlite3`。启动实盘前若当前工作目录存在旧版 `.velo-<env>.sqlite3` 且新路径尚无有效库，拒绝静默新建空库并输出 `legacy_intent_db_migration_required` 指引迁移。
+  - **后台日志与轮转**：由 `velo` 拉起的后台 `velod` 输出重定向至 `<velo_data_dir>/logs/velod-<env>[.<namespace_hash>].log`，启动前超过 **10 MiB** 自动轮转为 `.1`（保留 1 份）。
+- **策略运行时寻址**：`velo` 与 `velod` 均优先读取 `VELO_RUNNER` 环境变量，其次查找同目录 `velo-runner{EXE_SUFFIX}`；`velod` 仅保留已弃用的 `VELO_STRATEGY_HOST` 作为兼容回退。
 
 | 生命周期 | 处理方式 |
 | --- | --- |
-| 启动 | 校验 CLI 参数（`--environment`、`--execute`/`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、风控限额）与环境变量；绑定当前用户隔离的 IPC 端点（操作系统保证单实例互斥）；装配 `LiveNodeHost` 或 `BacktestJobManager`；等待引擎就绪与启动对账（实盘模式执行 CLOID 未决单恢复与原生 TWAP / HIP-3 全清算所仓位同步），随后输出 `process_ready`（及实盘就绪事件）并开放 IPC 受理 |
-| 停机 | 收到中断信号或 `--shutdown-on-stdin-eof` 时进入排空：依次停止所有 TS 策略子进程、关闭 IPC 监听并等待在途请求结束、调用 `LiveNodeHandle::stop()` 排空引擎事件、冲刷 `VeloIntentDatabase` 后台写入与 WAL checkpoint 后正常退出 |
-| 升级与还原 | 保持 CLI、`velod` 与 `ts-strategy-host` 同版本构建（IPC v7.0）。备份与还原操作前排空在途写操作；后续多客户端与云端交接阶段（M10）还原旧备份时生成新执行代次、撤销旧会话并重新对账 |
+| 启动 | 校验 CLI 参数（`--environment`、`--execute`/`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、风控限额）与环境变量；绑定当前用户隔离的 IPC 端点（操作系统保证单实例互斥）；实盘核查旧 `cwd` Intent DB 防丢单保护；装配 `LiveNodeHost` 或 `ReplayJobManager`；等待引擎就绪与启动对账（实盘模式执行 CLOID 未决单恢复与原生 TWAP / HIP-3 全清算所仓位同步），随后输出 `process_ready`（及实盘就绪事件）并开放 IPC 受理 |
+| 停机 | 收到 `velo stop`（IPC `Shutdown` 先回 `ShutdownAck` 并立即释放连接 permit 防信号量死锁）、中断信号或 `--shutdown-on-stdin-eof` 时进入 Task C 排空：依次停止所有 `velo-runner` 策略子进程、关闭 IPC 监听并等待在途请求结束、调用 `LiveNodeHandle::stop()` 排空引擎事件、冲刷 `VeloIntentDatabase` 后台写入与 WAL checkpoint 后正常退出 |
+| 升级与还原 | 保持 `velo`、`velod` 与 `velo-runner` 同版本构建（CLI IPC v7.0 + `strategy_wire` v1）。备份与还原操作前排空在途写操作；后续多客户端与云端交接阶段（M10）还原旧备份时生成新执行代次、撤销旧会话并重新对账 |
 
-进程初始化失败（无效配置、凭据缺失、IPC 端点占用、引擎或执行通道启动失败）时，`velod` 向标准错误输出结构化错误码（如 `invalid_execution_environment`、`ipc_setup_failed`、`testnet_execution_init_failed`、`mainnet_execution_init_failed`）并以非零退出码终止，不输出 `process_ready`。
+进程初始化失败（无效配置、凭据缺失、旧版 Intent DB 需迁移、IPC 端点占用、引擎或执行通道启动失败）时，`velod` 向标准错误输出结构化错误码（如 `invalid_execution_environment`、`legacy_intent_db_migration_required`、`ipc_setup_failed`、`testnet_execution_init_failed`、`mainnet_execution_init_failed`）并以非零退出码终止，不输出 `process_ready`。
 
-健康与状态查询（`query status`、`query pending`、`query risk`、`strat status`、`backtest status`、`replay status`）覆盖执行连接、对账状态、未确认委托与 `TWAP-UNKNOWN-<seq>` 尝试、风控暂停/限额、策略回调计数及故障日志。`reporting.rs` 使用独立有界队列线程输出 JSON 事件，stdout 持续阻塞时按队列边界丢弃并记录 `output_dropped`，不阻塞交易主循环。
+健康与状态查询（`velo status`、`query status`、`query pending`、`query risk`、`strat status`、`replay status`）覆盖后台守护进程元数据、执行连接、对账状态、未确认委托与 `TWAP-UNKNOWN-<seq>` 尝试、风控暂停/限额、策略回调计数及故障日志。`reporting.rs` 使用独立有界队列线程输出 JSON 事件，stdout 持续阻塞时按队列边界丢弃并记录 `output_dropped`，不阻塞交易主循环。
 
 ## M10 云端执行与商业云（规划中）
 

@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt::{self, Write as _},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -14,6 +15,7 @@ use deno_core::{
 use deno_error::JsErrorBox;
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{AggressorSide, BookAction, OrderSide},
     identifiers::InstrumentId,
 };
 use oxc::{
@@ -213,9 +215,423 @@ impl Drop for GuardedJsRuntime {
     }
 }
 
+/// Stack-allocated UTF-8 formatter for prices, quantities, and 64-bit integers on the V8 hot path.
+struct StackFmt {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl StackFmt {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 96],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl fmt::Write for StackFmt {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[inline]
+fn v8_interned<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: &str,
+) -> Result<v8::Global<v8::String>, String> {
+    let local = v8::String::new_from_utf8(scope, text.as_bytes(), v8::NewStringType::Internalized)
+        .ok_or_else(|| format!("Could not intern V8 string '{text}'"))?;
+    Ok(v8::Global::new(scope, local))
+}
+
+#[inline]
+fn v8_str_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Result<v8::Local<'s, v8::String>, String> {
+    v8::String::new_from_utf8(scope, bytes, v8::NewStringType::Normal)
+        .ok_or_else(|| "Could not allocate V8 string".to_owned())
+}
+
+#[inline]
+fn v8_display<'s, T: fmt::Display>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: T,
+) -> Result<v8::Local<'s, v8::String>, String> {
+    let mut stack = StackFmt::new();
+    if write!(&mut stack, "{value}").is_ok() {
+        v8_str_bytes(scope, stack.as_bytes())
+    } else {
+        let owned = value.to_string();
+        v8_str_bytes(scope, owned.as_bytes())
+    }
+}
+
+#[inline]
+fn v8_u64_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: u64,
+) -> Result<v8::Local<'s, v8::String>, String> {
+    let mut buf = [0u8; 20];
+    let mut n = value;
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    v8_str_bytes(scope, &buf[pos..])
+}
+
+#[inline]
+fn set_prop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<'s, v8::Object>,
+    key: &v8::Global<v8::String>,
+    val: v8::Local<'s, v8::Value>,
+) {
+    let key = v8::Local::new(scope, key);
+    let _ = obj.create_data_property(scope, key.into(), val);
+}
+
+#[inline]
+fn freeze_obj<'s>(scope: &mut v8::PinScope<'s, '_>, obj: v8::Local<'s, v8::Object>) {
+    let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+}
+
+/// Pre-interned V8 property keys, enum literals, and bound-instrument string cache.
+/// Eliminates per-frame `serde_v8` reflection and repeated key/string allocations on hot market callbacks.
+struct V8MarketCache {
+    k_type: v8::Global<v8::String>,
+    k_instrument_id: v8::Global<v8::String>,
+    k_bid_price: v8::Global<v8::String>,
+    k_ask_price: v8::Global<v8::String>,
+    k_bid_size: v8::Global<v8::String>,
+    k_ask_size: v8::Global<v8::String>,
+    k_ts_event: v8::Global<v8::String>,
+    k_ts_init: v8::Global<v8::String>,
+    k_price: v8::Global<v8::String>,
+    k_size: v8::Global<v8::String>,
+    k_aggressor_side: v8::Global<v8::String>,
+    k_trade_id: v8::Global<v8::String>,
+    k_deltas: v8::Global<v8::String>,
+    k_flags: v8::Global<v8::String>,
+    k_sequence: v8::Global<v8::String>,
+    k_action: v8::Global<v8::String>,
+    k_order: v8::Global<v8::String>,
+    k_side: v8::Global<v8::String>,
+    k_order_id: v8::Global<v8::String>,
+    k_bar_type: v8::Global<v8::String>,
+    k_open: v8::Global<v8::String>,
+    k_high: v8::Global<v8::String>,
+    k_low: v8::Global<v8::String>,
+    k_close: v8::Global<v8::String>,
+    k_volume: v8::Global<v8::String>,
+
+    v_quote_tick: v8::Global<v8::String>,
+    v_trade_tick: v8::Global<v8::String>,
+    v_order_book_delta: v8::Global<v8::String>,
+    v_bar: v8::Global<v8::String>,
+
+    v_action_add: v8::Global<v8::String>,
+    v_action_update: v8::Global<v8::String>,
+    v_action_delete: v8::Global<v8::String>,
+    v_action_clear: v8::Global<v8::String>,
+
+    v_side_buy: v8::Global<v8::String>,
+    v_side_sell: v8::Global<v8::String>,
+    v_side_none: v8::Global<v8::String>,
+    v_aggressor_none: v8::Global<v8::String>,
+
+    hook_quote: v8::Global<v8::String>,
+    hook_trade: v8::Global<v8::String>,
+    hook_book_deltas: v8::Global<v8::String>,
+    hook_bar: v8::Global<v8::String>,
+
+    cached_instrument: Option<(InstrumentId, v8::Global<v8::String>)>,
+}
+
+impl V8MarketCache {
+    fn new(scope: &mut v8::PinScope<'_, '_>) -> Result<Self, String> {
+        Ok(Self {
+            k_type: v8_interned(scope, "type")?,
+            k_instrument_id: v8_interned(scope, "instrument_id")?,
+            k_bid_price: v8_interned(scope, "bid_price")?,
+            k_ask_price: v8_interned(scope, "ask_price")?,
+            k_bid_size: v8_interned(scope, "bid_size")?,
+            k_ask_size: v8_interned(scope, "ask_size")?,
+            k_ts_event: v8_interned(scope, "ts_event")?,
+            k_ts_init: v8_interned(scope, "ts_init")?,
+            k_price: v8_interned(scope, "price")?,
+            k_size: v8_interned(scope, "size")?,
+            k_aggressor_side: v8_interned(scope, "aggressor_side")?,
+            k_trade_id: v8_interned(scope, "trade_id")?,
+            k_deltas: v8_interned(scope, "deltas")?,
+            k_flags: v8_interned(scope, "flags")?,
+            k_sequence: v8_interned(scope, "sequence")?,
+            k_action: v8_interned(scope, "action")?,
+            k_order: v8_interned(scope, "order")?,
+            k_side: v8_interned(scope, "side")?,
+            k_order_id: v8_interned(scope, "order_id")?,
+            k_bar_type: v8_interned(scope, "bar_type")?,
+            k_open: v8_interned(scope, "open")?,
+            k_high: v8_interned(scope, "high")?,
+            k_low: v8_interned(scope, "low")?,
+            k_close: v8_interned(scope, "close")?,
+            k_volume: v8_interned(scope, "volume")?,
+
+            v_quote_tick: v8_interned(scope, "QuoteTick")?,
+            v_trade_tick: v8_interned(scope, "TradeTick")?,
+            v_order_book_delta: v8_interned(scope, "OrderBookDelta")?,
+            v_bar: v8_interned(scope, "Bar")?,
+
+            v_action_add: v8_interned(scope, "ADD")?,
+            v_action_update: v8_interned(scope, "UPDATE")?,
+            v_action_delete: v8_interned(scope, "DELETE")?,
+            v_action_clear: v8_interned(scope, "CLEAR")?,
+
+            v_side_buy: v8_interned(scope, "BUY")?,
+            v_side_sell: v8_interned(scope, "SELL")?,
+            v_side_none: v8_interned(scope, "NO_ORDER_SIDE")?,
+            v_aggressor_none: v8_interned(scope, "NO_AGGRESSOR")?,
+
+            hook_quote: v8_interned(scope, "on_quote")?,
+            hook_trade: v8_interned(scope, "on_trade")?,
+            hook_book_deltas: v8_interned(scope, "on_book_deltas")?,
+            hook_bar: v8_interned(scope, "on_bar")?,
+
+            cached_instrument: None,
+        })
+    }
+
+    #[inline]
+    fn instrument_str<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        id: InstrumentId,
+    ) -> Result<v8::Local<'s, v8::String>, String> {
+        if let Some((cached_id, ref global)) = self.cached_instrument
+            && cached_id == id
+        {
+            return Ok(v8::Local::new(scope, global));
+        }
+        let local = v8_str_bytes(scope, id.to_string().as_bytes())?;
+        self.cached_instrument = Some((id, v8::Global::new(scope, local)));
+        Ok(local)
+    }
+
+    fn build_quote<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        tick: &QuoteTick,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let obj = v8::Object::new(scope);
+        let inst = self.instrument_str(scope, tick.instrument_id)?;
+        let bid_px = v8_display(scope, tick.bid_price)?;
+        let ask_px = v8_display(scope, tick.ask_price)?;
+        let bid_sz = v8_display(scope, tick.bid_size)?;
+        let ask_sz = v8_display(scope, tick.ask_size)?;
+        let ts_ev = v8_u64_str(scope, tick.ts_event.as_u64())?;
+        let ts_in = if tick.ts_init == tick.ts_event {
+            ts_ev
+        } else {
+            v8_u64_str(scope, tick.ts_init.as_u64())?
+        };
+        let ty = v8::Local::new(scope, &self.v_quote_tick);
+        set_prop(scope, obj, &self.k_type, ty.into());
+        set_prop(scope, obj, &self.k_instrument_id, inst.into());
+        set_prop(scope, obj, &self.k_bid_price, bid_px.into());
+        set_prop(scope, obj, &self.k_ask_price, ask_px.into());
+        set_prop(scope, obj, &self.k_bid_size, bid_sz.into());
+        set_prop(scope, obj, &self.k_ask_size, ask_sz.into());
+        set_prop(scope, obj, &self.k_ts_event, ts_ev.into());
+        set_prop(scope, obj, &self.k_ts_init, ts_in.into());
+        freeze_obj(scope, obj);
+        Ok(obj.into())
+    }
+
+    fn build_trade<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        tick: &TradeTick,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let obj = v8::Object::new(scope);
+        let inst = self.instrument_str(scope, tick.instrument_id)?;
+        let px = v8_display(scope, tick.price)?;
+        let sz = v8_display(scope, tick.size)?;
+        let side = match tick.aggressor_side {
+            AggressorSide::Buy => v8::Local::new(scope, &self.v_side_buy),
+            AggressorSide::Sell => v8::Local::new(scope, &self.v_side_sell),
+            AggressorSide::NoAggressor => v8::Local::new(scope, &self.v_aggressor_none),
+        };
+        let trade_id = v8_str_bytes(scope, tick.trade_id.as_str().as_bytes())?;
+        let ts_ev = v8_u64_str(scope, tick.ts_event.as_u64())?;
+        let ts_in = if tick.ts_init == tick.ts_event {
+            ts_ev
+        } else {
+            v8_u64_str(scope, tick.ts_init.as_u64())?
+        };
+        let ty = v8::Local::new(scope, &self.v_trade_tick);
+        set_prop(scope, obj, &self.k_type, ty.into());
+        set_prop(scope, obj, &self.k_instrument_id, inst.into());
+        set_prop(scope, obj, &self.k_price, px.into());
+        set_prop(scope, obj, &self.k_size, sz.into());
+        set_prop(scope, obj, &self.k_aggressor_side, side.into());
+        set_prop(scope, obj, &self.k_trade_id, trade_id.into());
+        set_prop(scope, obj, &self.k_ts_event, ts_ev.into());
+        set_prop(scope, obj, &self.k_ts_init, ts_in.into());
+        freeze_obj(scope, obj);
+        Ok(obj.into())
+    }
+
+    fn build_book_deltas<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        batch: &OrderBookDeltas,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let obj = v8::Object::new(scope);
+        let batch_inst = self.instrument_str(scope, batch.instrument_id)?;
+        let batch_ts_ev = v8_u64_str(scope, batch.ts_event.as_u64())?;
+        let batch_ts_in = if batch.ts_init == batch.ts_event {
+            batch_ts_ev
+        } else {
+            v8_u64_str(scope, batch.ts_init.as_u64())?
+        };
+        let batch_seq = v8_u64_str(scope, batch.sequence)?;
+        let delta_ty = v8::Local::new(scope, &self.v_order_book_delta);
+
+        let arr = v8::Array::new(scope, batch.deltas.len() as i32);
+        for (idx, delta) in batch.deltas.iter().enumerate() {
+            let d_obj = v8::Object::new(scope);
+            let o_obj = v8::Object::new(scope);
+
+            let side = match delta.order.side {
+                Some(OrderSide::Buy) => v8::Local::new(scope, &self.v_side_buy),
+                Some(OrderSide::Sell) => v8::Local::new(scope, &self.v_side_sell),
+                None => v8::Local::new(scope, &self.v_side_none),
+            };
+            let px = v8_display(scope, delta.order.price)?;
+            let sz = v8_display(scope, delta.order.size)?;
+            let oid = v8_u64_str(scope, delta.order.order_id)?;
+            set_prop(scope, o_obj, &self.k_side, side.into());
+            set_prop(scope, o_obj, &self.k_price, px.into());
+            set_prop(scope, o_obj, &self.k_size, sz.into());
+            set_prop(scope, o_obj, &self.k_order_id, oid.into());
+            freeze_obj(scope, o_obj);
+
+            let d_inst = if delta.instrument_id == batch.instrument_id {
+                batch_inst
+            } else {
+                v8_str_bytes(scope, delta.instrument_id.to_string().as_bytes())?
+            };
+            let action = match delta.action {
+                BookAction::Add => v8::Local::new(scope, &self.v_action_add),
+                BookAction::Update => v8::Local::new(scope, &self.v_action_update),
+                BookAction::Delete => v8::Local::new(scope, &self.v_action_delete),
+                BookAction::Clear => v8::Local::new(scope, &self.v_action_clear),
+            };
+            let d_flags = v8::Integer::new_from_unsigned(scope, u32::from(delta.flags));
+            let d_seq = if delta.sequence == batch.sequence {
+                batch_seq
+            } else {
+                v8_u64_str(scope, delta.sequence)?
+            };
+            let d_ts_ev = if delta.ts_event == batch.ts_event {
+                batch_ts_ev
+            } else {
+                v8_u64_str(scope, delta.ts_event.as_u64())?
+            };
+            let d_ts_in = if delta.ts_init == batch.ts_init {
+                batch_ts_in
+            } else if delta.ts_init == delta.ts_event {
+                d_ts_ev
+            } else {
+                v8_u64_str(scope, delta.ts_init.as_u64())?
+            };
+
+            set_prop(scope, d_obj, &self.k_type, delta_ty.into());
+            set_prop(scope, d_obj, &self.k_instrument_id, d_inst.into());
+            set_prop(scope, d_obj, &self.k_action, action.into());
+            set_prop(scope, d_obj, &self.k_order, o_obj.into());
+            set_prop(scope, d_obj, &self.k_flags, d_flags.into());
+            set_prop(scope, d_obj, &self.k_sequence, d_seq.into());
+            set_prop(scope, d_obj, &self.k_ts_event, d_ts_ev.into());
+            set_prop(scope, d_obj, &self.k_ts_init, d_ts_in.into());
+            freeze_obj(scope, d_obj);
+
+            let _ = arr.set_index(scope, idx as u32, d_obj.into());
+        }
+        freeze_obj(scope, arr.into());
+
+        let b_flags = v8::Integer::new_from_unsigned(scope, u32::from(batch.flags));
+        set_prop(scope, obj, &self.k_instrument_id, batch_inst.into());
+        set_prop(scope, obj, &self.k_deltas, arr.into());
+        set_prop(scope, obj, &self.k_flags, b_flags.into());
+        set_prop(scope, obj, &self.k_sequence, batch_seq.into());
+        set_prop(scope, obj, &self.k_ts_event, batch_ts_ev.into());
+        set_prop(scope, obj, &self.k_ts_init, batch_ts_in.into());
+        freeze_obj(scope, obj);
+        Ok(obj.into())
+    }
+
+    fn build_bar<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        bar: &Bar,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let obj = v8::Object::new(scope);
+        let bar_type = v8_display(scope, bar.bar_type)?;
+        let open = v8_display(scope, bar.open)?;
+        let high = v8_display(scope, bar.high)?;
+        let low = v8_display(scope, bar.low)?;
+        let close = v8_display(scope, bar.close)?;
+        let volume = v8_display(scope, bar.volume)?;
+        let ts_ev = v8_u64_str(scope, bar.ts_event.as_u64())?;
+        let ts_in = if bar.ts_init == bar.ts_event {
+            ts_ev
+        } else {
+            v8_u64_str(scope, bar.ts_init.as_u64())?
+        };
+        let ty = v8::Local::new(scope, &self.v_bar);
+        set_prop(scope, obj, &self.k_type, ty.into());
+        set_prop(scope, obj, &self.k_bar_type, bar_type.into());
+        set_prop(scope, obj, &self.k_open, open.into());
+        set_prop(scope, obj, &self.k_high, high.into());
+        set_prop(scope, obj, &self.k_low, low.into());
+        set_prop(scope, obj, &self.k_close, close.into());
+        set_prop(scope, obj, &self.k_volume, volume.into());
+        set_prop(scope, obj, &self.k_ts_event, ts_ev.into());
+        set_prop(scope, obj, &self.k_ts_init, ts_in.into());
+        freeze_obj(scope, obj);
+        Ok(obj.into())
+    }
+}
+
 pub struct StrategyRuntime {
-    // Field order matters: `invoke` (v8::Global) MUST drop before `runtime` (GuardedJsRuntime).
+    // Field order matters: `invoke` & `market_cache` (v8::Global) MUST drop before `runtime` (GuardedJsRuntime).
     invoke: Option<v8::Global<v8::Function>>,
+    market_cache: Option<V8MarketCache>,
     runtime: GuardedJsRuntime,
     native_declarations: BTreeMap<String, Value>,
     pub execution_callbacks: bool,
@@ -224,6 +640,7 @@ pub struct StrategyRuntime {
 impl Drop for StrategyRuntime {
     fn drop(&mut self) {
         self.runtime.enter();
+        drop(self.market_cache.take());
         drop(self.invoke.take());
     }
 }
@@ -387,10 +804,15 @@ impl StrategyRuntime {
         }
         let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) =
             init_result?;
+        let market_cache = {
+            deno_core::scope!(scope, runtime.js());
+            V8MarketCache::new(scope)?
+        };
         runtime.exit();
         Ok((
             Self {
                 invoke: Some(invoke),
+                market_cache: Some(market_cache),
                 runtime,
                 native_declarations,
                 execution_callbacks,
@@ -471,28 +893,88 @@ impl StrategyRuntime {
         hook: &str,
         event: Option<MarketEvent<'_>>,
     ) -> Result<Vec<String>, String> {
+        if let Some(market_event) = event {
+            return self.invoke_market_fast(market_event);
+        }
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
             let args = {
                 deno_core::scope!(scope, self.runtime.js());
                 let hook = v8::String::new(scope, hook).ok_or("Could not allocate hook name")?;
-                let argument = match event {
-                    Some(MarketEvent::Quote(tick)) => serde_v8::to_v8(scope, tick),
-                    Some(MarketEvent::Trade(tick)) => serde_v8::to_v8(scope, tick),
-                    Some(MarketEvent::BookDeltas(deltas)) => serde_v8::to_v8(scope, deltas),
-                    Some(MarketEvent::Bar(bar)) => serde_v8::to_v8(scope, bar),
-                    None => Ok(v8::undefined(scope).into()),
-                }
-                .map_err(|error| error.to_string())?;
+                let argument = v8::undefined(scope);
                 [
                     v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                    v8::Global::new(scope, argument),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(argument)),
                 ]
             };
             self.call_logs_with_budget(&args, hook == "on_start").await
         }
         .await;
+        self.runtime.exit();
+        res
+    }
+
+    /// Synchronous single-scope hot path for market callbacks (`on_quote`, `on_trade`,
+    /// `on_book_deltas`, `on_bar`): builds pre-frozen V8 objects directly without `serde_v8`
+    /// reflection, calls `invoke` directly without allocating temporary `v8::Global`s or
+    /// entering `run_event_loop`, and fast-returns empty log arrays with zero allocation.
+    fn invoke_market_fast(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
+        self.runtime.enter();
+        let res = (|| {
+            self.runtime.check_preconditions()?;
+            let invoke_global = self
+                .invoke
+                .as_ref()
+                .ok_or_else(|| "Strategy dispatcher has been dropped".to_owned())?;
+            if self.market_cache.is_none() {
+                deno_core::scope!(scope, self.runtime.js());
+                self.market_cache = Some(V8MarketCache::new(scope)?);
+            }
+            let cache = self
+                .market_cache
+                .as_mut()
+                .expect("market_cache initialized");
+            let guard_token = self.runtime.enter_callback();
+
+            let call_res: Result<Vec<String>, String> = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook_local: v8::Local<v8::Value> = match event {
+                    MarketEvent::Quote(_) => v8::Local::new(scope, &cache.hook_quote).into(),
+                    MarketEvent::Trade(_) => v8::Local::new(scope, &cache.hook_trade).into(),
+                    MarketEvent::BookDeltas(_) => {
+                        v8::Local::new(scope, &cache.hook_book_deltas).into()
+                    }
+                    MarketEvent::Bar(_) => v8::Local::new(scope, &cache.hook_bar).into(),
+                };
+                let arg_local = match event {
+                    MarketEvent::Quote(tick) => cache.build_quote(scope, tick)?,
+                    MarketEvent::Trade(tick) => cache.build_trade(scope, tick)?,
+                    MarketEvent::BookDeltas(deltas) => cache.build_book_deltas(scope, deltas)?,
+                    MarketEvent::Bar(bar) => cache.build_bar(scope, bar)?,
+                };
+                let func = v8::Local::new(scope, invoke_global);
+                let recv = v8::undefined(scope).into();
+
+                v8::tc_scope!(let tc_scope, scope);
+                let ret = func.call(tc_scope, recv, &[hook_local, arg_local]);
+                match ret {
+                    Some(val) => extract_logs_fast(tc_scope, val),
+                    None => {
+                        if let Some(exc) = tc_scope.exception() {
+                            Err(format_v8_exception(tc_scope, exc))
+                        } else {
+                            Err("Strategy execution terminated".to_owned())
+                        }
+                    }
+                }
+            };
+
+            if let Some(fault) = self.runtime.leave(guard_token) {
+                return Err(fault.message().to_owned());
+            }
+            call_res
+        })();
         self.runtime.exit();
         res
     }
@@ -601,7 +1083,44 @@ impl StrategyRuntime {
         event_loop_result?;
         deno_core::scope!(scope, self.runtime.js());
         let logs = v8::Local::new(scope, result);
-        serde_v8::from_v8(scope, logs).map_err(|error| error.to_string())
+        extract_logs_fast(scope, logs)
+    }
+}
+
+fn extract_logs_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Vec<String>, String> {
+    if let Ok(arr) = v8::Local::<v8::Array>::try_from(value) {
+        let len = arr.length();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut logs = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item = arr
+                .get_index(scope, i)
+                .ok_or_else(|| "Missing strategy log item".to_owned())?;
+            let text = v8::Local::<v8::String>::try_from(item)
+                .map_err(|error| error.to_string())?
+                .to_rust_string_lossy(scope);
+            logs.push(text);
+        }
+        return Ok(logs);
+    }
+    serde_v8::from_v8(scope, value).map_err(|error| error.to_string())
+}
+
+fn format_v8_exception(
+    scope: &mut v8::PinScope<'_, '_>,
+    exception: v8::Local<'_, v8::Value>,
+) -> String {
+    let message = v8::Exception::create_message(scope, exception);
+    let text = message.get(scope).to_rust_string_lossy(scope);
+    if text.is_empty() {
+        exception.to_rust_string_lossy(scope)
+    } else {
+        text
     }
 }
 
@@ -1294,6 +1813,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1393,6 +1913,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1475,6 +1996,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1577,6 +2099,7 @@ mod tests {
         let mut runtime = StrategyRuntime {
             execution_callbacks: false,
             invoke: Some(invoke),
+            market_cache: None,
             runtime: GuardedJsRuntime::new(js, None).unwrap(),
             native_declarations: BTreeMap::new(),
         };
@@ -1654,5 +2177,144 @@ mod tests {
         assert_eq!(state.queries.len(), 1);
         assert_eq!(state.trades.len(), 1);
         assert_eq!(state.trades[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn direct_v8_market_builders_match_serde_v8_field_for_field() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let quote = QuoteTick::new(
+            inst,
+            Price::from("50000.5"),
+            Price::from("50001.0"),
+            Quantity::from("1.25000"),
+            Quantity::from("2.50000"),
+            1_765_000_000_000_000_001u64.into(),
+            1_765_000_000_000_000_002u64.into(),
+        );
+        let trade = TradeTick::new(
+            inst,
+            Price::from("50000.5"),
+            Quantity::from("0.50000"),
+            AggressorSide::Buy,
+            TradeId::new("T-42"),
+            1_765_000_000_000_000_003u64.into(),
+            1_765_000_000_000_000_004u64.into(),
+        );
+        let deltas = OrderBookDeltas::new(
+            inst,
+            vec![
+                OrderBookDelta::clear(
+                    inst,
+                    1,
+                    1_765_000_000_000_000_005u64.into(),
+                    1_765_000_000_000_000_005u64.into(),
+                ),
+                OrderBookDelta::new(
+                    inst,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("50000.0"),
+                        Quantity::from("3.00000"),
+                        99,
+                    ),
+                    RecordFlag::F_LAST as u8,
+                    2,
+                    1_765_000_000_000_000_005u64.into(),
+                    1_765_000_000_000_000_006u64.into(),
+                ),
+            ],
+        );
+        let bar = Bar::new(
+            "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"
+                .parse()
+                .unwrap(),
+            Price::from("50000.0"),
+            Price::from("50100.0"),
+            Price::from("49900.0"),
+            Price::from("50050.5"),
+            Quantity::from("12.34500"),
+            1_765_000_000_000_000_007u64.into(),
+            1_765_000_000_000_000_008u64.into(),
+        );
+
+        let source = r#"
+            function logChunked(ctx, e) {
+                const s = JSON.stringify(e);
+                for (let i = 0; i < s.length; i += 400) {
+                    ctx.log(s.slice(i, i + 400));
+                }
+            }
+            export default {
+                on_quote(ctx, e) { logChunked(ctx, e); },
+                on_trade(ctx, e) { logChunked(ctx, e); },
+                on_book_deltas(ctx, e) { logChunked(ctx, e); },
+                on_bar(ctx, e) { logChunked(ctx, e); },
+            };
+        "#;
+        let (mut runtime, _, _) = StrategyRuntime::new(Path::new("parity.ts"), source, None, None)
+            .await
+            .unwrap();
+
+        let normalize = |mut v: Value| -> Value {
+            fn fix(val: &mut Value) {
+                if let Some(obj) = val.as_object_mut() {
+                    for key in ["ts_event", "ts_init", "sequence", "order_id"] {
+                        if let Some(n) = obj.get(key).and_then(Value::as_u64) {
+                            obj.insert(key.to_owned(), Value::String(n.to_string()));
+                        }
+                    }
+                    for child in obj.values_mut() {
+                        fix(child);
+                    }
+                } else if let Some(arr) = val.as_array_mut() {
+                    for child in arr {
+                        fix(child);
+                    }
+                }
+            }
+            fix(&mut v);
+            v
+        };
+
+        let q_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::Quote(&quote))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(q_log, normalize(serde_json::to_value(&quote).unwrap()));
+
+        let t_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::Trade(&trade))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(t_log, normalize(serde_json::to_value(&trade).unwrap()));
+
+        let b_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::BookDeltas(&deltas))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(b_log, normalize(serde_json::to_value(&deltas).unwrap()));
+
+        let bar_log: Value = serde_json::from_str(
+            &runtime
+                .invoke_market(MarketEvent::Bar(&bar))
+                .await
+                .unwrap()
+                .concat(),
+        )
+        .unwrap();
+        assert_eq!(bar_log, normalize(serde_json::to_value(&bar).unwrap()));
     }
 }

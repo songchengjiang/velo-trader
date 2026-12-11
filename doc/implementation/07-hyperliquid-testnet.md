@@ -129,7 +129,7 @@ cargo test --locked --workspace
 node scripts/acceptance-hyperliquid-testnet.mjs --execute --bin-dir target/debug
 ```
 
-并行开展验收时，可将同一次构建的 `velo`（`velo.exe`）、`velod`（`velod.exe`）与 `ts-strategy-host`（`ts-strategy-host.exe`）放到独立目录，并把该路径传给 `--bin-dir`（无需额外 `engine_dylib.dll`）。
+并行开展验收时，可将同一次构建的 `velo`（`velo.exe`）、`velod`（`velod.exe`）与 `velo-runner`（`velo-runner.exe`）放到独立目录，并把该路径传给 `--bin-dir`（无需额外 `engine_dylib.dll`）。
 
 在线验收先确认 BTC 永续空仓、无挂单、无活动或未确认 TWAP，并检查测试 USDC 余额。常规委托和保护单用例按委托价计算的开仓名义额各限于 30 USDC，TWAP 按提交前报价估算的名义额限于 125 USDC。只用专用测试账户，验收期间保持该账户的 BTC 订单和仓位由脚本独占管理。脚本按本次订单编号撤单，并以成交记录核对剩余仓位。只有本次订单的成交净额与仓位相符时才发送只减仓平仓单。缺少归属证据或清理失败时，脚本记录已知编号并返回失败。
 

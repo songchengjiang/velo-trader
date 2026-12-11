@@ -9,16 +9,18 @@
 | 组件 | 职责 |
 | --- | --- |
 | `packages/strategy-sdk` | 发布 `@velo/strategy-sdk`，定义策略入口、回调、只读快照、参数和结构化委托意图。价格和数量沿用 NautilusTrader 的精确口径。 |
-| `apps/velod/src/bridge.rs` 中的 `VeloStrategyBridge` | 在 Nautilus `LiveNode`（通过 `Controller` 动态热插拔，`BridgeMode::Live`）与 `BacktestEngine`（预挂载，`BridgeMode::Backtest`）中 100% 同构注册，使用 `StrategyCore`、`nautilus_strategy!` 订阅并转发原生行情、订单与仓位事件；历史模式下执行两阶段帧边界 + `NextFrameCommandBuffer`。 |
-| `crates/ts-strategy-host` | 使用 Oxc（`0.101.0`）转译、`deno_core`（`0.371.0`）V8 执行 TS 并内置 `nautilus-indicators`（`0.69.0`）。每个运行实例对应独立子进程，按顺序调用回调，限制回调时间与查询预算，通过 `@velo/strategy-sdk` 提交意图（含 1–50 腿 `batch` 与 `after` 依赖）。 |
-| `apps/velod/src/strategy_supervisor.rs` | `VeloStrategySupervisor` 统一管理宿主进程、策略状态（保留最近 32 条已结束记录）、授权与交易派发，在 Live/Paper、Backtest/Replay 与离线 Paper 夹具三种后端间无缝切换。 |
+| `crates/velo-engine/src/bridge.rs` 中的 `VeloStrategyBridge` | 在 Nautilus `LiveNode`（通过 `Controller` 动态热插拔，`BridgeMode::Live`）与 `BacktestEngine`（预挂载，`BridgeMode::Backtest`）中 100% 同构注册，使用 `StrategyCore`、`nautilus_strategy!` 订阅并转发原生行情、订单与仓位事件；历史模式下执行两阶段帧边界 + `NextFrameCommandBuffer` 并在 `on_quote`/`on_trade`/`on_bar` 全部透传 `&Cache`，支持 `MountedHandler::Ready`（子进程）与 `MountedHandler::Factory`（进程内单次 V8 初始化）。 |
+| `crates/velo-ts-runtime` | 全仓唯一依赖 V8 的共享库：封装 Oxc（`0.101.0`）转译、`deno_core`（`0.371.0`）V8 执行、`nautilus-indicators`（`0.69.0`）、传输无关 `StrategyHostChannel` 与进程内安全防线 `guard.rs`（RAII 64 MiB Near-Heap-Limit OOM 软中断并跳过 `on_stop` + 单线程复用代际 Watchdog 联动 `stop_flag`）。 |
+| `apps/velo-runner` | 全仓唯一链接 V8 的二进制（取代已退役的 `crates/ts-strategy-host`），支持双模式：① `VELO_RUNNER_MODE=strategy-host` 隔离策略子进程（专用本地连接 + `strategy_wire` v1 二进制协议，供 `velod` 的 `mainnet`/`testnet`/`paper`/`replay` 使用）；② 无头全速并行回测 `velo-runner run`（进程内 V8 + `guard.rs`，零 IPC、零 Daemon，由 `velo backtest run` / `velo bt run` 透传）。 |
+| `apps/velod/src/strategy_supervisor.rs` | `VeloStrategySupervisor`（零 V8）统一管理 `velo-runner` 策略子进程（优先读取 `VELO_RUNNER`，保留已弃用 `VELO_STRATEGY_HOST` 作为兼容回退）、策略状态（保留最近 32 条已结束记录）、授权与交易派发，在 Live/Paper、Replay 与离线 Paper 夹具三种后端间无缝切换。 |
 
 ```text
-实时适配器或 velo-replay 流式管线 → Nautilus LiveNode / BacktestEngine → VeloStrategyBridge → ts-strategy-host
-ts-strategy-host → 结构化委托意图 (单笔 / 50腿 batch) → OrderPlanner + RiskAdmissionGate → Nautilus 订单与仓位事件
+实时 / Replay：实时适配器或 velo-replay → velod (LiveNode / BacktestEngine · 零 V8) → VeloStrategyBridge ↔ [strategy_wire v1 专用 UDS/NamedPipe] ↔ velo-runner (strategy-host · 64MB V8)
+无头回测：velo backtest run → velo-runner run (进程内 BacktestEngine + velo-ts-runtime + guard.rs · 零 IPC · N 核完全并行)
+意图执行：TS 策略 → 结构化委托意图 (单笔 / 50腿 batch) → velo-engine::OrderPlanner + RiskAdmissionGate → Nautilus 订单与仓位事件
 ```
 
-在线与在线 Paper 模式下，每个策略实例作为独立 `VeloStrategyBridge` 经 `nautilus_system::controller::Controller`（`create_strategy` / `remove_strategy`）动态热挂载到运行中的 `LiveNode`，同品种实例共享 `LiveNode` 内的数据客户端连接并隔离各自的 `StrategyId` 与仓位视图；离线 Paper 夹具（`--environment paper --offline`）通过 `paper_sim::offline_paper_fixture_ticks` 驱动确定性 3-tick 回调。[NautilusTrader Rust 策略指南](https://nautilustrader.io/docs/latest/how_to/write_rust_strategy/) · [同构策略桥接](../../apps/velod/src/bridge.rs) · [策略监督器](../../apps/velod/src/strategy_supervisor.rs)
+在线与在线 Paper 模式下，每个策略实例作为独立 `VeloStrategyBridge` 经 `nautilus_system::controller::Controller`（`create_strategy` / `remove_strategy`）动态热挂载到运行中的 `LiveNode`，同品种实例共享 `LiveNode` 内的数据客户端连接并隔离各自的 `StrategyId` 与仓位视图；离线 Paper 夹具（`--environment paper --offline`）通过 `paper_sim::offline_paper_fixture_ticks` 驱动确定性 3-tick 回调。[NautilusTrader Rust 策略指南](https://nautilustrader.io/docs/latest/how_to/write_rust_strategy/) · [同构策略桥接](../../crates/velo-engine/src/bridge.rs) · [策略运行时](../../crates/velo-ts-runtime/src/runtime.rs) · [策略监督器](../../apps/velod/src/strategy_supervisor.rs)
 
 ### 回调与事件
 
@@ -28,9 +30,9 @@ TS SDK 沿用 NautilusTrader Rust 的回调名称和事件含义。行情支持 
 
 `Cargo.lock` 锁定 NautilusTrader 0.69.0，对应提交 `09d9233f940a52eeba235063367dc3338cd15313`。Rust `nautilus_trading::strategy::Strategy` 继承 `DataActor`。`handle_order_event` 和 `handle_position_event` 在策略运行时分发，先调用该枚举变体对应的具体钩子，再调用通用钩子。`ExecutionEngine` 按事件的 `strategy_id` 发布订单与仓位事件，在应用成交后生成仓位事件并在订单事件之后发布。净额仓位以品种和策略 ID 定位。[Strategy trait](https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/crates/trading/src/strategy/mod.rs#L1391) · [ExecutionEngine](https://github.com/nautechsystems/nautilus_trader/blob/09d9233f940a52eeba235063367dc3338cd15313/crates/execution/src/engine/mod.rs#L4318)
 
-实盘（`testnet`/`mainnet --execute`）、在线 `paper` 与 `backtest`/`replay` 均由 Nautilus `ExecutionEngine` 按 `StrategyId` 将原生订单事件（`OrderAccepted`/`OrderCanceled`/`OrderDenied`/`OrderRejected`/`OrderTriggered`/`OrderFilled`）与仓位事件（`PositionOpened`/`PositionChanged`/`PositionClosed`）直接路由至对应的 `VeloStrategyBridge`，再经无界通道投递到 `ts-strategy-host`（永不丢执行事件）。[私有报告解析](../../vendor/nautilus-hyperliquid/src/websocket/handler.rs) · [同构桥接](../../apps/velod/src/bridge.rs)
+实盘（`testnet`/`mainnet --execute`）、在线 `paper` 与 `replay` 均由 Nautilus `ExecutionEngine` 按 `StrategyId` 将原生订单事件（`OrderAccepted`/`OrderCanceled`/`OrderDenied`/`OrderRejected`/`OrderTriggered`/`OrderFilled`）与仓位事件（`PositionOpened`/`PositionChanged`/`PositionClosed`）直接路由至对应的 `VeloStrategyBridge`，再经无界通道通过 `strategy_wire` v1 投递到隔离的 `velo-runner`（`strategy-host`）子进程（永不丢执行事件）；无头回测 `velo-runner run` 则在进程内通过同一 `VeloStrategyBridge` 与 `BacktestStrategyCore` 直接交付相同回调。[私有报告解析](../../vendor/nautilus-hyperliquid/src/websocket/handler.rs) · [同构桥接](../../crates/velo-engine/src/bridge.rs)
 
-Hyperliquid 实盘和测试网的预提交订单意图由 `VeloIntentDatabase`（`apps/velod/src/intent_db.rs`，内置 `rusqlite 0.44.0` / SQLite `3.55.0` WAL，3 张最小表，热路径零写盘）经专用后台 FIFO 批量写入线程 + 独立 `PASSIVE` checkpointer 落盘，并通过 `vendor/nautilus-hyperliquid/src/velo.rs` 的故障封闭 `IntentPersistenceFence` / `PersistenceBarrier` 保证每笔委托（含 `NormalTpsl` 括号与 `SubmitOrderList` 批量单）先落盘后发 WS 帧。`RiskAdmissionGate`（`apps/velod/src/risk_gate.rs`）统一执行单笔/品种敞口、按订单腿计数的提交速率限额、买单签名限价上限与严格保守原生 TWAP 因果快照对账。[意图数据库](../../apps/velod/src/intent_db.rs) · [风控闸门](../../apps/velod/src/risk_gate.rs)
+Hyperliquid 实盘和测试网的预提交订单意图由 `VeloIntentDatabase`（`crates/velo-engine/src/intent_db.rs`，内置 `rusqlite 0.44.0` / SQLite `3.55.0` WAL，3 张最小表，热路径零写盘，落盘 `<velo_data_dir>/state/velo-<env>[.<namespace_hash>].sqlite3`）经专用后台 FIFO 批量写入线程 + 独立 `PASSIVE` checkpointer 落盘，并通过 `vendor/nautilus-hyperliquid/src/velo.rs` 的故障封闭 `IntentPersistenceFence` / `PersistenceBarrier` 保证每笔委托（含 `NormalTpsl` 括号与 `SubmitOrderList` 批量单）先落盘后发 WS 帧。`RiskAdmissionGate`（`crates/velo-engine/src/risk_gate.rs`）统一执行单笔/品种敞口、按订单腿计数的提交速率限额、买单签名限价上限与严格保守原生 TWAP 因果快照对账。[意图数据库](../../crates/velo-engine/src/intent_db.rs) · [风控闸门](../../crates/velo-engine/src/risk_gate.rs)
 
 每个运行实例通过专属 `StrategyId` 在 Nautilus `Cache` / `Portfolio` 中维护隔离的净额仓位视图。账户外部手工交易或其他策略不触发本实例的仓位事件。暂停期间状态继续更新且历史回放/回测中暂停期间的订单回执会保留并在恢复后结算。[策略监督器](../../apps/velod/src/strategy_supervisor.rs)
 
@@ -46,10 +48,11 @@ TS 策略通过 `on_order_event` 接收接受、触发、成交、取消、提�
 
 | 路径 | 方案 |
 | --- | --- |
-| CLI 到 `velod` | 复用 Windows 命名管道或 Unix 本地套接字，传输启动、状态查询、暂停、恢复和停止命令。 |
-| `velod` 到策略宿主 | 通过现有子进程管道发送带帧的原生行情、订单与仓位事件、生命周期请求和交易回执，接收查询、交易请求和回调结果。 |
+| CLI 到 `velod` | 复用 Windows 命名管道或 Unix 本地套接字（CLI IPC v7.0），传输启动、状态查询、暂停、恢复、停止与 `DaemonInfo`/`Shutdown` 命令。 |
+| `velod` 到 `velo-runner`（`strategy-host`） | 为每个策略子进程绑定一次性当前用户 ACL 本地连接（UDS / NamedPipe）+ 32B 原始 Token 鉴权 + `Stdio::null()`（根除 `stdout` 污染），使用 `strategy_wire` v1 混合二进制协议（8B 帧头、4 MiB 上限；热路径 `Quote` 92B / `OrderBookDelta` 69B / `CompletedEmpty` 8B 手写小端编码；控制路径 `rmp_serde::to_vec_named`；合并写 + 64 KiB `BufReader`，单次空日志回调往返 ≤ 4 次 I/O）。`velod` 侧使用 `AsyncWireReader`/`AsyncWireWriter`，`velo-runner` 侧使用 `ipc::connect_sync` + `SyncWireReader`/`SyncWireWriter` 以兼容 V8 同步 op。 |
+| 无头并行回测（`velo-runner run`） | 零 IPC、零序列化：在 `BacktestEngine` 线程内直接运行 `InProcessBacktestStepHandler`（`Rc<RefCell<Cache>>` 零 `unsafe` 同步查询 + `guard.rs` 安全防线）。 |
 
-适配器产生的原生行情按接收顺序进入 Nautilus `DataEngine`。TS 宿主在启动时报告策略定义的行情回调与指标订阅，`VeloStrategyBridge` 在 `LiveNode` 内按需订阅并通过非阻塞 `try_send` 推送至 `VeloStrategySupervisor` 转发给子进程，确保慢消费者绝不阻塞 `LiveNode` 主循环；某实例落后超限时转入 `faulted`，其他实例继续运行。在线行情断开时通过 `market_gate` 及时反映。CLI 的报价与账户查询读取 Nautilus `Cache` 与场所扩展。[同构桥接](../../apps/velod/src/bridge.rs) · [策略监督器](../../apps/velod/src/strategy_supervisor.rs)
+适配器产生的原生行情按接收顺序进入 Nautilus `DataEngine`。`velo-runner` 策略宿主在启动时通过 `Ready` 帧报告策略定义的行情回调与指标订阅，`VeloStrategyBridge` 在 `LiveNode` 内按需订阅并通过非阻塞 `try_send` 推送至 `VeloStrategySupervisor` 转发给子进程，确保慢消费者绝不阻塞 `LiveNode` 主循环；某实例落后超限时转入 `faulted`，其他实例继续运行。在线行情断开时通过 `market_gate` 及时反映。CLI 的报价与账户查询读取 Nautilus `Cache` 与场所扩展。[同构桥接](../../crates/velo-engine/src/bridge.rs) · [二进制线协议](../../crates/velo-command/src/strategy_wire.rs) · [策略监督器](../../apps/velod/src/strategy_supervisor.rs)
 
 `--book-feed` 选择 `l2Book` 或 `l2`，默认 `l2Book`。适配器把 `l2` 的快照和增量重建为完整的 L2 价位快照，与 `l2Book` 一样交给 `DataEngine` 的托管盘口。实现 `on_bar` 的策略通过 `strat start` 的 `candle` 参数订阅一个周期，同一策略可以用多个实例分别订阅不同周期。同品种同周期的订阅由实例共用，最后一个实例退出后从交易所取消。适配器在收盘后交付 `Bar`，交易所的开盘时刻保留在 `ts_event`。[启动参数和回调用法](../../README.md#策略行情)
 
@@ -91,9 +94,14 @@ TS 策略通过 `on_order_event` 接收接受、触发、成交、取消、提�
 ## 验证与交接
 
 ```powershell
-cargo build --locked --workspace
+cargo build --locked --workspace --bins
 cargo test --locked -p velod --test step_02 -- strategy
+cargo test --locked -p velo-runner --test strategy_wire_host
+cargo test --locked -p velo-runner --test headless_backtest
+cargo test --locked -p velo-runner --test perf_benchmarks
 ```
+
+> 环境变量迁移提示：自定义策略宿主二进制路径请使用 `VELO_RUNNER`（默认自动查找同目录 `velo-runner`）。旧环境变量 `VELO_STRATEGY_HOST` 已弃用，仅在 `velod` 中保留向后兼容回退，原独立包 `crates/ts-strategy-host` 已退役。
 
 只读阶段从真实 CLI 加载 TS 策略，用测试验证四种行情的回调顺序、暂停恢复、停止、重复运行和回调超时后的状态查询。手动运行步骤见 [运行 TypeScript 策略](../../README.md#运行-typescript-策略)。
 
@@ -105,9 +113,9 @@ cargo test --locked -p velod --test step_02 -- strategy
 
 `strat status` 的 `Quotes`、`Trades`、`Books` 和 `Bars` 分别统计实例成功处理的报价、公开成交、盘口更新和 K 线。`Candle Interval` 显示订阅周期。从暂停恢复后，在线实例从下一条新行情开始消费。`paper` 模式让每个实例独立回放三组固定 BTC 数据，并按回调和 K 线周期筛选每组数据。
 
-`on_start`、四种行情回调和 `on_stop` 都是同步回调。回调内的 `ctx.query` 通过私有子进程管道请求 `velod`，查询完成后直接返回结果。等待期间只阻塞该实例的宿主，其他策略和服务可以继续运行。市场查询默认使用绑定品种，余额、仓位、订单和成交默认按账户查询。每次回调的查询等待总预算为 5 秒，另有 1 秒供策略代码执行和 IPC 响应。[策略查询方法](../../README.md#策略查询)
+`on_start`、四种行情回调和 `on_stop` 都是同步回调。在 Live/Paper/Replay 模式下，回调内的 `ctx.query` 通过专用本地连接（`strategy_wire` v1）同步请求 `velod`，查询完成后直接返回结果；等待期间只阻塞该实例的子进程，其他策略和服务可以继续运行。在无头 `velo-runner run` 回测模式下，`ctx.query` 在引擎线程内直接同步借用 `Rc<RefCell<Cache>>` 返回结果（零 IPC、零 `unsafe`）。市场查询默认使用绑定品种，余额、仓位、订单和成交默认按账户查询。每次回调的查询等待总预算为 5 秒，另有 1 秒供策略代码执行和响应。[策略查询方法](../../README.md#策略查询)
 
-`ctx.trade` 可在 `on_start` 和四种行情回调中提交结构化委托并返回 Promise。测试网和主网通过 `velod --execute` 启用交易，订单沿用当前执行账户、绑定品种、风险限额和委托日志。服务以公开行情模式启动时，策略可以运行、接收行情并使用当前环境可用的查询。Paper 和回放的交易回执带有模拟标记。
+`ctx.trade` 可在 `on_start` 和四种行情回调中提交结构化委托并返回 Promise。测试网和主网通过 `velo start --environment <testnet|mainnet> --execute`（或直接运行 `velod --environment <testnet|mainnet> --execute`）启用交易，订单沿用当前执行账户、绑定品种、风险限额和委托日志。服务以公开行情模式启动时，策略可以运行、接收行情并使用当前环境可用的查询。Paper、Replay（免 `--execute`）和无头 Backtest 的交易回执带有模拟标记。
 
 交易请求在回调正常结束后派发，线上单实例默认最多缓冲 128 笔未完成请求，模拟模式默认 8 笔（均可通过 `VELO_STRATEGY_PENDING_TRADES` 调整）。在线和 Paper 模式并发派发就绪请求（含 `ctx.trade.batch` 1–50 腿 `SubmitOrderList`），回测/回放按请求顺序串行派发并缓冲至 `NextFrameCommandBuffer` 留待下一帧撮合。`after` 把后续交易与同一实例中的一笔先前请求关联，等待依赖成功回执后释放（若批量请求存在拒单、未知或 IOC 余量被撤销则判定依赖失败）。仍在等待依赖的交易与其他未派发交易都受暂停和门控约束。[策略交易用法](../../README.md#策略交易)
 

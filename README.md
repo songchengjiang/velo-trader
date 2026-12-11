@@ -1,43 +1,49 @@
 # Velo
 
-Velo 的首个交付目标是单交易所的本地命令行工具。`velod` 是无头 Rust 服务，直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`，通过 `crates/velo-venues` 隔离交易所插件并驱动 `Live`、`Paper`、`Backtest` 与 `Replay` 全模式同构执行。开发顺序、架构设计与当前实现状态分别见 [分步开发手册](doc/implementation/README.md)、[模块架构总览](doc/design/README.md)、[总体设计第 6.1 节](doc/velo_v2_0.md#61-nautilustrader-内核集成与分发) 和 [开发进度](doc/implementation/progress.md)。
+Velo 的首个交付目标是单交易所的本地命令行工具，采用**三二进制 + 两共享库**的清晰解耦架构：`velo`（`apps/cli`，唯一面向用户的终端入口，零 V8）、`velod`（`apps/velod`，零 V8 的实时与预演单例守护进程，直接集成锁定版本 NautilusTrader `0.69.0` `high-precision` 的 `LiveNode` 与 `BacktestEngine`）与 `velo-runner`（`apps/velo-runner`，全仓唯一链接 V8 的二进制，承担隔离策略子进程宿主与无头多核并行回测双模式），配合共享引擎库 `crates/velo-engine`、共享 TS 运行时 `crates/velo-ts-runtime` 与交易所插件隔离层 `crates/velo-venues`，驱动 `Live`、`Paper`、`Replay` 与无头 `Backtest` 全模式 100% 同构执行。开发顺序、架构设计与当前实现状态分别见 [分步开发手册](doc/implementation/README.md)、[模块架构总览](doc/design/README.md)、[策略运行时与单入口架构设计](doc/design/strategy-runtime-v2.md)、[总体设计第 6.1 节](doc/velo_v2_0.md#61-nautilustrader-内核集成与分发) 和 [开发进度](doc/implementation/progress.md)。
 
-当前本地 IPC 使用 v7.0 协议，由 `velo` CLI 连接 `velod` 支持 `paper`、`testnet`、`mainnet`、`replay` 与 `backtest` 五种隔离环境。阶段 16 规划将同一 `velod` 服务部署到 Linux 云主机，验收 CLI、桌面和独立策略宿主通过 TLS 接入，以及本机与云端之间的账户执行权交接。[云端部署工单](doc/implementation/16-edge-execution.md)
+当前控制面使用本地 IPC v7.0 协议，由单入口 `velo` CLI 自动托管并连接单例 `velod` 服务（支持 `paper`、`testnet`、`mainnet` 与 `replay` 四种隔离环境，多个 `velo` 窗口并发共享同一 `velod`）；策略子进程通信采用独立 `strategy_wire` v1 混合二进制协议；离线回测通过无头无状态 `velo backtest run`（别名 `velo bt run`）直接透传至 `velo-runner run` 实现多核全并行。阶段 16 规划将同一 `velod` 服务部署到 Linux 云主机，验收 CLI、桌面和独立策略宿主通过 TLS 接入，以及本机与云端之间的账户执行权交接。[云端部署工单](doc/implementation/16-edge-execution.md)
 
 ## 构建和检查
 
 在仓库根目录运行。Rustup 通过 `rust-toolchain.toml` 使用 Rust 1.100.1（Edition 2024）。Windows 构建需要 MSVC C++ 工具和 Windows SDK。交易类型、数值范围和品种规则沿用 NautilusTrader `0.69.0` 的高精度 Rust 模型（`high-precision`）。
 
 ```powershell
-cargo build --locked --workspace
-cargo build --locked -p velo-cli -p velod -p ts-strategy-host
+cargo build --locked --workspace --bins
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo run --locked -p velo-cli -- --help
 cargo run --locked -p velod -- --help
+cargo run --locked -p velo-runner -- run --help
 ```
 
-> 注：原 `crates/engine-dylib` 动态库包装层已在 PR #4（Nautilus 原生架构重构）退役，`velod` 与 `velo-venues` 现直接集成 NautilusTrader `0.69.0` crate；无需再单独构建或拷贝 `engine_dylib.dll`。
+> 注：原 `crates/engine-dylib` 动态库包装层（PR #4）与原 `crates/ts-strategy-host` JSON stdio 宿主（`strategy-runtime-v2`）均已退役。全仓仅 `crates/velo-ts-runtime` → `apps/velo-runner` 链接唯一一份 V8，`velod` 与 `velo` 依赖树均为零 V8。
 
-## 本地运行
+## 本地运行（单入口 `velo` 与多客户端共享）
 
-在仓库根目录打开两个终端窗口。第一个窗口启动服务。`--environment paper` 为默认环境：默认连接 Hyperliquid 测试网公开行情并挂载本地 Nautilus `SimulatedExchange`（初始余额 `100000 USDC`）执行模拟撮合；加上 `--offline` 可进入纯离线模拟与固定 3-tick 夹具模式（或搭配 `VELO_PAPER_SIM=1` 启动离线夹具 `LiveNode` + `SimulatedExchange`）。内核初始化且 IPC 端点就绪后，服务会输出 `process_ready`。
+先运行一次 `cargo build --locked --workspace --bins`（将 `velo`、`velod` 与 `velo-runner` 构建至同一目录），此后本地日常只需操作 **`velo`** 一个命令，无需手动双终端启停 `velod`。
+
+- **先连后启、单环境单例**：首次执行 `velo`（默认 `--environment paper`）、`velo --environment replay`、`velo --environment testnet` 或 `velo --environment mainnet` 时，`velo` 优先连接同环境运行中的 `velod`；仅在未运行时于后台自动拉起一个 detached 单例 `velod`（等待应用层 `DaemonInfo` 就绪，上限 25s）。
+- **多客户端并发共享**：随时再开第 2..N 个 `velo` 窗口，均直接附着到同一个单例 `velod`（最多 32 并发连接），共享风控限额、`halt` 状态、运行中的 TS 策略与 `replay` 作业，同时各自保留独立的 `use <symbol>` 选品；关闭任意 `velo` 窗口均不影响后台 `velod` 与其他窗口。
+- **实盘安全红线**：`testnet` 与 `mainnet` 自动拉起**严格只开启公开只读行情模式，绝不隐式启用 `--execute`**；实盘下单必须显式执行 `velo start --environment <testnet|mainnet> --execute [...]`。本地 `replay` 无交易所连接与资金风险，无需 `--execute` 即可直接启动。
 
 ```powershell
-# 离线 Paper 模拟（无需外部网络）
-cargo run --locked -p velod -- --offline
+# 直接进入 Paper 交互会话（若后台无 paper velod，自动以在线公开行情 + 本地 SimulatedExchange 拉起）
+.\target\debug\velo.exe
 
-# 在线公开行情 + 本地 Nautilus SimulatedExchange 纸面撮合
-cargo run --locked -p velod
+# 显式控制后台单例守护进程（支持透传 velod 全部启动参数，如 --offline / --execute / --book-feed / 风控限额）
+.\target\debug\velo.exe start --offline
+.\target\debug\velo.exe status
+.\target\debug\velo.exe stop
+
+# 指定环境启停与查看（stop/status 默认针对 paper，绝不误停其他环境）
+.\target\debug\velo.exe status --environment testnet
+.\target\debug\velo.exe stop --environment testnet
 ```
 
-第二个窗口启动交互 CLI。
+> **云端 / systemd / 进程监督器直接托管 `velod`**：`velod` 保持零新增用户 CLI 参数，仍可直接独立启动与托管（例如 `velod --environment testnet --execute` 或搭配 `--shutdown-on-stdin-eof` 供 systemd / Tauri 监督）。若本机或容器内已有外置 `velod` 监听同一端点，`velo` 会直接附着共享而不会重复拉起。
 
-```powershell
-cargo run --locked -p velo-cli
-```
-
-CLI 启动后在 `velo>` 提示符等待输入。用 `query instruments` 查看可用品种。下单时可用 `for <symbol>` 指定本次交易的品种。用 `use <symbol>` 可为会话设置默认品种。离线模拟可交易 `BTC` 永续。
+CLI 启动后在 `velo>` 提示符等待输入。用 `query instruments` 查看可用品种。下单时可用 `for <symbol>` 指定本次交易的品种。用 `use <symbol>` 可为会话设置默认品种。离线模拟（`velo start --offline`）可交易 `BTC` 永续。
 
 ```text
 velo> help
@@ -68,83 +74,90 @@ cargo run --locked -p velo-cli -- help
 cargo run --locked -p velo-cli -- --instrument BTC limit buy '500$' at 50000
 ```
 
-两个入口默认选用 `paper` 环境（传入 `--offline` 禁用公开行情，运行离线干跑与固定夹具模式）。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket，可通过 `VELO_IPC_NAMESPACE` 隔离多实例测试端点。进程监督器可在启动服务时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
+`velo`、`velod` 与 `velo-runner` 均默认选用 `paper` 环境（`velo start --offline` 禁用公开行情，运行离线干跑与固定夹具模式）。Windows 以当前用户和环境选择命名管道，Unix 使用当前用户的私有运行时 socket，可通过 `VELO_IPC_NAMESPACE` 隔离多实例测试端点。进程监督器可在直接启动 `velod` 时传入 `--shutdown-on-stdin-eof`，通过关闭标准输入停机。[阶段 02 工单](doc/implementation/02-command-session.md)
 
-CLI 与 `velod` 使用 IPC v7.0（8 字节定长帧头 + 最大 64 KiB JSON 载荷）。升级时请停止旧进程，使用同一构建版本的 CLI、`velod` 和 `ts-strategy-host`。
+### 统一持久化数据目录（`<velo_data_dir>`）与日志轮转
 
-## 历史回测（`backtest`）与 L2 行情回放（`replay`）
+本地状态数据库与后台 `velod` 日志统一收口至 `<velo_data_dir>`：优先读取环境变量 `VELO_DATA_DIR`，未设置时默认 Unix `~/.velo`（目录权限 `0o700`、文件 `0o600`）或 Windows `%LOCALAPPDATA%\velo`：
 
-`backtest` 与 `replay` 共用 `crates/replay`（`velo-replay`）三层流式 Parquet 管线（`reader` → `decode` → `batch`）与 `velod` 内的 Nautilus `BacktestEngine`（`BookType::L2_MBP`，通过 `VenueRegistry::build_simulated_venue` 复用与实盘一致的净额持仓、保证金及 1.5 bps Maker / 5.0 bps Taker 费率模型）。
+- **实盘 Intent DB**：`<velo_data_dir>/state/velo-<env>[.<namespace_hash>].sqlite3`（`testnet` / `mainnet`）。若启动实盘时检测到当前工作目录（`cwd`）残留旧版 `.velo-testnet.sqlite3` / `.velo-mainnet.sqlite3` 且新路径尚无有效数据库，`velod` 会**拒绝静默新建空库**（错误码 `legacy_intent_db_migration_required`），提示先手动迁移旧库及 `-wal`/`-shm` 文件，杜绝丢失未决订单恢复记录。
+- **后台守护日志**：由 `velo` 自动拉起的后台 `velod` 将 `stdout`/`stderr` 重定向至 `<velo_data_dir>/logs/velod-<env>[.<namespace_hash>].log`。每次启动前若日志文件超过 **10 MiB**，自动轮转为 `.1`（保留 1 份）。
 
-- **`--environment backtest`**：全速分块流式回测（`backtest` / `bt` 命令），完成后输出结构化 `BacktestSummary`（起止时间、帧数、期初/期末余额与权益、已实现/未实现盈亏、总手续费、成交笔数、最大回撤、期末未提交指令数）。
-- **`--environment replay`**：按倍速节流的逐帧流式回放（`replay` 命令），支持 `pause` / `resume` / `stop` 以及交互式手工下单与 TS 策略挂载。
+CLI 与 `velod` 使用控制面 IPC v7.0（8 字节定长帧头 + 最大 64 KiB JSON 载荷，含同用户 `DaemonInfo` 与防死锁 `Shutdown`）；`velod` 与 `velo-runner` 策略子进程使用独立的 `strategy_wire` v1 混合二进制协议（4 MiB 帧上限）。升级时请先 `velo stop` 停止旧进程，使用同一构建版本的 `velo`、`velod` 和 `velo-runner`。
+
+## 无头并行回测（`velo backtest run`）与 L2 交互回放（`replay`）
+
+无头回测与交互回放共用 `crates/replay`（`velo-replay`）三层流式 Parquet 管线（`reader` → `decode` → `batch`）与共享引擎库 `crates/velo-engine` 封装的 Nautilus `BacktestEngine`（`BookType::L2_MBP`，通过 `VenueRegistry::build_simulated_venue` 复用与实盘一致的净额持仓、保证金及 1.5 bps Maker / 5.0 bps Taker 费率模型）。
 
 输入 Parquet 文件的 `time` 列为 Unix 毫秒 `int64`，`levels` 列依次包含买档和卖档，每档包含 `px`、`sz` 小数字符串及 `n` 整数。输入行须按 `time` 升序排列，相同毫秒按文件行序推进。
 
-```powershell
-cargo build --locked -p velo-cli -p velod -p ts-strategy-host
+### 1. 无头全速并行回测（`velo backtest run` / `velo bt run` / `velo-runner run`）
 
-# 全速历史回测服务
-cargo run --locked -p velod -- --environment backtest --execute
-
-# 或按倍速交互回放服务
-cargo run --locked -p velod -- --environment replay --execute
-```
-
-在另一个终端窗口启动对应环境的客户端：
+离线回测已彻底与 `velod` 解耦（原交互式 `velo --environment backtest` 与交互式 `backtest` DSL 命令已移除）。`velo backtest run`（别名 `velo bt run`）直接透传至无状态 `velo-runner run`，在进程内通过 V8（`velo-ts-runtime` + `guard.rs` 64 MiB OOM / Watchdog 防线）零 IPC、零序列化驱动 `BacktestEngine`，跑完即退释放全部内存，天然支持脚本、CI 与参数寻优在 N 核上并发拉起 N 个独立进程完全并行化：
 
 ```powershell
-# 回测客户端
-cargo run --locked -p velo-cli -- --environment backtest
+# 单次无头回测（可重复传多个 --strategy 共用同一风控限额，--json 输出固定顶层 { status, summary, strategies }）
+.\target\release\velo.exe backtest run `
+  --parquet "C:\Market Data\hyperliquid-btc-perp-l2-2024-01-01-time-levels.parquet" `
+  --from 1704067200000 --to 1704153600000 `
+  --strategy examples/strategies/observe_btc.ts `
+  --balance 10000 `
+  --latency-ms 0 `
+  --symbol BTC `
+  --max-order-notional 5000 `
+  --max-market-exposure 20000 `
+  --json
+
+# 别名简写或直接由脚本/寻优并发拉起多个 velo-runner run 进程
+.\target\release\velo.exe bt run --parquet data.parquet --from 1704067200000 --to 1704153600000 --strategy s1.ts --json
+.\target\release\velo-runner.exe run --parquet data.parquet --from 1704067200000 --to 1704153600000 --strategy s1.ts --strategy s2.ts --json
 ```
 
-```text
-velo> backtest input "C:\Market Data\hyperliquid-btc-perp-l2-2024-01-01-time-levels.parquet" from 1704067200000 to 1704153600000 latency 0
-velo> backtest account 10000.00
-velo> strat start observe_btc for btc
-velo> backtest start
-velo> backtest status --watch
-velo> query positions
-velo> query fills
-```
+完整可选参数见 `velo backtest run --help`（包括 `--indicators <dir>` 自定义指标目录、`--balance <usdc>`、`--latency-ms <ms>`、`--symbol <sym>`、`--max-order-notional <decimal>`、`--max-market-exposure <decimal>`、`--json`）。
+
+### 2. 倍速交互 L2 回放（`velo --environment replay`，免 `--execute`）
+
+交互回放由单例 `velod --environment replay`（`apps/velod/src/replay_manager.rs`）托管，策略继续运行在隔离 `velo-runner` 子进程（`strategy_wire` v1）中以保持与实盘 100% 一致的运行形态。本地 `replay` 无交易所连接与资金风险，**无需 `--execute`**，直接运行 `velo --environment replay` 即可自动拉起并连接：
 
 ```powershell
-# 回放客户端
-cargo run --locked -p velo-cli -- --environment replay
+# 自动拉起并连接 replay 单例 velod（无需 --execute）
+.\target\debug\velo.exe --environment replay
 ```
 
 ```text
 velo> replay status
 velo> replay input "C:\Market Data\hyperliquid-btc-perp-l2-2024-01-01-time-levels.parquet" from 1704067200000 to 1704153600000 speed 1000
 velo> replay account balance 10000.00
+velo> strat start observe_btc for btc
 velo> replay start
-velo> replay status
 velo> replay status --watch
 velo> query quote
+velo> query positions
+velo> query fills
 ```
 
-`velod` 启动 `backtest` 或 `replay` 时初始化 `BacktestJobManager`，初始状态为 `idle`，默认模拟初始余额为 `10000 USDC`（可通过 `backtest account [balance] [USDC] <金额>` 或 `replay account balance [USDC] <金额>` 覆盖）。`input` 校验文件结构和 `[from, to)` 左闭右开时间窗口后进入 `ready`。建议在 `backtest start` / `replay start` 前先用 `strat start` 预挂载 TS 策略，由 `BacktestEngine::add_strategy` 在首帧前装配完成以保证零漏帧（含 Frame 0 与 `on_start` 指令）。回放暂停期间也可挂载策略或受理手工委托。
+`velod` 启动 `replay` 时初始化 `ReplayJobManager`，初始状态为 `idle`，默认模拟初始余额为 `10000 USDC`（可通过 `replay account balance [USDC] <金额>` 覆盖）。`replay input` 校验文件结构和 `[from, to)` 左闭右开时间窗口后进入 `ready`。建议在 `replay start` 前先用 `strat start` 预挂载 TS 策略，由 `BacktestEngine::add_strategy` 在首帧前装配完成以保证零漏帧（含 Frame 0 与 `on_start` 指令）。回放暂停期间也可挂载策略或受理手工委托。
 
-`replay pause` 在完整帧边界冻结行情进度；`replay resume` 从下一帧继续，等待节奏扣除暂停时间，暂停期间产生的回执会被缓存不丢失。`stop` 可停止运行或暂停中的作业并保留输入配置，再次 `start` 从窗口起点按当前余额和空仓重新运行。`status --watch` 在作业结束后返回提示符，按 `q` 或 `Ctrl+C` 可退出观察而服务端继续运行。
+`replay pause` 在完整帧边界冻结行情进度；`replay resume` 从下一帧继续，等待节奏扣除暂停时间，暂停期间产生的回执会被缓存不丢失。`replay stop` 可停止运行或暂停中的作业并保留输入配置，再次 `replay start` 从窗口起点按当前余额和空仓重新运行。`replay status --watch` 在作业结束后返回提示符，按 `q` 或 `Ctrl+C` 可退出观察而服务端继续运行。
 
-历史执行路径与实盘/纸面共用同一套 `VeloManualDesk` + `VeloStrategyBridge` + `OrderPlanner` + `RiskAdmissionGate`。`BridgeMode::Backtest` 严格执行**两阶段帧边界 + `NextFrameCommandBuffer` 下一帧撮合协议**：
+历史执行路径与实盘/纸面共用同一套 `velo-engine` 模块（`VeloManualDesk` + `VeloStrategyBridge` + `OrderPlanner` + `RiskAdmissionGate` + `BacktestStrategyCore`）。`BridgeMode::Backtest` 严格执行**两阶段帧边界 + `NextFrameCommandBuffer` 下一帧撮合协议**：
 
-- **Phase A（`on_book_deltas`）**：将上一帧（或满足可选 `latency <ms>` 延迟）缓冲在 `NextFrameCommandBuffer` 中的指令提交给应用了当前帧 L2 盘口的 `BacktestEngine` / `SimulatedExchange` 撮合，并暂存当前帧盘口增量。
-- **Phase B（`on_quote`）**：向 TS 策略同步交付 Phase A 的订单/仓位回调以及当前帧盘口与报价，并将本帧新发出的委托缓存在 `NextFrameCommandBuffer` 中等待下一帧（同时在 `RiskAdmissionGate` 预占敞口）。
+- **Phase A（`on_book_deltas`）**：将上一帧（或满足可选 `latency <ms>` / `--latency-ms` 延迟）缓冲在 `NextFrameCommandBuffer` 中的指令提交给应用了当前帧 L2 盘口的 `BacktestEngine` / `SimulatedExchange` 撮合，并暂存当前帧盘口增量。
+- **Phase B（`on_quote`）**：向 TS 策略同步交付 Phase A 的订单/仓位回调以及当前帧盘口与报价（`on_quote`/`on_trade`/`on_bar` 均统一透传只读 `&Cache` 保障差分 100% 一致），并将本帧新发出的委托缓存在 `NextFrameCommandBuffer` 中等待下一帧（同时在 `RiskAdmissionGate` 预占敞口）。
 - **期末防虚构成交**：数据流结束时，留在 `NextFrameCommandBuffer` 中的末帧指令绝不提交撮合，释放对应风险预占并在摘要 `pending_unsubmitted_commands` 中如实计数。
 
-回测与回放均支持手工与 TS 策略的市价单、GTC/IOC/ALO 限价单、条件触发单、批量 `ctx.trade.batch`（`SubmitOrderList`）、改单、`cancel` 与 `cancel all`，并通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 返回标准 Nautilus 报告与账户状态。`velod` 的 `--max-order-notional`、`--max-market-exposure`、`halt`、`resume` 与 `query risk` 同样适用于历史作业。原生 TWAP、杠杆/保证金调整等仅实盘扩展命令在历史模拟环境会返回明确不支持错误。
+回测与回放均支持手工与 TS 策略的市价单、GTC/IOC/ALO 限价单、条件触发单、批量 `ctx.trade.batch`（`SubmitOrderList`）、改单、`cancel` 与 `cancel all`，并通过 `query order <ID>`、`query orders`、`query history`、`query fills`、`query positions` 和 `query balance` 返回标准 Nautilus 报告与账户状态。风控限额（`--max-order-notional`、`--max-market-exposure`）、`halt`、`resume` 与 `query risk` 同样适用。原生 TWAP、杠杆/保证金调整等仅实盘扩展命令在历史模拟环境会返回明确不支持错误。
 
 ## 运行 TypeScript 策略
 
-在仓库根目录运行 `cargo build --locked --workspace`。示例 `observe_btc` 是只读策略，可以在 `paper`、`testnet` 和 `mainnet` 运行。`paper` 按顺序回放三组固定的 BTC 报价和公开成交。测试网和主网支持订阅所选 Hyperliquid 永续或现货品种的公开行情。
+在仓库根目录运行 `cargo build --locked --workspace --bins`。示例 `observe_btc` 是只读策略，可以在 `paper`、`testnet`、`mainnet` 与 `replay` 运行。离线 `paper`（`velo start --offline`）按顺序回放三组固定的 BTC 报价和公开成交；测试网和主网支持订阅所选 Hyperliquid 永续或现货品种的公开行情。
 
-如果此前用同一版本的代码只构建了 `velod`，在同一 Cargo 目标目录和构建配置下执行 `cargo build --locked -p ts-strategy-host` 即可补齐宿主。升级代码后，用同一次构建生成的 `velod` 和宿主启动策略。
+`velo` 与 `velod` 默认自动查找同目录的 `velo-runner` 二进制，也可通过环境变量 `VELO_RUNNER` 显式指定路径（旧环境变量 `VELO_STRATEGY_HOST` 已弃用，仅在 `velod` 中保留兼容回退；原独立包 `crates/ts-strategy-host` 已退役）。升级代码后，请使用同一次构建生成的 `velo`、`velod` 与 `velo-runner`。
 
-Paper 服务就绪后，在仓库根目录打开另一个 PowerShell 窗口，用 `--workdir examples` 启动 CLI。
+在仓库根目录用 `--workdir examples` 启动 CLI（自动连接或拉起 `paper` 单例 `velod`）：
 
 ```powershell
-cargo run --locked -p velo-cli -- --workdir examples
+.\target\debug\velo.exe --workdir examples
 ```
 
 `--workdir <目录>` 为当前 CLI 会话或单次命令指定一个已有的目录。Velo 从其中的 `strategies/*.ts` 发现策略，从 `indicators/*.ts` 发现自定义指标。用 `strat list` 和 `indicator list` 查看可用文件。启动策略时，把去掉 `.ts` 的文件名传给 `strat start <name>`。
@@ -163,7 +176,7 @@ strat stop observe_btc
 
 按策略名启动时，若当前 CLI 已通过 `use <symbol>` 选中品种，可以直接运行 `strat start observe_btc`。同时指定 `for <symbol>` 时使用显式品种。两者都未指定时会提示选品，策略不会启动。后续的 `use` 只改变 CLI 会话选中的品种，已运行策略沿用启动时的品种。
 
-每次 `strat start` 都创建一个实例，由同目录的独立 `ts-strategy-host` 子进程运行。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，各自接收已订阅的回调及指标输入。
+每次 `strat start` 都创建一个实例，由 `velod` 以 `env_clear()` + `VELO_RUNNER_MODE=strategy-host` 拉起同目录独立 `velo-runner` 子进程运行（独立 PID、64 MiB V8 堆限制，经专用 UDS/NamedPipe + `strategy_wire` v1 二进制协议通信）。可以并行启动同一策略的多个实例。同品种的在线实例共用一条 Hyperliquid WebSocket 连接，各自接收已订阅的回调及指标输入。
 
 `strat status` 显示活跃实例和留存故障实例的状态快照，包括 Run ID、绑定品种和回调计数。`Quotes`、`Trades`、`Books` 和 `Bars` 分别统计实例成功处理的报价、公开成交、盘口更新和收盘 K 线。`Candle Interval` 显示实例订阅的周期。用 `strat status <run-id>` 查看单个实例的最近日志。
 
@@ -344,16 +357,10 @@ Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分
 
 ## Hyperliquid 测试网行情模拟
 
-在第一个窗口启动测试网服务。NautilusTrader 0.69.0 适配器通过测试网公开 HTTP API 加载可用市场及其规格。服务通过 WebSocket 持续订阅 BTC 永续的最优买卖报价，其他市场在需要报价时读取公共盘口。公开行情无需账户。[NautilusTrader 适配器](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [Hyperliquid WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
+直接运行 `velo --environment testnet` 即可自动以公开只读模式拉起并连接单例测试网 `velod`（绝不隐式开启 `--execute`；也可继续在云端/systemd 直接运行 `velod --environment testnet`）。NautilusTrader 0.69.0 适配器通过测试网公开 HTTP API 加载可用市场及其规格，通过 WebSocket 持续订阅 BTC 永续的最优买卖报价，其他市场在需要报价时读取公共盘口。公开行情无需账户。[NautilusTrader 适配器](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [Hyperliquid WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
 
 ```powershell
-cargo run --locked -p velod -- --environment testnet
-```
-
-服务先输出 `process_ready`，收到可用 BTC 报价后输出 `market_data_ready`。在第二个窗口启动同一环境的 CLI。
-
-```powershell
-cargo run --locked -p velo-cli -- --environment testnet
+.\target\debug\velo.exe --environment testnet
 ```
 
 ```text
@@ -394,10 +401,12 @@ HYPERLIQUID_TESTNET_PK=<测试网 API 钱包私钥>
 HYPERLIQUID_ACCOUNT_ADDRESS=<交易账户的公开地址>
 ```
 
-从仓库根目录启动服务。`velod` 每次启动测试网下单模式时读取当前目录的 `.env`。已设置的同名进程环境变量优先。
+从仓库根目录通过 `velo start` 显式开启测试网执行模式（或直接运行 `velod --environment testnet --execute` 供云端/systemd 托管）。`velod` 每次启动测试网下单模式时读取当前目录的 `.env`，已设置的同名进程环境变量优先。若同环境已有只读模式的 `velod` 在运行，`velo start` 会拒绝覆盖并提示先运行 `velo stop --environment testnet`。
 
 ```powershell
-cargo run --locked -p velod -- --environment testnet --execute
+.\target\debug\velo.exe start --environment testnet --execute
+# 随后打开一个或多个 CLI 窗口自动共享附着：
+.\target\debug\velo.exe --environment testnet
 ```
 
 如果启动日志显示测试网 `/info` 返回 `HTTP 403`，可用不带钱包信息的公开请求核对当前连接。账户校验成功后才启用下单通道。 [官方测试网 API](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api)
@@ -461,7 +470,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 
 变更杠杆或保证金方式后，CLI 分别显示请求值和从交易所回读的值。回执显示 `Pending` 时，可用 `query leverage` 核对。[仓位和账户操作](doc/implementation/07-hyperliquid-testnet.md#仓位和账户操作)
 
-测试网下单模式通过实现 Nautilus `CacheDatabaseAdapter` 的极简 SQLite WAL 存储（`VeloIntentDatabase`，内置 `rusqlite 0.44.0` / SQLite `3.55.0`），在启动目录的 `.velo-testnet.sqlite3` 按 `account_id` 隔离维护 3 张最小表（`order_intents`、`account_risk_settings`、`native_order_attempts`）。主网使用同样的文件布局（`.velo-mainnet.sqlite3`）。热路径的行情、仓位与订单状态更新零写盘，由专用后台 FIFO 批量写入线程与独立后台 `PASSIVE` checkpoint 线程落盘，并通过 `IntentPersistenceFence` / `PersistenceBarrier` 异步栅栏保证每笔订单（含 `NormalTpsl` 随单保护与 `SubmitOrderList` 批量单）在发出 WS 帧前其预提交意图已持久化，同时与 EIP-712 签名重叠执行。服务重启和下单 WebSocket 重连后按统一派生的 128 位 `cloid` 核对未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
+测试网下单模式通过实现 Nautilus `CacheDatabaseAdapter` 的极简 SQLite WAL 存储（`VeloIntentDatabase`，位于 `crates/velo-engine`，内置 `rusqlite 0.44.0` / SQLite `3.55.0`），统一在 `<velo_data_dir>/state/velo-testnet[.<namespace_hash>].sqlite3`（主网为 `velo-mainnet[.<namespace_hash>].sqlite3`，`<velo_data_dir>` 默认 `~/.velo` / `%LOCALAPPDATA%\velo` 或 `VELO_DATA_DIR`）按 `account_id` 隔离维护 3 张最小表（`order_intents`、`account_risk_settings`、`native_order_attempts`）；若当前工作目录存在旧版 `.velo-testnet.sqlite3` / `.velo-mainnet.sqlite3` 且新路径尚无有效库，启动时会显式中止并提示手动迁移以防丢失未决订单。热路径的行情、仓位与订单状态更新零写盘，由专用后台 FIFO 批量写入线程与独立后台 `PASSIVE` checkpoint 线程落盘，并通过 `IntentPersistenceFence` / `PersistenceBarrier` 异步栅栏保证每笔订单（含 `NormalTpsl` 随单保护与 `SubmitOrderList` 批量单）在发出 WS 帧前其预提交意图已持久化，同时与 EIP-712 签名重叠执行。服务重启和下单 WebSocket 重连后按统一派生的 128 位 `cloid` 核对未决委托，查到状态变化时输出 `order_recovered`。收到结果未知的回执时，用返回的 CLOID 执行 `query order <0xCLOID>`，也可加 `for <symbol>` 指定原品种。自动恢复只查询原单。[恢复行为](doc/implementation/07-hyperliquid-testnet.md#恢复未决委托)
 
 `query status` 显示执行 WebSocket、对账状态及未确认数量。`query pending` 列出当前账户尚无明确场所受理或拒单回执的请求（含普通 CLOID 委托与 `TWAP-UNKNOWN-<seq>` 未确认原生 TWAP 尝试），最多显示 50 条。普通委托可按原 CLOID 核对。原生 TWAP 在场所线缆上不携带 `cloid`，丢失回执（`OutcomeUnknown`）后服务会保守保留未知敞口而绝不启发式自动认领或篡改 SQLite；操作者在所列市场用 `query twap`（或 `query history for <symbol>`）人工核对场所结果后，使用 `resolve twap <seq> <venue-twap-id>` 绑定已确认的真实 TWAP ID（随后按正常终态 + 静默权威仓位同步释放），或使用 `resolve twap <seq> none` 显式确认场所未受理后核销未知预留并标记 SQLite 终态。[丢回执与重启验收](doc/implementation/06-recovery-halt.md#测试网订单恢复切片)
 
@@ -470,7 +479,7 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 测试网执行模式可为当前账户配置单次委托名义金额上限和单品种总敞口上限。两个参数接受正十进制数，以每个品种的报价币种计算。例如 BTC 永续按 USDC 计价。
 
 ```powershell
-cargo run --locked -p velod -- --environment testnet --execute --max-order-notional 250 --max-market-exposure 1000
+.\target\debug\velo.exe start --environment testnet --execute --max-order-notional 250 --max-market-exposure 1000
 ```
 
 限额保存在当前账户的本地 SQLite 日志中。新账户默认未设置限额，每次启动可独立更新任一限额，省略的限额沿用保存值。使用 `--clear-risk-limits` 可以清除两个金额限额。品种总敞口计入现有仓位、场所挂单的未成交开仓部分、尚未在场所快照确认的本地开仓委托和本次委托。配置品种限额后，场所数据不可用时拒绝新增敞口。
@@ -479,11 +488,10 @@ cargo run --locked -p velod -- --environment testnet --execute --max-order-notio
 
 ## Hyperliquid 主网
 
-开启主网公开行情，另开一个窗口连接 CLI。`use BTC` 后可用 `query quote` 查询报价，`query instruments` 可在选品前使用。
+直接运行 `velo --environment mainnet` 自动以公开只读模式拉起并连接主网单例 `velod`（绝不隐式开启 `--execute`）。`use BTC` 后可用 `query quote` 查询报价，`query instruments` 可在选品前使用。
 
 ```powershell
-cargo run --locked -p velod -- --environment mainnet
-cargo run --locked -p velo-cli -- --environment mainnet
+.\target\debug\velo.exe --environment mainnet
 ```
 
 要启用实盘下单，将主网 API 钱包私钥和授权它的交易账户公开地址填入仓库根目录的 `.env.mainnet`。进程环境中的同名变量优先。API 钱包用于签单，账户地址用于查询余额和仓位。[Hyperliquid API 钱包](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
@@ -494,10 +502,12 @@ HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS=<主网交易账户地址>
 ```
 
 ```powershell
-cargo run --locked -p velod -- --environment mainnet --execute
+# 显式开启主网实盘执行（云端/systemd 也可直接托管 `velod --environment mainnet --execute`）
+.\target\debug\velo.exe start --environment mainnet --execute
+.\target\debug\velo.exe --environment mainnet
 ```
 
-启动时会在主网核对钱包授权。等 `velod` 输出 `mainnet_execution_ready` 后，CLI 可直接运行 `query balance`、`query positions`、`query orders` 等账户查询。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态存入 `.velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
+启动时会在主网核对钱包授权。等 `velo start` 确认后台 `velod` 就绪后，所有 `velo --environment mainnet` 窗口均可共享附着并运行 `query balance`、`query positions`、`query orders` 等账户查询。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态统一存入 `<velo_data_dir>/state/velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点、Intent DB 和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
 
 主网和测试网的每个 `velod` 执行通道默认最多有 24 个 WS 交易 POST 等待回执，可在启动时用 `--ws-action-inflight <1–100>`（或环境变量 `VELO_WS_ACTION_INFLIGHT`）调整；在 20ms 及以上实盘网络 RTT 的高频并发场景中，可按 `目标吞吐 × RTT` 调高至如 `64` 槽（不超过场所 100 在途上限）以避免窗口成为瓶颈。本地风控提交速率上限默认为 `100/00:00:01`（按**订单腿数**统一计数：单笔、`close`、`close all` 逐仓平仓、原生 `twap` 均计 1 腿，批量 `SubmitOrderList` 按实际腿数 N 腿计入，避免批下单或特殊入口绕过提交速率限额），改单速率默认同样为 `100/00:00:01`，可通过 `--max-order-submit-rate`（`VELO_MAX_ORDER_SUBMIT_RATE`）与 `--max-order-modify-rate`（`VELO_MAX_ORDER_MODIFY_RATE`）按 `<limit>/<HH:MM:SS>` 格式调整；若高频批量策略需要更高稳态订单腿吞吐（例如 10 笔/批 × 33 批/秒 ≈ 333 腿/秒），请同步调高 `--max-order-submit-rate`（如 `400/00:00:01`）。CLI 和所有策略实例共享窗口。一个批量下单（如 TS 策略 `ctx.trade.batch({ orders })` 经 `SubmitOrderList` 打包为单条 WS `order` 动作）、改单或撤单的 WS POST 仅占 1 个名额并消耗 1 枚场所 2,000 msg/min 消息令牌，原生 TWAP、追踪止损及保证金操作的 WS POST 也计入。场所的 100 笔路由上限与消息限速继续独立生效。每个线上 TS 实例最多缓冲 128 个待处理交易，等待 `after` 的交易在依赖成功后才可申请 WS 名额。执行通道待发队列满或等待超时会明确返回未发送。断线时旧连接的待发请求会被拒绝，已发但回执不明的订单按原标识对账。
 
@@ -505,19 +515,25 @@ cargo run --locked -p velod -- --environment mainnet --execute
 
 ## 工作区架构与集成测试
 
-当前 Cargo workspace 包含 6 个核心成员 crate 与 1 个 patched 上游适配层：
+当前 Cargo workspace 包含 **8 个核心成员 crate**（3 个二进制 + 5 个共享库）与 1 个 patched 上游适配层：
 
-- `apps/cli`（`velo-cli` / `velo`）：交互式 REPL、单次命令、本地别名与 `--watch` 全屏监看客户端。
-- `apps/velod`（`velod`）：基于单线程 `LocalSet` 托管 Nautilus `LiveNode` 与独立线程 `BacktestEngine` 的无头交易服务，内置 `live_host`、`paper_sim`、`backtest_host`、`backtest_manager`、`bridge`、`strategy_supervisor`、`manual_desk`、`order_planner`、`risk_gate`、`intent_db` 等核心模块。
-- `crates/velo-command`：DSL 词法/语法解析器、IPC v7.0 分帧与当前用户本地传输、命令/策略/工作区协议。
+- `apps/cli`（`velo-cli` / `velo`，零 V8）：唯一本地用户入口，负责先连后启单例 `velod` 托管、`velo start|stop|status`、交互式 REPL、单次命令、本地别名、`--watch` 全屏监看以及 `velo backtest run` / `velo bt run` 无头回测透传。
+- `apps/velod`（`velod`，零 V8）：专注 `mainnet`/`testnet`/`paper`/`replay` 的无头守护进程，基于单线程 `LocalSet` 托管 Nautilus `LiveNode` 与独立线程 `ReplayJobManager`，装配 `live_host`、`paper_sim`、`replay_manager`、`strategy_supervisor`、`local`、`command`、`reporting`。
+- `apps/velo-runner`（`velo-runner`，全仓唯一含 V8，取代已退役的 `crates/ts-strategy-host`）：双模式运行时——① `VELO_RUNNER_MODE=strategy-host` 强隔离策略子进程（专用 UDS/NamedPipe + `strategy_wire` v1 二进制协议）；② 无头全速并行回测 `velo-runner run`（进程内 V8 + `guard.rs`，零 IPC、零 Daemon）。
+- `crates/velo-command`：DSL 词法/语法解析器、CLI IPC v7.0（含 `DaemonInfo`/`Shutdown`）、`strategy_wire` v1 混合二进制协议、`data_dir` 统一目录与日志轮转、命令/策略/工作区协议。
+- `crates/velo-engine`（零 V8）：`velod` 与 `velo-runner` 共享的核心引擎库（`order_planner`、`risk_gate`、`intent_db`、`manual_desk`、`bridge`、`backtest_host`、`backtest_strategy_core`、`strategy_staging`），保证实盘/回放/回测 100% 同源。
+- `crates/velo-ts-runtime`（全仓唯一依赖 V8 的库）+ `packages/strategy-sdk`：基于 `deno_core`（V8）+ `oxc` + `nautilus-indicators` 的共享 TypeScript 策略/指标运行时、`StrategyHostChannel` 与进程内安全防线 `guard.rs`（64 MiB OOM 软中断 + 代际 Watchdog）。
 - `crates/velo-venues`：多交易所插件隔离层（`VenueRegistry` / `VenuePlugin` / `VenueExtension` / `CredentialsStore`），当前内置 `HyperliquidPlugin` 与 `HyperliquidExtension`。
-- `crates/replay`（`velo-replay`）：`backtest` 与 `replay` 共用的三层流式历史数据管线（`reader` / `decode` / `batch`）。
-- `crates/ts-strategy-host` + `packages/strategy-sdk`：基于 `deno_core`（V8）+ `oxc` + `nautilus-indicators` 的独立 TypeScript 策略与指标运行宿主。
+- `crates/replay`（`velo-replay`）：无头回测与 `replay` 共用的三层流式历史数据管线（`reader` / `decode` / `batch`）。
 - `vendor/nautilus-hyperliquid`：基于锁定版 `nautilus-hyperliquid = 0.69.0` 的本地 patch（集中于 `src/velo.rs` 钩子：共享 WS 窗口、四道 `OrderGate`、异步 `IntentPersistenceFence` / `PersistenceBarrier`、全仓 `PositionTpsl`、原生 `TrailingStop` 与买单签名限价上限）。
 
 ```powershell
-# 运行全工作区单元测试与集成测试（含 phase1/2/3/4 架构集成与 E2E 回归）
+# 运行全工作区单元测试与集成测试
 cargo test --locked --workspace
+
+# 运行 --release 全链路基准压测（10 万帧 L2 单进程/4 进程并行/子进程对比 + strategy_wire v1 延迟）
+cargo build --release --locked --workspace --bins
+cargo test --release --locked -p velo-runner --test perf_benchmarks -- --ignored --nocapture
 ```
 
 各阶段架构演进与验收实测记录见 [开发进度](doc/implementation/progress.md)。
