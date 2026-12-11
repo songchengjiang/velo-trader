@@ -14,7 +14,9 @@ mod platform;
 #[path = "ipc/windows.rs"]
 mod platform;
 
-pub use platform::{LocalClient, LocalConnection, LocalListener, connect};
+pub use platform::{
+    LocalClient, LocalConnection, LocalListener, SyncLocalClient, connect, connect_sync,
+};
 
 use crate::protocol::Environment;
 
@@ -48,6 +50,22 @@ impl Endpoint {
         }
         let hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
         Ok(Self(format!("{environment}-{}", &hash[..16])))
+    }
+
+    /// Reconstructs an endpoint from its exact validated wire name without re-prefixing or hashing.
+    pub fn from_raw_name(name: String) -> io::Result<Self> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC endpoint name must contain 1 to 64 ASCII letters, digits, hyphens, or underscores",
+            ));
+        }
+        Ok(Self(name))
     }
 
     pub fn name(&self) -> &str {
@@ -286,5 +304,106 @@ mod tests {
         })
         .await
         .expect("IPC endpoint was not released after the listener closed");
+    }
+
+    #[test]
+    fn from_raw_name_preserves_exact_name_and_rejects_invalid_names() {
+        let ep = Endpoint::with_namespace(Environment::Paper, "strat-1234-nonce").unwrap();
+        let raw = ep.name().to_owned();
+        let reconstructed = Endpoint::from_raw_name(raw.clone()).unwrap();
+        assert_eq!(reconstructed.name(), raw);
+
+        for bad in [
+            "",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a.b",
+            "has space",
+            &"a".repeat(65),
+        ] {
+            assert!(Endpoint::from_raw_name(bad.to_owned()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_sync_exchanges_strategy_wire_frames_with_async_listener() {
+        use std::io::Write as _;
+
+        use tokio::io::AsyncReadExt as _;
+
+        use crate::strategy_wire::{
+            AsyncWireReader, AsyncWireWriter, SyncWireReader, SyncWireWriter, WIRE_TOKEN_BYTES,
+            WireReply, WireRequest,
+        };
+
+        let namespace = format!("sync-wire-test-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let raw_name = endpoint.name().to_owned();
+        let token = [0xABu8; WIRE_TOKEN_BYTES];
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let client_handle = std::thread::spawn(move || {
+            let ep = Endpoint::from_raw_name(raw_name).unwrap();
+            let mut client = connect_sync(&ep).unwrap();
+            client.write_all(&token).unwrap();
+            client.flush().unwrap();
+            let write_client = client.try_clone().unwrap();
+            let mut reader = SyncWireReader::new(client);
+            let mut writer = SyncWireWriter::new(write_client);
+
+            writer
+                .write_reply(&WireReply::Ready {
+                    callbacks: crate::strategy::StrategyMarketCallbacks::default(),
+                    indicators: crate::strategy::StrategyIndicatorSubscriptions::default(),
+                    execution_callbacks: false,
+                })
+                .unwrap();
+            assert_eq!(reader.read_request().unwrap(), Some(WireRequest::Stop));
+            writer
+                .write_reply(&WireReply::Completed { logs: Vec::new() })
+                .unwrap();
+            assert_eq!(
+                reader.read_request().unwrap(),
+                Some(WireRequest::FinishStop)
+            );
+            writer
+                .write_reply(&WireReply::Completed {
+                    logs: vec!["bye".into()],
+                })
+                .unwrap();
+        });
+
+        let mut conn = listener.accept().await.unwrap();
+        drop(listener);
+        let mut received = [0u8; WIRE_TOKEN_BYTES];
+        conn.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, token);
+
+        let (read_half, write_half) = tokio::io::split(conn);
+        let mut reader = AsyncWireReader::new(read_half);
+        let mut writer = AsyncWireWriter::new(write_half);
+
+        assert!(matches!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Ready { .. })
+        ));
+        writer.write_request(&WireRequest::Stop).await.unwrap();
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: Vec::new() })
+        );
+        writer
+            .write_request(&WireRequest::FinishStop)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed {
+                logs: vec!["bye".into()],
+            })
+        );
+
+        client_handle.join().unwrap();
     }
 }

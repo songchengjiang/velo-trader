@@ -1,10 +1,10 @@
 [package]
-name = "ts-strategy-host"
+name = "velo-runner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["rt"] }
 velo-command.workspace = true
 velo-ts-runtime.workspace = true

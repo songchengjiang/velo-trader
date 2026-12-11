@@ -6,7 +6,7 @@
 //! - **Live & Online Paper**: dynamically attaches/detaches [`VeloStrategyBridge`] (`BridgeMode::Live`)
 //!   on `LiveNode` via Nautilus `Controller::create_strategy` / `remove_strategy`.
 //! - **Backtest & Replay**: mounts [`MountedBacktestStrategy`] (`BridgeMode::Backtest`) with
-//!   synchronous [`TsBacktestStepHandler`] into [`BacktestJobManager`] (supporting pre-mount
+//!   synchronous [`SubprocessBacktestStepHandler`] into [`BacktestJobManager`] (supporting pre-mount
 //!   before `start` for zero missed frames as well as mid-replay pause-mount).
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
 //!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`) without `OfflineKernel`
@@ -14,13 +14,15 @@
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    env, io,
+    env,
+    ffi::OsString,
+    io,
     path::{Path, PathBuf},
-    process::{Child as SyncChild, ChildStdin as SyncStdin, ChildStdout as SyncStdout, Stdio},
+    process::Stdio,
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -36,14 +38,15 @@ use nautilus_model::{
 };
 use serde_json::Value;
 use tokio::{
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncReadExt, ReadHalf, WriteHalf},
+    process::{Child, Command},
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
 use velo_command::{
     dsl::{Action, CompiledCommand, RequiredCapability, StrategyCommand},
-    ipc::{FrameError, read_frame, read_frame_sync, write_frame, write_frame_sync},
+    ipc::{Endpoint, LocalConnection, LocalListener},
     protocol::{
         CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, LimitResult,
         MarketEstimate, OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrders,
@@ -51,9 +54,15 @@ use velo_command::{
     },
     strategy::{
         LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV,
-        STRATEGY_STOP_TIMEOUT, StrategyExecutionEvent, StrategyHostReply, StrategyHostRequest,
+        STRATEGY_STOP_TIMEOUT, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
         StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus,
         StrategyTrade, StrategyTradeResult,
+    },
+    strategy_wire::{
+        AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
+        STRATEGY_ENDPOINT_ENV, STRATEGY_INDICATORS_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV,
+        WIRE_TOKEN_BYTES, WireError, WireReply, WireRequest, build_bar_type_table,
+        encode_token_hex,
     },
     strategy_workspace::valid_strategy_name,
 };
@@ -80,6 +89,7 @@ use velod::{
 
 use crate::backtest_manager::BacktestJobManager;
 
+const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
@@ -87,6 +97,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(23);
 const FIXTURE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_FINISHED_RUNS: usize = 32;
+
+static NEXT_HOST_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
 #[derive(Clone)]
@@ -514,16 +526,37 @@ impl VeloStrategySupervisor {
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let pending_limit = self.backend.pending_trade_limit();
 
-                let (handler, subscriptions) = TsBacktestStepHandler::spawn_and_start(
-                    &host_bin,
-                    staged,
-                    strategy_id,
-                    instrument.clone(),
-                    pending_limit,
-                    status_tx.clone(),
-                    Arc::clone(&paused),
-                )
-                .map_err(|e| error("strategy_start_failed", e.to_string()))?;
+                let environment = self.backend.environment();
+                let (spawn_tx, spawn_rx) = oneshot::channel();
+                let host_bin_clone = host_bin.clone();
+                let instrument_clone = instrument.clone();
+                let status_tx_clone = status_tx.clone();
+                let paused_clone = Arc::clone(&paused);
+                std::thread::Builder::new()
+                    .name("velo-strat-spawn".into())
+                    .spawn(move || {
+                        let res = SubprocessBacktestStepHandler::spawn_and_start(
+                            &host_bin_clone,
+                            environment,
+                            staged,
+                            strategy_id,
+                            instrument_clone,
+                            pending_limit,
+                            status_tx_clone,
+                            paused_clone,
+                        );
+                        let _ = spawn_tx.send(res);
+                    })
+                    .map_err(|e| error("strategy_start_failed", e.to_string()))?;
+                let (handler, subscriptions) = spawn_rx
+                    .await
+                    .map_err(|_| {
+                        error(
+                            "strategy_start_failed",
+                            "Strategy host startup thread exited unexpectedly",
+                        )
+                    })?
+                    .map_err(|e| error("strategy_start_failed", e.to_string()))?;
 
                 let telemetry = BridgeTelemetry::default();
                 let mounted = MountedBacktestStrategy {
@@ -760,29 +793,20 @@ async fn supervise_async(
 ) -> io::Result<Option<ControlReply>> {
     let instrument_id = instrument.id();
     let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
-    let mut host = AsyncHost::start(&executable, &staged, instrument.clone(), backend.clone())?;
 
     let mut attached_live_strategy = false;
     let startup = {
         let start = async {
-            let ready = timeout(HOST_START_TIMEOUT, read_frame(&mut host.output))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "Strategy host startup timed out")
-                })?
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during startup"))?;
-            let (callbacks, indicators, execution_callbacks) = match ready {
-                StrategyHostReply::Ready {
-                    callbacks,
-                    indicators,
-                    execution_callbacks,
-                } => (callbacks, indicators, execution_callbacks),
-                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                _ => return Err(io::Error::other("Invalid strategy host startup message")),
-            };
-            host.execution_callbacks = execution_callbacks;
+            let (mut host, callbacks, indicators) = AsyncHost::start_and_handshake(
+                &executable,
+                &staged,
+                instrument.clone(),
+                backend.clone(),
+            )
+            .await?;
+            let execution_callbacks = host.execution_callbacks;
             if indicators.inputs.bar && bar_type.is_none() {
+                let _ = host.terminate().await;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Strategy bar indicator has no timeframe; pass `candle <interval>`",
@@ -790,8 +814,13 @@ async fn supervise_async(
             }
             let mut indicator_bars = BTreeMap::new();
             for timeframe in indicators.timeframes {
-                let bt = parse_candle_bar_type(instrument_id, &timeframe)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+                let bt = match parse_candle_bar_type(instrument_id, &timeframe) {
+                    Ok(bt) => bt,
+                    Err(e) => {
+                        let _ = host.terminate().await;
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, e.message));
+                    }
+                };
                 indicator_bars.insert(timeframe, bt);
             }
             let subscribed = StrategyMarketCallbacks {
@@ -804,25 +833,25 @@ async fn supervise_async(
                 status.send_modify(|current| current.candle_interval = None);
             }
 
-            let mut all_bars: Vec<BarType> = Vec::new();
-            if subscribed.bar
-                && let Some(bt) = bar_type
-            {
-                all_bars.push(bt);
-            }
-            for bt in indicator_bars.values().copied() {
-                if !all_bars.contains(&bt) {
-                    all_bars.push(bt);
-                }
-            }
+            let bound_bar_type = subscribed.bar.then_some(bar_type).flatten();
+            let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
+            let all_bars = bar_type_table.clone();
 
-            let startup_logs = host
-                .callback(StrategyHostRequest::Start {
+            let startup_logs = match host
+                .callback(WireRequest::Start {
                     instrument_id,
-                    bar_type: subscribed.bar.then_some(bar_type).flatten(),
+                    bar_type: bound_bar_type,
                     indicator_bars,
+                    bar_type_table,
                 })
-                .await?;
+                .await
+            {
+                Ok(logs) => logs,
+                Err(err) => {
+                    let _ = host.terminate().await;
+                    return Err(err);
+                }
+            };
 
             let (stream, exec_stream) = match &backend {
                 SupervisorBackend::Live { ctx, .. } => {
@@ -845,8 +874,10 @@ async fn supervise_async(
                         ctx.intent_db(),
                         BridgeTelemetry::default(),
                     );
-                    ctx.attach_strategy(bridge)
-                        .map_err(|e| io::Error::other(e.message))?;
+                    if let Err(e) = ctx.attach_strategy(bridge) {
+                        let _ = host.terminate().await;
+                        return Err(io::Error::other(e.message));
+                    }
                     attached_live_strategy = true;
                     (
                         MarketFeedStream::Live { market_rx },
@@ -879,11 +910,17 @@ async fn supervise_async(
                     )
                 }
                 _ => {
+                    let _ = host.terminate().await;
                     return Err(io::Error::other("Invalid backend for async supervisor"));
                 }
             };
 
-            Ok::<_, io::Error>(StartupOutcome::Ready(stream, exec_stream, startup_logs))
+            Ok::<_, io::Error>(StartupOutcome::Ready(
+                Box::new(host),
+                stream,
+                exec_stream,
+                startup_logs,
+            ))
         };
         tokio::pin!(start);
         loop {
@@ -903,11 +940,11 @@ async fn supervise_async(
         }
     };
 
-    let (mut feed, mut exec_rx, startup_logs) = match startup {
-        StartupOutcome::Ready(feed, exec_rx, logs) => (feed, exec_rx, logs),
+    let (mut host, mut feed, mut exec_rx, startup_logs) = match startup {
+        StartupOutcome::Ready(host, feed, exec_rx, logs) => (*host, feed, exec_rx, logs),
         StartupOutcome::Stop(reply) => {
             detach_live(&backend, attached_live_strategy, strategy_id);
-            return stop_outcome(reply, host.terminate().await);
+            return stop_outcome(reply, Ok(()));
         }
     };
 
@@ -975,9 +1012,7 @@ async fn supervise_async(
                 exec_ev = async { exec_rx.as_mut().unwrap().recv().await }, if exec_rx.is_some() => {
                     if let Some(ev) = exec_ev && running {
                         let output = host
-                            .callback(StrategyHostRequest::Execution {
-                                execution: Box::new(ev),
-                            })
+                            .callback(WireRequest::Execution(Box::new(ev)))
                             .await?;
                         publish_strategy_status(status, &mut logs, output, |_| {});
                     }
@@ -989,11 +1024,11 @@ async fn supervise_async(
                     let req = match &event {
                         BridgeMarketEvent::Quote(q) => {
                             host.last_quote = Some(*q);
-                            StrategyHostRequest::Quote { quote: *q }
+                            WireRequest::Quote(*q)
                         }
-                        BridgeMarketEvent::Trade(t) => StrategyHostRequest::TradeTick { trade: *t },
-                        BridgeMarketEvent::BookDeltas(d) => StrategyHostRequest::BookDeltas { deltas: d.clone() },
-                        BridgeMarketEvent::Bar(b) => StrategyHostRequest::Bar { bar: *b },
+                        BridgeMarketEvent::Trade(t) => WireRequest::TradeTick(*t),
+                        BridgeMarketEvent::BookDeltas(d) => WireRequest::BookDeltas(d.clone()),
+                        BridgeMarketEvent::Bar(b) => WireRequest::Bar(*b),
                     };
                     let output = host.callback(req).await?;
                     publish_strategy_status(status, &mut logs, output, |current| {
@@ -1034,6 +1069,7 @@ fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: Strateg
 
 enum StartupOutcome {
     Ready(
+        Box<AsyncHost>,
         MarketFeedStream,
         Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>,
         Vec<String>,
@@ -1096,10 +1132,244 @@ struct QueuedTrade {
 
 type TradeTasks = FuturesUnordered<JoinHandle<(u32, StrategyTradeResult)>>;
 
+fn next_strategy_endpoint(environment: Environment) -> io::Result<Endpoint> {
+    let seq = NEXT_HOST_NONCE.fetch_add(1, Ordering::Relaxed);
+    let uuid = nautilus_core::UUID4::new().to_string();
+    let nonce = format!("{seq}-{}", &uuid[..8]);
+    Endpoint::with_namespace(
+        environment,
+        &format!("strat-{}-{nonce}", std::process::id()),
+    )
+}
+
+fn generate_wire_token() -> [u8; WIRE_TOKEN_BYTES] {
+    let mut token = [0u8; WIRE_TOKEN_BYTES];
+    token[..16].copy_from_slice(&nautilus_core::UUID4::new_bytes());
+    token[16..].copy_from_slice(&nautilus_core::UUID4::new_bytes());
+    token
+}
+
+fn constant_time_eq(a: &[u8; WIRE_TOKEN_BYTES], b: &[u8; WIRE_TOKEN_BYTES]) -> bool {
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+fn collect_whitelisted_host_env<F>(
+    mut lookup: F,
+    include_xdg_runtime_dir: bool,
+) -> Vec<(&'static str, OsString)>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    const BASE_WHITELIST: &[&str] = &[
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+    ];
+    let mut out = Vec::with_capacity(BASE_WHITELIST.len() + usize::from(include_xdg_runtime_dir));
+    for &name in BASE_WHITELIST {
+        if let Some(value) = lookup(name) {
+            out.push((name, value));
+        }
+    }
+    if include_xdg_runtime_dir && let Some(value) = lookup("XDG_RUNTIME_DIR") {
+        out.push(("XDG_RUNTIME_DIR", value));
+    }
+    out
+}
+
+fn build_strategy_host_command(
+    executable: &Path,
+    source_path: &Path,
+    indicators_path: Option<&Path>,
+    pending_trade_limit: usize,
+    endpoint: &Endpoint,
+    token: &[u8; WIRE_TOKEN_BYTES],
+) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
+        .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
+        .env(STRATEGY_TOKEN_ENV, encode_token_hex(token))
+        .env(STRATEGY_SOURCE_ENV, source_path)
+        .env(STRATEGY_PENDING_TRADES_ENV, pending_trade_limit.to_string())
+        .kill_on_drop(true);
+    if let Some(indicators) = indicators_path {
+        command.env(STRATEGY_INDICATORS_ENV, indicators);
+    }
+    for (name, value) in collect_whitelisted_host_env(|name| env::var_os(name), cfg!(unix)) {
+        command.env(name, value);
+    }
+    command
+}
+
+async fn kill_child(child: &mut Child) {
+    if let Ok(None) = child.try_wait() {
+        let _ = timeout(CALLBACK_TIMEOUT, child.kill()).await;
+    }
+}
+
+struct WireHostHandshake {
+    child: Child,
+    reader: AsyncWireReader<ReadHalf<LocalConnection>>,
+    writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+    callbacks: StrategyMarketCallbacks,
+    indicators: StrategyIndicatorSubscriptions,
+    execution_callbacks: bool,
+}
+
+async fn spawn_and_handshake(
+    executable: &Path,
+    environment: Environment,
+    source_path: &Path,
+    indicators_path: Option<&Path>,
+    pending_trade_limit: usize,
+) -> io::Result<WireHostHandshake> {
+    let endpoint = next_strategy_endpoint(environment)?;
+    let token = generate_wire_token();
+    let listener = LocalListener::bind(&endpoint)?;
+
+    let mut command = build_strategy_host_command(
+        executable,
+        source_path,
+        indicators_path,
+        pending_trade_limit,
+        &endpoint,
+        &token,
+    );
+    let child = command.spawn()?;
+    complete_host_handshake(child, listener, token).await
+}
+
+async fn complete_host_handshake(
+    mut child: Child,
+    mut listener: LocalListener,
+    token: [u8; WIRE_TOKEN_BYTES],
+) -> io::Result<WireHostHandshake> {
+    let now = Instant::now();
+    let connect_deadline = now + HOST_CONNECT_TIMEOUT;
+    let start_deadline = now + HOST_START_TIMEOUT;
+
+    let conn = {
+        let accept_and_auth = async {
+            let mut conn = listener.accept().await?;
+            drop(listener);
+            let mut received = [0u8; WIRE_TOKEN_BYTES];
+            conn.read_exact(&mut received).await?;
+            if !constant_time_eq(&received, &token) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Strategy host authentication token mismatch",
+                ));
+            }
+            Ok::<_, io::Error>(conn)
+        };
+        tokio::pin!(accept_and_auth);
+        tokio::select! {
+            biased;
+            accepted = timeout_at(connect_deadline, &mut accept_and_auth) => {
+                match accepted {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(err)) => {
+                        kill_child(&mut child).await;
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        kill_child(&mut child).await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Strategy host connection handshake timed out",
+                        ));
+                    }
+                }
+            }
+            exit = child.wait() => {
+                let status = exit?;
+                return Err(io::Error::other(format!(
+                    "Strategy host exited during startup ({status})"
+                )));
+            }
+        }
+    };
+
+    let (read_half, write_half) = tokio::io::split(conn);
+    let mut reader = AsyncWireReader::new(read_half);
+    let writer = AsyncWireWriter::new(write_half);
+
+    let ready = tokio::select! {
+        biased;
+        res = timeout_at(start_deadline, reader.read_reply()) => {
+            match res {
+                Ok(Ok(Some(reply))) => reply,
+                Ok(Ok(None)) => {
+                    kill_child(&mut child).await;
+                    return Err(io::Error::other("Strategy host exited during startup"));
+                }
+                Ok(Err(err)) => {
+                    kill_child(&mut child).await;
+                    return Err(io::Error::other(err));
+                }
+                Err(_) => {
+                    kill_child(&mut child).await;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Strategy host startup timed out",
+                    ));
+                }
+            }
+        }
+        exit = child.wait() => {
+            if let Ok(Ok(Some(WireReply::Failed { message }))) =
+                timeout(Duration::from_millis(200), reader.read_reply()).await
+            {
+                return Err(io::Error::other(message));
+            }
+            let status = exit?;
+            return Err(io::Error::other(format!(
+                "Strategy host exited during startup ({status})"
+            )));
+        }
+    };
+
+    let (callbacks, indicators, execution_callbacks) = match ready {
+        WireReply::Ready {
+            callbacks,
+            indicators,
+            execution_callbacks,
+        } => (callbacks, indicators, execution_callbacks),
+        WireReply::Failed { message } => {
+            kill_child(&mut child).await;
+            return Err(io::Error::other(message));
+        }
+        _ => {
+            kill_child(&mut child).await;
+            return Err(io::Error::other("Invalid strategy host startup message"));
+        }
+    };
+
+    Ok(WireHostHandshake {
+        child,
+        reader,
+        writer,
+        callbacks,
+        indicators,
+        execution_callbacks,
+    })
+}
+
 struct AsyncHost {
     child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+    reader: AsyncWireReader<ReadHalf<LocalConnection>>,
+    writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
     instrument: InstrumentAny,
     backend: SupervisorBackend,
     last_trade_id: u32,
@@ -1110,72 +1380,55 @@ struct AsyncHost {
 }
 
 impl AsyncHost {
-    fn start(
+    async fn start_and_handshake(
         executable: &Path,
         source: &StagedStrategy,
         instrument: InstrumentAny,
         backend: SupervisorBackend,
-    ) -> io::Result<Self> {
-        let mut command = Command::new(executable);
-        command
-            .arg("--source")
-            .arg(source.source.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear()
-            .env(
-                STRATEGY_PENDING_TRADES_ENV,
-                backend.pending_trade_limit().to_string(),
-            )
-            .kill_on_drop(true);
-        if let Some(indicators) = &source.indicators {
-            command.arg("--indicators").arg(indicators.path());
-        }
-        for name in [
-            "PATH",
-            "SystemRoot",
-            "WINDIR",
-            "LD_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
-        ] {
-            if let Some(value) = env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let mut child = command.spawn()?;
-        let input = child.stdin.take().expect("host stdin is piped");
-        let output = child.stdout.take().expect("host stdout is piped");
-        Ok(Self {
-            child,
-            input,
-            output,
+    ) -> io::Result<(
+        Self,
+        StrategyMarketCallbacks,
+        StrategyIndicatorSubscriptions,
+    )> {
+        let handshake = spawn_and_handshake(
+            executable,
+            backend.environment(),
+            source.source.path(),
+            source.indicators.as_ref().map(|dir| dir.path()),
+            backend.pending_trade_limit(),
+        )
+        .await?;
+        let host = Self {
+            child: handshake.child,
+            reader: handshake.reader,
+            writer: handshake.writer,
             instrument,
             backend,
             last_trade_id: 0,
             outstanding_trades: HashSet::new(),
             pending_trades: VecDeque::new(),
-            execution_callbacks: false,
+            execution_callbacks: handshake.execution_callbacks,
             last_quote: None,
-        })
+        };
+        Ok((host, handshake.callbacks, handshake.indicators))
     }
 
-    async fn callback(&mut self, request: StrategyHostRequest) -> io::Result<Vec<String>> {
+    async fn callback(&mut self, request: WireRequest) -> io::Result<Vec<String>> {
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
         let mut query_budget = QUERY_BUDGET;
         timeout_at(deadline, self.send_callback(request))
             .await
             .map_err(callback_timed_out)??;
         loop {
-            let reply = timeout_at(deadline, read_frame(&mut self.output))
+            let reply = timeout_at(deadline, self.reader.read_reply())
                 .await
                 .map_err(callback_timed_out)?
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
             match reply {
-                StrategyHostReply::Completed { logs } => return Ok(logs),
-                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                StrategyHostReply::Trade { id, trade, after } => {
+                WireReply::Completed { logs } => return Ok(logs),
+                WireReply::Failed { message } => return Err(io::Error::other(message)),
+                WireReply::Trade { id, trade, after } => {
                     if id <= self.last_trade_id || after.is_some_and(|dep| dep >= id || dep == 0) {
                         return Err(io::Error::other("Invalid strategy trade request ID"));
                     }
@@ -1187,7 +1440,7 @@ impl AsyncHost {
                         trade: Ok(trade),
                     });
                 }
-                StrategyHostReply::Query { id, query } => {
+                WireReply::Query { id, query } => {
                     let started = Instant::now();
                     let result = if query_budget.is_zero() {
                         query_timed_out()
@@ -1208,56 +1461,53 @@ impl AsyncHost {
                     deadline += waited;
                     timeout_at(
                         deadline,
-                        self.send_callback(StrategyHostRequest::QueryResult { id, result }),
+                        self.send_callback(WireRequest::QueryResult { id, result }),
                     )
                     .await
                     .map_err(callback_timed_out)??;
                 }
-                StrategyHostReply::Ready { .. } => {
+                WireReply::Ready { .. } => {
                     return Err(io::Error::other("Invalid strategy callback response"));
                 }
             }
         }
     }
 
-    async fn send_callback(&mut self, frame: StrategyHostRequest) -> io::Result<()> {
-        match write_frame(&mut self.input, &frame).await {
+    async fn send_callback(&mut self, frame: WireRequest) -> io::Result<()> {
+        match self.writer.write_request(&frame).await {
             Ok(()) => {
-                if let StrategyHostRequest::TradeResult { id, .. } = &frame {
+                if let WireRequest::TradeResult { id, .. } = &frame {
                     self.outstanding_trades.remove(id);
                 }
                 Ok(())
             }
-            Err(failure @ FrameError::InvalidLength { .. }) => {
+            Err(failure @ WireError::FrameTooLarge { .. }) => {
                 let next = match frame {
-                    StrategyHostRequest::QueryResult { id, .. } => {
-                        StrategyHostRequest::QueryResult {
-                            id,
-                            result: StrategyQueryResult::Error {
-                                error: error(
-                                    "response_too_large",
-                                    "The strategy query result exceeds the IPC frame size limit",
-                                ),
-                            },
-                        }
-                    }
-                    StrategyHostRequest::TradeResult { id, .. } => {
-                        StrategyHostRequest::TradeResult {
-                            id,
-                            result: StrategyTradeResult::Error {
-                                error: error(
-                                    "trade_receipt_too_large",
-                                    "Trade receipt exceeds the IPC frame size limit.",
-                                ),
-                            },
-                        }
-                    }
+                    WireRequest::QueryResult { id, .. } => WireRequest::QueryResult {
+                        id,
+                        result: StrategyQueryResult::Error {
+                            error: error(
+                                "response_too_large",
+                                "The strategy query result exceeds the IPC frame size limit",
+                            ),
+                        },
+                    },
+                    WireRequest::TradeResult { id, .. } => WireRequest::TradeResult {
+                        id,
+                        result: StrategyTradeResult::Error {
+                            error: error(
+                                "trade_receipt_too_large",
+                                "Trade receipt exceeds the IPC frame size limit.",
+                            ),
+                        },
+                    },
                     _ => return Err(io::Error::other(failure)),
                 };
-                write_frame(&mut self.input, &next)
+                self.writer
+                    .write_request(&next)
                     .await
                     .map_err(io::Error::other)?;
-                if let StrategyHostRequest::TradeResult { id, .. } = &next {
+                if let WireRequest::TradeResult { id, .. } = &next {
                     self.outstanding_trades.remove(id);
                 }
                 Ok(())
@@ -1351,8 +1601,7 @@ impl AsyncHost {
                 }
             }
         }
-        self.callback(StrategyHostRequest::TradeResult { id, result })
-            .await
+        self.callback(WireRequest::TradeResult { id, result }).await
     }
 
     async fn stop(
@@ -1408,18 +1657,18 @@ impl AsyncHost {
                 }),
             };
             logs.extend(
-                self.callback(StrategyHostRequest::TradeResult { id, result })
+                self.callback(WireRequest::TradeResult { id, result })
                     .await?,
             );
         }
         while let Some(task) = in_flight.next().await {
             let (id, result) = task.map_err(io::Error::other)?;
             logs.extend(
-                self.callback(StrategyHostRequest::TradeResult { id, result })
+                self.callback(WireRequest::TradeResult { id, result })
                     .await?,
             );
         }
-        logs.extend(self.callback(StrategyHostRequest::Stop).await?);
+        logs.extend(self.callback(WireRequest::Stop).await?);
         let mut failed_cancel = None;
         loop {
             self.dispatch_ready(strategy_id, in_flight);
@@ -1435,11 +1684,11 @@ impl AsyncHost {
                 failed_cancel.get_or_insert_with(|| error.message.clone());
             }
             logs.extend(
-                self.callback(StrategyHostRequest::TradeResult { id, result })
+                self.callback(WireRequest::TradeResult { id, result })
                     .await?,
             );
         }
-        logs.extend(self.callback(StrategyHostRequest::FinishStop).await?);
+        logs.extend(self.callback(WireRequest::FinishStop).await?);
         let exit = timeout(CALLBACK_TIMEOUT, self.child.wait())
             .await
             .map_err(|_| {
@@ -1462,69 +1711,135 @@ impl AsyncHost {
     }
 }
 
-struct SyncHostPipe {
-    child: SyncChild,
-    input: SyncStdin,
-    output: SyncStdout,
+struct SubprocessWireConn {
+    child: Child,
+    reader: AsyncWireReader<ReadHalf<LocalConnection>>,
+    writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+}
+
+struct SubprocessWireHost {
+    inner: Option<SubprocessWireConn>,
+    runtime: Option<tokio::runtime::Runtime>,
     instrument: InstrumentAny,
 }
 
-impl SyncHostPipe {
+impl SubprocessWireHost {
     fn exchange_frame(
         &mut self,
-        request: StrategyHostRequest,
+        request: WireRequest,
         cache: Option<&Cache>,
     ) -> io::Result<BacktestCallbackOutcome> {
-        write_frame_sync(&mut self.input, &request).map_err(io::Error::other)?;
-        let mut queued_trades = Vec::new();
-        loop {
-            let reply: StrategyHostReply = read_frame_sync(&mut self.output)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
-            match reply {
-                StrategyHostReply::Completed { logs } => {
-                    return Ok(BacktestCallbackOutcome {
-                        logs,
-                        queued_trades,
-                    });
-                }
-                StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-                StrategyHostReply::Trade { id, trade, after } => {
-                    queued_trades.push((id, after, trade));
-                }
-                StrategyHostReply::Query { id, query } => {
-                    let result = match answer_backtest_query(&self.instrument, query, cache) {
-                        Ok(data) => StrategyQueryResult::Ok { data },
-                        Err(error) => StrategyQueryResult::Error { error },
-                    };
-                    write_frame_sync(
-                        &mut self.input,
-                        &StrategyHostRequest::QueryResult { id, result },
-                    )
-                    .map_err(io::Error::other)?;
-                }
-                StrategyHostReply::Ready { .. } => {
-                    return Err(io::Error::other("Unexpected Ready during callback"));
+        let rt = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Strategy wire runtime is closed"))?;
+        let conn = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
+        let instrument = &self.instrument;
+        rt.block_on(async move {
+            conn.writer
+                .write_request(&request)
+                .await
+                .map_err(io::Error::other)?;
+            let mut queued_trades = Vec::new();
+            loop {
+                let reply = conn
+                    .reader
+                    .read_reply()
+                    .await
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
+                match reply {
+                    WireReply::Completed { logs } => {
+                        return Ok(BacktestCallbackOutcome {
+                            logs,
+                            queued_trades,
+                        });
+                    }
+                    WireReply::Failed { message } => return Err(io::Error::other(message)),
+                    WireReply::Trade { id, trade, after } => {
+                        queued_trades.push((id, after, trade));
+                    }
+                    WireReply::Query { id, query } => {
+                        let result = match answer_backtest_query(instrument, query, cache) {
+                            Ok(data) => StrategyQueryResult::Ok { data },
+                            Err(error) => StrategyQueryResult::Error { error },
+                        };
+                        let send_res = conn
+                            .writer
+                            .write_request(&WireRequest::QueryResult { id, result })
+                            .await;
+                        match send_res {
+                            Ok(()) => {}
+                            Err(WireError::FrameTooLarge { .. }) => {
+                                conn.writer
+                                    .write_request(&WireRequest::QueryResult {
+                                        id,
+                                        result: StrategyQueryResult::Error {
+                                            error: error(
+                                                "response_too_large",
+                                                "The strategy query result exceeds the IPC frame size limit",
+                                            ),
+                                        },
+                                    })
+                                    .await
+                                    .map_err(io::Error::other)?;
+                            }
+                            Err(err) => return Err(io::Error::other(err)),
+                        }
+                    }
+                    WireReply::Ready { .. } => {
+                        return Err(io::Error::other("Unexpected Ready during callback"));
+                    }
                 }
             }
+        })
+    }
+
+    fn wait_exit(&mut self) {
+        if let (Some(rt), Some(conn)) = (self.runtime.as_ref(), self.inner.as_mut()) {
+            let _ = rt.block_on(async { timeout(CALLBACK_TIMEOUT, conn.child.wait()).await });
         }
     }
 }
 
-impl Drop for SyncHostPipe {
+impl Drop for SubprocessWireHost {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let conn = self.inner.take();
+        let rt = self.runtime.take();
+        if let Some(mut conn) = conn {
+            drop(conn.reader);
+            drop(conn.writer);
+            if let Ok(None) = conn.child.try_wait() {
+                let _ = conn.child.start_kill();
+                if let Some(rt) = rt.as_ref()
+                    && tokio::runtime::Handle::try_current().is_err()
+                {
+                    let _ =
+                        rt.block_on(async { timeout(CALLBACK_TIMEOUT, conn.child.wait()).await });
+                }
+            }
+        }
+        if let Some(rt) = rt {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                drop(rt);
+            }
         }
     }
 }
 
 /// Synchronous TS strategy runner mounted inside `VeloStrategyBridge (BridgeMode::Backtest)`
 /// on `BacktestEngine`'s dedicated OS thread.
-pub struct TsBacktestStepHandler {
+///
+/// Internally owns a lightweight single-threaded Tokio runtime driving `AsyncWireReader` /
+/// `AsyncWireWriter` over the accepted one-shot local IPC connection (identical on Unix and Windows).
+pub struct SubprocessBacktestStepHandler {
     _staged: StagedStrategy,
-    pipe: SyncHostPipe,
+    host: SubprocessWireHost,
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
     execution_callbacks: bool,
@@ -1533,10 +1848,14 @@ pub struct TsBacktestStepHandler {
     finished: bool,
 }
 
-impl TsBacktestStepHandler {
+#[allow(dead_code)]
+pub type TsBacktestStepHandler = SubprocessBacktestStepHandler;
+
+impl SubprocessBacktestStepHandler {
     #[expect(clippy::too_many_arguments)]
     fn spawn_and_start(
         executable: &Path,
+        environment: Environment,
         staged: StagedStrategy,
         strategy_id: StrategyId,
         instrument: InstrumentAny,
@@ -1544,51 +1863,20 @@ impl TsBacktestStepHandler {
         status_tx: watch::Sender<StrategyStatus>,
         paused: Arc<AtomicBool>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
-        let mut command = std::process::Command::new(executable);
-        command
-            .arg("--source")
-            .arg(staged.source.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear()
-            .env(STRATEGY_PENDING_TRADES_ENV, pending_limit.to_string());
-        if let Some(indicators) = &staged.indicators {
-            command.arg("--indicators").arg(indicators.path());
-        }
-        for name in [
-            "PATH",
-            "SystemRoot",
-            "WINDIR",
-            "LD_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
-        ] {
-            if let Some(value) = env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let mut child = command.spawn()?;
-        let input = child.stdin.take().expect("sync host stdin");
-        let output = child.stdout.take().expect("sync host stdout");
-        let mut pipe = SyncHostPipe {
-            child,
-            input,
-            output,
-            instrument: instrument.clone(),
-        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let handshake = runtime.block_on(spawn_and_handshake(
+            executable,
+            environment,
+            staged.source.path(),
+            staged.indicators.as_ref().map(|dir| dir.path()),
+            pending_limit,
+        ))?;
 
-        let ready: StrategyHostReply = read_frame_sync(&mut pipe.output)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("Strategy host exited during startup"))?;
-        let (callbacks, indicators, execution_callbacks) = match ready {
-            StrategyHostReply::Ready {
-                callbacks,
-                indicators,
-                execution_callbacks,
-            } => (callbacks, indicators, execution_callbacks),
-            StrategyHostReply::Failed { message } => return Err(io::Error::other(message)),
-            _ => return Err(io::Error::other("Invalid strategy host startup message")),
-        };
+        let callbacks = handshake.callbacks;
+        let indicators = handshake.indicators;
+        let execution_callbacks = handshake.execution_callbacks;
 
         let subscribed = StrategyMarketCallbacks {
             quote: callbacks.quote || indicators.inputs.quote,
@@ -1598,9 +1886,19 @@ impl TsBacktestStepHandler {
         };
         let instrument_id = instrument.id();
 
+        let host = SubprocessWireHost {
+            inner: Some(SubprocessWireConn {
+                child: handshake.child,
+                reader: handshake.reader,
+                writer: handshake.writer,
+            }),
+            runtime: Some(runtime),
+            instrument: instrument.clone(),
+        };
+
         let mut handler = Self {
             _staged: staged,
-            pipe,
+            host,
             core: BacktestStrategyCore::new(strategy_id, instrument),
             callbacks: subscribed,
             execution_callbacks,
@@ -1612,10 +1910,11 @@ impl TsBacktestStepHandler {
         // Run `on_start` synchronously and retain any valid startup commands so they execute on
         // the first historical frame instead of leaving their Promises / `after` deps hanging.
         let (start_logs, start_cmds) = handler.run_callback_sync(
-            StrategyHostRequest::Start {
+            WireRequest::Start {
                 instrument_id,
                 bar_type: None,
                 indicator_bars: BTreeMap::new(),
+                bar_type_table: Vec::new(),
             },
             None,
             0,
@@ -1640,25 +1939,25 @@ impl TsBacktestStepHandler {
 
     fn run_callback_sync(
         &mut self,
-        request: StrategyHostRequest,
+        request: WireRequest,
         cache: Option<&Cache>,
         ts_event_ns: u64,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let outcome = self.pipe.exchange_frame(request, cache)?;
+        let outcome = self.host.exchange_frame(request, cache)?;
         let mut logs = outcome.logs;
         self.core.extend_queued_trades(outcome.queued_trades);
-        let pipe = &mut self.pipe;
+        let host = &mut self.host;
         let (drain_logs, commands) =
             self.core
                 .drain_queued_trades(cache, ts_event_ns, &mut |id, result| {
-                    pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, cache)
+                    host.exchange_frame(WireRequest::TradeResult { id, result }, cache)
                 })?;
         logs.extend(drain_logs);
         Ok((logs, commands))
     }
 }
 
-impl BacktestStepHandler for TsBacktestStepHandler {
+impl BacktestStepHandler for SubprocessBacktestStepHandler {
     fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
         BacktestStepOutput::default()
     }
@@ -1688,12 +1987,12 @@ impl BacktestStepHandler for TsBacktestStepHandler {
         // 0. Settle any in-flight historical trades from REAL risk + simulated matching outcomes
         //    (including outcomes observed during pause) BEFORE delivering new market events or
         //    unblocking `after`-dependent trades.
-        let pipe = &mut self.pipe;
+        let host = &mut self.host;
         match self.core.settle_completed_in_flight(
             Some(cache),
             input.ts_event_ns,
             &mut |id, result| {
-                pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, Some(cache))
+                host.exchange_frame(WireRequest::TradeResult { id, result }, Some(cache))
             },
         ) {
             Ok((logs, cmds)) => {
@@ -1718,9 +2017,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
         if self.execution_callbacks {
             for ev in input.execution_events {
                 match self.run_callback_sync(
-                    StrategyHostRequest::Execution {
-                        execution: Box::new(ev),
-                    },
+                    WireRequest::Execution(Box::new(ev)),
                     Some(cache),
                     input.ts_event_ns,
                 ) {
@@ -1749,7 +2046,7 @@ impl BacktestStepHandler for TsBacktestStepHandler {
             && let Some(deltas) = input.book_deltas
         {
             match self.run_callback_sync(
-                StrategyHostRequest::BookDeltas { deltas },
+                WireRequest::BookDeltas(deltas),
                 Some(cache),
                 input.ts_event_ns,
             ) {
@@ -1778,11 +2075,8 @@ impl BacktestStepHandler for TsBacktestStepHandler {
         if self.callbacks.quote
             && let Some(quote) = input.quote
         {
-            match self.run_callback_sync(
-                StrategyHostRequest::Quote { quote },
-                Some(cache),
-                input.ts_event_ns,
-            ) {
+            match self.run_callback_sync(WireRequest::Quote(quote), Some(cache), input.ts_event_ns)
+            {
                 Ok((logs, cmds)) => {
                     self.core.publish_status(&self.status_tx, logs, |s| {
                         s.quotes_processed += 1;
@@ -1827,47 +2121,41 @@ impl BacktestStepHandler for TsBacktestStepHandler {
         self.core
             .observe_outcomes(&trailing_rejections, &trailing_exec_events);
         {
-            let pipe = &mut self.pipe;
+            let host = &mut self.host;
             if let Ok((logs, _)) =
                 self.core
                     .settle_completed_in_flight(None, 0, &mut |id, result| {
-                        pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, None)
+                        host.exchange_frame(WireRequest::TradeResult { id, result }, None)
                     })
             {
                 self.core.publish_status(&self.status_tx, logs, |_| {});
             }
         }
         {
-            let pipe = &mut self.pipe;
+            let host = &mut self.host;
             if let Ok(logs) = self.core.fail_unsettled_on_finish(&mut |id, result| {
-                pipe.exchange_frame(StrategyHostRequest::TradeResult { id, result }, None)
+                host.exchange_frame(WireRequest::TradeResult { id, result }, None)
             }) {
                 self.core.publish_status(&self.status_tx, logs, |_| {});
             }
         }
         if self.execution_callbacks {
             for ev in trailing_exec_events {
-                if let Ok((logs, _)) = self.run_callback_sync(
-                    StrategyHostRequest::Execution {
-                        execution: Box::new(ev),
-                    },
-                    None,
-                    0,
-                ) {
+                if let Ok((logs, _)) =
+                    self.run_callback_sync(WireRequest::Execution(Box::new(ev)), None, 0)
+                {
                     self.core.publish_status(&self.status_tx, logs, |_| {});
                 }
             }
         }
-        if let Ok((stop_logs, _)) = self.run_callback_sync(StrategyHostRequest::Stop, None, 0) {
+        if let Ok((stop_logs, _)) = self.run_callback_sync(WireRequest::Stop, None, 0) {
             self.core.publish_status(&self.status_tx, stop_logs, |_| {});
         }
-        if let Ok((finish_logs, _)) =
-            self.run_callback_sync(StrategyHostRequest::FinishStop, None, 0)
-        {
+        if let Ok((finish_logs, _)) = self.run_callback_sync(WireRequest::FinishStop, None, 0) {
             self.core
                 .publish_status(&self.status_tx, finish_logs, |_| {});
         }
-        let _ = self.pipe.child.wait();
+        self.host.wait_exit();
         self.status_tx.send_modify(|s| {
             if is_active(s.state) {
                 s.state = StrategyState::Stopped;
@@ -2150,7 +2438,7 @@ async fn execute_strategy_trade(
             SupervisorBackend::Backtest { .. } => {
                 return Err(error(
                     "unsupported_command",
-                    "Use TsBacktestStepHandler for historical batch execution",
+                    "Use SubprocessBacktestStepHandler for historical batch execution",
                 ));
             }
             SupervisorBackend::OfflineUnavailable(env) => {
@@ -2343,13 +2631,15 @@ fn summarize_runs(mut runs: Vec<StrategyStatus>) -> Vec<StrategyStatus> {
 }
 
 fn strategy_host_executable(daemon: &Path) -> Result<PathBuf, CommandError> {
-    if let Some(explicit) = env::var_os("VELO_STRATEGY_HOST") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
+    for env_key in ["VELO_RUNNER", "VELO_STRATEGY_HOST"] {
+        if let Some(explicit) = env::var_os(env_key) {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                return Ok(path);
+            }
         }
     }
-    let path = daemon.with_file_name(format!("ts-strategy-host{}", env::consts::EXE_SUFFIX));
+    let path = daemon.with_file_name(format!("velo-runner{}", env::consts::EXE_SUFFIX));
     match path.metadata() {
         Ok(metadata) if metadata.is_file() => return Ok(path),
         Err(failure) if failure.kind() != io::ErrorKind::NotFound => {
@@ -2363,7 +2653,7 @@ fn strategy_host_executable(daemon: &Path) -> Result<PathBuf, CommandError> {
     Err(error(
         "strategy_host_missing",
         format!(
-            "Expected {}. Run 'cargo build --locked -p ts-strategy-host' with the same target directory and profile as velod.",
+            "Expected {}. Run 'cargo build --locked -p velo-runner' with the same target directory and profile as velod.",
             path.display()
         ),
     ))
@@ -2404,4 +2694,263 @@ fn instrument_required() -> CommandError {
 
 fn error(code: &'static str, message: impl Into<String>) -> CommandError {
     CommandError::new(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, io::Write as _, time::Instant as StdInstant};
+
+    use velo_command::{
+        ipc::connect_sync,
+        strategy_wire::{SyncWireReader, SyncWireWriter, decode_token_hex},
+    };
+
+    use super::*;
+
+    #[test]
+    fn host_env_whitelist_preserves_xdg_runtime_dir_on_unix_and_drops_secrets() {
+        let mut fake_parent = HashMap::<&str, OsString>::new();
+        fake_parent.insert("PATH", OsString::from("/usr/bin"));
+        fake_parent.insert("XDG_RUNTIME_DIR", OsString::from("/run/user/1000/custom"));
+        fake_parent.insert("LD_LIBRARY_PATH", OsString::from("/opt/lib"));
+        fake_parent.insert("HYPERLIQUID_PRIVATE_KEY", OsString::from("0xdeadbeef"));
+        fake_parent.insert("AWS_SECRET_ACCESS_KEY", OsString::from("secret"));
+
+        let unix_env = collect_whitelisted_host_env(|k| fake_parent.get(k).cloned(), true);
+        assert!(unix_env.iter().any(|(k, v)| {
+            *k == "XDG_RUNTIME_DIR" && v == &OsString::from("/run/user/1000/custom")
+        }));
+        assert!(unix_env.iter().any(|(k, _)| *k == "PATH"));
+        assert!(unix_env.iter().any(|(k, _)| *k == "LD_LIBRARY_PATH"));
+        assert!(
+            !unix_env
+                .iter()
+                .any(|(k, _)| *k == "HYPERLIQUID_PRIVATE_KEY")
+        );
+        assert!(!unix_env.iter().any(|(k, _)| *k == "AWS_SECRET_ACCESS_KEY"));
+
+        let win_env = collect_whitelisted_host_env(|k| fake_parent.get(k).cloned(), false);
+        assert!(!win_env.iter().any(|(k, _)| *k == "XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    #[ignore]
+    fn child_exit_immediately_helper() {
+        std::process::exit(42);
+    }
+
+    #[test]
+    #[ignore]
+    fn child_wrong_token_helper() {
+        let raw_ep = env::var(STRATEGY_ENDPOINT_ENV).expect("endpoint env");
+        let ep = Endpoint::from_raw_name(raw_ep).expect("valid raw endpoint");
+        let mut stream = connect_sync(&ep).expect("connect_sync");
+        let bad_token = [0xEEu8; WIRE_TOKEN_BYTES];
+        let _ = stream.write_all(&bad_token);
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    #[test]
+    #[ignore]
+    fn child_stdout_noise_helper() {
+        // Spam raw bytes to stdout before and after connecting to prove Stdio::null() isolation.
+        println!("RAW STDOUT GARBAGE BEFORE CONNECT 1234567890");
+        let _ = io::stdout().flush();
+
+        let raw_ep = env::var(STRATEGY_ENDPOINT_ENV).expect("endpoint env");
+        let token_hex = env::var(STRATEGY_TOKEN_ENV).expect("token env");
+        let ep = Endpoint::from_raw_name(raw_ep).expect("valid raw endpoint");
+        let token = decode_token_hex(&token_hex).expect("valid token hex");
+
+        let mut stream = connect_sync(&ep).expect("connect_sync");
+        stream.write_all(&token).expect("write token");
+        stream.flush().expect("flush token");
+
+        println!("RAW STDOUT GARBAGE AFTER TOKEN");
+        let _ = io::stdout().flush();
+
+        let write_stream = stream.try_clone().expect("try_clone");
+        let mut reader = SyncWireReader::new(stream);
+        let mut writer = SyncWireWriter::new(write_stream);
+
+        writer
+            .write_reply(&WireReply::Ready {
+                callbacks: StrategyMarketCallbacks {
+                    quote: true,
+                    ..Default::default()
+                },
+                indicators: StrategyIndicatorSubscriptions::default(),
+                execution_callbacks: false,
+            })
+            .expect("send Ready");
+
+        println!("RAW STDOUT GARBAGE AFTER READY");
+        let _ = io::stdout().flush();
+
+        assert!(matches!(
+            reader.read_request().expect("read Start"),
+            Some(WireRequest::Start { .. })
+        ));
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("send CompletedEmpty");
+
+        assert_eq!(
+            reader.read_request().expect("read Stop"),
+            Some(WireRequest::Stop)
+        );
+        writer
+            .write_reply(&WireReply::Completed {
+                logs: vec!["clean-stop".into()],
+            })
+            .expect("send CompletedWithLogs");
+
+        assert_eq!(
+            reader.read_request().expect("read FinishStop"),
+            Some(WireRequest::FinishStop)
+        );
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("send final CompletedEmpty");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn early_child_crash_fails_fast_without_waiting_for_handshake_timeout() {
+        let endpoint = next_strategy_endpoint(Environment::Paper).unwrap();
+        let token = generate_wire_token();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let exe = env::current_exe().unwrap();
+
+        let mut cmd = build_strategy_host_command(
+            &exe,
+            Path::new("unused.ts"),
+            None,
+            SIMULATED_PENDING_TRADES,
+            &endpoint,
+            &token,
+        );
+        cmd.args([
+            "--exact",
+            "strategy_supervisor::tests::child_exit_immediately_helper",
+            "--ignored",
+        ]);
+        let child = cmd.spawn().unwrap();
+
+        let started = StdInstant::now();
+        let err = match complete_host_handshake(child, listener, token).await {
+            Ok(_) => panic!("early crashing child must fail handshake"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast failure on early crash, took {elapsed:?}: {err}"
+        );
+        assert!(
+            err.to_string().contains("exited during startup"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wrong_token_is_rejected_immediately_and_child_is_killed() {
+        let endpoint = next_strategy_endpoint(Environment::Paper).unwrap();
+        let token = [0x11u8; WIRE_TOKEN_BYTES];
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let exe = env::current_exe().unwrap();
+
+        let mut cmd = build_strategy_host_command(
+            &exe,
+            Path::new("unused.ts"),
+            None,
+            SIMULATED_PENDING_TRADES,
+            &endpoint,
+            &token,
+        );
+        cmd.args([
+            "--exact",
+            "strategy_supervisor::tests::child_wrong_token_helper",
+            "--ignored",
+        ]);
+        let child = cmd.spawn().unwrap();
+
+        let started = StdInstant::now();
+        let err = match complete_host_handshake(child, listener, token).await {
+            Ok(_) => panic!("wrong token must be rejected"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected immediate token rejection, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_stdout_noise_does_not_corrupt_strategy_wire_frames() {
+        let endpoint = next_strategy_endpoint(Environment::Paper).unwrap();
+        let token = generate_wire_token();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let exe = env::current_exe().unwrap();
+
+        let mut cmd = build_strategy_host_command(
+            &exe,
+            Path::new("unused.ts"),
+            None,
+            SIMULATED_PENDING_TRADES,
+            &endpoint,
+            &token,
+        );
+        cmd.args([
+            "--exact",
+            "strategy_supervisor::tests::child_stdout_noise_helper",
+            "--ignored",
+            "--nocapture",
+        ]);
+        let child = cmd.spawn().unwrap();
+
+        let mut hs = complete_host_handshake(child, listener, token)
+            .await
+            .expect("handshake should succeed despite child stdout noise");
+        assert!(hs.callbacks.quote);
+
+        let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        hs.writer
+            .write_request(&WireRequest::Start {
+                instrument_id,
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            hs.reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: Vec::new() })
+        );
+
+        hs.writer.write_request(&WireRequest::Stop).await.unwrap();
+        assert_eq!(
+            hs.reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed {
+                logs: vec!["clean-stop".into()],
+            })
+        );
+
+        hs.writer
+            .write_request(&WireRequest::FinishStop)
+            .await
+            .unwrap();
+        assert_eq!(
+            hs.reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: Vec::new() })
+        );
+        let status = timeout(CALLBACK_TIMEOUT, hs.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+    }
 }

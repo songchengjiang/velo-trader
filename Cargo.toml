@@ -1,9 +1,9 @@
 [workspace]
 members = [
     "apps/cli",
+    "apps/velo-runner",
     "apps/velod",
     "crates/replay",
-    "crates/ts-strategy-host",
     "crates/velo-command",
     "crates/velo-engine",
     "crates/velo-ts-runtime",

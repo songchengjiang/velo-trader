@@ -10,6 +10,7 @@ use super::Endpoint;
 
 pub type LocalClient = UnixStream;
 pub type LocalConnection = UnixStream;
+pub type SyncLocalClient = std::os::unix::net::UnixStream;
 
 pub struct LocalListener {
     socket: UnixListener,
@@ -58,6 +59,29 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
     let connection = UnixStream::connect(socket_path(endpoint, false)?).await?;
     verify_peer(&connection)?;
     Ok(connection)
+}
+
+pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
+    let stream = std::os::unix::net::UnixStream::connect(socket_path(endpoint, false)?)?;
+    stream.set_nonblocking(true)?;
+    let stream = match tokio::runtime::Handle::try_current() {
+        Ok(_) => {
+            let async_stream = UnixStream::from_std(stream)?;
+            verify_peer(&async_stream)?;
+            async_stream.into_std()?
+        }
+        Err(_) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()?;
+            let _guard = runtime.enter();
+            let async_stream = UnixStream::from_std(stream)?;
+            verify_peer(&async_stream)?;
+            async_stream.into_std()?
+        }
+    };
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 fn current_uid() -> u32 {
