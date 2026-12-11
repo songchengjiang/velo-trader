@@ -23,8 +23,8 @@ use velo_command::{
     },
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
-        AttachedProtectionState, CommandError, Environment, ExchangeResult, Reply, Request,
-        ScaleOrderOutcome,
+        AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, Environment,
+        ExchangeResult, Reply, Request, ScaleOrderOutcome,
     },
     strategy::STRATEGY_STOP_TIMEOUT,
     strategy_workspace::{resolve_workdir, strategy_names, workspace_subdirectory},
@@ -597,6 +597,9 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
             .is_some_and(|word| word.eq_ignore_ascii_case("stop"))
     {
         return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
+    }
+    if matches!(compile(expression).map(|command| command.action), Ok(Action::CancelAll)) {
+        return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5);
     }
     if environment == Environment::Paper {
         return PAPER_COMMAND_TIMEOUT;

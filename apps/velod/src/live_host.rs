@@ -11,19 +11,14 @@
 //! Zero direct dependency on Hyperliquid: interacts with all venues strictly via `VenueRegistry`
 //! and `VenueExtension`.
 
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    path::Path,
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
     cache::Cache,
     enums::Environment as NautilusEnvironment,
+    messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand},
+    msgbus::{self, switchboard::MessagingSwitchboard, typed_handler::TypedHandler},
 };
 use nautilus_core::{Params, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_data::engine::DataEngine;
@@ -35,12 +30,13 @@ use nautilus_live::node::{
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
-    enums::{OrderSide, PositionSide},
-    events::AccountState,
+    enums::{OrderSide, OrderStatus, PositionSide},
+    events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
+    types::Quantity,
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
@@ -55,7 +51,8 @@ use ustr::Ustr;
 use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
-        CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchResult,
+        CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
+        CancelResult, CloseBatchResult,
         CommandError, CommandResult, ExchangeResult, FundingPayment, InstrumentInfo,
         InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange, MarketProduct,
         OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrder, PendingOrders,
@@ -78,6 +75,16 @@ use crate::{
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const ORDER_EVENT_PATTERN: &str = "events.order.*";
+const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
+
+struct CancelBatchSubscription(TypedHandler<OrderEventAny>);
+
+impl Drop for CancelBatchSubscription {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0);
+    }
+}
 
 /// Default Nautilus `RiskEngine` order submit / modify rate limit (`limit/HH:MM:SS`).
 pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
@@ -169,6 +176,7 @@ pub struct LiveNodeContext {
     /// True only when connected to real/mock exchange execution (mainnet/testnet `--execute`),
     /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
+    paper_manual_quotes: bool,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -302,6 +310,7 @@ impl LiveNodeHost {
             opening_gate: registration.opening_gate,
             market_gate: registration.market_gate,
             live_execution_enabled: live_options.connect_execution,
+            paper_manual_quotes: false,
         };
 
         Ok(Self { node, ctx })
@@ -407,7 +416,13 @@ impl LiveNodeHost {
                 Box::new(crate::paper_sim::FixtureDataClientFactory),
                 Box::new(crate::paper_sim::FixtureDataClientConfig {
                     venue,
-                    tick_interval: Duration::from_millis(100),
+                    tick_interval: if std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES")
+                        .is_some_and(|value| value == "1")
+                    {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(100)
+                    },
                 }),
             )?;
         } else {
@@ -468,6 +483,7 @@ impl LiveNodeHost {
             opening_gate: None,
             market_gate,
             live_execution_enabled: false,
+            paper_manual_quotes: true,
         };
 
         Ok(Self { node, ctx })
@@ -1121,7 +1137,7 @@ impl LiveNodeContext {
                 let inst_id = instrument_query
                     .map(|q| self.resolve_instrument(q).map(|i| i.id()))
                     .transpose()?;
-                let summary = self.cancel_all(inst_id)?;
+                let summary = self.cancel_all(inst_id).await;
                 result.exchange = Some(ExchangeResult::CancelBatch(summary));
                 return Ok(result);
             }
@@ -1360,7 +1376,13 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::CloseAll => {
-                let batch = self.close_all_positions().await?;
+                let instrument_id = instrument_query
+                    .map(|symbol| {
+                        self.resolve_instrument(symbol)
+                            .map(|instrument| instrument.id())
+                    })
+                    .transpose()?;
+                let batch = self.close_all_positions(instrument_id).await?;
                 result.exchange = Some(ExchangeResult::CloseBatch(batch));
                 return Ok(result);
             }
@@ -1369,6 +1391,15 @@ impl LiveNodeContext {
 
         // Standard order submission via OrderPlanner -> RiskAdmissionGate -> VeloManualDesk!
         let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+        if self.paper_manual_quotes {
+            // The permanent desk keeps its own acquisition after the IPC command
+            // returns, while Nautilus shares the underlying venue subscription.
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+                CommandError::new("internal", "VeloManualDesk strategy is not registered")
+            })?;
+            desk.pin_paper_quotes(inst.id());
+        }
         let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
         let quote = match cached_quote {
             Some(q) => Some(q),
@@ -1698,6 +1729,7 @@ impl LiveNodeContext {
                     rejected: 0,
                     unknown: 0,
                     not_sent: 0,
+                    omitted: 0,
                     items: vec![],
                 }));
                 return Ok(result);
@@ -1720,8 +1752,14 @@ impl LiveNodeContext {
                     .as_ref()
                     .and_then(|a| a.literal())
                     .map(|s| {
-                        s.parse::<nautilus_model::types::Quantity>()
-                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                        let remaining = s
+                            .parse::<Quantity>()
+                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                        let cache = self.cache.borrow();
+                        let order = cache.order(&cid).ok_or_else(|| {
+                            CommandError::new("order_not_found", format!("Order {cid} not found"))
+                        })?;
+                        amendment_total_quantity(&order, remaining)
                     })
                     .transpose()?;
                 let rx = {
@@ -2223,47 +2261,154 @@ impl LiveNodeContext {
             .map_err(|_| CommandError::new("cancel_timeout", "Cancel channel closed"))
     }
 
-    fn cancel_all(
-        &self,
-        instrument_id: Option<InstrumentId>,
-    ) -> Result<CancelBatchResult, CommandError> {
-        let open_instruments: Vec<(InstrumentId, Vec<ClientOrderId>)> = {
+    async fn cancel_all(&self, instrument_id: Option<InstrumentId>) -> CancelBatchResult {
+        // Snapshot the exact orders and keep their command IDs for denial/rejection correlation.
+        let mut pending = HashMap::new();
+        let mut receivers = Vec::new();
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let cancels_by_instrument = {
             let cache = self.cache.borrow();
-            let mut by_inst: HashMap<InstrumentId, Vec<ClientOrderId>> = HashMap::new();
-            for o in cache.orders_open(None, instrument_id.as_ref(), None, None, None) {
+            let mut by_inst: HashMap<InstrumentId, Vec<CancelOrder>> = HashMap::new();
+            for order in cache.orders_open(
+                None,
+                instrument_id.as_ref(),
+                None,
+                Some(&self.account_id),
+                None,
+            ) {
+                let cid = order.client_order_id();
+                let command_id = nautilus_core::UUID4::new();
+                let (tx, rx) = oneshot::channel();
+                pending.insert(cid, (command_id, tx));
+                receivers.push((cid, rx));
                 by_inst
-                    .entry(o.instrument_id())
+                    .entry(order.instrument_id())
                     .or_default()
-                    .push(o.client_order_id());
+                    .push(CancelOrder::new(
+                        self.trader_id,
+                        None,
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        cid,
+                        order.venue_order_id(),
+                        command_id,
+                        now,
+                        None,
+                        None,
+                    ));
             }
-            by_inst.into_iter().collect()
+            by_inst
         };
-
-        let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
-        let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-            CommandError::new("internal", "VeloManualDesk strategy is not registered")
-        })?;
-
-        let mut items = Vec::new();
-        for (inst_id, cids) in open_instruments {
-            desk.cancel_all_manual_orders(inst_id, None)
-                .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
-            for cid in cids {
-                items.push(CancelBatchItem {
-                    order_id: cid.to_string(),
-                    status: CancelBatchStatus::Canceled,
-                    message: None,
-                });
+        let pending = RefCell::new(pending);
+        let cache = Rc::clone(&self.cache);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            let cid = event.client_order_id();
+            let mut pending = pending.borrow_mut();
+            let Some((command_id, _)) = pending.get(&cid) else {
+                return;
+            };
+            let outcome = match event {
+                OrderEventAny::CancelRejected(event) if event.causation_id == Some(*command_id) => {
+                    (CancelBatchStatus::Rejected, Some(event.reason.to_string()))
+                }
+                OrderEventAny::CancelDenied(event) if event.causation_id == Some(*command_id) => {
+                    (CancelBatchStatus::NotSent, Some(event.reason.to_string()))
+                }
+                OrderEventAny::Canceled(_)
+                | OrderEventAny::Expired(_)
+                | OrderEventAny::Filled(_)
+                | OrderEventAny::Rejected(_)
+                | OrderEventAny::Denied(_)
+                | OrderEventAny::FillVoided(_) => {
+                    // The engine applies lifecycle events before publishing them. A later
+                    // cancel rejection may be discarded once the order has become terminal.
+                    let cache = cache.borrow();
+                    let Some(order) = cache
+                        .order(&cid)
+                        .filter(|order| order.last_event() == event && order.is_closed())
+                    else {
+                        return;
+                    };
+                    match event {
+                        OrderEventAny::Canceled(canceled)
+                            if order.status() == OrderStatus::Canceled
+                                && canceled.causation_id.is_none_or(|id| id == *command_id) =>
+                        {
+                            (CancelBatchStatus::Canceled, None)
+                        }
+                        _ if order.status() == OrderStatus::Canceled => return,
+                        _ => {
+                            let reason = event.message().map_or_else(
+                                || {
+                                    format!(
+                                        "Order {} before cancellation was confirmed",
+                                        order.status().as_ref().to_ascii_lowercase()
+                                    )
+                                },
+                                |reason| reason.to_string(),
+                            );
+                            (CancelBatchStatus::Rejected, Some(reason))
+                        }
+                    }
+                }
+                _ => return,
+            };
+            if let Some((_, sender)) = pending.remove(&cid) {
+                let _ = sender.send(outcome);
+            }
+        });
+        msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+        let _subscription = CancelBatchSubscription(handler);
+        let deadline = tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT;
+        for (inst_id, cancels) in cancels_by_instrument {
+            for chunk in cancels.chunks(MAX_NATIVE_CANCEL_ORDERS) {
+                let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
+                    self.trader_id,
+                    None,
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    inst_id,
+                    chunk.to_vec(),
+                    nautilus_core::UUID4::new(),
+                    now,
+                    None,
+                    None,
+                ));
+                msgbus::send_trading_command(
+                    MessagingSwitchboard::exec_engine_queue_execute(),
+                    command,
+                );
             }
         }
-        let canceled = items.len();
-        Ok(CancelBatchResult {
-            canceled,
+
+        let mut result = CancelBatchResult {
+            canceled: 0,
             rejected: 0,
             unknown: 0,
             not_sent: 0,
-            items,
-        })
+            omitted: 0,
+            items: Vec::with_capacity(receivers.len()),
+        };
+        for (cid, receiver) in receivers {
+            let (status, message) = match tokio::time::timeout_at(deadline, receiver).await {
+                Ok(Ok(outcome)) => outcome,
+                _ => (
+                    CancelBatchStatus::Unknown,
+                    Some("Cancel confirmation timed out".to_owned()),
+                ),
+            };
+            match status {
+                CancelBatchStatus::Canceled => result.canceled += 1,
+                CancelBatchStatus::Rejected => result.rejected += 1,
+                CancelBatchStatus::Unknown => result.unknown += 1,
+                CancelBatchStatus::NotSent => result.not_sent += 1,
+            }
+            result.items.push(CancelBatchItem {
+                order_id: cid.to_string(),
+                status,
+                message,
+            });
+        }
+        result
     }
 
     async fn amend_order_by_id(
@@ -2317,6 +2462,7 @@ impl LiveNodeContext {
                             .try_make_qty_from_decimal(d, Some(true))
                             .map_err(|e| CommandError::new("invalid_input", e.to_string()))
                     })
+                    .and_then(|remaining| amendment_total_quantity(&order, remaining))
             })
             .transpose()?;
 
@@ -2706,11 +2852,14 @@ impl LiveNodeContext {
         Decimal::ONE
     }
 
-    async fn close_all_positions(&self) -> Result<CloseBatchResult, CommandError> {
+    async fn close_all_positions(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<CloseBatchResult, CommandError> {
         let open_positions: Vec<(InstrumentAny, OrderSide, Decimal)> = {
             let cache = self.cache.borrow();
             cache
-                .positions_open(None, None, None, None, None)
+                .positions_open(None, instrument_id.as_ref(), None, None, None)
                 .into_iter()
                 .filter_map(|p| {
                     if p.quantity.is_zero() {
@@ -2771,7 +2920,8 @@ impl LiveNodeContext {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
                             Ok(Ok(
                                 ManualOrderAck::Accepted { report: Some(r), .. }
-                                | ManualOrderAck::Filled { report: Some(r), .. },
+                                | ManualOrderAck::Filled { report: Some(r), .. }
+                                | ManualOrderAck::Canceled { report: Some(r), .. },
                             )) => {
                                 items.push(velo_command::protocol::CloseBatchItem {
                                     instrument: inst.id(),
@@ -2844,9 +2994,42 @@ impl LiveNodeContext {
     }
 
     async fn nuke_all(&self) -> Result<CloseBatchResult, CommandError> {
-        let _ = self.cancel_all(None);
-        self.close_all_positions().await
+        {
+            let instruments: std::collections::HashSet<_> = self
+                .cache
+                .borrow()
+                .orders_open(None, None, None, None, None)
+                .into_iter()
+                .map(|order| order.instrument_id())
+                .collect();
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            if let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&key) {
+                let _ = instruments.into_iter().try_for_each(|instrument_id| {
+                    desk.cancel_all_manual_orders(instrument_id, None)
+                });
+            }
+        }
+        self.close_all_positions(None).await
     }
+}
+
+fn amendment_total_quantity(
+    order: &OrderAny,
+    remaining: Quantity,
+) -> Result<Quantity, CommandError> {
+    // Nautilus modifies the total order size. The command gives the desired leaves.
+    if remaining.is_zero() {
+        return Err(CommandError::new(
+            "invalid_input",
+            "Amend size must be positive",
+        ));
+    }
+    order.filled_qty().checked_add(remaining).ok_or_else(|| {
+        CommandError::new(
+            "invalid_input",
+            "Amend size plus filled quantity is out of range",
+        )
+    })
 }
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {

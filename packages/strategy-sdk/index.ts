@@ -615,6 +615,7 @@ export interface CancelBatchResult {
   readonly rejected: number;
   readonly unknown: number;
   readonly not_sent: number;
+  readonly omitted?: number;
   readonly items: readonly CancelBatchItem[];
 }
 

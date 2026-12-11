@@ -20,9 +20,16 @@ use arrow_array::{
     builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
 };
 use arrow_schema::{DataType, Field};
+use nautilus_model::{
+    enums::{OrderStatus, OrderType, TimeInForce},
+    types::Quantity,
+};
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
-use velo_command::protocol::Environment;
+use velo_command::{
+    ipc::{Endpoint, connect, read_frame, write_frame},
+    protocol::{Environment, ExchangeResult, Reply, Request},
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
@@ -118,22 +125,30 @@ impl E2eDaemon {
         daemon
     }
 
-    fn cli(&self, expression: &str) -> (Output, Value) {
+    fn cli_command(&self, expression: &str) -> Command {
         let cli_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
             .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
         assert!(
             cli_bin.is_file(),
             "build velo-cli before running phase4 e2e tests"
         );
-        let output = Command::new(cli_bin)
+        let mut command = Command::new(cli_bin);
+        command
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env(
                 "VELO_ALIASES_FILE",
                 std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
             )
-            .args(["--environment", self.environment.as_str(), expression])
-            .output()
-            .expect("run velo cli");
+            .args(["--environment", self.environment.as_str(), expression]);
+        command
+    }
+
+    fn run_cli(&self, expression: &str) -> Output {
+        self.cli_command(expression).output().expect("run velo cli")
+    }
+
+    fn cli(&self, expression: &str) -> (Output, Value) {
+        let output = self.run_cli(expression);
         assert!(
             output.status.success(),
             "CLI `{expression}` failed:\nstdout: {}\nstderr: {}",
@@ -142,6 +157,17 @@ impl E2eDaemon {
         );
         let event = self.event("command_result");
         (output, event)
+    }
+
+    fn cli_error(&self, expression: &str, code: &str) {
+        let output = self.run_cli(expression);
+        assert!(
+            !output.status.success(),
+            "CLI `{expression}` unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let event = self.event("command_error");
+        assert_eq!(event["error"]["code"], code, "{event}");
     }
 
     fn event(&self, expected: &str) -> Value {
@@ -216,6 +242,225 @@ fn spawn_reader(stream: impl std::io::Read + Send + 'static) -> Receiver<String>
         }
     });
     rx
+}
+
+#[test]
+fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid = dir.path().join("l2.parquet");
+    write_l2_parquet(&valid, &[(1000, "50000.0", "50001.0")]);
+    let invalid = dir.path().join("invalid.parquet");
+    fs::write(&invalid, "not a Parquet file").unwrap();
+    let wrong_schema = dir.path().join("missing_levels.parquet");
+    let batch = RecordBatch::try_from_iter([("time", Arc::new(Int64Array::from(vec![1000])) as _)])
+        .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(&wrong_schema).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    for (environment, verb, suffix) in [
+        (Environment::Replay, "replay", " speed 1000"),
+        (Environment::Backtest, "backtest", ""),
+    ] {
+        let daemon = E2eDaemon::spawn(environment, &["--execute"], None, &[]);
+        let configure = |path: &Path| {
+            format!(
+                "{verb} input \"{}\" from 1000 to 1001{suffix}",
+                path.display()
+            )
+        };
+        let (_, configured) = daemon.cli(&configure(&valid));
+        daemon.cli_error(&configure(&invalid), "invalid_replay_input");
+        daemon.cli_error(&configure(&wrong_schema), "invalid_replay_input");
+        if environment == Environment::Replay {
+            assert_eq!(configured["result"]["exchange"]["data"]["state"], "ready");
+            let (_, status) = daemon.cli("replay status");
+            assert_eq!(status["result"]["exchange"]["data"]["state"], "ready");
+        }
+        daemon.cli(&format!("{verb} start"));
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (_, event) = daemon.cli(&format!("{verb} status"));
+            let status = &event["result"]["exchange"]["data"];
+            if status["state"] != "running" {
+                assert_eq!(status["state"], "completed", "{status}");
+                assert_eq!(status["frames"], 1, "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{verb} did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if environment == Environment::Replay {
+            daemon.cli(&configure(&valid));
+            let (_, event) = daemon.cli("replay status");
+            let status = &event["result"]["exchange"]["data"];
+            assert_eq!(status["state"], "ready", "{status}");
+            assert_eq!(status["frames"], 0, "{status}");
+        }
+        daemon.stop();
+    }
+}
+
+#[test]
+fn e2e_backtest_zero_frame_strategy_stops_and_restarts() {
+    check_zero_frame_strategy_lifecycle(Environment::Backtest, "backtest", "");
+}
+
+#[test]
+fn e2e_replay_zero_frame_strategy_stops_and_restarts() {
+    check_zero_frame_strategy_lifecycle(Environment::Replay, "replay", " speed 1");
+}
+
+fn check_zero_frame_strategy_lifecycle(environment: Environment, verb: &str, suffix: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("window_lifecycle.ts"),
+        r#"
+export default {
+  on_start(ctx) { ctx.log("window started"); },
+  on_quote(ctx) { ctx.log("window quote"); },
+  on_stop(ctx) { ctx.log("window stopped"); },
+};
+"#,
+    )
+    .unwrap();
+    let parquet = dir.path().join("l2.parquet");
+    write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
+
+    let daemon = E2eDaemon::spawn(environment, &["--execute"], Some(dir.path()), &[]);
+    let input = |from, to| {
+        format!(
+            "{verb} input \"{}\" from {from} to {to}{suffix}",
+            parquet.display()
+        )
+    };
+    daemon.cli_error(&input(1000, 999), "invalid_argument");
+
+    let mut strategy_start = "strat start window_lifecycle for btc".to_owned();
+    let mut previous_run_id = String::new();
+    let mut previous_job_id = Value::Null;
+    for (from, to, frames) in [
+        (2000, 3000, 0),
+        (1000, 1000, 0),
+        (1000, 1000, 0),
+        (1000, 1001, 1),
+    ] {
+        daemon.cli(&input(from, to));
+        let (_, mounted) = daemon.cli(&strategy_start);
+        let run_id = mounted["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap();
+        assert_ne!(run_id, previous_run_id);
+        let waiting = daemon.strategy_until(run_id, |run| run["state"] == "running");
+        assert_eq!(waiting["quotes_processed"], 0, "{waiting}");
+
+        let (_, started) = daemon.cli(&format!("{verb} start"));
+        let job_id = &started["result"]["exchange"]["data"]["job_id"];
+        assert!(job_id.is_u64(), "{started}");
+        assert_ne!(*job_id, previous_job_id);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (_, event) = daemon.cli(&format!("{verb} status"));
+            let status = &event["result"]["exchange"]["data"];
+            assert_eq!(status["job_id"], *job_id, "{status}");
+            if status["state"] != "running" {
+                assert_eq!(status["state"], "completed", "{status}");
+                assert_eq!(status["frames"], frames, "{status}");
+                assert_eq!(status["error"], Value::Null, "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{verb} did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let run = daemon.strategy_until(run_id, |run| run["state"] == "stopped");
+        assert_eq!(run["quotes_processed"], frames, "{run}");
+        assert_eq!(run["last_error"], Value::Null, "{run}");
+        let logs: Vec<_> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| log.as_str().unwrap())
+            .collect();
+        let mut expected = vec!["window started"];
+        if frames != 0 {
+            expected.push("window quote");
+        }
+        expected.push("window stopped");
+        assert_eq!(logs, expected, "{run}");
+        strategy_start = format!("strat start {run_id}");
+        previous_run_id = run_id.to_owned();
+        previous_job_id = job_id.clone();
+    }
+    daemon.stop();
+}
+
+#[test]
+fn e2e_historical_queries_reject_other_instruments() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("selectors.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log(ctx.query.instrument().instrument);
+    ctx.log(ctx.query.instrument("btc").instrument);
+    ctx.log(ctx.query.instrument("BTC-USD-PERP.HYPERLIQUID").instrument);
+    const queries = {
+      instrument: () => ctx.query.instrument("ETH"),
+      quote: () => ctx.query.quote("ETH"),
+      balance: () => ctx.query.balance("ETH"),
+      positions: () => ctx.query.positions("ETH"),
+      orders: () => ctx.query.orders("ETH"),
+      order: () => ctx.query.order("123", "ETH"),
+      history: () => ctx.query.history("ETH"),
+      fills: () => ctx.query.fills({ instrument: "ETH" }),
+    };
+    for (const [name, query] of Object.entries(queries)) {
+      try {
+        query();
+        ctx.log(name + ": returned data");
+      } catch (error) {
+        ctx.log(name + ": " + error.code);
+      }
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    for environment in [Environment::Backtest, Environment::Replay] {
+        let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
+        let (_, start) = daemon.cli("strat start selectors for btc");
+        assert_eq!(
+            start["result"]["exchange"]["data"][0]["recent_logs"],
+            serde_json::json!([
+                "BTC-USD-PERP.HYPERLIQUID",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "instrument: unknown_instrument",
+                "quote: unknown_instrument",
+                "balance: unknown_instrument",
+                "positions: unknown_instrument",
+                "orders: unknown_instrument",
+                "order: unknown_instrument",
+                "history: unknown_instrument",
+                "fills: unknown_instrument",
+            ]),
+            "{environment}: {start}",
+        );
+        daemon.cli("query orders for btc");
+        daemon.cli_error("query orders for ETH", "unknown_instrument");
+        daemon.stop();
+    }
 }
 
 #[test]
@@ -357,6 +602,79 @@ export default VeloStrategy({
 }
 
 #[test]
+fn e2e_historical_fill_queries_validate_time_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("fill_ranges.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    const start = 1704083259443;
+    for (const range of [
+      { to_ms: start },
+      { from_ms: start + 1, to_ms: start },
+      { from_ms: 0 },
+      { from_ms: start, to_ms: 0 },
+      { from_ms: start, to_ms: start },
+      { from_ms: start },
+      {},
+    ]) {
+      try {
+        ctx.log(JSON.stringify(ctx.query.fills(range)));
+      } catch (error) {
+        ctx.log(error.code);
+      }
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    for environment in [Environment::Backtest, Environment::Replay] {
+        let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
+        let (_, start) = daemon.cli("strat start fill_ranges for btc");
+        assert_eq!(
+            start["result"]["exchange"]["data"][0]["recent_logs"],
+            serde_json::json!([
+                "invalid_argument",
+                "invalid_argument",
+                "invalid_argument",
+                "invalid_argument",
+                "[]",
+                "[]",
+                "[]",
+            ]),
+            "{environment}: {start}",
+        );
+        daemon.stop();
+    }
+}
+
+#[test]
+fn e2e_replay_can_pause_and_stop_with_extremely_slow_speed() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("slow.parquet");
+    write_l2_parquet(&parquet, &[(1001, "50000.0", "50001.0")]);
+    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    daemon.cli(&format!(
+        "replay input \"{}\" from 1000 to 1002 speed 0.0000000000000000000000000001",
+        parquet.display()
+    ));
+    daemon.cli("replay start");
+    let (_, paused) = daemon.cli("replay pause");
+    assert_eq!(paused["result"]["exchange"]["data"]["state"], "paused");
+    assert_eq!(paused["result"]["exchange"]["data"]["frames"], 0);
+    daemon.cli("replay resume");
+    let (_, stopped) = daemon.cli("replay stop");
+    assert_eq!(stopped["result"]["exchange"]["data"]["state"], "stopped");
+    assert_eq!(stopped["result"]["exchange"]["data"]["frames"], 0);
+    daemon.stop();
+}
+
+#[test]
 fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
     const T0: i64 = 1_704_083_260_000;
     let dir = tempfile::tempdir().unwrap();
@@ -396,6 +714,8 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
     let (_, paused_ev) = daemon.cli("replay pause");
     assert_eq!(paused_ev["result"]["exchange"]["data"]["state"], "paused");
 
+    daemon.cli_error("buy 0.01 for eth", "unknown_instrument");
+
     // Interactive manual market buy inserted via CLI during paused replay!
     let (_, buy_ev) = daemon.cli("buy 0.01 for btc");
     assert_eq!(buy_ev["simulated"], true);
@@ -412,6 +732,532 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
     let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
     assert_eq!(positions.len(), 1, "Manual buy must hold open position: {positions:?}");
     assert_eq!(positions[0]["quantity"], "0.01000");
+    daemon.cli_error("query positions for eth", "unknown_instrument");
+
+    daemon.stop();
+}
+
+#[test]
+fn e2e_replay_can_cancel_using_the_venue_id_from_query_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("cancel.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (1000, "50000.0", "50001.0"),
+            (3000, "50000.0", "50001.0"),
+            (5000, "50000.0", "50001.0"),
+        ],
+    );
+    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    daemon.cli(&format!(
+        "replay input \"{}\" from 1000 to 5001 speed 1",
+        parquet.display()
+    ));
+    daemon.cli("replay start");
+    daemon.cli("limit buy 0.01 at 49000 tif gtc for btc");
+
+    let deadline = Instant::now() + WAIT;
+    let venue_id = loop {
+        let (_, event) = daemon.cli("query orders for btc");
+        let order = &event["result"]["exchange"]["data"][0];
+        if order["order_status"] == "ACCEPTED" {
+            assert_ne!(order["venue_order_id"], order["client_order_id"], "{order}");
+            break order["venue_order_id"].as_str().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "order was not accepted: {event}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    daemon.cli(&format!("cancel {venue_id} for btc"));
+    let finished = daemon.event("replay_finished");
+    assert_eq!(finished["status"]["state"], "completed", "{finished}");
+    let (_, queried) = daemon.cli(&format!("query order {venue_id} for btc"));
+    let order = &queried["result"]["exchange"]["data"];
+    assert_eq!(order["order_status"], "CANCELED", "{queried}");
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_close_all_for_instrument_preserves_other_positions() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+
+    daemon.cli("buy 0.02 for btc");
+    daemon.cli("buy 0.1 for eth");
+    let (_, before) = daemon.cli("query positions");
+    let positions = before["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 2, "{positions:?}");
+
+    let (_, closed) = daemon.cli("close all for btc");
+    let items = closed["result"]["exchange"]["data"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["instrument"], "BTC-USD-PERP.HYPERLIQUID");
+    assert_eq!(items[0]["outcome"]["status"], "submitted");
+
+    let (_, after) = daemon.cli("query positions");
+    let positions = after["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1, "{positions:?}");
+    assert_eq!(positions[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    assert_eq!(positions[0]["quantity"], "0.1000");
+
+    daemon.cli("close all");
+    let (_, after_account_close) = daemon.cli("query positions");
+    assert_eq!(
+        after_account_close["result"]["exchange"]["data"],
+        serde_json::json!([])
+    );
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_cancel_all_confirms_only_the_selected_market() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+
+    daemon.cli("limit buy 0.02 at 49000 for btc");
+    daemon.cli("limit buy 0.1 at 2900 for eth");
+    let (_, canceled) = daemon.cli("cancel all for btc");
+    let batch = &canceled["result"]["exchange"]["data"];
+    assert_eq!(batch["canceled"], 1, "{batch}");
+    assert_eq!(batch["items"][0]["status"], "canceled");
+
+    let (_, open) = daemon.cli("query orders");
+    let orders = open["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    assert_eq!(orders[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    let order_id = orders[0]["venue_order_id"].as_str().unwrap();
+    let (_, cancel) = daemon.cli(&format!("cancel {order_id} for eth"));
+    assert_eq!(cancel["result"]["exchange"]["kind"], "cancel", "{cancel}");
+    assert_eq!(cancel["result"]["exchange"]["data"]["order_id"], order_id);
+    let (_, order) = daemon.cli(&format!("query order {order_id} for eth"));
+    assert_eq!(
+        order["result"]["exchange"]["data"]["order_status"], "CANCELED",
+        "{order}"
+    );
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_cancel_all_keeps_summary_for_101_orders() {
+    check_paper_cancel_all_bounded_details(101);
+}
+
+#[test]
+fn e2e_paper_cancel_all_keeps_summary_for_1400_orders() {
+    check_paper_cancel_all_bounded_details(1400);
+}
+
+fn check_paper_cancel_all_bounded_details(count: usize) {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &daemon.namespace).unwrap();
+    let request = Request {
+        expression: "limit buy 0.001 at 49000 for btc".to_owned(),
+        instrument: None,
+        workdir: None,
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        for index in 0..count {
+            if index > 0 && index % 100 == 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let mut stream = connect(&endpoint).await.unwrap();
+            write_frame(&mut stream, &request).await.unwrap();
+            let reply: Reply = read_frame(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(&reply, Reply::CommandResult { result, .. } if matches!(&result.exchange, Some(ExchangeResult::Order(report)) if report.order_status == nautilus_model::enums::OrderStatus::Accepted)), "order {index} was not accepted: {reply:?}");
+            daemon.event("command_result");
+        }
+    });
+
+    let (output, canceled) = daemon.cli("cancel all for btc");
+    let batch = &canceled["result"]["exchange"]["data"];
+    assert_eq!(batch["canceled"], count, "{batch}");
+    for outcome in ["rejected", "unknown", "not_sent"] {
+        assert_eq!(batch[outcome], 0, "{batch}");
+    }
+    assert_eq!(batch["items"].as_array().unwrap().len(), 100);
+    assert_eq!(batch["omitted"], count - 100);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Omitted"));
+    let (_, open) = daemon.cli("query orders for btc");
+    assert!(
+        open["result"]["exchange"]["data"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[
+            ("VELO_PAPER_SIM", "1"),
+            ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+        ],
+    );
+    let (_, first) = daemon.cli("buy 5 for eth");
+    let first = &first["result"]["exchange"]["data"];
+    assert_eq!(first["order_status"], "FILLED", "{first}");
+    assert_eq!(first["filled_qty"], "5.0000", "{first}");
+
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &daemon.namespace).unwrap();
+    let (output, canceled) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let query = async |expression: &str| {
+                let mut stream = connect(&endpoint).await.unwrap();
+                let request = Request {
+                    expression: expression.to_owned(),
+                    instrument: None,
+                    workdir: None,
+                };
+                write_frame(&mut stream, &request).await.unwrap();
+                let reply: Reply = read_frame(&mut stream).await.unwrap().unwrap();
+                let Reply::CommandResult {
+                    simulated: true,
+                    result,
+                } = reply
+                else {
+                    panic!("expected a Paper query result: {reply:?}");
+                };
+                result.exchange.unwrap()
+            };
+            let mut cli = tokio::process::Command::from(daemon.cli_command("buy 0.01 for eth"));
+            let observe = async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let ExchangeResult::OrderHistory(orders) =
+                            query("query history for eth").await
+                        else {
+                            panic!("expected order history");
+                        };
+                        if let Some(canceled) = orders.into_iter().find(|order| {
+                            order.quantity == Quantity::from("0.0100")
+                                && order.order_status == OrderStatus::Canceled
+                        }) {
+                            break canceled;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("second IPC connection did not see the terminal IOC order")
+            };
+            let (output, canceled) = tokio::join!(cli.output(), observe);
+            let ExchangeResult::Positions(positions) = query("query positions for eth").await
+            else {
+                panic!("expected Paper positions");
+            };
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("5.0000"));
+            (output.unwrap(), canceled)
+        });
+
+    assert_eq!(canceled.filled_qty, Quantity::from("0.0000"));
+    assert_eq!(canceled.order_type, OrderType::Market);
+    assert_eq!(canceled.time_in_force, TimeInForce::Ioc);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let daemon_error = if stderr.contains("did not reply") {
+            Some(daemon.event("command_error"))
+        } else {
+            None
+        };
+        panic!(
+            "known canceled order returned a CLI error: {canceled:?}; stdout={stdout}; stderr={stderr}; daemon={daemon_error:?}"
+        );
+    }
+    assert!(
+        stdout.contains("Order Receipt") && stdout.contains("CANCELED"),
+        "{stdout}"
+    );
+    let receipt = loop {
+        let event = daemon.event("command_result");
+        if event["result"]["exchange"]["kind"] == "order" {
+            break event;
+        }
+    };
+    let report = &receipt["result"]["exchange"]["data"];
+    assert_eq!(receipt["simulated"], true, "{receipt}");
+    assert_eq!(
+        report["client_order_id"],
+        canceled.client_order_id.unwrap().as_str(),
+        "{report}"
+    );
+    assert_eq!(
+        report["venue_order_id"],
+        canceled.venue_order_id.as_str(),
+        "{report}"
+    );
+    assert_eq!(report["order_status"], "CANCELED", "{report}");
+    assert_eq!(report["quantity"], "0.0100", "{report}");
+    assert_eq!(report["filled_qty"], "0.0000", "{report}");
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_manual_order_receives_fresh_quotes_without_a_strategy() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, placed) = daemon.cli("limit buy 6 at 3001 tif gtc for eth");
+    let order_id = placed["result"]["exchange"]["data"]["venue_order_id"]
+        .as_str()
+        .unwrap();
+    let query = format!("query order {order_id} for eth");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, readback) = daemon.cli(&query);
+        let order = &readback["result"]["exchange"]["data"];
+        if order["order_status"] == "FILLED" {
+            assert_eq!(order["filled_qty"], "6.0000", "{order}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Manual order never received a fresh quote: {order}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let (_, fills) = daemon.cli("query fills for eth");
+    let fills = fills["result"]["exchange"]["data"].as_array().unwrap();
+    let mut quantities: Vec<_> = fills
+        .iter()
+        .filter(|fill| fill["venue_order_id"] == order_id)
+        .map(|fill| fill["last_qty"].as_str().unwrap())
+        .collect();
+    quantities.sort_unstable();
+    assert_eq!(quantities, ["1.0000", "5.0000"]);
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_startup_trades_keep_the_execution_quote_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("consume_ask.ts"),
+        r#"
+export default {
+  on_start(ctx) {
+    void ctx.trade.market({ side: "BUY", amount: "5" }).then((reply) => {
+      const order = reply.exchange?.data;
+      ctx.log(`initial status=${order?.order_status} filled=${order?.filled_qty}`);
+    });
+  },
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("follow_up.ts"),
+        r#"
+export default {
+  on_start(ctx) {
+    const buy = ctx.trade.market({ side: "BUY", amount: "0.01" });
+    void buy.then((reply) => {
+      const order = reply.exchange?.data;
+      ctx.log(`follow_up status=${order?.order_status} filled=${order?.filled_qty}`);
+    });
+    void ctx.trade.limit({ side: "BUY", amount: "0.02", price: "3001", tif: "gtc", after: buy })
+      .then((reply) => ctx.log(`dependent_order=${reply.exchange?.data?.venue_order_id}`))
+      .catch((err) => ctx.log(`dependent_error=${err?.code}`));
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(dir.path()),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, first) = daemon.cli("strat start consume_ask for eth");
+    let first_id = first["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    let first_run = daemon.strategy_until(first_id, |run| {
+        run["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter().any(|log| log == "initial status=FILLED filled=5.0000")
+        })
+    });
+    assert_eq!(first_run["quotes_processed"], 0, "{first_run}");
+
+    // Let the fixture cycle through all five prices without attaching an observer.
+    std::thread::sleep(Duration::from_millis(600));
+    let (_, second) = daemon.cli("strat start follow_up for eth");
+    let second_id = second["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    let second_run = daemon.strategy_until(second_id, |run| {
+        run["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter().filter_map(Value::as_str).any(|log| {
+                log.starts_with("dependent_order=") || log.starts_with("dependent_error=")
+            })
+        })
+    });
+    let logs: Vec<_> = second_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs.contains(&"follow_up status=FILLED filled=0.0100"),
+        "The startup IOC did not fill from a fresh quote: {second_run}"
+    );
+    assert_eq!(second_run["quotes_processed"], 0, "{second_run}");
+    let order_id = logs
+        .iter()
+        .find_map(|log| log.strip_prefix("dependent_order="))
+        .expect("The market order should release its dependent limit");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, readback) = daemon.cli(&format!("query order {order_id} for eth"));
+        let order = &readback["result"]["exchange"]["data"];
+        if order["order_status"] == "FILLED" {
+            assert_eq!(order["filled_qty"], "0.0200", "{order}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "Dependent limit did not fill: {order}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_amend_does_not_refill_a_consumed_quote() {
+    for (amendment, price, total, remaining) in [
+        ("size 9", "3001.00", "14.0000", "9.0000"),
+        ("at 2900 size 9", "2900.00", "14.0000", "9.0000"),
+        ("at 2900", "2900.00", "15.0000", "10.0000"),
+    ] {
+        let daemon = E2eDaemon::spawn(
+            Environment::Paper,
+            &["--offline"],
+            None,
+            &[
+                ("VELO_PAPER_SIM", "1"),
+                ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+            ],
+        );
+        let (_, submitted) = daemon.cli("limit buy 15 at 3001 tif gtc for eth");
+        let order_id = submitted["result"]["exchange"]["data"]["venue_order_id"]
+            .as_str()
+            .unwrap();
+        let query = format!("query order {order_id} for eth");
+        let (_, before) = daemon.cli(&query);
+        assert_eq!(
+            before["result"]["exchange"]["data"]["filled_qty"], "5.0000",
+            "{before}"
+        );
+
+        let command = format!("amend {order_id} {amendment} for eth");
+        let (receipt, amended) = daemon.cli(&command);
+        let receipt = String::from_utf8(receipt.stdout).unwrap();
+        assert!(receipt.contains(&format!(" | {command}")), "{receipt}");
+        assert_eq!(amended["simulated"], true, "{amended}");
+        let (output, after) = daemon.cli(&query);
+        let order = &after["result"]["exchange"]["data"];
+        assert_eq!(order["venue_order_id"], order_id, "{order}");
+        assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
+        assert_eq!(order["price"], price, "{order}");
+        assert_eq!(order["quantity"], total, "{order}");
+        assert_eq!(order["filled_qty"], "5.0000", "{order}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.lines().any(|row| row
+                .split_once('|')
+                .is_some_and(|(field, value)| {
+                    field.trim() == "Remaining Quantity" && value.trim() == remaining
+                })),
+            "{output}"
+        );
+        daemon.stop();
+    }
+}
+
+#[test]
+fn e2e_paper_amend_only_matches_available_quote_liquidity() {
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[
+            ("VELO_PAPER_SIM", "1"),
+            ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+        ],
+    );
+
+    let (_, submitted) = daemon.cli("limit buy 6 at 2900 tif gtc for eth");
+    let order_id = submitted["result"]["exchange"]["data"]["venue_order_id"]
+        .as_str()
+        .unwrap();
+    let query = format!("query order {order_id} for eth");
+    let (_, before) = daemon.cli(&query);
+    assert_eq!(
+        before["result"]["exchange"]["data"]["filled_qty"], "0.0000",
+        "{before}"
+    );
+
+    let (_, competing) = daemon.cli("limit buy 4 at 2900 tif gtc for eth");
+    let competing_id = competing["result"]["exchange"]["data"]["venue_order_id"]
+        .as_str()
+        .unwrap();
+    let competing_query = format!("query order {competing_id} for eth");
+
+    daemon.cli(&format!("amend {order_id} at 3001 for eth"));
+    let (_, after_amend) = daemon.cli(&query);
+    let order = &after_amend["result"]["exchange"]["data"];
+    assert_eq!(order["price"], "3001.00", "{order}");
+    assert_eq!(order["order_status"], "PARTIALLY_FILLED", "{order}");
+    assert_eq!(order["filled_qty"], "5.0000", "{order}");
+
+    daemon.cli(&format!("amend {competing_id} at 3001 for eth"));
+    let (_, after_competing_amend) = daemon.cli(&competing_query);
+    let competing = &after_competing_amend["result"]["exchange"]["data"];
+    assert_eq!(competing["price"], "3001.00", "{competing}");
+    assert_eq!(competing["filled_qty"], "0.0000", "{competing}");
+
+    // Submitting another order also reads the cached quote without replenishing it.
+    daemon.cli("limit buy 1 at 2900 tif gtc for eth");
+    daemon.cli("limit buy 1 at 50001 tif gtc for btc");
+    let (_, after_submit) = daemon.cli(&query);
+    let (_, competing_after_submit) = daemon.cli(&competing_query);
+    assert_eq!(
+        after_submit["result"]["exchange"]["data"]["filled_qty"], "5.0000",
+        "{after_submit}"
+    );
+    assert_eq!(
+        competing_after_submit["result"]["exchange"]["data"]["filled_qty"], "0.0000",
+        "{competing_after_submit}"
+    );
 
     daemon.stop();
 }

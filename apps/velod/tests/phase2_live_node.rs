@@ -22,16 +22,22 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use nautilus_common::cache::database::CacheDatabaseAdapter;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_common::{
+    cache::database::CacheDatabaseAdapter, live::get_exec_event_sender, messages::ExecutionEvent,
+};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     data::QuoteTick,
-    enums::{AccountType, OrderSide, TimeInForce, TradingState},
-    events::{AccountState, OrderEventAny},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
+    enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, TimeInForce, TradingState},
+    events::{
+        AccountState, OrderCancelDenied, OrderCanceled, OrderEventAny, OrderExpired, OrderRejected,
+        OrderTriggered,
+    },
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue},
     instruments::Instrument,
     orders::{LimitOrder, Order, OrderAny},
+    reports::FillReport,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -45,13 +51,14 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::dsl::compile as parse_command;
-use velo_command::protocol::ExchangeResult;
+use velo_command::protocol::{CancelBatchStatus, ExchangeResult};
 use velo_venues::{
     BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
 };
 use velod::{
+    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     intent_db::VeloIntentDatabase,
-    live_host::{LiveNodeHost, LiveNodeHostConfig},
+    live_host::{LiveNodeContext, LiveNodeHost, LiveNodeHostConfig},
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
 
@@ -71,6 +78,13 @@ struct MockOpenOrder {
 
 #[derive(Default)]
 struct MockVenueState {
+    omit_submit_reply: AtomicBool,
+    unanswered_submit: Notify,
+    hold_cancel_reply: AtomicBool,
+    cancel_reply_ready: Notify,
+    send_cancel_reply: Notify,
+    reject_cancel_oid: AtomicU64,
+    omit_cancel_update_oid: AtomicU64,
     next_oid: AtomicU64,
     drop_ws: AtomicBool,
     drop_notify: Notify,
@@ -107,6 +121,13 @@ impl MockVenueState {
     fn new() -> Arc<Self> {
         let (tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
+            omit_submit_reply: AtomicBool::new(false),
+            unanswered_submit: Notify::new(),
+            hold_cancel_reply: AtomicBool::new(false),
+            cancel_reply_ready: Notify::new(),
+            send_cancel_reply: Notify::new(),
+            reject_cancel_oid: AtomicU64::new(0),
+            omit_cancel_update_oid: AtomicU64::new(0),
             next_oid: AtomicU64::new(90_000),
             drop_ws: AtomicBool::new(false),
             drop_notify: Notify::new(),
@@ -633,6 +654,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                             state.record_action(action.clone());
                             let action_type =
                                 action.get("type").and_then(Value::as_str).unwrap_or("");
+                            if action_type == "order"
+                                && state.omit_submit_reply.swap(false, Ordering::Relaxed)
+                            {
+                                state.unanswered_submit.notify_one();
+                                continue;
+                            }
 
                             let mut ws_pushes: Vec<Value> = Vec::new();
                             let response_payload = match action_type {
@@ -886,15 +913,67 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                     })
                                 }
                                 "cancel" | "cancelByCloid" => {
+                                    let mut orders = state.open_orders.lock().unwrap();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    for cancel in action["cancels"].as_array().unwrap() {
+                                        let index = orders.iter().position(|order| {
+                                            cancel["o"].as_u64() == Some(order.oid)
+                                                || order.cloid.as_deref().is_some_and(|cloid| {
+                                                    cancel["cloid"].as_str() == Some(cloid)
+                                                })
+                                        });
+                                        let Some(index) = index else {
+                                            statuses.push(json!({ "error": "order not found" }));
+                                            continue;
+                                        };
+                                        if orders[index].oid
+                                            == state.reject_cancel_oid.load(Ordering::Relaxed)
+                                        {
+                                            statuses
+                                                .push(json!({ "error": "mock cancel rejection" }));
+                                            continue;
+                                        }
+                                        let canceled = orders.remove(index);
+                                        statuses.push(json!("success"));
+                                        if canceled.oid
+                                            == state.omit_cancel_update_oid.load(Ordering::Relaxed)
+                                        {
+                                            continue;
+                                        }
+                                        updates.push(json!({
+                                            "order": {
+                                                "coin": canceled.coin,
+                                                "side": canceled.side,
+                                                "limitPx": canceled.limit_px,
+                                                "sz": canceled.sz,
+                                                "oid": canceled.oid,
+                                                "cloid": canceled.cloid,
+                                                "origSz": canceled.sz,
+                                                "timestamp": 1_700_000_000_000u64
+                                            },
+                                            "status": "canceled",
+                                            "statusTimestamp": 1_700_000_000_001u64
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(
+                                            json!({ "channel": "orderUpdates", "data": updates }),
+                                        );
+                                    }
                                     json!({
                                         "status": "ok",
                                         "response": {
                                             "type": "cancel",
-                                            "data": { "statuses": ["success"] }
+                                            "data": { "statuses": statuses }
                                         }
                                     })
                                 }
-                                "modify" | "batchModify" => {
+                                "modify" => json!({
+                                    "status": "err",
+                                    "response": "mock amend rejection"
+                                }),
+                                "batchModify" => {
                                     json!({
                                         "status": "ok",
                                         "response": {
@@ -972,6 +1051,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                     }
                                 }
                             });
+                            if matches!(action_type, "cancel" | "cancelByCloid")
+                                && state.hold_cancel_reply.load(Ordering::Relaxed)
+                            {
+                                state.cancel_reply_ready.notify_one();
+                                state.send_cancel_reply.notified().await;
+                            }
                             let _ = ws.send(Message::Text(post_resp.to_string().into())).await;
                             for push in ws_pushes {
                                 let _ = ws.send(Message::Text(push.to_string().into())).await;
@@ -1172,8 +1257,519 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
     assert_eq!(reopened.list_order_intents().unwrap().len(), 0);
 }
 
+fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            dir.path().join("intents.db"),
+            None,
+            None,
+        );
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let order = parse_command("limit buy 0.1 at 49000").unwrap();
+            let mut placed = Vec::new();
+            for _ in 0..2 {
+                let result = ctx
+                    .execute_manual_command(&order, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Order(report)) = result.exchange else {
+                    panic!("expected accepted limit order");
+                };
+                placed.push(report);
+            }
+            let rejected = &placed[1];
+            state.reject_cancel_oid.store(
+                rejected.venue_order_id.as_str().parse().unwrap(),
+                Ordering::Relaxed,
+            );
+
+            let cancel = parse_command("cancel all for BTC").unwrap();
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (1, 1, 0, 0),
+                "{batch:?}"
+            );
+            assert!(batch.items.iter().any(|item| {
+                item.order_id == rejected.client_order_id.unwrap().as_str()
+                    && item.status == CancelBatchStatus::Rejected
+                    && item.message.as_deref() == Some("mock cancel rejection")
+            }));
+
+            let query = parse_command("query orders").unwrap();
+            let result = ctx
+                .execute_manual_command(&query, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Orders(open_orders)) = result.exchange else {
+                panic!("expected open orders");
+            };
+            assert_eq!(open_orders.len(), 1, "{open_orders:?}");
+            assert_eq!(open_orders[0].venue_order_id, rejected.venue_order_id);
+
+            state.hold_cancel_reply.store(true, Ordering::Relaxed);
+            let (result, ()) = tokio::join!(ctx.execute_manual_command(&cancel, Some("BTC")), async {
+                timeout(Duration::from_secs(3), state.cancel_reply_ready.notified()).await.unwrap();
+                let now = get_atomic_clock_realtime().get_time_ns();
+                ctx.exec_engine.borrow_mut().reconcile_fill_report(&FillReport::new(
+                    rejected.account_id,
+                    rejected.instrument_id,
+                    rejected.venue_order_id,
+                    TradeId::from("cancel-race-full-fill"),
+                    OrderSide::Buy,
+                    rejected.quantity,
+                    Price::from("49000.00"),
+                    Money::new(0.0, Currency::USDC()),
+                    LiquiditySide::Maker,
+                    rejected.client_order_id,
+                    None,
+                    now,
+                    now,
+                    None,
+                ));
+                let status = parse_command(&format!("query order {}", rejected.venue_order_id)).unwrap();
+                let result = ctx.execute_manual_command(&status, Some("BTC")).await.unwrap();
+                assert!(matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(report))) if report.order_status == OrderStatus::Filled));
+                state.open_orders.lock().unwrap().retain(|order| order.oid != state.reject_cancel_oid.load(Ordering::Relaxed));
+                state.hold_cancel_reply.store(false, Ordering::Relaxed);
+                state.send_cancel_reply.notify_one();
+            });
+            let Some(ExchangeResult::CancelBatch(batch)) = result.unwrap().exchange else {
+                panic!("expected cancel batch after a concurrent fill");
+            };
+            assert_eq!((batch.canceled, batch.rejected, batch.unknown, batch.not_sent), (0, 1, 0, 0), "{batch:?}");
+            assert!(batch.items[0].message.as_deref().is_some_and(|reason| reason.contains("filled")), "{batch:?}");
+
+            for (status, message) in [
+                (OrderStatus::Rejected, "mock stop trigger rejected"),
+                (OrderStatus::Expired, "Order expired before cancellation was confirmed"),
+            ] {
+                check_cancel_all_after_terminal_event(&ctx, &state, status, message).await;
+            }
+
+            let result = ctx.execute_manual_command(&order, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::Order(placed)) = result.exchange else {
+                panic!("expected another accepted limit order");
+            };
+            state.reject_cancel_oid.store(0, Ordering::Relaxed);
+
+            state.omit_cancel_update_oid.store(
+                placed.venue_order_id.as_str().parse().unwrap(),
+                Ordering::Relaxed,
+            );
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch with missing order update");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (0, 0, 1, 0),
+                "{batch:?}"
+            );
+            assert!(state.open_orders.lock().unwrap().is_empty());
+
+            let before_disconnect = state.actions().len();
+            state.trigger_ws_disconnect();
+            timeout(Duration::from_secs(5), async {
+                while ctx.connection_gate.as_ref().unwrap().state().ready {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch after disconnect");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (0, 0, 0, 1),
+                "{batch:?}"
+            );
+            assert_eq!(state.actions().len(), before_disconnect);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+async fn check_cancel_all_after_terminal_event(
+    ctx: &LiveNodeContext,
+    state: &MockVenueState,
+    status: OrderStatus,
+    expected_reason: &str,
+) {
+    let command = parse_command("stop buy 0.1 at 52000 limit 52100").unwrap();
+    let result = ctx
+        .execute_manual_command(&command, Some("BTC"))
+        .await
+        .unwrap();
+    let Some(ExchangeResult::Order(placed)) = result.exchange else {
+        panic!("expected an accepted stop limit");
+    };
+    let cid = placed.client_order_id.unwrap();
+    let oid = placed.venue_order_id.as_str().parse().unwrap();
+    let strategy_id = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+    let query = parse_command(&format!("query order {}", placed.venue_order_id)).unwrap();
+    let wait_for_status = async |expected| {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let result = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
+                if matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(report))) if report.order_status == expected) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap_or_else(|_| panic!("order did not reach {expected}"));
+    };
+
+    state.reject_cancel_oid.store(oid, Ordering::Relaxed);
+    state.hold_cancel_reply.store(true, Ordering::Relaxed);
+    let cancel = parse_command("cancel all for BTC").unwrap();
+    let response = ctx.execute_manual_command(&cancel, Some("BTC"));
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => panic!("unexpected reply before venue request: {result:?}"),
+        ready = timeout(Duration::from_secs(3), state.cancel_reply_ready.notified()) => ready.unwrap(),
+    }
+
+    let sender = get_exec_event_sender();
+    let now = get_atomic_clock_realtime().get_time_ns();
+    if status == OrderStatus::Rejected {
+        let mut unrelated = OrderCancelDenied::new(
+            ctx.trader_id,
+            strategy_id,
+            placed.instrument_id,
+            cid,
+            "unrelated cancel".into(),
+            UUID4::new(),
+            now,
+            now,
+            Some(placed.venue_order_id),
+            Some(placed.account_id),
+        );
+        unrelated.causation_id = Some(UUID4::new());
+        sender
+            .send(ExecutionEvent::Order(OrderEventAny::CancelDenied(
+                unrelated,
+            )))
+            .unwrap();
+        sender
+            .send(ExecutionEvent::Order(OrderEventAny::Triggered(
+                OrderTriggered::new(
+                    ctx.trader_id,
+                    strategy_id,
+                    placed.instrument_id,
+                    cid,
+                    UUID4::new(),
+                    now,
+                    now,
+                    false,
+                    Some(placed.venue_order_id),
+                    Some(placed.account_id),
+                ),
+            )))
+            .unwrap();
+        tokio::select! {
+            biased;
+            result = &mut response => panic!("unexpected reply while order was still live: {result:?}"),
+            () = wait_for_status(OrderStatus::Triggered) => {},
+        }
+    }
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let event = if status == OrderStatus::Rejected {
+        OrderEventAny::Rejected(OrderRejected::new(
+            ctx.trader_id,
+            strategy_id,
+            placed.instrument_id,
+            cid,
+            placed.account_id,
+            expected_reason.into(),
+            UUID4::new(),
+            now,
+            now,
+            false,
+            false,
+        ))
+    } else {
+        OrderEventAny::Expired(OrderExpired::new(
+            ctx.trader_id,
+            strategy_id,
+            placed.instrument_id,
+            cid,
+            UUID4::new(),
+            now,
+            now,
+            false,
+            Some(placed.venue_order_id),
+            Some(placed.account_id),
+        ))
+    };
+    sender.send(ExecutionEvent::Order(event)).unwrap();
+    wait_for_status(status).await;
+    state
+        .open_orders
+        .lock()
+        .unwrap()
+        .retain(|order| order.oid != oid);
+    state.hold_cancel_reply.store(false, Ordering::Relaxed);
+    state.send_cancel_reply.notify_one();
+
+    let Some(ExchangeResult::CancelBatch(batch)) = response.await.unwrap().exchange else {
+        panic!("expected a cancel batch after the terminal order event");
+    };
+    assert_eq!(
+        (
+            batch.canceled,
+            batch.rejected,
+            batch.unknown,
+            batch.not_sent
+        ),
+        (0, 1, 0, 0),
+        "{batch:?}"
+    );
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].order_id, cid.as_str());
+    assert_eq!(batch.items[0].status, CancelBatchStatus::Rejected);
+    assert_eq!(batch.items[0].message.as_deref(), Some(expected_reason));
+}
+
+fn check_amend_size_targets_leaves_after_partial_fill() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            dir.path().join("intents.db"),
+            None,
+            None,
+        );
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+            let instrument = ctx.resolve_instrument("BTC").unwrap();
+            let strategy_id = StrategyId::from("VELO-AMEND-002");
+            let (market_tx, _market_rx) = mpsc::channel(1);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            ctx.attach_strategy(VeloStrategyBridge::new_live(
+                strategy_id,
+                BridgeSubscriptions {
+                    instrument_id: instrument.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: Vec::new(),
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            ))
+            .unwrap();
+            let execute = async |command: &velo_command::dsl::CompiledCommand, strategy| {
+                if strategy {
+                    ctx.execute_strategy_command(strategy_id, command, &instrument)
+                        .await
+                } else {
+                    ctx.execute_manual_command(command, Some("BTC")).await
+                }
+            };
+            let order = parse_command("limit buy 0.1 at 49000").unwrap();
+            for strategy in [false, true] {
+                let result = execute(&order, strategy).await.unwrap();
+                let Some(ExchangeResult::Order(placed)) = result.exchange else {
+                    panic!("expected accepted limit order");
+                };
+                let now = get_atomic_clock_realtime().get_time_ns();
+                let fill = FillReport::new(
+                    placed.account_id,
+                    placed.instrument_id,
+                    placed.venue_order_id,
+                    TradeId::from(format!("partial-amend-{}", placed.venue_order_id).as_str()),
+                    OrderSide::Buy,
+                    Quantity::from("0.0300"),
+                    Price::from("49000.00"),
+                    Money::new(0.0, Currency::USDC()),
+                    LiquiditySide::Maker,
+                    placed.client_order_id,
+                    None,
+                    now,
+                    now,
+                    None,
+                );
+                ctx.exec_engine.borrow_mut().reconcile_fill_report(&fill);
+                let query =
+                    parse_command(&format!("query order {}", placed.venue_order_id)).unwrap();
+                let result = ctx
+                    .execute_manual_command(&query, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::OrderStatus(Some(partial))) = result.exchange else {
+                    panic!("expected partially filled limit order");
+                };
+                assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+                assert_eq!(partial.filled_qty, Quantity::from("0.0300"));
+
+                let order_id = if strategy {
+                    placed.client_order_id.unwrap().to_string()
+                } else {
+                    placed.venue_order_id.to_string()
+                };
+                for (change, expected_size) in [("size 0.05", "0.05"), ("at 48000", "0.07")] {
+                    let amend = parse_command(&format!("amend {order_id} {change}")).unwrap();
+                    let error = execute(&amend, strategy).await.unwrap_err();
+                    assert_eq!(
+                        error.code,
+                        if strategy {
+                            "modify_rejected"
+                        } else {
+                            "amend_rejected"
+                        },
+                        "{error:?}"
+                    );
+                    let actions = state.actions();
+                    let wire = actions
+                        .iter()
+                        .rev()
+                        .find(|action| action["type"] == "modify")
+                        .unwrap();
+                    assert_eq!(wire["order"]["s"], expected_size, "{wire}");
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+fn check_cancel_all_splits_101_orders_across_native_requests() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            dir.path().join("intents.db"),
+            None,
+            None,
+        );
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+            let order = parse_command("limit buy 0.001 at 49000").unwrap();
+            let mut placed = std::collections::HashSet::new();
+            for index in 0..101 {
+                if index == 100 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let result = ctx
+                    .execute_manual_command(&order, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Order(report)) = result.exchange else {
+                    panic!("expected an accepted order");
+                };
+                assert!(placed.insert(report.client_order_id.unwrap().to_string()));
+            }
+
+            let cancel = parse_command("cancel all for BTC").unwrap();
+            let result = ctx
+                .execute_manual_command(&cancel, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+                panic!("expected cancel batch");
+            };
+            assert_eq!(
+                (
+                    batch.canceled,
+                    batch.rejected,
+                    batch.unknown,
+                    batch.not_sent
+                ),
+                (101, 0, 0, 0)
+            );
+            assert_eq!(batch.items.len(), 101);
+            for item in batch.items {
+                assert_eq!(item.status, CancelBatchStatus::Canceled);
+                assert!(placed.remove(&item.order_id));
+            }
+            assert!(placed.is_empty());
+            let mut sizes: Vec<_> = state
+                .actions()
+                .iter()
+                .filter_map(|action| action["cancels"].as_array().map(Vec::len))
+                .collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, [1, 100]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
 #[test]
 fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
+    // Nautilus permits only one LiveNode at a time per test process.
+    check_cancel_all_splits_101_orders_across_native_requests();
+    check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders();
+    check_amend_size_targets_leaves_after_partial_fill();
+
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join(".velo-testnet.sqlite3");
     let db_path_session1 = db_path.clone();
@@ -1293,7 +1889,17 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
                 TradingState::Active
             );
 
-            // 7. Disconnect immediately denies orders (Invariant #1) — NEVER queues!
+            // Hold a submitted order without an acknowledgment before disconnecting.
+            state_for_test.omit_submit_reply.store(true, Ordering::Relaxed);
+            let unresolved = parse_command("buy 0.001 for BTC").unwrap();
+            let unresolved = ctx.execute_manual_command(&unresolved, Some("BTC"));
+            tokio::pin!(unresolved);
+            tokio::select! {
+                result = &mut unresolved => panic!("unexpected reply before venue submission: {result:?}"),
+                sent = timeout(Duration::from_secs(3), state_for_test.unanswered_submit.notified()) => sent.unwrap(),
+            }
+
+            // The disconnect makes subsequent orders fail before they reach the venue.
             let actions_before_drop = state_for_test.actions().len();
             state_for_test.trigger_ws_disconnect();
             // Wait until connection_gate observes the disconnect
@@ -1323,6 +1929,33 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
                 actions_before_drop,
                 "Disconnected order must never be sent to venue"
             );
+            assert_eq!(unresolved.await.unwrap_err().code, "order_outcome_unknown");
+
+            // Reconcile the deliberately unanswered submission before the shutdown checks.
+            let query = parse_command("query history for BTC").unwrap();
+            let history = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::OrderHistory(orders)) = history.exchange else {
+                panic!("expected order history");
+            };
+            let pending = orders.iter().find(|order| {
+                order.quantity == Quantity::from("0.0010") && order.order_status == OrderStatus::Submitted
+            }).expect("unconfirmed submission should still be in flight");
+            let cid = pending.client_order_id.unwrap();
+            let now = get_atomic_clock_realtime().get_time_ns();
+            get_exec_event_sender().send(ExecutionEvent::Order(OrderEventAny::Canceled(
+                OrderCanceled::new(ctx.trader_id, StrategyId::from(MANUAL_DESK_STRATEGY_ID), pending.instrument_id,
+                    cid, UUID4::new(), now, now, true, None, Some(pending.account_id), None),
+            ))).unwrap();
+            let query = parse_command(&format!("query order {cid}")).unwrap();
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let result = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
+                    if matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(order))) if order.order_status == OrderStatus::Canceled) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("the recovered venue cancellation should reach the cache");
 
             // Halt again before stopping so we can verify pause persistence across restart
             ctx.execute_manual_command(&halt_cmd, Some("BTC")).await.unwrap();

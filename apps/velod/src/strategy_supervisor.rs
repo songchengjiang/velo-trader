@@ -71,7 +71,7 @@ use velo_command::{
 };
 
 use velod::{
-    backtest_host::MountedBacktestStrategy,
+    backtest_host::{MountedBacktestStrategy, validate_historical_instrument},
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput,
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
@@ -2404,6 +2404,21 @@ fn answer_backtest_query(
     cache: Option<&Cache>,
     _jobs: Option<&BacktestJobManager>,
 ) -> Result<Value, CommandError> {
+    let selector = match &query {
+        StrategyQuery::Quote { instrument }
+        | StrategyQuery::Instrument { instrument }
+        | StrategyQuery::Balance { instrument }
+        | StrategyQuery::Positions { instrument }
+        | StrategyQuery::Orders { instrument }
+        | StrategyQuery::Order { instrument, .. }
+        | StrategyQuery::History { instrument }
+        | StrategyQuery::Fills { instrument, .. } => instrument.as_deref(),
+        _ => None,
+    };
+    if let Some(selector) = selector {
+        validate_historical_instrument(instrument, selector)?;
+    }
+
     let mut data = match query {
         StrategyQuery::Instrument { .. } => serde_json::to_value(instrument_to_info(instrument)),
         StrategyQuery::Instruments { .. } => serde_json::to_value(InstrumentPage {
@@ -2518,6 +2533,7 @@ fn answer_backtest_query(
         StrategyQuery::Fills {
             from_ms, to_ms, ..
         } => {
+            validate_query_range(from_ms, to_ms)?;
             let mut fills = Vec::new();
             if let Some(c) = cache {
                 for order in c.orders(None, Some(&instrument.id()), None, None, None) {

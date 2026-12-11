@@ -12,7 +12,9 @@
 //!   `MessageBus`, communicating with the async daemon via channels and snapshots.
 
 use std::{
+    cell::Cell,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,14 +26,19 @@ use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
     engine::BacktestEngine,
 };
-use nautilus_common::actor::registry::try_get_actor_unchecked;
+use nautilus_common::{
+    actor::registry::try_get_actor_unchecked,
+    msgbus::{self, TypedHandler, switchboard},
+};
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
     enums::{BookType, OrderSide, PositionSide},
-    events::AccountState,
-    identifiers::{AccountId, ClientOrderId, StrategyId, TraderId, Venue, VenueOrderId},
+    events::{AccountState, PositionEvent},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -386,8 +393,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut total_frames = 0u64;
     let mut first_time_ms: Option<u64> = None;
     let mut last_time_ms: Option<u64> = None;
-    let mut peak_equity = cfg.initial_balance.as_decimal();
-    let mut max_drawdown = Decimal::ZERO;
+    let max_drawdown = track_drawdown(&engine, instrument.id(), cfg.initial_balance.as_decimal());
     let mut stopped_reply: Option<oneshot::Sender<Result<BacktestStatus, CommandError>>> = None;
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
@@ -447,7 +453,6 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 engine.clear_data();
                 ran_any_chunk = true;
 
-                update_drawdown(&engine, venue, &mut peak_equity, &mut max_drawdown);
                 status_tx.send_modify(|s| {
                     s.frames = total_frames;
                     s.time_ms = last_time_ms;
@@ -456,6 +461,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         }
         BacktestRunMode::Replay { speed } => {
             let speed_f64 = speed.to_f64().filter(|v| *v > 0.0).unwrap_or(1.0);
+            let control_poll_interval = Duration::from_millis(5);
             let wall_start = Instant::now();
             let mut paused_at: Option<Instant> = None;
             let mut paused_total = Duration::ZERO;
@@ -547,7 +553,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 }
 
                 if paused_at.is_some() {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(control_poll_interval);
                     continue;
                 }
 
@@ -555,15 +561,18 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     break;
                 };
 
-                // Pace wall clock according to `speed`
                 let sim_offset_ms = frame.time_ms.saturating_sub(cfg.from_ms);
-                let target_elapsed =
-                    Duration::from_secs_f64((sim_offset_ms as f64) / 1_000.0 / speed_f64);
-                let deadline = wall_start + paused_total + target_elapsed;
-                let now = Instant::now();
-                if now < deadline {
-                    // Sleep in small slices so Pause/Stop/ManualCommand remain responsive (<5ms)
-                    let step = (deadline - now).min(Duration::from_millis(5));
+                let target_secs = sim_offset_ms as f64 / 1_000.0 / speed_f64;
+                let elapsed_secs = wall_start
+                    .elapsed()
+                    .saturating_sub(paused_total)
+                    .as_secs_f64();
+                let remaining_secs = target_secs - elapsed_secs;
+                if remaining_secs > 0.0 {
+                    // The full delay may exceed the wall clock range. Convert only one poll slice.
+                    let step = Duration::from_secs_f64(
+                        remaining_secs.min(control_poll_interval.as_secs_f64()),
+                    );
                     pending_frame = Some(frame);
                     std::thread::sleep(step);
                     continue;
@@ -581,7 +590,6 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 engine.clear_data();
                 ran_any_chunk = true;
 
-                update_drawdown(&engine, venue, &mut peak_equity, &mut max_drawdown);
                 let live_snap = capture_snapshot(
                     &engine,
                     venue,
@@ -590,7 +598,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     first_time_ms,
                     last_time_ms,
                     total_frames,
-                    max_drawdown,
+                    max_drawdown.get(),
                     &telemetries,
                 );
                 *snapshot.lock().unwrap() = live_snap;
@@ -626,7 +634,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         first_time_ms,
         last_time_ms,
         total_frames,
-        max_drawdown,
+        max_drawdown.get(),
         &telemetries,
     );
     let summary = final_snap.summary.clone();
@@ -664,33 +672,82 @@ fn to_replay_status(s: &BacktestStatus) -> ReplayStatus {
     }
 }
 
-fn update_drawdown(
+fn track_drawdown(
     engine: &BacktestEngine,
-    venue: Venue,
-    peak_equity: &mut Decimal,
-    max_drawdown: &mut Decimal,
-) {
-    let kernel = engine.kernel();
-    let cache = kernel.cache.borrow();
-    if let Some(account) = cache.account_for_venue(&venue) {
-        let total = account
-            .balance_total(Some(Currency::USDC()))
-            .map_or(Decimal::ZERO, |m| m.as_decimal());
-        let unreal = kernel
-            .portfolio
-            .borrow_mut()
-            .unrealized_pnls(&venue, None, None)
-            .and_then(|map| map.get(&Currency::USDC()).copied())
-            .map_or(Decimal::ZERO, |m| m.as_decimal());
+    instrument_id: InstrumentId,
+    initial_equity: Decimal,
+) -> Rc<Cell<Decimal>> {
+    let cache = engine.kernel().cache.clone();
+    let portfolio = engine.kernel().portfolio.clone();
+    let peak_equity = Cell::new(initial_equity);
+    let max_drawdown = Rc::new(Cell::new(Decimal::ZERO));
+    let drawdown = max_drawdown.clone();
+    let last_sample = Rc::new(Cell::new(None));
+    let venue = instrument_id.venue;
+    let currency = Currency::USDC();
+    let position_sample = last_sample.clone();
+    msgbus::subscribe_position_events(
+        "events.position.*".into(),
+        TypedHandler::from(move |event: &PositionEvent| {
+            if event.instrument_id() == instrument_id {
+                position_sample.set(None);
+            }
+        }),
+        None,
+    );
+    let handler = TypedHandler::from(move |quote: &QuoteTick| {
+        // The historical engine has one simulated account and one instrument. Only its
+        // current quote prices, position changes and total cash can change its equity.
+        let (account_id, balance, has_positions) = {
+            let cache = cache.borrow();
+            let Some(account) = cache.account_for_venue(&venue) else {
+                return;
+            };
+            (
+                account.id(),
+                account.balance_total(Some(currency)),
+                cache.positions_open_count(None, None, None, None, None) > 0,
+            )
+        };
+        let mark = has_positions.then_some((
+            quote.bid_price,
+            quote.ask_price,
+            quote.bid_size.is_positive(),
+            quote.ask_size.is_positive(),
+        ));
+        let sample = (balance, mark);
+        if last_sample.get() == Some(sample) {
+            return;
+        }
+
+        let unreal = if has_positions {
+            portfolio.borrow_mut().unrealized_pnl_for_account(
+                &instrument_id,
+                None,
+                Some(&account_id),
+                None,
+            )
+        } else {
+            Some(Money::zero(currency))
+        };
+        // Recheck valuation on the next quote when the portfolio could not price the position.
+        last_sample.set(unreal.map(|_| sample));
+        let unreal = unreal
+            .filter(|pnl| pnl.currency == currency)
+            .map_or(Decimal::ZERO, |pnl| pnl.as_decimal());
+        let total = balance.map_or(Decimal::ZERO, |cash| cash.as_decimal());
         let equity = total + unreal;
-        if equity > *peak_equity {
-            *peak_equity = equity;
-        }
-        let dd = (*peak_equity - equity).max(Decimal::ZERO);
-        if dd > *max_drawdown {
-            *max_drawdown = dd;
-        }
-    }
+        let peak = peak_equity.get().max(equity);
+        peak_equity.set(peak);
+        drawdown.set(drawdown.get().max(peak - equity));
+    });
+    // Each quote follows its book and runs after the portfolio's priority-10 quote handler.
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(instrument_id).into(),
+        handler,
+        None,
+    );
+    max_drawdown
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -860,14 +917,43 @@ fn capture_snapshot(
     }
 }
 
+/// Checks a user-supplied symbol against the instrument carried by the historical input.
+pub fn validate_historical_instrument(
+    instrument: &InstrumentAny,
+    query: &str,
+) -> Result<(), CommandError> {
+    let trimmed = query.trim();
+    let id = instrument.id();
+    if instrument
+        .raw_symbol()
+        .as_str()
+        .eq_ignore_ascii_case(trimmed)
+        || id.to_string().eq_ignore_ascii_case(trimmed)
+        || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
+        || id
+            .symbol
+            .as_str()
+            .eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
+    {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        "unknown_instrument",
+        format!("Instrument {query:?} is not available in this historical dataset"),
+    ))
+}
+
 fn execute_backtest_manual_command(
     engine: &BacktestEngine,
     venue: Venue,
     instrument: &InstrumentAny,
     risk_gate: &RiskAdmissionGate,
     command: &CompiledCommand,
-    _instrument_query: Option<&str>,
+    instrument_query: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
+    if let Some(query) = command.instrument.as_deref().or(instrument_query) {
+        validate_historical_instrument(instrument, query)?;
+    }
     let kernel = engine.kernel();
     let mut result = CommandResult {
         command: command.clone(),
@@ -894,6 +980,10 @@ fn execute_backtest_manual_command(
                 let cid = ClientOrderId::from(order_id.as_str());
                 cache
                     .order(&cid)
+                    .or_else(|| {
+                        let venue_id = VenueOrderId::new_checked(order_id.as_str()).ok()?;
+                        cache.order(cache.client_order_id(&venue_id)?)
+                    })
                     .map(|o| (*o).clone())
                     .ok_or_else(|| {
                         CommandError::new("order_not_found", format!("Order {order_id} not found"))
@@ -939,6 +1029,7 @@ fn execute_backtest_manual_command(
                 rejected: 0,
                 unknown: 0,
                 not_sent: 0,
+                omitted: 0,
                 items,
             }));
             return Ok(result);

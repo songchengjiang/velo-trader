@@ -700,7 +700,7 @@ fn protection_name(kind: ProtectionKind) -> &'static str {
 
 fn write_cancel_batch(output: &mut impl Write, batch: &CancelBatchResult) -> io::Result<()> {
     let total = batch.canceled + batch.rejected + batch.unknown + batch.not_sent;
-    let omitted = total.saturating_sub(batch.items.len());
+    let omitted = batch.omitted.max(total.saturating_sub(batch.items.len()));
     table(
         output,
         "Cancel Summary",
@@ -1283,6 +1283,7 @@ mod tests {
             rejected: 1,
             unknown: 1,
             not_sent: 1,
+            omitted: 0,
             items: vec![
                 CancelBatchItem {
                     order_id: "987654".into(),

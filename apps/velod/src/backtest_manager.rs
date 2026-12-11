@@ -5,7 +5,7 @@
 //! [`velo_venues::VenueRegistry`] and historical decoders through [`velo_replay::default_decoder_for_venue`].
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,13 +27,13 @@ use velo_command::{
         ReplayStatus,
     },
 };
-use velo_replay::DEFAULT_CHUNK_FRAMES;
+use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader};
 use velo_venues::VenueRegistry;
 
 use velod::{
     backtest_host::{
         BacktestHostHandle, BacktestRunConfig, BacktestRunMode, BacktestSnapshot,
-        MountedBacktestStrategy,
+        MountedBacktestStrategy, validate_historical_instrument,
     },
     risk_gate::RiskAdmissionGate,
 };
@@ -113,24 +113,8 @@ impl BacktestJobManager {
 
     /// Resolves a symbol query against the configured historical instrument.
     pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
-        let trimmed = query.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let inst = &self.default_instrument;
-        if inst.raw_symbol().as_str().eq_ignore_ascii_case(&upper)
-            || inst.id().to_string().eq_ignore_ascii_case(trimmed)
-            || inst.id().symbol.as_str().eq_ignore_ascii_case(&upper)
-            || inst
-                .id()
-                .symbol
-                .as_str()
-                .eq_ignore_ascii_case(&format!("{upper}-USD-PERP"))
-        {
-            return Ok(inst.clone());
-        }
-        Err(CommandError::new(
-            "unknown_instrument",
-            format!("Instrument {query:?} is not available in this historical dataset"),
-        ))
+        validate_historical_instrument(&self.default_instrument, query)?;
+        Ok(self.default_instrument.clone())
     }
 
     /// Mounts a TS strategy either into the pre-mount queue (before `start`, zero missed frames)
@@ -231,7 +215,8 @@ impl BacktestJobManager {
         &self,
         input: &BacktestInput,
     ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to)?;
+        self.validate_input(&input.path, input.from, input.to)
+            .await?;
         let mut st = self.state.lock().await;
         if let Some(active) = &st.active
             && matches!(
@@ -267,7 +252,8 @@ impl BacktestJobManager {
         &self,
         input: &ReplayInput,
     ) -> Result<BacktestStatus, CommandError> {
-        self.validate_input(&input.path, input.from, input.to)?;
+        self.validate_input(&input.path, input.from, input.to)
+            .await?;
         if input.speed <= Decimal::ZERO {
             return Err(CommandError::new(
                 "invalid_replay_speed",
@@ -293,21 +279,19 @@ impl BacktestJobManager {
             speed: input.speed,
             latency_ms: 0,
         });
+        st.active = None;
+        st.last_status = None;
+        st.last_snapshot = None;
         Ok(BacktestStatus {
-            state: ReplayState::Idle,
-            job_id: None,
-            frames: 0,
-            time_ms: None,
-            error: None,
+            state: ReplayState::Ready,
             configured_initial_balance: Some(st.initial_balance),
-            job_initial_balance: None,
-            summary: None,
+            ..BacktestStatus::default()
         })
     }
 
-    fn validate_input(
+    async fn validate_input(
         &self,
-        path: &PathBuf,
+        path: &Path,
         from_ms: u64,
         to_ms: u64,
     ) -> Result<(), CommandError> {
@@ -317,13 +301,25 @@ impl BacktestJobManager {
                 format!("Input Parquet file not found: {}", path.display()),
             ));
         }
-        if to_ms <= from_ms {
+        if to_ms < from_ms {
             return Err(CommandError::new(
                 "invalid_time_range",
-                "End timestamp `to` must be strictly greater than `from`",
+                "End timestamp `to` must be at or after `from`",
             ));
         }
-        Ok(())
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            ReplayReader::open(&path, from_ms, to_ms)
+                .map(|_| ())
+                .map_err(|error| {
+                    CommandError::new(
+                        "invalid_replay_input",
+                        format!("{}: {error}", path.display()),
+                    )
+                })
+        })
+        .await
+        .map_err(|error| CommandError::new("invalid_replay_input", error.to_string()))?
     }
 
     async fn configure_balance(&self, balance: Decimal) -> Result<(), CommandError> {
@@ -480,12 +476,9 @@ impl BacktestJobManager {
         let Some(handle) = active else {
             return Ok(self.current_backtest_status().await);
         };
-        let status = handle.stop().await?;
-        let snap = handle.snapshot();
-        let mut st = self.state.lock().await;
-        st.last_status = Some(status.clone());
-        st.last_snapshot = Some(snap);
-        Ok(status)
+        // The handle already retains its terminal snapshot. A new input can replace it
+        // before this stop reply returns to its caller.
+        handle.stop().await
     }
 
     async fn active_handle(&self) -> Result<Arc<BacktestHostHandle>, CommandError> {
@@ -510,14 +503,13 @@ impl BacktestJobManager {
             return s;
         }
         BacktestStatus {
-            state: ReplayState::Idle,
-            job_id: None,
-            frames: 0,
-            time_ms: None,
-            error: None,
+            state: if self.environment == Environment::Replay && st.input.is_some() {
+                ReplayState::Ready
+            } else {
+                ReplayState::Idle
+            },
             configured_initial_balance: Some(st.initial_balance),
-            job_initial_balance: None,
-            summary: None,
+            ..BacktestStatus::default()
         }
     }
 
@@ -577,8 +569,24 @@ impl BacktestJobManager {
                 ..
             } => {
                 let effective = instrument.as_deref().or(instrument_query);
+                let target = target.as_str();
+                if let Some(query) = effective
+                    && matches!(
+                        target,
+                        "quote"
+                            | "balance"
+                            | "balances"
+                            | "positions"
+                            | "orders"
+                            | "history"
+                            | "order"
+                            | "fills"
+                    )
+                {
+                    validate_historical_instrument(&self.default_instrument, query)?;
+                }
                 let snap = self.latest_snapshot().await;
-                match target.as_str() {
+                match target {
                     "instrument" => {
                         let q = effective.ok_or_else(|| {
                             CommandError::new(
