@@ -16,6 +16,7 @@ mod platform;
 
 pub use platform::{
     LocalClient, LocalConnection, LocalListener, SyncLocalClient, connect, connect_sync,
+    endpoint_in_use,
 };
 
 use crate::protocol::Environment;
@@ -40,16 +41,8 @@ impl Endpoint {
 
     /// Isolates an IPC endpoint for subprocess tests or another local run.
     pub fn with_namespace(environment: Environment, namespace: &str) -> io::Result<Self> {
-        if namespace.is_empty()
-            || namespace.len() > 64
-            || !namespace
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch))
-        {
-            return Err(invalid_namespace());
-        }
-        let hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
-        Ok(Self(format!("{environment}-{}", &hash[..16])))
+        let hash = namespace_hash(namespace)?;
+        Ok(Self(format!("{environment}-{hash}")))
     }
 
     /// Reconstructs an endpoint from its exact validated wire name without re-prefixing or hashing.
@@ -71,6 +64,24 @@ impl Endpoint {
     pub fn name(&self) -> &str {
         &self.0
     }
+}
+
+pub(crate) fn namespace_hash(namespace: &str) -> io::Result<String> {
+    validate_namespace(namespace)?;
+    let hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
+    Ok(hash[..16].to_owned())
+}
+
+pub(crate) fn validate_namespace(namespace: &str) -> io::Result<()> {
+    if namespace.is_empty()
+        || namespace.len() > 64
+        || !namespace
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch))
+    {
+        return Err(invalid_namespace());
+    }
+    Ok(())
 }
 
 fn invalid_namespace() -> io::Error {
@@ -294,16 +305,61 @@ mod tests {
             Some("reply")
         );
 
+        assert!(endpoint_in_use(&endpoint).await.unwrap());
         assert!(LocalListener::bind(&endpoint).is_err());
         drop((server, client, listener));
         // The Windows I/O driver may need a scheduling turn to release overlapped handles.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while LocalListener::bind(&endpoint).is_err() {
+            while endpoint_in_use(&endpoint).await.unwrap()
+                || LocalListener::bind(&endpoint).is_err()
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("IPC endpoint was not released after the listener closed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn endpoint_in_use_returns_true_promptly_for_non_accepting_listener_with_queued_clients()
+    {
+        let namespace = format!("non-accepting-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+
+        // Queue connections without calling listener.accept().
+        let mut queued = Vec::new();
+        for _ in 0..4 {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), connect(&endpoint)).await
+            {
+                queued.push(stream);
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            endpoint_in_use(&endpoint),
+        )
+        .await
+        .expect("endpoint_in_use must not block on a non-accepting listener")
+        .unwrap();
+        assert!(busy);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "endpoint_in_use took too long: {:?}",
+            started.elapsed()
+        );
+
+        drop((queued, listener));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while endpoint_in_use(&endpoint).await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("endpoint should report free once listener is dropped");
     }
 
     #[test]

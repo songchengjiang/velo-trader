@@ -23,8 +23,9 @@ use velo_command::{
     ipc::{self, Endpoint, FRAME_VERSION, FrameError, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
         CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CommandError,
-        CommandResult, Environment, ExchangeResult, FundingPayment, InstrumentInfo, MarginSettings,
-        MarketEstimate, MarketProduct, PositionDetails, Reply, Request,
+        CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult, FundingPayment,
+        InstrumentInfo, IpcRequest, MarginSettings, MarketEstimate, MarketProduct, PositionDetails,
+        Reply, Request,
     },
 };
 
@@ -95,6 +96,48 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
     }
 }
 
+async fn accept_mock_command(
+    listener: &mut ipc::LocalListener,
+    environment: Environment,
+    simulate_legacy_daemon: bool,
+) -> (ipc::LocalConnection, Request) {
+    loop {
+        let mut stream = listener.accept().await.unwrap();
+        match read_frame::<_, IpcRequest>(&mut stream)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                let reply = if simulate_legacy_daemon {
+                    Reply::CommandError {
+                        error: CommandError::new("invalid_frame", "IPC frame payload is malformed"),
+                    }
+                } else {
+                    Reply::DaemonInfo {
+                        info: DaemonInfo {
+                            pid: std::process::id(),
+                            environment,
+                            execute_enabled: false,
+                            offline: true,
+                            book_feed: "l2Book".into(),
+                            log_path: None,
+                            max_order_notional: None,
+                            max_market_exposure: None,
+                            max_order_submit_rate: None,
+                            max_order_modify_rate: None,
+                            ws_action_inflight: None,
+                        },
+                    }
+                };
+                write_frame(&mut stream, &reply).await.unwrap();
+            }
+            IpcRequest::Command(request) => return (stream, request),
+            IpcRequest::Control(other) => panic!("unexpected control request in mock: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn paper_cli_waits_past_five_seconds_for_cancel_batch_status() {
     const EXPRESSION: &str = "cancel all for BTC";
@@ -108,8 +151,13 @@ async fn paper_cli_waits_past_five_seconds_for_cancel_batch_status() {
         .spawn()
         .unwrap();
 
-    let mut stream = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
-    let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
+    // Simulate an older daemon returning `invalid_frame` on DaemonInfo to verify fallback.
+    let (mut stream, request) = timeout(
+        WAIT,
+        accept_mock_command(&mut listener, Environment::Paper, true),
+    )
+    .await
+    .unwrap();
     assert_eq!(request.expression, EXPRESSION);
     tokio::time::sleep(Duration::from_millis(5250)).await;
     let served = write_frame(
@@ -304,8 +352,8 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             matches!(&exchange, Some(ExchangeResult::Fills(fills)) if fills.is_empty());
         cli.send(expression);
         timeout(WAIT, async {
-            let mut stream = listener.accept().await.unwrap();
-            let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
+            let (mut stream, request) =
+                accept_mock_command(&mut listener, Environment::Testnet, false).await;
             assert_eq!(request.expression, expression);
             let reply = Reply::CommandResult {
                 simulated,
@@ -520,8 +568,8 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
         }
         let command = *commands.last().unwrap();
         timeout(WAIT, async {
-            let mut stream = listener.accept().await.unwrap();
-            let request: Request = read_frame(&mut stream).await.unwrap().unwrap();
+            let (mut stream, request) =
+                accept_mock_command(&mut listener, Environment::Testnet, false).await;
             assert_eq!(request.expression, command);
             assert_eq!(request.instrument.as_deref(), expected);
             let reply = match confirmed {

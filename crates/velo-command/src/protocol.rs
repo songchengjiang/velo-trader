@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf, str::FromStr, time::Duration};
+use std::{ffi::OsStr, fmt, path::PathBuf, str::FromStr, time::Duration};
 
 use nautilus_model::{
     data::QuoteTick,
@@ -65,6 +65,99 @@ impl FromStr for Environment {
 #[error("unknown environment {0:?}. Expected paper, testnet, mainnet, replay, or backtest")]
 pub struct UnknownEnvironment(String);
 
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlRequest {
+    DaemonInfo,
+    Shutdown,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum IpcRequest {
+    Control(ControlRequest),
+    Command(Request),
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub environment: Environment,
+    pub execute_enabled: bool,
+    pub offline: bool,
+    pub book_feed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_notional: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_market_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_submit_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_modify_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_action_inflight: Option<usize>,
+}
+
+/// Encodes a local OS path into lossy UTF-8 for [`DaemonInfo::log_path`] so non-UTF-8 paths
+/// never fail JSON serialization.
+pub fn lossy_log_path(path: &OsStr) -> Option<String> {
+    (!path.is_empty()).then(|| path.to_string_lossy().into_owned())
+}
+
+/// Default Nautilus-format order submission/modification rate limit (`<limit>/<HH:MM:SS>`).
+pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
+
+/// Parses a positive risk-limit decimal string using the exact `rust_decimal::Decimal::from_str_exact`
+/// parser used by `velod` CLI flags (rejecting surrounding whitespace, scientific notation like
+/// `1e3`, and leading `_`).
+pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
+    Decimal::from_str_exact(input)
+        .ok()
+        .filter(|amount| *amount > Decimal::ZERO)
+}
+
+/// Validates a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) with a positive limit
+/// and positive total interval duration (matching `velod::live_host::validate_order_rate_limit`).
+pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let invalid = || {
+        format!(
+            "Invalid rate limit '{trimmed}' (expected <limit>/<HH:MM:SS> with positive limit and interval, e.g. {DEFAULT_ORDER_RATE_LIMIT})"
+        )
+    };
+    let (limit_str, interval) = trimmed.split_once('/').ok_or_else(invalid)?;
+    let limit = limit_str.parse::<usize>().map_err(|_| invalid())?;
+    if limit == 0 {
+        return Err(invalid());
+    }
+    let mut parts = interval.split(':');
+    let hours = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let minutes = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let seconds = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let interval_secs = hours
+        .checked_mul(3_600)
+        .and_then(|h| minutes.checked_mul(60).and_then(|m| h.checked_add(m)))
+        .and_then(|hm| hm.checked_add(seconds))
+        .filter(|&total| total > 0)
+        .ok_or_else(invalid)?;
+    let _ = interval_secs;
+    Ok(trimmed.to_owned())
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Request {
     pub expression: String,
@@ -84,6 +177,10 @@ pub enum Reply {
     CommandError {
         error: CommandError,
     },
+    DaemonInfo {
+        info: DaemonInfo,
+    },
+    ShutdownAck,
 }
 
 impl From<Result<CommandResult, CommandError>> for Reply {
@@ -669,5 +766,140 @@ mod tests {
         assert_eq!(body["instrument"], "dex:COIN");
         let decoded: Request = serde_json::from_value(body).unwrap();
         assert_eq!(decoded.instrument.as_deref(), Some("dex:COIN"));
+    }
+
+    #[test]
+    fn ipc_request_and_reply_extend_protocol_without_breaking_legacy_requests() {
+        let legacy = serde_json::json!({
+            "expression": "query quote",
+            "instrument": "BTC",
+            "workdir": "/tmp/work"
+        });
+        let decoded: IpcRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            IpcRequest::Command(Request { ref expression, .. }) if expression == "query quote"
+        ));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+
+        let info_req = IpcRequest::Control(ControlRequest::DaemonInfo);
+        let info_json = serde_json::to_value(&info_req).unwrap();
+        assert_eq!(info_json, serde_json::json!({"control": "daemon_info"}));
+        assert!(matches!(
+            serde_json::from_value::<IpcRequest>(info_json).unwrap(),
+            IpcRequest::Control(ControlRequest::DaemonInfo)
+        ));
+
+        let shutdown_req = IpcRequest::Control(ControlRequest::Shutdown);
+        let shutdown_json = serde_json::to_value(&shutdown_req).unwrap();
+        assert_eq!(shutdown_json, serde_json::json!({"control": "shutdown"}));
+        assert!(matches!(
+            serde_json::from_value::<IpcRequest>(shutdown_json).unwrap(),
+            IpcRequest::Control(ControlRequest::Shutdown)
+        ));
+
+        let info = DaemonInfo {
+            pid: 4242,
+            environment: Environment::Testnet,
+            execute_enabled: true,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: Some("/tmp/velod-testnet.log".into()),
+            max_order_notional: Some("5000".parse().unwrap()),
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: Some(24),
+        };
+        let reply = Reply::DaemonInfo { info: info.clone() };
+        let reply_json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply_json["event"], "daemon_info");
+        let Reply::DaemonInfo { info: decoded_info } = serde_json::from_value(reply_json).unwrap()
+        else {
+            panic!("expected daemon_info reply");
+        };
+        assert_eq!(decoded_info, info);
+
+        let ack_json = serde_json::to_value(Reply::ShutdownAck).unwrap();
+        assert_eq!(ack_json, serde_json::json!({"event": "shutdown_ack"}));
+        assert!(matches!(
+            serde_json::from_value::<Reply>(ack_json).unwrap(),
+            Reply::ShutdownAck
+        ));
+    }
+
+    #[test]
+    fn parse_risk_decimal_matches_velod_decimal_semantics() {
+        let thousand = parse_risk_decimal("1000").unwrap();
+        assert_eq!(parse_risk_decimal("1_000"), Some(thousand));
+        assert_eq!(parse_risk_decimal("1000.00"), Some(thousand));
+        assert_eq!(parse_risk_decimal("1_000.0_0"), Some(thousand));
+        assert_eq!(parse_risk_decimal(" 1000 "), None);
+        assert_eq!(parse_risk_decimal("1e3"), None);
+        assert_eq!(parse_risk_decimal("_1000"), None);
+        assert_eq!(parse_risk_decimal("0"), None);
+        assert_eq!(parse_risk_decimal("-100"), None);
+        assert_eq!(parse_risk_decimal("abc"), None);
+    }
+
+    #[test]
+    fn validate_order_rate_limit_checks_syntax_bounds_and_positive_duration() {
+        assert_eq!(
+            validate_order_rate_limit("100/00:00:01").unwrap(),
+            "100/00:00:01"
+        );
+        assert_eq!(
+            validate_order_rate_limit(" 400/00:01:30 ").unwrap(),
+            "400/00:01:30"
+        );
+        assert_eq!(
+            validate_order_rate_limit("100/00:00:60").unwrap(),
+            "100/00:00:60"
+        );
+        assert_eq!(
+            validate_order_rate_limit("100/00:60:00").unwrap(),
+            "100/00:60:00"
+        );
+        for bad in [
+            "bogus",
+            "0/00:00:01",
+            "100/00:00:00",
+            "100/00:01",
+            "100/00:00:01:00",
+        ] {
+            assert!(
+                validate_order_rate_limit(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_info_serializes_non_utf8_log_path_lossily() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(b"/tmp/velod-\xff-paper.log".to_vec());
+        let encoded = lossy_log_path(&raw).unwrap();
+        assert!(encoded.contains('\u{FFFD}'));
+        let info = DaemonInfo {
+            pid: 7,
+            environment: Environment::Paper,
+            execute_enabled: false,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: Some(encoded),
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+            ws_action_inflight: None,
+        };
+        let wire = serde_json::to_string(&Reply::DaemonInfo { info: info.clone() }).unwrap();
+        let Reply::DaemonInfo { info: decoded } = serde_json::from_str(&wire).unwrap() else {
+            panic!("expected daemon_info reply");
+        };
+        assert_eq!(decoded, info);
     }
 }

@@ -15,8 +15,8 @@ use velo_command::{
     dsl::{Action, CompiledCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, Environment,
-        ExchangeResult, InstrumentPage, Reply, Request,
+        CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, ControlRequest,
+        DaemonInfo, Environment, ExchangeResult, InstrumentPage, IpcRequest, Reply, Request,
     },
 };
 
@@ -29,6 +29,7 @@ use crate::{
 };
 
 const MAX_CONNECTIONS: usize = 32;
+const MAX_CONTROL_CONNECTIONS: usize = 8;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CANCEL_DETAILS: usize = 100;
 const MAX_CANCEL_MESSAGE_BYTES: usize = 400;
@@ -52,16 +53,20 @@ pub enum LocalBackend {
     OfflineUnavailable,
 }
 
-/// Runs the local IPC accept loop on the current `LocalSet` until `shutdown` resolves,
-/// then gracefully stops all TS strategies and drains in-flight IPC connections.
+/// Runs the local IPC accept loop on the current `LocalSet` until `shutdown` resolves or an
+/// IPC `Shutdown` control request arrives, then gracefully stops all TS strategies and drains
+/// in-flight IPC connections.
 pub async fn run(
-    mut listener: LocalListener,
+    listener: &mut LocalListener,
     environment: Environment,
     shutdown: impl Future<Output = io::Result<()>>,
     backend: LocalBackend,
     reports: Reports,
+    daemon_info: DaemonInfo,
 ) -> io::Result<()> {
-    let available = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let total_connection_slots = MAX_CONNECTIONS + MAX_CONTROL_CONNECTIONS;
+    let connection_permits = Arc::new(Semaphore::new(total_connection_slots));
+    let command_permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let supervisor_backend = match &backend {
         LocalBackend::Live {
             ctx,
@@ -80,21 +85,31 @@ pub async fn run(
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
     let (accepting, stop_accepting) = watch::channel(());
+    let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
+    let daemon_info = Arc::new(daemon_info);
     tokio::pin!(shutdown);
 
     let result = loop {
         tokio::select! {
             result = &mut shutdown => break result,
+            changed = ipc_shutdown_rx.changed() => {
+                if changed.is_err() || *ipc_shutdown_rx.borrow() {
+                    break Ok(());
+                }
+            }
             connection = listener.accept() => {
                 let stream = match connection {
                     Ok(stream) => stream,
                     Err(error) => break Err(error),
                 };
-                if let Ok(permit) = available.clone().try_acquire_owned() {
+                if let Ok(permit) = connection_permits.clone().try_acquire_owned() {
                     let backend = backend.clone();
                     let reports = reports.clone();
                     let supervisor = Rc::clone(&supervisor);
                     let stop_accepting = stop_accepting.clone();
+                    let daemon_info = Arc::clone(&daemon_info);
+                    let ipc_shutdown_tx = ipc_shutdown_tx.clone();
+                    let command_permits = Arc::clone(&command_permits);
                     tokio::task::spawn_local(async move {
                         let _permit = permit;
                         serve(
@@ -103,6 +118,9 @@ pub async fn run(
                             &backend,
                             &reports,
                             &supervisor,
+                            &daemon_info,
+                            &command_permits,
+                            ipc_shutdown_tx,
                             stop_accepting,
                         )
                         .await;
@@ -112,44 +130,81 @@ pub async fn run(
         }
     };
 
-    drop(listener);
     drop(accepting);
     if let LocalBackend::Historical(jobs) = &backend {
         jobs.shutdown_nonblocking();
     }
     supervisor.shutdown().await;
-    let _drained = available
-        .acquire_many(MAX_CONNECTIONS as u32)
+    let _drained = connection_permits
+        .acquire_many(total_connection_slots as u32)
         .await
         .map_err(io::Error::other)?;
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     mut stream: LocalConnection,
     environment: Environment,
     backend: &LocalBackend,
     reports: &Reports,
     supervisor: &VeloStrategySupervisor,
+    daemon_info: &DaemonInfo,
+    command_permits: &Semaphore,
+    ipc_shutdown_tx: watch::Sender<bool>,
     mut stop_accepting: watch::Receiver<()>,
 ) {
     let request = tokio::select! {
         biased;
         _ = stop_accepting.changed() => return,
-        request = timeout(FRAME_TIMEOUT, read_frame(&mut stream)) => request,
+        request = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream)) => request,
     };
 
-    let mut reply = match request {
-        Ok(Ok(Some(request))) => {
-            match dispatch_request(request, environment, backend, supervisor).await {
-                Ok((simulated, result)) => Reply::CommandResult { simulated, result },
-                Err(error) => Reply::CommandError { error },
-            }
+    let request = match request {
+        Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
+            let reply = Reply::DaemonInfo {
+                info: effective_daemon_info(daemon_info, backend),
+            };
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+            return;
         }
-        Ok(Err(error)) => Reply::CommandError {
-            error: frame_error(error),
-        },
+        Ok(Ok(Some(IpcRequest::Control(ControlRequest::Shutdown)))) => {
+            // Trigger graceful shutdown, acknowledge immediately, and exit serve() so the
+            // connection permit is dropped before `connection_permits.acquire_many(...)`.
+            let _ = ipc_shutdown_tx.send(true);
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
+            return;
+        }
+        Ok(Ok(Some(IpcRequest::Command(request)))) => request,
+        Ok(Err(error)) => {
+            let reply = Reply::CommandError {
+                error: frame_error(error),
+            };
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+            reports.send(Report::Command(reply));
+            return;
+        }
         Ok(Ok(None)) | Err(_) => return,
+    };
+
+    // Never park DSL commands waiting for a command permit while holding one of the reserved
+    // connection/control admission slots; reject overflow immediately so DaemonInfo/Shutdown
+    // remain guaranteed admission under full 32-command saturation.
+    let Ok(_command_permit) = command_permits.try_acquire() else {
+        let reply = Reply::CommandError {
+            error: CommandError::new(
+                "too_many_requests",
+                "velod is busy processing the maximum number of concurrent commands; retry shortly",
+            ),
+        };
+        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+        reports.send(Report::Command(reply));
+        return;
+    };
+
+    let mut reply = match dispatch_request(request, environment, backend, supervisor).await {
+        Ok((simulated, result)) => Reply::CommandResult { simulated, result },
+        Err(error) => Reply::CommandError { error },
     };
 
     if matches!(backend, LocalBackend::Live { .. }) {
@@ -167,6 +222,16 @@ async fn serve(
         };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
     }
+}
+
+fn effective_daemon_info(base: &DaemonInfo, backend: &LocalBackend) -> DaemonInfo {
+    let mut info = base.clone();
+    if let LocalBackend::Live { ctx, .. } = backend {
+        let settings = ctx.risk_gate.settings();
+        info.max_order_notional = settings.max_order_notional;
+        info.max_market_exposure = settings.max_market_exposure;
+    }
+    info
 }
 
 fn cancel_batch_mut(reply: &mut Reply) -> Option<&mut CancelBatchResult> {
@@ -314,7 +379,8 @@ async fn dispatch_request(
             if environment != Environment::Paper && !*execute_enabled {
                 // Read-only live market data mode (no `--execute`)
                 let simulated = environment != Environment::Mainnet;
-                let res = dispatch_readonly_live(ctx, result, environment, explicit_or_session).await?;
+                let res =
+                    dispatch_readonly_live(ctx, result, environment, explicit_or_session).await?;
                 return Ok((simulated, res));
             }
             if requires_explicit_instrument(&result.command) && explicit_or_session.is_none() {
@@ -387,7 +453,9 @@ fn dispatch_offline(
         } else {
             Err(CommandError::new(
                 "unknown_instrument",
-                format!("Unknown instrument {q:?}; run `query instruments` to see available markets"),
+                format!(
+                    "Unknown instrument {q:?}; run `query instruments` to see available markets"
+                ),
             ))
         }
     };
