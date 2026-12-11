@@ -3,9 +3,10 @@
 use std::{
     error::Error,
     fs::File,
+    future::Future,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitCode, Stdio},
+    process::{Child, Command, ExitCode, ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -13,11 +14,15 @@ use clap::{Parser, error::ErrorKind};
 use tokio::time::{Instant, sleep, timeout};
 use velo_command::{
     data_dir::{
-        DEFAULT_LOG_ROTATE_BYTES, acquire_daemon_launch_lock, daemon_log_path, ensure_private_dir,
-        open_private_append, rotate_log_if_needed, velo_data_dir,
+        DEFAULT_LOG_ROTATE_BYTES, acquire_daemon_launch_lock_in, current_ipc_namespace,
+        daemon_log_path_in, ensure_private_dir, open_private_append, rotate_log_if_needed,
+        velo_data_dir,
     },
     ipc::{Endpoint, FrameError, connect, endpoint_in_use, read_frame, write_frame},
-    protocol::{CommandError, ControlRequest, DaemonInfo, Environment, IpcRequest, Reply},
+    protocol::{
+        CommandError, ControlRequest, DaemonInfo, Environment, IpcRequest, Reply,
+        parse_risk_decimal,
+    },
 };
 
 use crate::output;
@@ -323,48 +328,6 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     args
 }
 
-/// Normalizes a positive/non-negative base-10 decimal string (including optional `_` thousand
-/// separators accepted by `Decimal::from_str_exact`) for exact value comparison
-/// (e.g., `"1_000"`, `"1000"`, `"1000.00"` all normalize to `"1000"`).
-fn normalize_decimal_str(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
-    if unsigned.is_empty() || unsigned.starts_with('-') {
-        return None;
-    }
-    let (int_raw, frac_raw) = match unsigned.split_once('.') {
-        Some((i, f)) => {
-            if f.contains('.') {
-                return None;
-            }
-            (i, f)
-        }
-        None => (unsigned, ""),
-    };
-    if !int_raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-        || !frac_raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-    {
-        return None;
-    }
-    let int_digits: String = int_raw.chars().filter(|&c| c != '_').collect();
-    let frac_digits: String = frac_raw.chars().filter(|&c| c != '_').collect();
-    if int_digits.is_empty() && frac_digits.is_empty() {
-        return None;
-    }
-    let int_trimmed = int_digits.trim_start_matches('0');
-    let int_norm = if int_trimmed.is_empty() {
-        "0"
-    } else {
-        int_trimmed
-    };
-    let frac_norm = frac_digits.trim_end_matches('0');
-    if frac_norm.is_empty() {
-        Some(int_norm.to_owned())
-    } else {
-        Some(format!("{int_norm}.{frac_norm}"))
-    }
-}
-
 /// Checks whether an already-running daemon matches the requested `velo start` configuration
 /// on `execute_enabled`, `offline`, `book_feed`, and any explicitly provided risk, rate,
 /// or in-flight flags.
@@ -394,12 +357,9 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
         conflicts.push("--clear-risk-limits (cannot be applied without restarting velod)".into());
     }
     if let Some(req_notional) = &requested.max_order_notional {
-        let req_norm = normalize_decimal_str(req_notional);
-        let run_norm = existing
-            .max_order_notional
-            .map(|d| normalize_decimal_str(&d.to_string()))
-            .flatten();
-        if req_norm.is_none() || req_norm != run_norm {
+        let matched = parse_risk_decimal(req_notional)
+            .is_some_and(|parsed| existing.max_order_notional == Some(parsed));
+        if !matched {
             conflicts.push(format!(
                 "--max-order-notional (running={}, requested={})",
                 existing
@@ -410,12 +370,9 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
         }
     }
     if let Some(req_exposure) = &requested.max_market_exposure {
-        let req_norm = normalize_decimal_str(req_exposure);
-        let run_norm = existing
-            .max_market_exposure
-            .map(|d| normalize_decimal_str(&d.to_string()))
-            .flatten();
-        if req_norm.is_none() || req_norm != run_norm {
+        let matched = parse_risk_decimal(req_exposure)
+            .is_some_and(|parsed| existing.max_market_exposure == Some(parsed));
+        if !matched {
             conflicts.push(format!(
                 "--max-market-exposure (running={}, requested={})",
                 existing
@@ -658,56 +615,108 @@ pub async fn ensure_ready_for_command(environment: Environment) -> Result<(), io
 }
 
 /// Serializes the final endpoint check + log rotation + detached spawn behind a cross-process
-/// advisory file lock, holding the lock until the spawned child either binds its IPC endpoint
-/// or exits early so concurrent launchers converge cleanly without spawning duplicate daemons.
+/// advisory file lock, holding the lock until the spawned child binds its IPC endpoint, exits
+/// early, or the unified startup deadline expires so concurrent launchers never spawn duplicate
+/// daemons or double-rotate logs.
 /// Returns `(probe, spawned_pid)` where `spawned_pid` is `Some(pid)` only when this process
 /// spawned the child itself.
 async fn spawn_or_converge(
     endpoint: &Endpoint,
     spec: &StartArgs,
 ) -> io::Result<(DaemonProbe, Option<u32>)> {
-    const BIND_WAIT_BUDGET: Duration = Duration::from_secs(3);
+    let data_dir = velo_data_dir()?;
+    let namespace = current_ipc_namespace()?;
+    spawn_or_converge_with_timeout(
+        endpoint,
+        spec,
+        &data_dir,
+        namespace.as_deref(),
+        DAEMON_READY_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+async fn spawn_or_converge_with_timeout(
+    endpoint: &Endpoint,
+    spec: &StartArgs,
+    data_dir: &Path,
+    namespace: Option<&str>,
+    ready_timeout: Duration,
+    velod_bin_override: Option<&Path>,
+) -> io::Result<(DaemonProbe, Option<u32>)> {
     const BIND_POLL_INTERVAL: Duration = Duration::from_millis(15);
+    let deadline = Instant::now() + ready_timeout;
 
     for attempt in 0..2 {
         let env = spec.environment;
-        let lock = tokio::task::spawn_blocking(move || acquire_daemon_launch_lock(env))
-            .await
-            .map_err(io::Error::other)??;
+        let lock_dir = data_dir.to_path_buf();
+        let lock_ns = namespace.map(str::to_owned);
+        let lock = tokio::task::spawn_blocking(move || {
+            acquire_daemon_launch_lock_in(&lock_dir, env, lock_ns.as_deref())
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(lock);
+            return Err(startup_timeout_error(env, ready_timeout, None, 0));
+        }
 
         if endpoint_in_use(endpoint).await? {
             drop(lock);
-            match wait_for_existing_ready(endpoint, env).await? {
+            match wait_for_existing_ready_with_timeout(endpoint, env, remaining).await? {
                 DaemonProbe::NotRunning if attempt == 0 => continue,
                 probe => return Ok((probe, None)),
             }
         }
 
-        let (mut child, log_path, log_start_offset) = spawn_detached_velod(spec)?;
+        let (mut child, log_path, log_start_offset) =
+            spawn_detached_velod_in(spec, data_dir, namespace, velod_bin_override)?;
         let spawned_pid = child.id();
 
-        // Keep holding the launch lock briefly until the child either binds its IPC endpoint
-        // or exits early so concurrent launchers see `endpoint_in_use == true` and avoid
-        // spawning duplicate daemons.
-        let bind_deadline = Instant::now() + BIND_WAIT_BUDGET;
-        while Instant::now() < bind_deadline {
+        // Keep holding the launch lock until the child binds its IPC endpoint, exits early, or
+        // the unified startup deadline expires so slow pre-bind children never let a concurrent
+        // launcher spawn a duplicate daemon or double-rotate logs.
+        let mut bound = false;
+        let mut exited = None;
+        loop {
             if endpoint_in_use(endpoint).await.unwrap_or(false) {
+                bound = true;
                 break;
             }
-            if child.try_wait()?.is_some() {
+            if let Some(status) = child.try_wait()? {
+                exited = Some(status);
                 break;
             }
-            sleep(BIND_POLL_INTERVAL).await;
+            let remaining_poll = deadline.saturating_duration_since(Instant::now());
+            if remaining_poll.is_zero() {
+                break;
+            }
+            sleep(BIND_POLL_INTERVAL.min(remaining_poll)).await;
         }
         drop(lock);
 
-        let info = wait_for_daemon_ready(
+        if !bound && exited.is_none() && Instant::now() >= deadline {
+            return Err(startup_timeout_error(
+                env,
+                ready_timeout,
+                Some(&log_path),
+                log_start_offset,
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let info = wait_for_daemon_ready_with_timeout(
             endpoint,
             Some(&mut child),
+            exited,
             Some(&log_path),
             log_start_offset,
             env,
-            DAEMON_READY_TIMEOUT,
+            remaining,
+            ready_timeout,
         )
         .await?;
         return Ok((info, Some(spawned_pid)));
@@ -719,20 +728,88 @@ async fn spawn_or_converge(
     )))
 }
 
+fn format_budget(duration: Duration) -> String {
+    if duration.subsec_nanos() == 0 {
+        format!("{} seconds", duration.as_secs())
+    } else {
+        format!("{duration:?}")
+    }
+}
+
+fn startup_timeout_error(
+    environment: Environment,
+    total_budget: Duration,
+    log_path: Option<&Path>,
+    log_start_offset: u64,
+) -> io::Error {
+    let tail = log_path
+        .map(|path| read_log_tail(path, log_start_offset))
+        .unwrap_or_default();
+    let mut message = format!(
+        "velod ({environment}) did not become ready within {}",
+        format_budget(total_budget)
+    );
+    if let Some(path) = log_path {
+        message.push_str(&format!("\nlog: {}", path.display()));
+    }
+    if !tail.is_empty() {
+        message.push_str(&format!("\n{tail}"));
+    }
+    io::Error::new(io::ErrorKind::TimedOut, message)
+}
+
 /// Probes an existing daemon; if the IPC endpoint is already bound and mid-startup
-/// (returning a transient probe error such as `TimedOut`, `UnexpectedEof`, `BrokenPipe`,
-/// `ConnectionReset`, or Windows `ERROR_PIPE_BUSY`), waits for it to become ready via
-/// [`wait_for_existing_ready`]. Returns `DaemonProbe::NotRunning` if no daemon is bound or if
-/// the starting daemon exits before becoming ready so callers can fall through cleanly to spawn.
+/// (returning a transient probe error such as `TimedOut`, `WouldBlock`, `UnexpectedEof`,
+/// `BrokenPipe`, `ConnectionReset`, Windows `ERROR_PIPE_BUSY`, or `ConnectionRefused` while
+/// `endpoint_in_use` is true on a full macOS/Unix accept queue), waits for it to become ready
+/// via [`wait_for_existing_ready_with_timeout`]. Returns `DaemonProbe::NotRunning` only when
+/// `endpoint_in_use` confirms no daemon is bound so callers can fall through cleanly to spawn.
 async fn probe_or_wait_for_existing(
     endpoint: &Endpoint,
     environment: Environment,
     initial_timeout: Duration,
 ) -> io::Result<DaemonProbe> {
-    match query_daemon_info(endpoint, initial_timeout).await {
-        Ok(probe) => Ok(probe),
+    probe_or_wait_for_existing_with(
+        environment,
+        initial_timeout,
+        DAEMON_READY_TIMEOUT,
+        |attempt_timeout| query_daemon_info(endpoint, attempt_timeout),
+        || endpoint_in_use(endpoint),
+    )
+    .await
+}
+
+async fn probe_or_wait_for_existing_with<ProbeFn, ProbeFut, InUseFn, InUseFut>(
+    environment: Environment,
+    initial_timeout: Duration,
+    max_wait: Duration,
+    mut probe_fn: ProbeFn,
+    mut in_use_fn: InUseFn,
+) -> io::Result<DaemonProbe>
+where
+    ProbeFn: FnMut(Duration) -> ProbeFut,
+    ProbeFut: Future<Output = io::Result<DaemonProbe>>,
+    InUseFn: FnMut() -> InUseFut,
+    InUseFut: Future<Output = io::Result<bool>>,
+{
+    match probe_fn(initial_timeout).await {
+        Ok(probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady)) => Ok(probe),
+        Ok(DaemonProbe::NotRunning) => {
+            if in_use_fn().await.unwrap_or(false) {
+                wait_for_existing_ready_with(environment, max_wait, probe_fn, in_use_fn).await
+            } else {
+                Ok(DaemonProbe::NotRunning)
+            }
+        }
+        Err(error) if is_not_running_error(&error) => {
+            if in_use_fn().await.unwrap_or(false) {
+                wait_for_existing_ready_with(environment, max_wait, probe_fn, in_use_fn).await
+            } else {
+                Ok(DaemonProbe::NotRunning)
+            }
+        }
         Err(error) if is_transient_startup_probe_error(&error) => {
-            wait_for_existing_ready(endpoint, environment).await
+            wait_for_existing_ready_with(environment, max_wait, probe_fn, in_use_fn).await
         }
         Err(error) => Err(error),
     }
@@ -741,35 +818,54 @@ async fn probe_or_wait_for_existing(
 /// Waits for an already-bound `velod` (e.g., mid-startup on a concurrent cold start) to reply
 /// to `DaemonInfo`. Returns `DaemonProbe::NotRunning` promptly if the endpoint disappears before
 /// replying so callers do not spin for the full 25s readiness budget.
-pub async fn wait_for_existing_ready(
-    endpoint: &Endpoint,
-    environment: Environment,
-) -> Result<DaemonProbe, io::Error> {
-    wait_for_existing_ready_with_timeout(endpoint, environment, DAEMON_READY_TIMEOUT).await
-}
-
 async fn wait_for_existing_ready_with_timeout(
     endpoint: &Endpoint,
     environment: Environment,
     max_wait: Duration,
 ) -> Result<DaemonProbe, io::Error> {
+    wait_for_existing_ready_with(
+        environment,
+        max_wait,
+        |attempt_timeout| query_daemon_info(endpoint, attempt_timeout),
+        || endpoint_in_use(endpoint),
+    )
+    .await
+}
+
+async fn wait_for_existing_ready_with<ProbeFn, ProbeFut, InUseFn, InUseFut>(
+    environment: Environment,
+    max_wait: Duration,
+    mut probe_fn: ProbeFn,
+    mut in_use_fn: InUseFn,
+) -> Result<DaemonProbe, io::Error>
+where
+    ProbeFn: FnMut(Duration) -> ProbeFut,
+    ProbeFut: Future<Output = io::Result<DaemonProbe>>,
+    InUseFn: FnMut() -> InUseFut,
+    InUseFut: Future<Output = io::Result<bool>>,
+{
     let deadline = Instant::now() + max_wait;
     let mut backoff = INITIAL_BACKOFF;
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            match query_daemon_info(endpoint, PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
+            match probe_fn(PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
                 Ok(probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady)) => {
                     return Ok(probe);
                 }
                 Ok(DaemonProbe::NotRunning) => {
-                    if !endpoint_in_use(endpoint).await.unwrap_or(false) {
+                    if !in_use_fn().await.unwrap_or(false) {
+                        return Ok(DaemonProbe::NotRunning);
+                    }
+                }
+                Err(error) if is_not_running_error(&error) => {
+                    if !in_use_fn().await.unwrap_or(false) {
                         return Ok(DaemonProbe::NotRunning);
                     }
                 }
                 Err(error) if is_transient_startup_probe_error(&error) => {
-                    if !endpoint_in_use(endpoint).await.unwrap_or(false) {
+                    if !in_use_fn().await.unwrap_or(false) {
                         return Ok(DaemonProbe::NotRunning);
                     }
                 }
@@ -779,13 +875,7 @@ async fn wait_for_existing_ready_with_timeout(
 
         let now = Instant::now();
         if now >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "velod ({environment}) did not become ready within {} seconds",
-                    max_wait.as_secs()
-                ),
-            ));
+            return Err(startup_timeout_error(environment, max_wait, None, 0));
         }
 
         sleep(backoff.min(deadline - now)).await;
@@ -841,7 +931,15 @@ pub async fn query_daemon_info(
     let result = timeout(attempt_timeout, async {
         let mut stream = match connect(endpoint).await {
             Ok(stream) => stream,
-            Err(error) if is_not_running_error(&error) => return Ok(DaemonProbe::NotRunning),
+            Err(error) if is_not_running_error(&error) => {
+                if endpoint_in_use(endpoint).await.unwrap_or(false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("velod IPC endpoint is busy ({error})"),
+                    ));
+                }
+                return Ok(DaemonProbe::NotRunning);
+            }
             Err(error) => return Err(error),
         };
         write_frame(
@@ -880,6 +978,71 @@ pub async fn query_daemon_info(
 }
 
 async fn send_shutdown(endpoint: &Endpoint, attempt_timeout: Duration) -> io::Result<bool> {
+    send_shutdown_with(
+        attempt_timeout,
+        |step_timeout| send_shutdown_attempt(endpoint, step_timeout),
+        || endpoint_in_use(endpoint),
+    )
+    .await
+}
+
+async fn send_shutdown_attempt(endpoint: &Endpoint, step_timeout: Duration) -> io::Result<bool> {
+    let attempt = timeout(step_timeout, async {
+        let mut stream = match connect(endpoint).await {
+            Ok(stream) => stream,
+            Err(error) if is_not_running_error(&error) => {
+                if endpoint_in_use(endpoint).await.unwrap_or(false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("velod IPC endpoint is busy ({error})"),
+                    ));
+                }
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        write_frame(&mut stream, &IpcRequest::Control(ControlRequest::Shutdown))
+            .await
+            .map_err(frame_to_io)?;
+        match read_frame::<_, Reply>(&mut stream)
+            .await
+            .map_err(frame_to_io)?
+        {
+            Some(Reply::ShutdownAck) => Ok(true),
+            Some(Reply::CommandError { error }) => Err(io::Error::other(error.to_string())),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "velod returned an unexpected reply to shutdown",
+            )),
+            // Never treat a clean EOF without ShutdownAck as an acknowledged shutdown.
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "velod closed the connection without sending shutdown_ack",
+            )),
+        }
+    })
+    .await;
+
+    match attempt {
+        Ok(inner) => inner,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for velod shutdown acknowledgement",
+        )),
+    }
+}
+
+async fn send_shutdown_with<AttemptFn, AttemptFut, InUseFn, InUseFut>(
+    attempt_timeout: Duration,
+    mut attempt_fn: AttemptFn,
+    mut in_use_fn: InUseFn,
+) -> io::Result<bool>
+where
+    AttemptFn: FnMut(Duration) -> AttemptFut,
+    AttemptFut: Future<Output = io::Result<bool>>,
+    InUseFn: FnMut() -> InUseFut,
+    InUseFut: Future<Output = io::Result<bool>>,
+{
     let deadline = Instant::now() + attempt_timeout;
     let mut backoff = INITIAL_BACKOFF;
     let mut last_error: Option<io::Error> = None;
@@ -895,53 +1058,30 @@ async fn send_shutdown(endpoint: &Endpoint, attempt_timeout: Duration) -> io::Re
             }));
         }
 
-        let attempt = timeout(PROBE_ATTEMPT_TIMEOUT.min(remaining), async {
-            let mut stream = match connect(endpoint).await {
-                Ok(stream) => stream,
-                Err(error) if is_not_running_error(&error) => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            write_frame(&mut stream, &IpcRequest::Control(ControlRequest::Shutdown))
-                .await
-                .map_err(frame_to_io)?;
-            match read_frame::<_, Reply>(&mut stream)
-                .await
-                .map_err(frame_to_io)?
-            {
-                Some(Reply::ShutdownAck) => Ok(true),
-                Some(Reply::CommandError { error }) => Err(io::Error::other(error.to_string())),
-                Some(_) => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "velod returned an unexpected reply to shutdown",
-                )),
-                // Never treat a clean EOF without ShutdownAck as an acknowledged shutdown.
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "velod closed the connection without sending shutdown_ack",
-                )),
+        match attempt_fn(PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {
+                if !in_use_fn().await.unwrap_or(false) {
+                    return Ok(false);
+                }
+                last_error = Some(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "velod IPC endpoint is busy during shutdown",
+                ));
             }
-        })
-        .await;
-
-        match attempt {
-            Ok(Ok(true)) => return Ok(true),
-            Ok(Ok(false)) => return Ok(false),
-            Ok(Err(error)) if is_transient_startup_probe_error(&error) => {
-                if !endpoint_in_use(endpoint).await.unwrap_or(true) {
+            Err(error) if is_not_running_error(&error) => {
+                if !in_use_fn().await.unwrap_or(false) {
+                    return Ok(false);
+                }
+                last_error = Some(error);
+            }
+            Err(error) if is_transient_startup_probe_error(&error) => {
+                if !in_use_fn().await.unwrap_or(true) {
                     return Ok(true);
                 }
                 last_error = Some(error);
             }
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                if !endpoint_in_use(endpoint).await.unwrap_or(true) {
-                    return Ok(true);
-                }
-                last_error = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for velod shutdown acknowledgement",
-                ));
-            }
+            Err(error) => return Err(error),
         }
 
         let now = Instant::now();
@@ -984,17 +1124,19 @@ async fn wait_for_endpoint_release(
     }
 }
 
-async fn wait_for_daemon_ready(
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_daemon_ready_with_timeout(
     endpoint: &Endpoint,
     mut child: Option<&mut Child>,
+    mut exited: Option<ExitStatus>,
     log_path: Option<&Path>,
     log_start_offset: u64,
     environment: Environment,
     max_wait: Duration,
+    total_budget: Duration,
 ) -> io::Result<DaemonProbe> {
     let deadline = Instant::now() + max_wait;
     let mut backoff = INITIAL_BACKOFF;
-    let mut exited = None;
 
     loop {
         if exited.is_none()
@@ -1011,7 +1153,9 @@ async fn wait_for_daemon_ready(
                     return Ok(probe);
                 }
                 Ok(DaemonProbe::NotRunning) => {}
-                Err(error) if is_transient_startup_probe_error(&error) => {}
+                Err(error)
+                    if is_transient_startup_probe_error(&error) || is_not_running_error(&error) => {
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1024,7 +1168,8 @@ async fn wait_for_daemon_ready(
         }
 
         if let Some(status) = exited {
-            // If another velod won the concurrent cold-start bind race, keep polling until it is ready.
+            // If another velod won the concurrent cold-start bind race (or endpoint is occupied),
+            // keep polling until it is ready.
             if !endpoint_in_use(endpoint).await.unwrap_or(false) {
                 let tail = log_path
                     .map(|path| read_log_tail(path, log_start_offset))
@@ -1042,20 +1187,12 @@ async fn wait_for_daemon_ready(
 
         let now = Instant::now();
         if now >= deadline {
-            let tail = log_path
-                .map(|path| read_log_tail(path, log_start_offset))
-                .unwrap_or_default();
-            let mut message = format!(
-                "velod ({environment}) did not become ready within {} seconds",
-                max_wait.as_secs()
-            );
-            if let Some(path) = log_path {
-                message.push_str(&format!("\nlog: {}", path.display()));
-            }
-            if !tail.is_empty() {
-                message.push_str(&format!("\n{tail}"));
-            }
-            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+            return Err(startup_timeout_error(
+                environment,
+                total_budget,
+                log_path,
+                log_start_offset,
+            ));
         }
 
         sleep(backoff.min(deadline - now)).await;
@@ -1063,11 +1200,18 @@ async fn wait_for_daemon_ready(
     }
 }
 
-fn spawn_detached_velod(spec: &StartArgs) -> io::Result<(Child, PathBuf, u64)> {
-    let velod_bin = resolve_velod_binary()?;
-    let data_dir = velo_data_dir()?;
-    ensure_private_dir(&data_dir)?;
-    let log_path = daemon_log_path(spec.environment)?;
+fn spawn_detached_velod_in(
+    spec: &StartArgs,
+    data_dir: &Path,
+    namespace: Option<&str>,
+    velod_bin_override: Option<&Path>,
+) -> io::Result<(Child, PathBuf, u64)> {
+    let velod_bin = match velod_bin_override {
+        Some(path) => path.to_path_buf(),
+        None => resolve_velod_binary()?,
+    };
+    ensure_private_dir(data_dir)?;
+    let log_path = daemon_log_path_in(data_dir, spec.environment, namespace)?;
     if let Some(parent) = log_path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -1436,13 +1580,29 @@ mod tests {
         base.execute = true;
         assert!(check_start_compatibility(&running, &base).is_ok());
 
-        // Normalized decimal matches (including `_` thousand separators) succeed.
-        assert_eq!(normalize_decimal_str("1_000"), Some("1000".into()));
-        assert_eq!(
-            normalize_decimal_str("1_000_000.5_0"),
-            Some("1000000.5".into())
+        // Exact rust_decimal::Decimal equality matches `1_000 == 1000 == 1000.00` while rejecting
+        // malformed `_1000` identically to cold-start clap parsing.
+        let running_thousand = DaemonInfo {
+            max_order_notional: Some("1000".parse().unwrap()),
+            ..running.clone()
+        };
+        for valid in ["1_000", "1000", "1000.00"] {
+            let mut matching = base.clone();
+            matching.max_order_notional = Some(valid.into());
+            assert!(
+                check_start_compatibility(&running_thousand, &matching).is_ok(),
+                "expected {valid:?} to match 1000"
+            );
+        }
+        let mut leading_underscore = base.clone();
+        leading_underscore.max_order_notional = Some("_1000".into());
+        assert!(
+            check_start_compatibility(&running_thousand, &leading_underscore)
+                .unwrap_err()
+                .to_string()
+                .contains("--max-order-notional"),
+            "malformed leading underscore `_1000` must be rejected on attach"
         );
-        assert_eq!(normalize_decimal_str("_"), None);
 
         let mut normalized_match = base.clone();
         normalized_match.max_order_notional = Some("1_00.00".into());
@@ -1811,5 +1971,178 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("older velod"), "{err}");
         let _listener = server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connection_refused_while_endpoint_in_use_retries_instead_of_returning_not_running() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let expected = DaemonInfo {
+            pid: 88888,
+            environment: Environment::Mainnet,
+            execute_enabled: true,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: Some(24),
+        };
+
+        // 1. Transient ConnectionRefused while endpoint_in_use == true retries until Ready.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_probe = Arc::clone(&attempts);
+        let ready_info = expected.clone();
+        let resolved = probe_or_wait_for_existing_with(
+            Environment::Mainnet,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            move |_| {
+                let n = attempts_probe.fetch_add(1, Ordering::Relaxed);
+                let info = ready_info.clone();
+                async move {
+                    if n < 2 {
+                        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                    } else {
+                        Ok(DaemonProbe::Ready(info))
+                    }
+                }
+            },
+            || async { Ok(true) },
+        )
+        .await
+        .expect("should retry ConnectionRefused when endpoint_in_use is true");
+        assert_eq!(resolved, DaemonProbe::Ready(expected));
+        assert!(attempts.load(Ordering::Relaxed) >= 3);
+
+        // 2. Persistent ConnectionRefused while endpoint_in_use stays true MUST time out and
+        //    NEVER return NotRunning (which would spawn a duplicate daemon).
+        let timed_out = probe_or_wait_for_existing_with(
+            Environment::Mainnet,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |_| async { Err(io::Error::from(io::ErrorKind::ConnectionRefused)) },
+            || async { Ok(true) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut);
+
+        // 3. send_shutdown also retries ConnectionRefused while endpoint_in_use == true instead
+        //    of falsely returning Ok(false) ("not running").
+        let stop_attempts = Arc::new(AtomicUsize::new(0));
+        let stop_probe = Arc::clone(&stop_attempts);
+        let stopped = send_shutdown_with(
+            Duration::from_secs(2),
+            move |_| {
+                let n = stop_probe.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n < 2 {
+                        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                    } else {
+                        Ok(true)
+                    }
+                }
+            },
+            || async { Ok(true) },
+        )
+        .await
+        .expect("send_shutdown should retry ConnectionRefused while endpoint is in use");
+        assert!(stopped);
+        assert!(stop_attempts.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_or_converge_enforces_strict_unified_ready_timeout_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = format!("cli-unified-budget-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+        let spec = auto_start_spec(Environment::Replay);
+
+        // Fixture script that prints a sentinel to stderr and stays alive >2s without binding IPC.
+        #[cfg(windows)]
+        let fixture = {
+            let path = dir.path().join("slow-never-bind.cmd");
+            std::fs::write(
+                &path,
+                "@echo off\r\necho pre-bind-timeout-sentinel >&2\r\nping -n 4 127.0.0.1 >nul\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            path
+        };
+        #[cfg(unix)]
+        let fixture = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("slow-never-bind.sh");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\necho pre-bind-timeout-sentinel >&2\nsleep 3\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // 1. Pre-bind timeout fails strictly within `ready_timeout` (no 3s + 25s overrun) and
+        //    includes the child's log tail.
+        let budget = Duration::from_millis(800);
+        let started = Instant::now();
+        let err = spawn_or_converge_with_timeout(
+            &endpoint,
+            &spec,
+            dir.path(),
+            Some(&ns),
+            budget,
+            Some(&fixture),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            err.to_string().contains("pre-bind-timeout-sentinel"),
+            "expected log tail in timeout error, got: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_millis(2000),
+            "total timeout wait must be strictly bounded by ready_timeout ({budget:?}), took {elapsed:?}"
+        );
+
+        // 2. When the endpoint binds midway through `ready_timeout` (400ms) and never answers
+        //    DaemonInfo, only the remaining budget is granted (total wait ~1000ms, NOT 400+1000ms).
+        let ns_mid = format!("cli-unified-midbind-{}", std::process::id());
+        let endpoint_mid = Endpoint::with_namespace(Environment::Replay, &ns_mid).unwrap();
+        let endpoint_bg = Endpoint::with_namespace(Environment::Replay, &ns_mid).unwrap();
+        let binder = tokio::spawn(async move {
+            sleep(Duration::from_millis(400)).await;
+            let listener = velo_command::ipc::LocalListener::bind(&endpoint_bg).unwrap();
+            sleep(Duration::from_millis(1200)).await;
+            drop(listener);
+        });
+
+        let mid_budget = Duration::from_millis(1000);
+        let started_mid = Instant::now();
+        let mid_err = spawn_or_converge_with_timeout(
+            &endpoint_mid,
+            &spec,
+            dir.path(),
+            Some(&ns_mid),
+            mid_budget,
+            Some(&fixture),
+        )
+        .await
+        .unwrap_err();
+        let elapsed_mid = started_mid.elapsed();
+        assert_eq!(mid_err.kind(), io::ErrorKind::TimedOut, "{mid_err}");
+        assert!(
+            elapsed_mid >= Duration::from_millis(900) && elapsed_mid < Duration::from_millis(1650),
+            "remaining readiness wait must share the single unified deadline ({mid_budget:?}), took {elapsed_mid:?}"
+        );
+        binder.await.unwrap();
     }
 }

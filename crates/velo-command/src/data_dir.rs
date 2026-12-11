@@ -144,11 +144,21 @@ pub fn daemon_lock_path_in(
 /// Acquires a cross-process advisory file lock serializing concurrent `velod` launches and log
 /// rotation for `environment`.
 pub fn acquire_daemon_launch_lock(environment: Environment) -> io::Result<File> {
-    let lock_path = daemon_lock_path(environment)?;
+    let data_dir = velo_data_dir()?;
+    let namespace = current_ipc_namespace()?;
+    acquire_daemon_launch_lock_in(&data_dir, environment, namespace.as_deref())
+}
+
+/// Deterministic helper acquiring the advisory launch lock under an explicit `data_dir` and
+/// optional `namespace`.
+pub fn acquire_daemon_launch_lock_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<File> {
+    let lock_path = daemon_lock_path_in(data_dir, environment, namespace)?;
+    ensure_private_dir(data_dir)?;
     if let Some(logs_dir) = lock_path.parent() {
-        if let Some(data_dir) = logs_dir.parent() {
-            ensure_private_dir(data_dir)?;
-        }
         ensure_private_dir(logs_dir)?;
     }
     let file = open_verified_private_file(&lock_path, false)?;

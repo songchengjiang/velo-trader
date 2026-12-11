@@ -239,6 +239,8 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
     );
     assert!(!info.offline);
     assert_eq!(info.book_feed, "l2Book");
+    assert_eq!(info.max_order_submit_rate, None);
+    assert_eq!(info.max_order_modify_rate, None);
     let expected_log = daemon_log_path_in(data_dir.path(), Environment::Replay, Some(&ns)).unwrap();
     assert_eq!(
         info.log_path.as_deref(),
@@ -400,6 +402,16 @@ export default {
     let paper_info = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
     let replay_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
     assert_ne!(paper_info.pid, replay_info.pid);
+    assert_eq!(
+        paper_info.max_order_submit_rate.as_deref(),
+        Some("100/00:00:01")
+    );
+    assert_eq!(
+        paper_info.max_order_modify_rate.as_deref(),
+        Some("100/00:00:01")
+    );
+    assert_eq!(replay_info.max_order_submit_rate, None);
+    assert_eq!(replay_info.max_order_modify_rate, None);
 
     // Two concurrent interactive paper clients share risk pause state & strategy list.
     let mut cli_a = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "paper"]);
@@ -471,6 +483,9 @@ export default {
         "{}",
         String::from_utf8_lossy(&restart_paper.stderr)
     );
+    let offline_paper_info = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
+    assert_eq!(offline_paper_info.max_order_submit_rate, None);
+    assert_eq!(offline_paper_info.max_order_modify_rate, None);
 }
 
 #[test]
@@ -546,6 +561,8 @@ fn mainnet_auto_start_never_passes_execute_and_offline_mainnet_reports_readonly(
     assert_eq!(info.environment, Environment::Mainnet);
     assert!(!info.execute_enabled);
     assert!(info.offline);
+    assert_eq!(info.max_order_submit_rate, None);
+    assert_eq!(info.max_order_modify_rate, None);
 }
 
 #[test]
@@ -1351,4 +1368,210 @@ async fn mid_wait_disappearing_listener_falls_through_to_fresh_velod_without_25s
         panic!("expected daemon_info reply from fresh velod");
     };
     assert_eq!(info.environment, Environment::Replay);
+}
+
+#[test]
+fn slow_pre_bind_concurrent_velo_start_holds_lock_past_3s_and_spawns_once() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("slow-prebind-start");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Replay]);
+
+    let log_path = daemon_log_path_in(data_dir.path(), Environment::Replay, Some(&ns)).unwrap();
+    let backup_path = rotated_log_path(&log_path);
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    fs::write(&backup_path, b"old-backup").unwrap();
+    let oversize = vec![b'S'; (DEFAULT_LOG_ROTATE_BYTES + 1536) as usize];
+    fs::write(&log_path, &oversize).unwrap();
+
+    let spawn_log = data_dir.path().join("slow-spawn-count.log");
+    let real_velod = env!("CARGO_BIN_EXE_velod");
+    #[cfg(windows)]
+    let wrapper_path = {
+        let path = data_dir.path().join("slow-bind-velod.cmd");
+        // `ping -n 5 127.0.0.1` delays ~4s (>3.5s) before launching velod and binding IPC.
+        fs::write(
+            &path,
+            format!(
+                "@echo off\r\necho spawn>>\"{}\"\r\nping -n 5 127.0.0.1 >nul\r\n\"{}\" %*\r\n",
+                spawn_log.display(),
+                real_velod
+            ),
+        )
+        .unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let wrapper_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data_dir.path().join("slow-bind-velod.sh");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho spawn >> \"{}\"\nsleep 3.6\nexec \"{}\" \"$@\"\n",
+                spawn_log.display(),
+                real_velod
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let barrier = Arc::clone(&barrier);
+        let ns = ns.clone();
+        let data_dir = data_dir.path().to_path_buf();
+        let wrapper = wrapper_path.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            velo_cmd(&ns, &data_dir)
+                .env("VELO_DAEMON_BIN", &wrapper)
+                .args(["start", "--environment", "replay"])
+                .stdin(Stdio::null())
+                .output()
+                .expect("run velo start")
+        }));
+    }
+
+    let mut outputs = Vec::new();
+    for handle in handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent slow-prebind velo start failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        outputs.push(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+
+    let winner = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
+    let expected_pid = format!("pid={}", winner.pid);
+    for out in &outputs {
+        assert!(
+            out.contains(&expected_pid),
+            "every concurrent starter must converge on {expected_pid}, got: {out}"
+        );
+    }
+
+    let spawns: Vec<String> = fs::read_to_string(&spawn_log)
+        .expect("spawn count log should exist")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        spawns.len(),
+        1,
+        "launch lock must remain held past 3s until slow child binds IPC, got: {spawns:?}"
+    );
+    assert_eq!(
+        fs::metadata(&backup_path).unwrap().len(),
+        oversize.len() as u64,
+        "slow pre-bind concurrent start must not double-rotate or clobber the .1 backup"
+    );
+    assert!(fs::metadata(&log_path).unwrap().len() < DEFAULT_LOG_ROTATE_BYTES);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_ipc_bind_does_not_create_empty_intent_db_or_bypass_legacy_guard() {
+    use velo_command::data_dir::intent_db_path_in;
+    use velo_command::ipc::LocalListener;
+
+    let data_dir = TempDir::new().unwrap();
+    let clean_cwd = TempDir::new().unwrap();
+    let legacy_cwd = TempDir::new().unwrap();
+    let ns = next_namespace("bind-fail-no-db");
+    let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+
+    // Occupy the testnet IPC endpoint so `velod` fails at LocalListener::bind.
+    let listener = LocalListener::bind(&endpoint).unwrap();
+    let expected_db = intent_db_path_in(data_dir.path(), Environment::Testnet, Some(&ns)).unwrap();
+
+    let ns_run = ns.clone();
+    let data_path = data_dir.path().to_path_buf();
+    let cwd_path = clean_cwd.path().to_path_buf();
+    let failed_bind = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_velod"))
+            .current_dir(&cwd_path)
+            .env("VELO_DATA_DIR", &data_path)
+            .env("VELO_IPC_NAMESPACE", &ns_run)
+            .env(
+                "HYPERLIQUID_TESTNET_PK",
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            )
+            .env(
+                "HYPERLIQUID_ACCOUNT_ADDRESS",
+                "0x0000000000000000000000000000000000000001",
+            )
+            .args(["--environment", "testnet", "--execute"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!failed_bind.status.success());
+    let stderr = String::from_utf8_lossy(&failed_bind.stderr);
+    assert!(
+        stderr.contains("ipc_setup_failed"),
+        "expected ipc_setup_failed when endpoint is occupied, got:\n{stderr}"
+    );
+    assert!(
+        !expected_db.exists(),
+        "failed IPC bind must NOT create a placeholder target DB at {}",
+        expected_db.display()
+    );
+    assert!(
+        !data_dir.path().join("state").exists(),
+        "failed IPC bind must NOT create the state directory"
+    );
+
+    // Release the occupied endpoint, place a legacy DB in legacy_cwd, and verify the guard still trips.
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while endpoint_in_use(&endpoint).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    fs::write(
+        legacy_cwd.path().join(".velo-testnet.sqlite3"),
+        b"legacy-sqlite",
+    )
+    .unwrap();
+    let ns_run2 = ns.clone();
+    let data_path2 = data_dir.path().to_path_buf();
+    let legacy_path = legacy_cwd.path().to_path_buf();
+    let guarded = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_velod"))
+            .current_dir(&legacy_path)
+            .env("VELO_DATA_DIR", &data_path2)
+            .env("VELO_IPC_NAMESPACE", &ns_run2)
+            .env(
+                "HYPERLIQUID_TESTNET_PK",
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            )
+            .env(
+                "HYPERLIQUID_ACCOUNT_ADDRESS",
+                "0x0000000000000000000000000000000000000001",
+            )
+            .args(["--environment", "testnet", "--execute"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!guarded.status.success());
+    let guarded_stderr = String::from_utf8_lossy(&guarded.stderr);
+    assert!(
+        guarded_stderr.contains("legacy_intent_db_migration_required"),
+        "expected legacy DB migration guard after failed bind, got:\n{guarded_stderr}"
+    );
+    assert!(!expected_db.exists());
 }

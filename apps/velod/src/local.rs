@@ -163,7 +163,7 @@ async fn serve(
     let request = match request {
         Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
             let reply = Reply::DaemonInfo {
-                info: daemon_info.clone(),
+                info: effective_daemon_info(daemon_info, backend),
             };
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
             return;
@@ -222,6 +222,16 @@ async fn serve(
         };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
     }
+}
+
+fn effective_daemon_info(base: &DaemonInfo, backend: &LocalBackend) -> DaemonInfo {
+    let mut info = base.clone();
+    if let LocalBackend::Live { ctx, .. } = backend {
+        let settings = ctx.risk_gate.settings();
+        info.max_order_notional = settings.max_order_notional;
+        info.max_market_exposure = settings.max_market_exposure;
+    }
+    info
 }
 
 fn cancel_batch_mut(reply: &mut Reply) -> Option<&mut CancelBatchResult> {

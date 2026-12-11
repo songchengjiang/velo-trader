@@ -106,6 +106,16 @@ pub fn lossy_log_path(path: &OsStr) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string_lossy().into_owned())
 }
 
+/// Parses a positive risk-limit decimal string using the exact `rust_decimal::Decimal` parser
+/// used by `velod` CLI flags.
+pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
+    input
+        .trim()
+        .parse::<Decimal>()
+        .ok()
+        .filter(|amount| *amount > Decimal::ZERO)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Request {
     pub expression: String,
@@ -774,6 +784,18 @@ mod tests {
             serde_json::from_value::<Reply>(ack_json).unwrap(),
             Reply::ShutdownAck
         ));
+    }
+
+    #[test]
+    fn parse_risk_decimal_matches_velod_decimal_semantics() {
+        let thousand = parse_risk_decimal("1000").unwrap();
+        assert_eq!(parse_risk_decimal("1_000"), Some(thousand));
+        assert_eq!(parse_risk_decimal("1000.00"), Some(thousand));
+        assert_eq!(parse_risk_decimal(" 1_000.0_0 "), Some(thousand));
+        assert_eq!(parse_risk_decimal("_1000"), None);
+        assert_eq!(parse_risk_decimal("0"), None);
+        assert_eq!(parse_risk_decimal("-100"), None);
+        assert_eq!(parse_risk_decimal("abc"), None);
     }
 
     #[cfg(unix)]

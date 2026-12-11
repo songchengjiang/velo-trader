@@ -506,3 +506,45 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
         })
         .await;
 }
+
+#[test]
+fn effective_daemon_info_reads_live_risk_gate_settings() {
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let host = velod::live_host::LiveNodeHost::build_paper_with_rates(
+        &registry,
+        nautilus_model::identifiers::TraderId::from("TRADER-PAPER"),
+        venue,
+        nautilus_model::types::Money::from("100000 USDC"),
+        true,
+        None,
+        Some(Decimal::from(2500)),
+        Some(Decimal::from(10_000)),
+        Some("100/00:00:01"),
+        Some("100/00:00:01"),
+    )
+    .unwrap();
+    let base = DaemonInfo {
+        pid: 123,
+        environment: Environment::Paper,
+        execute_enabled: false,
+        offline: true,
+        book_feed: "l2Book".into(),
+        log_path: None,
+        // Deliberately unset in static base to verify dynamic RiskAdmissionGate lookup.
+        max_order_notional: None,
+        max_market_exposure: None,
+        max_order_submit_rate: Some("100/00:00:01".into()),
+        max_order_modify_rate: Some("100/00:00:01".into()),
+        ws_action_inflight: None,
+    };
+    let effective = effective_daemon_info(
+        &base,
+        &LocalBackend::Live {
+            ctx: host.ctx,
+            execute_enabled: true,
+        },
+    );
+    assert_eq!(effective.max_order_notional, Some(Decimal::from(2500)));
+    assert_eq!(effective.max_market_exposure, Some(Decimal::from(10_000)));
+}

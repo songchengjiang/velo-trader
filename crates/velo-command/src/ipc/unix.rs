@@ -1,9 +1,11 @@
 use std::{
-    env, fs, io,
+    env,
+    fs::{self, TryLockError},
+    io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -16,9 +18,10 @@ pub type LocalClient = UnixStream;
 pub type LocalConnection = UnixStream;
 
 pub struct LocalListener {
-    socket: UnixListener,
+    socket: Option<UnixListener>,
     path: PathBuf,
     identity: (u64, u64),
+    lifetime_lock: Option<fs::File>,
 }
 
 impl LocalListener {
@@ -26,21 +29,24 @@ impl LocalListener {
     pub fn bind(endpoint: &Endpoint) -> io::Result<Self> {
         let path = socket_path(endpoint, true)?;
         let _binding = lock_socket_parent(&path)?;
+        let lifetime_lock = acquire_lifetime_lock(&path)?;
         remove_stale_socket(&path)?;
         let socket = UnixListener::bind(&path)?;
         let identity = socket_identity(&path)?;
         let listener = Self {
-            socket,
+            socket: Some(socket),
             path,
             identity,
+            lifetime_lock: Some(lifetime_lock),
         };
         fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o600))?;
         Ok(listener)
     }
 
     pub async fn accept(&mut self) -> io::Result<LocalConnection> {
+        let socket = self.socket.as_ref().expect("listener socket is active");
         loop {
-            let (connection, _) = self.socket.accept().await?;
+            let (connection, _) = socket.accept().await?;
             if verify_peer(&connection).is_ok() {
                 return Ok(connection);
             }
@@ -50,11 +56,14 @@ impl LocalListener {
 
 impl Drop for LocalListener {
     fn drop(&mut self) {
-        if let Ok(_binding) = lock_socket_parent(&self.path)
-            && socket_identity(&self.path).is_ok_and(|identity| identity == self.identity)
-        {
+        let _binding = lock_socket_parent(&self.path).ok();
+        drop(self.socket.take());
+        if socket_identity(&self.path).is_ok_and(|identity| identity == self.identity) {
             let _ = fs::remove_file(&self.path);
         }
+        // Release the exclusive lifetime lock before releasing `lock_socket_parent`.
+        // Intentionally do not unlink `<endpoint>.lock` to prevent flock unlink-inode races.
+        drop(self.lifetime_lock.take());
     }
 }
 
@@ -71,6 +80,11 @@ pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
+    if lifetime_lock_held(&path)? {
+        return Ok(true);
+    }
+    // Fall back to a bounded non-blocking connect probe only for legacy pre-PR4 daemons without
+    // a sibling `<endpoint>.lock` file.
     match tokio::time::timeout(
         std::time::Duration::from_millis(50),
         UnixStream::connect(&path),
@@ -136,6 +150,73 @@ fn lock_socket_parent(path: &Path) -> io::Result<fs::File> {
     let directory = fs::File::open(path.parent().expect("runtime socket has a parent"))?;
     directory.lock()?;
     Ok(directory)
+}
+
+fn lock_path_for_socket(socket_path: &Path) -> PathBuf {
+    socket_path.with_extension("lock")
+}
+
+/// Opens and exclusively locks `<endpoint>.lock` in the verified `0o700` socket directory so
+/// singleton ownership never relies on `connect()` under a full Unix/macOS accept queue.
+fn acquire_lifetime_lock(socket_path: &Path) -> io::Result<fs::File> {
+    let lock_path = lock_path_for_socket(socket_path);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)?;
+    let meta = lock_file.metadata()?;
+    if !meta.is_file() || meta.uid() != current_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC lifetime lockfile must be a regular file owned by the current user",
+        ));
+    }
+    lock_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(lock_file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "IPC endpoint is already locked by a live listener",
+        )),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Checks via a non-blocking shared `flock` whether a live `LocalListener` holds `<endpoint>.lock`.
+fn lifetime_lock_held(socket_path: &Path) -> io::Result<bool> {
+    let _binding = match lock_socket_parent(socket_path) {
+        Ok(binding) => binding,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let lock_path = lock_path_for_socket(socket_path);
+    let lock_file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let meta = lock_file.metadata()?;
+    if !meta.is_file() || meta.uid() != current_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC lifetime lockfile must be a regular file owned by the current user",
+        ));
+    }
+    match lock_file.try_lock_shared() {
+        Ok(()) => {
+            drop(lock_file);
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
@@ -232,5 +313,82 @@ fn probe_unix_socket_nonblocking(path: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Environment;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lifetime_lock_enforces_singleton_without_unlinking_under_non_accepting_backlog() {
+        let namespace = format!("unix-lock-singleton-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let path = listener.path.clone();
+        let identity = listener.identity;
+        let lock_path = lock_path_for_socket(&path);
+
+        assert!(path.exists());
+        assert!(lock_path.is_file());
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Queue connections without accepting so the kernel accept queue is busy.
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                UnixStream::connect(&path),
+            )
+            .await
+            {
+                queued.push(stream);
+            }
+        }
+
+        // Second bind MUST fail with AddrInUse via the lifetime lock without unlinking the socket.
+        let Err(duplicate) = LocalListener::bind(&endpoint) else {
+            panic!("second bind must fail with AddrInUse while lifetime lock is held");
+        };
+        assert_eq!(duplicate.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(socket_identity(&path).unwrap(), identity);
+        assert!(endpoint_in_use(&endpoint).await.unwrap());
+
+        drop((queued, listener));
+        assert!(!endpoint_in_use(&endpoint).await.unwrap());
+        assert!(!path.exists());
+        assert!(
+            lock_path.exists(),
+            "lifetime lockfile must stay on disk to prevent unlink-inode races"
+        );
+
+        // Re-binding succeeds cleanly after the previous listener dropped.
+        let rebound = LocalListener::bind(&endpoint).unwrap();
+        assert!(endpoint_in_use(&endpoint).await.unwrap());
+        drop(rebound);
+        assert!(!endpoint_in_use(&endpoint).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unlocked_stale_socket_is_cleaned_up_on_bind() {
+        let namespace = format!("unix-stale-cleanup-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+        let path = socket_path(&endpoint, true).unwrap();
+        let _ = fs::remove_file(&path);
+
+        // Create a stale socket left behind with no live listener or held lock.
+        let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(stale);
+        assert!(path.exists());
+        assert!(!endpoint_in_use(&endpoint).await.unwrap());
+
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        assert!(endpoint_in_use(&endpoint).await.unwrap());
+        drop(listener);
+        assert!(!endpoint_in_use(&endpoint).await.unwrap());
     }
 }

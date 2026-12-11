@@ -109,7 +109,7 @@ enum RunError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error(
-        "found legacy {environment} intent database at '{}' while '{}' does not exist; refusing to create an empty database and risk losing pending order recovery state. Move the legacy database (and any -wal/-shm files) to '{}' before restarting",
+        "found legacy {environment} intent database at '{}' while '{}' is missing or empty; refusing to create an empty database and risk losing pending order recovery state. Move the legacy database (and any -wal/-shm files) to '{}' before restarting",
         legacy_path.display(),
         target_path.display(),
         target_path.display()
@@ -220,13 +220,17 @@ fn resolve_live_intent_db_path(
     }
     let target_path = intent_db_path_in(data_dir, environment, namespace)
         .map_err(|e| RunError::InvalidConfig(format!("failed to resolve intent DB path: {e}")))?;
-    let target_exists = target_path.try_exists().map_err(|e| {
-        RunError::InvalidConfig(format!(
-            "failed to inspect intent DB {}: {e}",
-            target_path.display()
-        ))
-    })?;
-    if !target_exists && let Some(legacy_path) = legacy_cwd_intent_db_path(cwd, environment) {
+    let target_initialized = match std::fs::metadata(&target_path) {
+        Ok(meta) => meta.len() > 0,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(RunError::InvalidConfig(format!(
+                "failed to inspect intent DB {}: {e}",
+                target_path.display()
+            )));
+        }
+    };
+    if !target_initialized && let Some(legacy_path) = legacy_cwd_intent_db_path(cwd, environment) {
         let legacy_exists = legacy_path.try_exists().map_err(|e| {
             RunError::InvalidConfig(format!(
                 "failed to inspect legacy intent DB {}: {e}",
@@ -338,10 +342,12 @@ fn run(args: Args) -> Result<(), RunError> {
         None
     };
 
-    let live_intent_db_path = if args.execute && !args.offline && live_env.is_some() {
-        intent_db_path(args.environment)?
-    } else {
-        None
+    let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let uses_live_node = match args.environment {
+        Environment::Backtest | Environment::Replay => false,
+        Environment::Paper => !args.offline || paper_fixture_sim,
+        Environment::Testnet | Environment::Mainnet => !args.offline,
     };
 
     let daemon_info = DaemonInfo {
@@ -355,8 +361,8 @@ fn run(args: Args) -> Result<(), RunError> {
             .and_then(lossy_log_path),
         max_order_notional: args.max_order_notional,
         max_market_exposure: args.max_market_exposure,
-        max_order_submit_rate: Some(max_order_submit_rate.clone()),
-        max_order_modify_rate: Some(max_order_modify_rate.clone()),
+        max_order_submit_rate: uses_live_node.then(|| max_order_submit_rate.clone()),
+        max_order_modify_rate: uses_live_node.then(|| max_order_modify_rate.clone()),
         ws_action_inflight: (live_env.is_some() && args.execute).then_some(ws_action_limit),
     };
 
@@ -379,9 +385,6 @@ fn run(args: Args) -> Result<(), RunError> {
         .map_err(RunError::ShutdownSetup)?;
     let reporter = Reporter::start().map_err(RunError::Status)?;
     let reports = reporter.sender();
-
-    let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let local_set = LocalSet::new();
     let result = runtime.block_on(local_set.run_until(async {
@@ -478,6 +481,11 @@ fn run(args: Args) -> Result<(), RunError> {
                 }
 
                 let env = live_env.expect("live environment");
+                let live_intent_db_path = if args.execute {
+                    intent_db_path(args.environment)?
+                } else {
+                    None
+                };
                 let trader_id = TraderId::from(match args.environment {
                     Environment::Mainnet => "TRADER-MAINNET",
                     _ => "TRADER-TESTNET",
@@ -797,8 +805,25 @@ mod tests {
         assert!(namespaced.is_file());
         assert!(data_dir.join("state").is_dir());
 
-        // Migrated target DB + existing -wal/-shm sidecars pass and are normalized.
+        // Empty (0-byte) placeholder target file MUST STILL trip the legacy cwd guard!
         let target = data_dir.join("state").join("velo-testnet.sqlite3");
+        std::fs::write(&target, b"").unwrap();
+        let empty_err =
+            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
+                .unwrap_err();
+        assert_eq!(empty_err.code(), "legacy_intent_db_migration_required");
+
+        // An empty namespaced target placeholder also trips the legacy cwd guard.
+        let empty_ns_err = resolve_live_intent_db_path(
+            Environment::Testnet,
+            &data_dir,
+            Some("ci-test"),
+            &legacy_cwd,
+        )
+        .unwrap_err();
+        assert_eq!(empty_ns_err.code(), "legacy_intent_db_migration_required");
+
+        // Migrated non-empty target DB + existing -wal/-shm sidecars pass and are normalized.
         let target_wal = data_dir.join("state").join("velo-testnet.sqlite3-wal");
         let target_shm = data_dir.join("state").join("velo-testnet.sqlite3-shm");
         std::fs::write(&target, b"migrated").unwrap();
