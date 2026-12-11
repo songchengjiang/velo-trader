@@ -2104,6 +2104,7 @@ fn answer_backtest_query(
         StrategyQuery::Fills {
             from_ms, to_ms, ..
         } => {
+            validate_query_range(from_ms, to_ms)?;
             let mut fills = Vec::new();
             if let Some(c) = cache {
                 for order in c.orders(None, Some(&instrument.id()), None, None, None) {

@@ -514,6 +514,58 @@ export default VeloStrategy({
 }
 
 #[test]
+fn e2e_historical_fill_queries_validate_time_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("fill_ranges.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    const start = 1704083259443;
+    for (const range of [
+      { to_ms: start },
+      { from_ms: start + 1, to_ms: start },
+      { from_ms: 0 },
+      { from_ms: start, to_ms: 0 },
+      { from_ms: start, to_ms: start },
+      { from_ms: start },
+      {},
+    ]) {
+      try {
+        ctx.log(JSON.stringify(ctx.query.fills(range)));
+      } catch (error) {
+        ctx.log(error.code);
+      }
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    for environment in [Environment::Backtest, Environment::Replay] {
+        let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
+        let (_, start) = daemon.cli("strat start fill_ranges for btc");
+        assert_eq!(
+            start["result"]["exchange"]["data"][0]["recent_logs"],
+            serde_json::json!([
+                "invalid_argument",
+                "invalid_argument",
+                "invalid_argument",
+                "invalid_argument",
+                "[]",
+                "[]",
+                "[]",
+            ]),
+            "{environment}: {start}",
+        );
+        daemon.stop();
+    }
+}
+
+#[test]
 fn e2e_replay_can_pause_and_stop_with_extremely_slow_speed() {
     let dir = tempfile::tempdir().unwrap();
     let parquet = dir.path().join("slow.parquet");
