@@ -22,13 +22,17 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use nautilus_common::cache::database::CacheDatabaseAdapter;
+use nautilus_common::{
+    cache::database::CacheDatabaseAdapter, live::get_exec_event_sender, messages::ExecutionEvent,
+};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     data::QuoteTick,
     enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, TimeInForce, TradingState},
-    events::{AccountState, OrderEventAny},
+    events::{
+        AccountState, OrderCancelDenied, OrderEventAny, OrderExpired, OrderRejected, OrderTriggered,
+    },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue},
     instruments::Instrument,
     orders::{LimitOrder, OrderAny},
@@ -53,7 +57,7 @@ use velo_venues::{
 use velod::{
     bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     intent_db::VeloIntentDatabase,
-    live_host::{LiveNodeHost, LiveNodeHostConfig},
+    live_host::{LiveNodeContext, LiveNodeHost, LiveNodeHostConfig},
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
 
@@ -921,6 +925,13 @@ fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
             assert_eq!((batch.canceled, batch.rejected, batch.unknown, batch.not_sent), (0, 1, 0, 0), "{batch:?}");
             assert!(batch.items[0].message.as_deref().is_some_and(|reason| reason.contains("filled")), "{batch:?}");
 
+            for (status, message) in [
+                (OrderStatus::Rejected, "mock stop trigger rejected"),
+                (OrderStatus::Expired, "Order expired before cancellation was confirmed"),
+            ] {
+                check_cancel_all_after_terminal_event(&ctx, &state, status, message).await;
+            }
+
             let result = ctx.execute_manual_command(&order, Some("BTC")).await.unwrap();
             let Some(ExchangeResult::Order(placed)) = result.exchange else {
                 panic!("expected another accepted limit order");
@@ -985,6 +996,148 @@ fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
         http_task.abort();
         ws_task.abort();
     });
+}
+
+async fn check_cancel_all_after_terminal_event(
+    ctx: &LiveNodeContext,
+    state: &MockVenueState,
+    status: OrderStatus,
+    expected_reason: &str,
+) {
+    let command = parse_command("stop buy 0.1 at 52000 limit 52100").unwrap();
+    let result = ctx
+        .execute_manual_command(&command, Some("BTC"))
+        .await
+        .unwrap();
+    let Some(ExchangeResult::Order(placed)) = result.exchange else {
+        panic!("expected an accepted stop limit");
+    };
+    let cid = placed.client_order_id.unwrap();
+    let oid = placed.venue_order_id.as_str().parse().unwrap();
+    let strategy_id = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+    let query = parse_command(&format!("query order {}", placed.venue_order_id)).unwrap();
+    let wait_for_status = async |expected| {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let result = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
+                if matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(report))) if report.order_status == expected) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap_or_else(|_| panic!("order did not reach {expected}"));
+    };
+
+    state.reject_cancel_oid.store(oid, Ordering::Relaxed);
+    state.hold_cancel_reply.store(true, Ordering::Relaxed);
+    let cancel = parse_command("cancel all for BTC").unwrap();
+    let response = ctx.execute_manual_command(&cancel, Some("BTC"));
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => panic!("unexpected reply before venue request: {result:?}"),
+        ready = timeout(Duration::from_secs(3), state.cancel_reply_ready.notified()) => ready.unwrap(),
+    }
+
+    let sender = get_exec_event_sender();
+    let now = get_atomic_clock_realtime().get_time_ns();
+    if status == OrderStatus::Rejected {
+        let mut unrelated = OrderCancelDenied::new(
+            ctx.trader_id,
+            strategy_id,
+            placed.instrument_id,
+            cid,
+            "unrelated cancel".into(),
+            UUID4::new(),
+            now,
+            now,
+            Some(placed.venue_order_id),
+            Some(placed.account_id),
+        );
+        unrelated.causation_id = Some(UUID4::new());
+        sender
+            .send(ExecutionEvent::Order(OrderEventAny::CancelDenied(
+                unrelated,
+            )))
+            .unwrap();
+        sender
+            .send(ExecutionEvent::Order(OrderEventAny::Triggered(
+                OrderTriggered::new(
+                    ctx.trader_id,
+                    strategy_id,
+                    placed.instrument_id,
+                    cid,
+                    UUID4::new(),
+                    now,
+                    now,
+                    false,
+                    Some(placed.venue_order_id),
+                    Some(placed.account_id),
+                ),
+            )))
+            .unwrap();
+        tokio::select! {
+            biased;
+            result = &mut response => panic!("unexpected reply while order was still live: {result:?}"),
+            () = wait_for_status(OrderStatus::Triggered) => {},
+        }
+    }
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let event = if status == OrderStatus::Rejected {
+        OrderEventAny::Rejected(OrderRejected::new(
+            ctx.trader_id,
+            strategy_id,
+            placed.instrument_id,
+            cid,
+            placed.account_id,
+            expected_reason.into(),
+            UUID4::new(),
+            now,
+            now,
+            false,
+            false,
+        ))
+    } else {
+        OrderEventAny::Expired(OrderExpired::new(
+            ctx.trader_id,
+            strategy_id,
+            placed.instrument_id,
+            cid,
+            UUID4::new(),
+            now,
+            now,
+            false,
+            Some(placed.venue_order_id),
+            Some(placed.account_id),
+        ))
+    };
+    sender.send(ExecutionEvent::Order(event)).unwrap();
+    wait_for_status(status).await;
+    state
+        .open_orders
+        .lock()
+        .unwrap()
+        .retain(|order| order.oid != oid);
+    state.hold_cancel_reply.store(false, Ordering::Relaxed);
+    state.send_cancel_reply.notify_one();
+
+    let Some(ExchangeResult::CancelBatch(batch)) = response.await.unwrap().exchange else {
+        panic!("expected a cancel batch after the terminal order event");
+    };
+    assert_eq!(
+        (
+            batch.canceled,
+            batch.rejected,
+            batch.unknown,
+            batch.not_sent
+        ),
+        (0, 1, 0, 0),
+        "{batch:?}"
+    );
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].order_id, cid.as_str());
+    assert_eq!(batch.items[0].status, CancelBatchStatus::Rejected);
+    assert_eq!(batch.items[0].message.as_deref(), Some(expected_reason));
 }
 
 fn check_amend_size_targets_leaves_after_partial_fill() {

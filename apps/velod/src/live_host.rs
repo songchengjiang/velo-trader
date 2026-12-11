@@ -1780,29 +1780,48 @@ impl LiveNodeContext {
                 return;
             };
             let outcome = match event {
-                OrderEventAny::Canceled(_) => (CancelBatchStatus::Canceled, None),
-                // The engine applies a fill before publishing it and drops subsequent
-                // cancel rejections that cannot be applied to the terminal order.
-                OrderEventAny::Filled(_)
-                    if cache
-                        .borrow()
-                        .order(&cid)
-                        .is_some_and(|order| order.status() == OrderStatus::Filled) =>
-                {
-                    (
-                        CancelBatchStatus::Rejected,
-                        Some("Order filled before cancellation was confirmed".to_owned()),
-                    )
-                }
-                OrderEventAny::Expired(_) => (
-                    CancelBatchStatus::Rejected,
-                    Some("Order expired before cancellation was confirmed".to_owned()),
-                ),
                 OrderEventAny::CancelRejected(event) if event.causation_id == Some(*command_id) => {
                     (CancelBatchStatus::Rejected, Some(event.reason.to_string()))
                 }
                 OrderEventAny::CancelDenied(event) if event.causation_id == Some(*command_id) => {
                     (CancelBatchStatus::NotSent, Some(event.reason.to_string()))
+                }
+                OrderEventAny::Canceled(_)
+                | OrderEventAny::Expired(_)
+                | OrderEventAny::Filled(_)
+                | OrderEventAny::Rejected(_)
+                | OrderEventAny::Denied(_)
+                | OrderEventAny::FillVoided(_) => {
+                    // The engine applies lifecycle events before publishing them. A later
+                    // cancel rejection may be discarded once the order has become terminal.
+                    let cache = cache.borrow();
+                    let Some(order) = cache
+                        .order(&cid)
+                        .filter(|order| order.last_event() == event && order.is_closed())
+                    else {
+                        return;
+                    };
+                    match event {
+                        OrderEventAny::Canceled(canceled)
+                            if order.status() == OrderStatus::Canceled
+                                && canceled.causation_id.is_none_or(|id| id == *command_id) =>
+                        {
+                            (CancelBatchStatus::Canceled, None)
+                        }
+                        _ if order.status() == OrderStatus::Canceled => return,
+                        _ => {
+                            let reason = event.message().map_or_else(
+                                || {
+                                    format!(
+                                        "Order {} before cancellation was confirmed",
+                                        order.status().as_ref().to_ascii_lowercase()
+                                    )
+                                },
+                                |reason| reason.to_string(),
+                            );
+                            (CancelBatchStatus::Rejected, Some(reason))
+                        }
+                    }
                 }
                 _ => return,
             };
