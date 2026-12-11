@@ -29,6 +29,7 @@ use crate::{
 };
 
 const MAX_CONNECTIONS: usize = 32;
+const MAX_CONTROL_CONNECTIONS: usize = 8;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CANCEL_DETAILS: usize = 100;
 const MAX_CANCEL_MESSAGE_BYTES: usize = 400;
@@ -63,7 +64,9 @@ pub async fn run(
     reports: Reports,
     daemon_info: DaemonInfo,
 ) -> io::Result<()> {
-    let available = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let total_connection_slots = MAX_CONNECTIONS + MAX_CONTROL_CONNECTIONS;
+    let connection_permits = Arc::new(Semaphore::new(total_connection_slots));
+    let command_permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let supervisor_backend = match &backend {
         LocalBackend::Live {
             ctx,
@@ -99,13 +102,14 @@ pub async fn run(
                     Ok(stream) => stream,
                     Err(error) => break Err(error),
                 };
-                if let Ok(permit) = available.clone().try_acquire_owned() {
+                if let Ok(permit) = connection_permits.clone().try_acquire_owned() {
                     let backend = backend.clone();
                     let reports = reports.clone();
                     let supervisor = Rc::clone(&supervisor);
                     let stop_accepting = stop_accepting.clone();
                     let daemon_info = Arc::clone(&daemon_info);
                     let ipc_shutdown_tx = ipc_shutdown_tx.clone();
+                    let command_permits = Arc::clone(&command_permits);
                     tokio::task::spawn_local(async move {
                         let _permit = permit;
                         serve(
@@ -115,6 +119,7 @@ pub async fn run(
                             &reports,
                             &supervisor,
                             &daemon_info,
+                            &command_permits,
                             ipc_shutdown_tx,
                             stop_accepting,
                         )
@@ -130,8 +135,8 @@ pub async fn run(
         jobs.shutdown_nonblocking();
     }
     supervisor.shutdown().await;
-    let _drained = available
-        .acquire_many(MAX_CONNECTIONS as u32)
+    let _drained = connection_permits
+        .acquire_many(total_connection_slots as u32)
         .await
         .map_err(io::Error::other)?;
     result
@@ -145,6 +150,7 @@ async fn serve(
     reports: &Reports,
     supervisor: &VeloStrategySupervisor,
     daemon_info: &DaemonInfo,
+    command_permits: &Semaphore,
     ipc_shutdown_tx: watch::Sender<bool>,
     mut stop_accepting: watch::Receiver<()>,
 ) {
@@ -164,7 +170,7 @@ async fn serve(
         }
         Ok(Ok(Some(IpcRequest::Control(ControlRequest::Shutdown)))) => {
             // Trigger graceful shutdown, acknowledge immediately, and exit serve() so the
-            // connection permit is dropped before `available.acquire_many(MAX_CONNECTIONS)`.
+            // connection permit is dropped before `connection_permits.acquire_many(...)`.
             let _ = ipc_shutdown_tx.send(true);
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
             return;
@@ -179,6 +185,15 @@ async fn serve(
             return;
         }
         Ok(Ok(None)) | Err(_) => return,
+    };
+
+    let _command_permit = tokio::select! {
+        biased;
+        _ = stop_accepting.changed() => return,
+        acquired = timeout(FRAME_TIMEOUT, command_permits.acquire()) => match acquired {
+            Ok(Ok(permit)) => permit,
+            _ => return,
+        },
     };
 
     let mut reply = match dispatch_request(request, environment, backend, supervisor).await {
@@ -348,7 +363,8 @@ async fn dispatch_request(
             if environment != Environment::Paper && !*execute_enabled {
                 // Read-only live market data mode (no `--execute`)
                 let simulated = environment != Environment::Mainnet;
-                let res = dispatch_readonly_live(ctx, result, environment, explicit_or_session).await?;
+                let res =
+                    dispatch_readonly_live(ctx, result, environment, explicit_or_session).await?;
                 return Ok((simulated, res));
             }
             if requires_explicit_instrument(&result.command) && explicit_or_session.is_none() {
@@ -421,7 +437,9 @@ fn dispatch_offline(
         } else {
             Err(CommandError::new(
                 "unknown_instrument",
-                format!("Unknown instrument {q:?}; run `query instruments` to see available markets"),
+                format!(
+                    "Unknown instrument {q:?}; run `query instruments` to see available markets"
+                ),
             ))
         }
     };

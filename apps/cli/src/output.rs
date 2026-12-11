@@ -90,12 +90,7 @@ pub(crate) fn write_daemon_status(output: &mut impl Write, info: &DaemonInfo) ->
         ),
         field("Offline", info.offline),
         field("Book Feed", &info.book_feed),
-        field(
-            "Log Path",
-            info.log_path
-                .as_ref()
-                .map_or_else(|| "external".to_owned(), |p| p.display().to_string()),
-        ),
+        field("Log Path", info.log_path.as_deref().unwrap_or("external")),
     ];
     if let Some(rate) = &info.max_order_submit_rate {
         rows.push(field("Max Order Submit Rate", rate));
@@ -283,7 +278,14 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::OrderBatch(batch) => table(
             output,
             "Order Batch Receipt",
-            ["Instrument", "Accepted", "Filled", "Denied", "Rejected", "Unknown"],
+            [
+                "Instrument",
+                "Accepted",
+                "Filled",
+                "Denied",
+                "Rejected",
+                "Unknown",
+            ],
             [[
                 batch.instrument.to_string(),
                 batch.accepted.to_string(),

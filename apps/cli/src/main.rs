@@ -50,22 +50,22 @@ const STRATEGY_LIST_HELP: &str =
     about = "Enter commands for the local velod service",
     after_help = "Daemon control subcommands: velo start [OPTIONS], velo stop [--environment <ENV>], velo status [--environment <ENV>].\nRun velo help to list DSL commands or velo help replay for historical L2 replay."
 )]
-struct Options {
+pub(crate) struct Options {
     /// Select the velod environment (paper, testnet, mainnet, or replay).
-    #[arg(long, default_value_t)]
-    environment: Environment,
+    #[arg(long)]
+    pub(crate) environment: Option<Environment>,
 
     /// Select an instrument for this session or command.
     #[arg(long, value_name = "SYMBOL")]
-    instrument: Option<String>,
+    pub(crate) instrument: Option<String>,
 
     /// Use this workspace's strategies and indicators directories.
     #[arg(long, value_name = "PATH")]
-    workdir: Option<PathBuf>,
+    pub(crate) workdir: Option<PathBuf>,
 
     /// Send one command. Omit it to enter commands interactively.
     #[arg(trailing_var_arg = true, value_name = "COMMAND")]
-    command: Vec<String>,
+    pub(crate) command: Vec<String>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -92,6 +92,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Err(daemon::ControlParseOutcome::Error(error)) => return Err(error.into()),
     }
 
+    let environment = options.environment.unwrap_or_default();
     let workdir = if let Some(path) = options.workdir.as_deref() {
         let root = resolve_workdir(path).map_err(|error| {
             io::Error::new(
@@ -111,17 +112,17 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         if let Some(requested) = instrument.as_deref() {
             let expression = "query instrument";
             let reply = send_command(
-                options.environment,
+                environment,
                 expression,
                 Some(requested),
                 workdir,
-                command_timeout(options.environment, expression),
+                command_timeout(environment, expression),
             )
             .await?;
             let result = match reply {
                 Reply::CommandResult { result, .. } => result,
                 Reply::CommandError { error } => {
-                    return Err(terminal_command_error(options.environment, error).into());
+                    return Err(terminal_command_error(environment, error).into());
                 }
                 Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
                     return Err(io::Error::new(
@@ -133,10 +134,10 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             };
             instrument = Some(confirmed_instrument(result.exchange.as_ref())?.to_owned());
         }
-        Ok(run_session(options.environment, instrument, workdir).await?)
+        Ok(run_session(environment, instrument, workdir).await?)
     } else {
         if let Some(watch) = execute(
-            options.environment,
+            environment,
             &mut instrument,
             workdir,
             &options.command.join(" "),
@@ -150,7 +151,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 .transpose()?;
             run_watch(
                 watch,
-                options.environment,
+                environment,
                 instrument.as_deref(),
                 workdir,
                 &mut interrupt,
@@ -639,7 +640,10 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     {
         return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
     }
-    if matches!(compile(expression).map(|command| command.action), Ok(Action::CancelAll)) {
+    if matches!(
+        compile(expression).map(|command| command.action),
+        Ok(Action::CancelAll)
+    ) {
         return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5);
     }
     if environment == Environment::Paper {
@@ -817,51 +821,15 @@ async fn send_command(
         workdir: workdir.map(Path::to_path_buf),
     };
 
-    // Connect-first-then-spawn ("先连后启"): attach directly if velod is already running.
-    let mut stream = match connect(&endpoint).await {
-        Ok(stream) => stream,
-        Err(error) if daemon::is_not_running_error(&error) => {
-            if is_offline_incomplete_input(expression) || !daemon::supports_auto_start(environment)
-            {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("could not connect to velod: {error}"),
-                )
-                .into());
-            }
-            daemon::ensure_auto_started(environment).await?;
-            connect(&endpoint).await.map_err(|err| {
-                io::Error::new(err.kind(), format!("could not connect to velod: {err}"))
-            })?
-        }
-        Err(error)
-            if daemon::is_pipe_busy_error(&error) && daemon::supports_auto_start(environment) =>
-        {
-            if daemon::wait_for_existing_ready(&endpoint, environment)
-                .await?
-                .is_none()
-            {
-                if is_offline_incomplete_input(expression) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("could not connect to velod: {error}"),
-                    )
-                    .into());
-                }
-                daemon::ensure_auto_started(environment).await?;
-            }
-            connect(&endpoint).await.map_err(|err| {
-                io::Error::new(err.kind(), format!("could not connect to velod: {err}"))
-            })?
-        }
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("could not connect to velod: {error}"),
-            )
-            .into());
-        }
-    };
+    // Ensure application-level readiness via DaemonInfo before sending a normal DSL command
+    // (covers mid-startup bound velod, concurrent cold starts, auto-start, and legacy fallback).
+    if daemon::supports_auto_start(environment) && !is_offline_incomplete_input(expression) {
+        daemon::ensure_ready_for_command(environment).await?;
+    }
+
+    let mut stream = connect(&endpoint).await.map_err(|error| {
+        io::Error::new(error.kind(), format!("could not connect to velod: {error}"))
+    })?;
 
     timeout(command_timeout, async {
         write_frame(&mut stream, &request).await?;
@@ -892,7 +860,8 @@ mod tests {
     #[test]
     fn parses_default_and_explicit_routes_and_forwards_dsl() {
         let defaults = Options::try_parse_from(["velo"]).unwrap();
-        assert_eq!(defaults.environment, Environment::Paper);
+        assert_eq!(defaults.environment.unwrap_or_default(), Environment::Paper);
+        assert!(defaults.environment.is_none());
         assert!(defaults.instrument.is_none());
         assert!(defaults.workdir.is_none());
         assert!(defaults.command.is_empty());
@@ -902,7 +871,7 @@ mod tests {
 
         let options =
             Options::try_parse_from(["velo", "--environment", "testnet", "nuke", "--all"]).unwrap();
-        assert_eq!(options.environment, Environment::Testnet);
+        assert_eq!(options.environment, Some(Environment::Testnet));
         assert_eq!(options.command.join(" "), "nuke --all");
         let clear = Options::try_parse_from(["velo", "use", "--clear"]).unwrap();
         assert_eq!(clear.command.join(" "), "use --clear");
@@ -916,7 +885,7 @@ mod tests {
             "quote",
         ])
         .unwrap();
-        assert_eq!(mainnet.environment, Environment::Mainnet);
+        assert_eq!(mainnet.environment, Some(Environment::Mainnet));
         assert_eq!(mainnet.instrument.as_deref(), Some("ETH"));
         assert_eq!(mainnet.command.join(" "), "query quote");
         let scoped =

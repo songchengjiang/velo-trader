@@ -240,7 +240,10 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
     assert!(!info.offline);
     assert_eq!(info.book_feed, "l2Book");
     let expected_log = daemon_log_path_in(data_dir.path(), Environment::Replay, Some(&ns)).unwrap();
-    assert_eq!(info.log_path.as_deref(), Some(expected_log.as_path()));
+    assert_eq!(
+        info.log_path.as_deref(),
+        Some(expected_log.to_string_lossy().as_ref())
+    );
     assert!(
         expected_log.is_file(),
         "daemon log must exist at {}",
@@ -300,8 +303,14 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
         String::from_utf8_lossy(&stopped.stderr)
     );
     let endpoint = Endpoint::with_namespace(Environment::Replay, &ns).unwrap();
+    let still_in_use = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(endpoint_in_use(&endpoint))
+        .unwrap();
     assert!(
-        !endpoint_in_use(&endpoint).unwrap(),
+        !still_in_use,
         "endpoint should be released before velo stop returns"
     );
 
@@ -776,7 +785,7 @@ async fn shutdown_under_concurrent_active_connections_completes_without_deadlock
         elapsed < Duration::from_secs(5),
         "shutdown under concurrent connections took too long: {elapsed:?}"
     );
-    assert!(!endpoint_in_use(&endpoint).unwrap());
+    assert!(!endpoint_in_use(&endpoint).await.unwrap());
     drop((idle_streams, active));
 }
 
@@ -984,6 +993,148 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
     assert!(
         stderr_bad.contains("velo stop --environment testnet"),
         "{stderr_bad}"
+    );
+
+    // 3. Normal DSL command (`replay status`) against a listener delayed >600ms past
+    //    `PROBE_ATTEMPT_TIMEOUT` waits cleanly via DaemonInfo and succeeds without timing out.
+    let ns_dsl = next_namespace("delayed-dsl");
+    let endpoint_dsl = Endpoint::with_namespace(Environment::Replay, &ns_dsl).unwrap();
+    let mut dsl_listener = LocalListener::bind(&endpoint_dsl).unwrap();
+    let dsl_server = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let info_reply = Reply::DaemonInfo {
+            info: DaemonInfo {
+                pid: 444444,
+                environment: Environment::Replay,
+                execute_enabled: false,
+                offline: false,
+                book_feed: "l2Book".into(),
+                log_path: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+                ws_action_inflight: None,
+            },
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut served_info = false;
+        while Instant::now() < deadline {
+            let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), dsl_listener.accept()).await
+            else {
+                break;
+            };
+            match read_frame::<_, IpcRequest>(&mut stream).await {
+                Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo))) => {
+                    if write_frame(&mut stream, &info_reply).await.is_ok() {
+                        served_info = true;
+                    }
+                }
+                Ok(Some(IpcRequest::Command(req))) => {
+                    assert_eq!(req.expression, "replay status");
+                    let reply = Reply::CommandResult {
+                        simulated: false,
+                        result: velo_command::protocol::CommandResult {
+                            command: velo_command::dsl::compile("replay status").unwrap(),
+                            limit: None,
+                            quote: None,
+                            market_estimate: None,
+                            exchange: Some(velo_command::protocol::ExchangeResult::ReplayStatus(
+                                velo_command::protocol::ReplayStatus::default(),
+                            )),
+                        },
+                    };
+                    write_frame(&mut stream, &reply).await.unwrap();
+                    assert!(
+                        served_info,
+                        "DSL command should wait for DaemonInfo readiness first"
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("delayed listener never served both DaemonInfo and replay status");
+    });
+    let ns_dsl_cli = ns_dsl.clone();
+    let dir_dsl = data_dir.path().to_path_buf();
+    let dsl_out = tokio::task::spawn_blocking(move || {
+        run_velo(
+            &ns_dsl_cli,
+            &dir_dsl,
+            &["--environment", "replay", "replay status"],
+        )
+    })
+    .await
+    .unwrap();
+    dsl_server.await.unwrap();
+    assert!(
+        dsl_out.status.success(),
+        "normal DSL command against delayed listener failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&dsl_out.stdout),
+        String::from_utf8_lossy(&dsl_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dsl_out.stdout).contains("Replay idle"),
+        "{}",
+        String::from_utf8_lossy(&dsl_out.stdout)
+    );
+}
+
+#[test]
+fn concurrent_cold_start_serializes_log_rotation_with_existing_backup() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("concurrent-rotate");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Replay]);
+
+    let log_path = daemon_log_path_in(data_dir.path(), Environment::Replay, Some(&ns)).unwrap();
+    let backup_path = rotated_log_path(&log_path);
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+
+    // Pre-populate both an existing `.1` backup and an oversized (>10 MiB) active log.
+    fs::write(&backup_path, b"previous-backup-content").unwrap();
+    let oversize = vec![b'R'; (DEFAULT_LOG_ROTATE_BYTES + 2048) as usize];
+    fs::write(&log_path, &oversize).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let ns = ns.clone();
+        let data_dir = data_dir.path().to_path_buf();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            run_velo(
+                &ns,
+                &data_dir,
+                &["--environment", "replay", "replay status"],
+            )
+        }));
+    }
+    for handle in handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent cold-start with log rotation failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Replay idle"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    assert!(backup_path.is_file(), "rotated backup must be preserved");
+    assert_eq!(
+        fs::metadata(&backup_path).unwrap().len(),
+        oversize.len() as u64,
+        "rotated .1 backup must contain the exact pre-rotation >10 MiB log without clobbering"
+    );
+    assert!(
+        fs::metadata(&log_path).unwrap().len() < DEFAULT_LOG_ROTATE_BYTES,
+        "active log file should be freshly created after serialized rotation"
     );
 }
 

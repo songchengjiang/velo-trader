@@ -60,16 +60,21 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
     Ok(connection)
 }
 
-/// Checks whether a listener is currently bound to `endpoint` without blocking on retries.
-pub fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
+/// Checks whether a listener is currently bound to `endpoint` without blocking on a full accept queue.
+pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
     let path = match socket_path(endpoint, false) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    match std::os::unix::net::UnixStream::connect(&path) {
-        Ok(_) => Ok(true),
-        Err(error)
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        UnixStream::connect(&path),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(error))
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -77,8 +82,9 @@ pub fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
         {
             Ok(false)
         }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
-        Err(error) => Err(error),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Ok(true),
     }
 }
 

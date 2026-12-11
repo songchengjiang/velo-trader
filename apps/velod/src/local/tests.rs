@@ -225,6 +225,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
             };
+            let command_permits = Semaphore::new(MAX_CONNECTIONS);
             let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
             let mut stop_client = stop_client.unwrap();
             write_frame(&mut stop_client, &replay_request("replay stop"))
@@ -237,6 +238,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 &reports,
                 &supervisor,
                 &test_info,
+                &command_permits,
                 ipc_shutdown_tx.clone(),
                 stop_accepting.clone(),
             );
@@ -271,6 +273,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 &reports,
                 &supervisor,
                 &test_info,
+                &command_permits,
                 ipc_shutdown_tx,
                 stop_accepting,
             );
@@ -340,7 +343,7 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
                 execute_enabled: false,
                 offline: true,
                 book_feed: "l2Book".into(),
-                log_path: Some(std::path::PathBuf::from("velod-paper.log")),
+                log_path: Some("velod-paper.log".into()),
                 max_order_notional: None,
                 max_market_exposure: None,
                 max_order_submit_rate: Some("100/00:00:01".into()),
@@ -363,11 +366,10 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
                 }
             });
 
-            // Open multiple concurrent idle connections (holding semaphore permits) plus an active
-            // command connection while issuing DaemonInfo and Shutdown.
-            let mut idle_clients = Vec::new();
-            for _ in 0..8 {
-                idle_clients.push(connect(&endpoint).await.unwrap());
+            // Occupy ALL 32 DSL slots simultaneously to verify control requests are never starved.
+            let mut occupied_clients = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                occupied_clients.push(connect(&endpoint).await.unwrap());
             }
 
             let mut info_client = connect(&endpoint).await.unwrap();
@@ -377,7 +379,11 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
             )
             .await
             .unwrap();
-            let info_reply: Reply = read_frame(&mut info_client).await.unwrap().unwrap();
+            let info_reply: Reply = timeout(FRAME_TIMEOUT, read_frame(&mut info_client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             let Reply::DaemonInfo { info } = info_reply else {
                 panic!("expected daemon_info reply, got {info_reply:?}");
             };
@@ -387,7 +393,11 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
             write_frame(&mut cmd_client, &replay_request("query instruments"))
                 .await
                 .unwrap();
-            let cmd_reply: Reply = read_frame(&mut cmd_client).await.unwrap().unwrap();
+            let cmd_reply: Reply = timeout(FRAME_TIMEOUT, read_frame(&mut cmd_client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert!(matches!(cmd_reply, Reply::CommandResult { .. }));
 
             let mut shutdown_client = connect(&endpoint).await.unwrap();
@@ -404,10 +414,10 @@ async fn daemon_info_and_shutdown_complete_without_deadlock_under_concurrent_con
                 .unwrap();
             assert!(matches!(ack, Reply::ShutdownAck));
 
-            // Server must exit promptly without deadlocking on permits held by idle or shutdown clients.
+            // Server must exit promptly without deadlocking on permits held by 32 occupied clients.
             let run_result = timeout(FRAME_TIMEOUT, server).await.unwrap().unwrap();
             assert!(run_result.is_ok(), "{run_result:?}");
-            drop((idle_clients, info_client, cmd_client, shutdown_client));
+            drop((occupied_clients, info_client, cmd_client, shutdown_client));
         })
         .await;
 }

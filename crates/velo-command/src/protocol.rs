@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf, str::FromStr, time::Duration};
+use std::{ffi::OsStr, fmt, path::PathBuf, str::FromStr, time::Duration};
 
 use nautilus_model::{
     data::QuoteTick,
@@ -87,7 +87,7 @@ pub struct DaemonInfo {
     pub offline: bool,
     pub book_feed: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_path: Option<PathBuf>,
+    pub log_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order_notional: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,6 +98,12 @@ pub struct DaemonInfo {
     pub max_order_modify_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_action_inflight: Option<usize>,
+}
+
+/// Encodes a local OS path into lossy UTF-8 for [`DaemonInfo::log_path`] so non-UTF-8 paths
+/// never fail JSON serialization.
+pub fn lossy_log_path(path: &OsStr) -> Option<String> {
+    (!path.is_empty()).then(|| path.to_string_lossy().into_owned())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -746,7 +752,7 @@ mod tests {
             execute_enabled: true,
             offline: false,
             book_feed: "l2Book".into(),
-            log_path: Some(PathBuf::from("/tmp/velod-testnet.log")),
+            log_path: Some("/tmp/velod-testnet.log".into()),
             max_order_notional: Some("5000".parse().unwrap()),
             max_market_exposure: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
@@ -768,5 +774,34 @@ mod tests {
             serde_json::from_value::<Reply>(ack_json).unwrap(),
             Reply::ShutdownAck
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_info_serializes_non_utf8_log_path_lossily() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(b"/tmp/velod-\xff-paper.log".to_vec());
+        let encoded = lossy_log_path(&raw).unwrap();
+        assert!(encoded.contains('\u{FFFD}'));
+        let info = DaemonInfo {
+            pid: 7,
+            environment: Environment::Paper,
+            execute_enabled: false,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: Some(encoded),
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+            ws_action_inflight: None,
+        };
+        let wire = serde_json::to_string(&Reply::DaemonInfo { info: info.clone() }).unwrap();
+        let Reply::DaemonInfo { info: decoded } = serde_json::from_str(&wire).unwrap() else {
+            panic!("expected daemon_info reply");
+        };
+        assert_eq!(decoded, info);
     }
 }

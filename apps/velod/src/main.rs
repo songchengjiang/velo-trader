@@ -18,11 +18,11 @@ use thiserror::Error;
 use tokio::{runtime::Builder, sync::oneshot, task::LocalSet};
 use velo_command::{
     data_dir::{
-        current_ipc_namespace, ensure_private_dir, intent_db_path_in, legacy_cwd_intent_db_path,
-        velo_data_dir,
+        current_ipc_namespace, ensure_private_dir, ensure_private_file,
+        ensure_private_file_if_exists, intent_db_path_in, legacy_cwd_intent_db_path, velo_data_dir,
     },
     ipc::{Endpoint, LocalListener},
-    protocol::DaemonInfo,
+    protocol::{DaemonInfo, lossy_log_path},
 };
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT,
@@ -220,22 +220,55 @@ fn resolve_live_intent_db_path(
     }
     let target_path = intent_db_path_in(data_dir, environment, namespace)
         .map_err(|e| RunError::InvalidConfig(format!("failed to resolve intent DB path: {e}")))?;
-    if namespace.is_none()
-        && !target_path.exists()
-        && let Some(legacy_path) = legacy_cwd_intent_db_path(cwd, environment)
-        && legacy_path.exists()
-    {
-        return Err(RunError::LegacyIntentDb {
-            environment,
-            legacy_path,
-            target_path,
-        });
+    let target_exists = target_path.try_exists().map_err(|e| {
+        RunError::InvalidConfig(format!(
+            "failed to inspect intent DB {}: {e}",
+            target_path.display()
+        ))
+    })?;
+    if !target_exists && let Some(legacy_path) = legacy_cwd_intent_db_path(cwd, environment) {
+        let legacy_exists = legacy_path.try_exists().map_err(|e| {
+            RunError::InvalidConfig(format!(
+                "failed to inspect legacy intent DB {}: {e}",
+                legacy_path.display()
+            ))
+        })?;
+        if legacy_exists {
+            return Err(RunError::LegacyIntentDb {
+                environment,
+                legacy_path,
+                target_path,
+            });
+        }
     }
+    ensure_private_dir(data_dir).map_err(|e| {
+        RunError::InvalidConfig(format!(
+            "failed to create data directory {}: {e}",
+            data_dir.display()
+        ))
+    })?;
     if let Some(parent) = target_path.parent() {
         ensure_private_dir(parent).map_err(|e| {
             RunError::InvalidConfig(format!(
                 "failed to create state directory {}: {e}",
                 parent.display()
+            ))
+        })?;
+    }
+    ensure_private_file(&target_path).map_err(|e| {
+        RunError::InvalidConfig(format!(
+            "failed to prepare private intent DB {}: {e}",
+            target_path.display()
+        ))
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = target_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        ensure_private_file_if_exists(&sidecar_path).map_err(|e| {
+            RunError::InvalidConfig(format!(
+                "failed to secure intent DB sidecar {}: {e}",
+                sidecar_path.display()
             ))
         })?;
     }
@@ -318,8 +351,8 @@ fn run(args: Args) -> Result<(), RunError> {
         offline: args.offline,
         book_feed: book_feed_label(args.book_feed).to_owned(),
         log_path: std::env::var_os("VELO_DAEMON_LOG_PATH")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
+            .as_deref()
+            .and_then(lossy_log_path),
         max_order_notional: args.max_order_notional,
         max_market_exposure: args.max_market_exposure,
         max_order_submit_rate: Some(max_order_submit_rate.clone()),
@@ -715,44 +748,95 @@ mod tests {
     fn live_intent_db_uses_data_dir_and_guards_against_unmigrated_legacy_cwd_db() {
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path().join("data");
-        let cwd = root.path().join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
+        let legacy_cwd = root.path().join("work-with-legacy");
+        let clean_cwd = root.path().join("work-clean");
+        std::fs::create_dir_all(&legacy_cwd).unwrap();
+        std::fs::create_dir_all(&clean_cwd).unwrap();
 
         // Non-live environments do not use an intent DB.
         assert_eq!(
-            resolve_live_intent_db_path(Environment::Paper, &data_dir, None, &cwd).unwrap(),
+            resolve_live_intent_db_path(Environment::Paper, &data_dir, None, &legacy_cwd).unwrap(),
             None
         );
 
-        // Legacy file in cwd without new DB -> fail fast with migration guidance.
-        let legacy = cwd.join(".velo-testnet.sqlite3");
+        // Legacy file in cwd without target DB -> fail fast for BOTH default and namespaced runs.
+        let legacy = legacy_cwd.join(".velo-testnet.sqlite3");
         std::fs::write(&legacy, b"legacy-sqlite-sentinel").unwrap();
-        let err =
-            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &cwd).unwrap_err();
+
+        let err = resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
+            .unwrap_err();
         assert_eq!(err.code(), "legacy_intent_db_migration_required");
         let msg = err.to_string();
         assert!(msg.contains(".velo-testnet.sqlite3"), "{msg}");
         assert!(msg.contains("velo-testnet.sqlite3"), "{msg}");
         assert!(!data_dir.join("state").join("velo-testnet.sqlite3").exists());
 
-        // Namespaced test runs are isolated and not blocked by an unrelated cwd legacy DB.
-        let namespaced =
-            resolve_live_intent_db_path(Environment::Testnet, &data_dir, Some("ci-test"), &cwd)
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            namespaced,
-            data_dir.join("state").join("velo-testnet.ci-test.sqlite3")
-        );
+        // Namespaced launches MUST NOT bypass the legacy cwd guard when the target DB is absent.
+        let ns_err = resolve_live_intent_db_path(
+            Environment::Testnet,
+            &data_dir,
+            Some("ci-test"),
+            &legacy_cwd,
+        )
+        .unwrap_err();
+        assert_eq!(ns_err.code(), "legacy_intent_db_migration_required");
+        let expected_ns_target =
+            intent_db_path_in(&data_dir, Environment::Testnet, Some("ci-test")).unwrap();
+        assert!(!expected_ns_target.exists());
+
+        // With a clean cwd (no legacy DB), fresh namespaced DB is created privately.
+        let namespaced = resolve_live_intent_db_path(
+            Environment::Testnet,
+            &data_dir,
+            Some("ci-test"),
+            &clean_cwd,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(namespaced, expected_ns_target);
+        assert!(namespaced.is_file());
         assert!(data_dir.join("state").is_dir());
 
-        // Once migrated (target exists), startup succeeds normally.
+        // Migrated target DB + existing -wal/-shm sidecars pass and are normalized.
         let target = data_dir.join("state").join("velo-testnet.sqlite3");
+        let target_wal = data_dir.join("state").join("velo-testnet.sqlite3-wal");
+        let target_shm = data_dir.join("state").join("velo-testnet.sqlite3-shm");
         std::fs::write(&target, b"migrated").unwrap();
+        std::fs::write(&target_wal, b"wal").unwrap();
+        std::fs::write(&target_shm, b"shm").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&target, &target_wal, &target_shm] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
         let resolved =
-            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &cwd)
+            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
                 .unwrap()
                 .unwrap();
         assert_eq!(resolved, target);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(data_dir.join("state"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            for p in [&namespaced, &target, &target_wal, &target_shm] {
+                assert_eq!(
+                    std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
     }
 }

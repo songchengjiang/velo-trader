@@ -89,7 +89,7 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
 }
 
 /// Checks whether a listener is currently bound to `endpoint` without consuming a pipe instance.
-pub fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
+pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
     let owner_sid = current_sid()?;
     let name: Vec<u16> = pipe_name(endpoint, &owner_sid)
         .encode_utf16()
