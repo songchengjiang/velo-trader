@@ -1615,3 +1615,189 @@ fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
         ws_task.abort();
     });
 }
+
+#[test]
+fn mixed_single_and_batch_submissions_share_per_leg_submit_rate_limit() {
+    use tokio::sync::mpsc;
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("intents.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let mut cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        // Tight per-leg submit rate limit: 5 order legs per second shared across single + batch.
+        cfg.max_order_submit_rate = Some("5/00:00:01".to_owned());
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let sid = StrategyId::from("VELO-STRAT-RATE-LIMIT");
+            let (market_tx, _market_rx) = mpsc::channel(64);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            // 1. Submit 2 single orders -> uses 2/5 legs.
+            let single1 = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&single1, Some("BTC"))
+                .await
+                .expect("1st single order (1/5) must succeed");
+            let single2 = parse_command("limit buy 0.01 at 48010").unwrap();
+            ctx.execute_manual_command(&single2, Some("BTC"))
+                .await
+                .expect("2nd single order (2/5) must succeed");
+
+            // 2. Submit a 3-leg batch -> uses 2 + 3 = 5/5 legs (packs into 1 WS action).
+            let batch3 = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48110".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48120".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+            let res3 = ctx
+                .execute_strategy_batch(sid, &batch3, &btc)
+                .await
+                .expect("3-leg batch (5/5) must succeed");
+            assert_eq!(res3.accepted, 3);
+
+            let actions_at_cap = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(actions_at_cap, 3, "2 single + 1 batch = 3 WS order actions");
+
+            // 3. Next single order (6 > 5) AND next 2-leg batch (7 > 5) must both be denied
+            //    BEFORE reaching the venue!
+            let single3 = parse_command("limit buy 0.01 at 48020").unwrap();
+            let err_single = ctx
+                .execute_manual_command(&single3, Some("BTC"))
+                .await
+                .expect_err("6th leg in 1s window must be denied");
+            assert_eq!(err_single.code, "order_denied");
+            assert!(err_single.message.contains("Order submit rate limit exceeded"));
+
+            let batch2 = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48200".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48210".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+            let err_batch = ctx
+                .execute_strategy_batch(sid, &batch2, &btc)
+                .await
+                .expect_err("Over-limit batch must be denied by per-leg submit rate limit");
+            assert_eq!(err_batch.code, "order_denied");
+
+            let actions_after_denials = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(
+                actions_after_denials, actions_at_cap,
+                "Rate-limited orders/batches must not reach the venue"
+            );
+
+            // 4. Once the 1s sliding window expires, a 4-leg batch succeeds.
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
+            let batch4 = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48300".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48310".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48320".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48330".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+            let res4 = ctx
+                .execute_strategy_batch(sid, &batch4, &btc)
+                .await
+                .expect("4-leg batch must succeed after sliding window resets");
+            assert_eq!(res4.accepted, 4);
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}

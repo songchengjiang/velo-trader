@@ -12,9 +12,10 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use nautilus_common::cache::Cache;
@@ -52,6 +53,105 @@ struct RiskGateState {
     settings: AccountRiskSettings,
     /// In-flight or backtest-buffered opening reservations keyed by `(InstrumentId, ClientOrderId)`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
+    /// Optional per-order-leg sliding-window submit rate limiter shared across single orders,
+    /// brackets/scales, and batch `SubmitOrderList` submissions.
+    submit_rate_limiter: Option<OrderSubmitRateLimiter>,
+}
+
+#[derive(Debug)]
+struct OrderSubmitRateLimiter {
+    spec: String,
+    limit: usize,
+    window: Duration,
+    timestamps: VecDeque<Instant>,
+}
+
+impl OrderSubmitRateLimiter {
+    fn new(spec: &str) -> Result<Self, String> {
+        let (limit, window) = parse_order_rate_limit(spec)?;
+        Ok(Self {
+            spec: spec.trim().to_owned(),
+            limit,
+            window,
+            timestamps: VecDeque::with_capacity(limit.min(4096)),
+        })
+    }
+
+    fn try_acquire(&mut self, legs: usize, now: Instant) -> Result<(), CommandError> {
+        if legs == 0 {
+            return Ok(());
+        }
+        while let Some(&oldest) = self.timestamps.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        let active = self.timestamps.len();
+        if active.saturating_add(legs) > self.limit {
+            return Err(CommandError::new(
+                "order_denied",
+                format!(
+                    "Order submit rate limit exceeded ({}, counted per order leg): requested {} leg(s), {} already used in current window",
+                    self.spec, legs, active
+                ),
+            ));
+        }
+        for _ in 0..legs {
+            self.timestamps.push_back(now);
+        }
+        Ok(())
+    }
+}
+
+/// Parses a Nautilus-format rate limit string (`<limit>/<HH:MM:SS>`) into `(limit, window)`.
+///
+/// # Errors
+///
+/// Returns an error string if the format, count, or duration is invalid.
+pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration), String> {
+    let trimmed = input.trim();
+    let Some((limit_str, interval_str)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "Invalid rate limit {trimmed:?}: expected `<limit>/<HH:MM:SS>`, e.g. `100/00:00:01`"
+        ));
+    };
+    let limit = limit_str
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("Invalid rate limit count in {trimmed:?}: expected positive integer"))?;
+    let parts: Vec<&str> = interval_str.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "Invalid rate limit interval in {trimmed:?}: expected `HH:MM:SS`, e.g. `00:00:01`"
+        ));
+    }
+    let hours: u64 = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid hours in rate limit {trimmed:?}"))?;
+    let mins: u64 = parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid minutes in rate limit {trimmed:?}"))?;
+    let secs: u64 = parts[2]
+        .parse()
+        .map_err(|_| format!("Invalid seconds in rate limit {trimmed:?}"))?;
+    if mins >= 60 || secs >= 60 {
+        return Err(format!(
+            "Invalid minutes/seconds in rate limit {trimmed:?}: expected 00..59"
+        ));
+    }
+    let total_secs = hours
+        .saturating_mul(3600)
+        .saturating_add(mins.saturating_mul(60))
+        .saturating_add(secs);
+    if total_secs == 0 {
+        return Err(format!(
+            "Invalid rate limit interval in {trimmed:?}: duration must be > 00:00:00"
+        ));
+    }
+    Ok((limit, Duration::from_secs(total_secs)))
 }
 
 impl RiskAdmissionGate {
@@ -67,6 +167,7 @@ impl RiskAdmissionGate {
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
                 reservations: HashMap::new(),
+                submit_rate_limiter: None,
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
         })
@@ -87,9 +188,27 @@ impl RiskAdmissionGate {
                     max_market_exposure,
                 },
                 reservations: HashMap::new(),
+                submit_rate_limiter: None,
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Configures the shared per-order-leg submit rate limit (`<limit>/<HH:MM:SS>`).
+    ///
+    /// Both single orders (1 leg) and batch `SubmitOrderList` submissions (`N` legs) share this
+    /// sliding-window quota so batch submission cannot bypass `max_order_submit_rate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `spec` is not a valid `<limit>/<HH:MM:SS>` rate limit.
+    pub fn set_order_submit_rate(&self, spec: &str) -> Result<(), String> {
+        let limiter = OrderSubmitRateLimiter::new(spec)?;
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .submit_rate_limiter = Some(limiter);
+        Ok(())
     }
 
     /// Registers a venue `opening_gate` that will mirror `halt` / `resume`.
@@ -221,92 +340,118 @@ impl RiskAdmissionGate {
             .remove(client_order_id);
     }
 
-    /// Checks a batch of proposed orders against `paused`, `max_order_notional`, and
-    /// `max_market_exposure` (reading live positions & open orders from `Cache`), and
-    /// atomically reserves their opening notional on admission.
+    /// Checks a batch of proposed orders against `paused`, `max_order_notional`,
+    /// `max_market_exposure`, and the per-order-leg submit rate limit (defaulting leg count to
+    /// `orders.len()`), and atomically reserves their opening notional on admission.
     ///
     /// # Errors
     ///
     /// Returns a [`CommandError`] with code `"risk_paused"`, `"risk_order_limit"`,
-    /// `"risk_market_limit"`, or `"risk_price_unbounded"`.
+    /// `"risk_market_limit"`, `"risk_price_unbounded"`, or `"order_denied"`.
     pub fn admit(
         &self,
         cache: &Cache,
         orders: &[ProposedRiskOrder],
+    ) -> Result<(), CommandError> {
+        self.admit_with_leg_count(cache, orders, orders.len())
+    }
+
+    /// Checks proposed orders against risk limits and enforces the shared per-order-leg submit
+    /// rate limit for `total_legs` (counting every leg of single orders, brackets, scales, and
+    /// `SubmitOrderList` batches, including `reduce_only` legs).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CommandError`] with code `"risk_paused"`, `"risk_order_limit"`,
+    /// `"risk_market_limit"`, `"risk_price_unbounded"`, or `"order_denied"`.
+    pub fn admit_with_leg_count(
+        &self,
+        cache: &Cache,
+        orders: &[ProposedRiskOrder],
+        total_legs: usize,
     ) -> Result<(), CommandError> {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         let settings = guard.settings.clone();
 
         let opening_orders: Vec<&ProposedRiskOrder> =
             orders.iter().filter(|o| !o.reduce_only).collect();
-        if opening_orders.is_empty() {
-            return Ok(());
-        }
 
-        if settings.paused {
-            return Err(CommandError::new(
-                "risk_paused",
-                "Opening orders are paused for this account. Use 'resume' to resume opening.",
-            ));
-        }
-
-        // Per-order notional check
-        if let Some(limit) = settings.max_order_notional {
-            for order in &opening_orders {
-                let notional = order.notional.ok_or_else(|| {
-                    CommandError::new(
-                        "risk_price_unbounded",
-                        "Opening order has no bounded notional price for risk check",
-                    )
-                })?;
-                if notional > limit {
-                    return Err(CommandError::new(
-                        "risk_order_limit",
-                        format!("Order notional {notional} exceeds the per-order limit {limit}"),
-                    ));
-                }
-            }
-        }
-
-        // Per-market gross exposure check: observed (positions + open orders) + reserved + proposed <= limit
-        if let Some(limit) = settings.max_market_exposure {
-            let mut proposed_by_inst: HashMap<InstrumentId, Decimal> = HashMap::new();
-            for order in &opening_orders {
-                let notional = order.notional.ok_or_else(|| {
-                    CommandError::new(
-                        "risk_price_unbounded",
-                        "Opening order has no bounded notional price for exposure check",
-                    )
-                })?;
-                let entry = proposed_by_inst.entry(order.instrument_id).or_insert(Decimal::ZERO);
-                *entry = entry.checked_add(notional).ok_or_else(|| {
-                    CommandError::new("risk_unavailable", "Proposed market exposure overflow")
-                })?;
+        if !opening_orders.is_empty() {
+            if settings.paused {
+                return Err(CommandError::new(
+                    "risk_paused",
+                    "Opening orders are paused for this account. Use 'resume' to resume opening.",
+                ));
             }
 
-            for (instrument_id, proposed) in proposed_by_inst {
-                let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
-                let reserved: Decimal = guard
-                    .reservations
-                    .iter()
-                    .filter(|(cid, (inst, _))| *inst == instrument_id && !active_cids.contains(*cid))
-                    .map(|(_, (_, notional))| *notional)
-                    .fold(Decimal::ZERO, |acc, v| acc + v);
-                let total = observed
-                    .checked_add(reserved)
-                    .and_then(|v| v.checked_add(proposed))
-                    .ok_or_else(|| {
-                        CommandError::new("risk_unavailable", "Market exposure overflow")
+            // Per-order notional check
+            if let Some(limit) = settings.max_order_notional {
+                for order in &opening_orders {
+                    let notional = order.notional.ok_or_else(|| {
+                        CommandError::new(
+                            "risk_price_unbounded",
+                            "Opening order has no bounded notional price for risk check",
+                        )
                     })?;
-                if total > limit {
-                    return Err(CommandError::new(
-                        "risk_market_limit",
-                        format!(
-                            "Market exposure exceeds {limit} (venue {observed}, reserved {reserved}, new {proposed})"
-                        ),
-                    ));
+                    if notional > limit {
+                        return Err(CommandError::new(
+                            "risk_order_limit",
+                            format!("Order notional {notional} exceeds the per-order limit {limit}"),
+                        ));
+                    }
                 }
             }
+
+            // Per-market gross exposure check: observed (positions + open orders) + reserved + proposed <= limit
+            if let Some(limit) = settings.max_market_exposure {
+                let mut proposed_by_inst: HashMap<InstrumentId, Decimal> = HashMap::new();
+                for order in &opening_orders {
+                    let notional = order.notional.ok_or_else(|| {
+                        CommandError::new(
+                            "risk_price_unbounded",
+                            "Opening order has no bounded notional price for exposure check",
+                        )
+                    })?;
+                    let entry = proposed_by_inst
+                        .entry(order.instrument_id)
+                        .or_insert(Decimal::ZERO);
+                    *entry = entry.checked_add(notional).ok_or_else(|| {
+                        CommandError::new("risk_unavailable", "Proposed market exposure overflow")
+                    })?;
+                }
+
+                for (instrument_id, proposed) in proposed_by_inst {
+                    let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+                    let reserved: Decimal = guard
+                        .reservations
+                        .iter()
+                        .filter(|(cid, (inst, _))| {
+                            *inst == instrument_id && !active_cids.contains(*cid)
+                        })
+                        .map(|(_, (_, notional))| *notional)
+                        .fold(Decimal::ZERO, |acc, v| acc + v);
+                    let total = observed
+                        .checked_add(reserved)
+                        .and_then(|v| v.checked_add(proposed))
+                        .ok_or_else(|| {
+                            CommandError::new("risk_unavailable", "Market exposure overflow")
+                        })?;
+                    if total > limit {
+                        return Err(CommandError::new(
+                            "risk_market_limit",
+                            format!(
+                                "Market exposure exceeds {limit} (venue {observed}, reserved {reserved}, new {proposed})"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Enforce per-order-leg submit rate limit BEFORE reserving exposure so rate-limited
+        // submissions never leak reservations or consume partial quota.
+        if let Some(limiter) = guard.submit_rate_limiter.as_mut() {
+            limiter.try_acquire(total_legs, Instant::now())?;
         }
 
         // Reserve all admitted opening orders.
@@ -360,4 +505,35 @@ fn observed_market_exposure(
     }
 
     (exposure, active_cids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_leg_submit_rate_limiter_shares_quota_across_single_and_batch_and_recovers() {
+        let mut limiter = OrderSubmitRateLimiter::new("5/00:00:01").unwrap();
+        let t0 = Instant::now();
+
+        // 2 single orders (2/5) + 1 3-leg batch (5/5) succeed
+        limiter.try_acquire(1, t0).unwrap();
+        limiter.try_acquire(1, t0 + Duration::from_millis(10)).unwrap();
+        limiter.try_acquire(3, t0 + Duration::from_millis(20)).unwrap();
+
+        // Next single order (6 > 5) and batch (7 > 5) are denied without consuming quota
+        let err1 = limiter
+            .try_acquire(1, t0 + Duration::from_millis(30))
+            .expect_err("6th leg within 1s window must be denied");
+        assert_eq!(err1.code, "order_denied");
+        let err2 = limiter
+            .try_acquire(2, t0 + Duration::from_millis(30))
+            .expect_err("over-limit batch must be denied");
+        assert_eq!(err2.code, "order_denied");
+
+        // After 1s window slides past t0+10ms (2 slots freed), a 3-leg batch is still denied
+        // without consuming the 2 freed slots, so a 2-leg batch immediately after succeeds!
+        assert!(limiter.try_acquire(3, t0 + Duration::from_millis(1_015)).is_err());
+        limiter.try_acquire(2, t0 + Duration::from_millis(1_015)).unwrap();
+    }
 }

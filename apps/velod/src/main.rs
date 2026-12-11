@@ -51,7 +51,7 @@ struct Args {
     #[arg(long, requires = "execute", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
 
-    /// Maximum Nautilus RiskEngine order submission rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).
+    /// Maximum order submission rate counted per order leg (single orders = 1 leg, batch SubmitOrderList = N legs) as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE). Raise this alongside batch strategies (e.g. `400/00:00:01` for 10-leg batches at 33+ batches/s).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_submit_rate: Option<String>,
 

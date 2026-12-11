@@ -215,10 +215,14 @@ impl LiveNodeHost {
             },
             ..LiveNodeConfig::default()
         };
-        if let Some(rate) = cfg.max_order_submit_rate.as_deref() {
-            node_config.risk_engine.max_order_submit_rate =
-                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
-        }
+        let effective_submit_rate = match cfg.max_order_submit_rate.as_deref() {
+            Some(rate) => validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?,
+            None => DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+        };
+        node_config.risk_engine.max_order_submit_rate = effective_submit_rate.clone();
+        risk_gate
+            .set_order_submit_rate(&effective_submit_rate)
+            .map_err(|e| anyhow::anyhow!(e))?;
         if let Some(rate) = cfg.max_order_modify_rate.as_deref() {
             node_config.risk_engine.max_order_modify_rate =
                 validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
@@ -359,10 +363,14 @@ impl LiveNodeHost {
             },
             ..LiveNodeConfig::default()
         };
-        if let Some(rate) = max_order_submit_rate {
-            node_config.risk_engine.max_order_submit_rate =
-                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
-        }
+        let effective_submit_rate = match max_order_submit_rate {
+            Some(rate) => validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?,
+            None => DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+        };
+        node_config.risk_engine.max_order_submit_rate = effective_submit_rate.clone();
+        risk_gate
+            .set_order_submit_rate(&effective_submit_rate)
+            .map_err(|e| anyhow::anyhow!(e))?;
         if let Some(rate) = max_order_modify_rate {
             node_config.risk_engine.max_order_modify_rate =
                 validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
@@ -1234,7 +1242,7 @@ impl LiveNodeContext {
             } => {
                 {
                     let cache = self.cache.borrow();
-                    self.risk_gate.admit(&cache, &risk)?;
+                    self.risk_gate.admit_with_leg_count(&cache, &risk, 1)?;
                 }
                 let rx = self.submit_via_manual_desk(order, params)?;
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
@@ -1260,7 +1268,8 @@ impl LiveNodeContext {
             } => {
                 {
                     let cache = self.cache.borrow();
-                    self.risk_gate.admit(&cache, &risk)?;
+                    self.risk_gate
+                        .admit_with_leg_count(&cache, &risk, orders.len())?;
                 }
                 let receivers = self.submit_list_via_manual_desk(orders, params)?;
                 let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
@@ -1621,7 +1630,7 @@ impl LiveNodeContext {
             } => {
                 {
                     let cache = self.cache.borrow();
-                    self.risk_gate.admit(&cache, &risk)?;
+                    self.risk_gate.admit_with_leg_count(&cache, &risk, 1)?;
                 }
                 let pos_id = if order.is_reduce_only() {
                     let cache = self.cache.borrow();
@@ -1686,7 +1695,8 @@ impl LiveNodeContext {
             } => {
                 {
                     let cache = self.cache.borrow();
-                    self.risk_gate.admit(&cache, &risk)?;
+                    self.risk_gate
+                        .admit_with_leg_count(&cache, &risk, orders.len())?;
                 }
                 let receivers = {
                     let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
@@ -1804,7 +1814,8 @@ impl LiveNodeContext {
 
         {
             let cache = self.cache.borrow();
-            self.risk_gate.admit(&cache, &risk)?;
+            self.risk_gate
+                .admit_with_leg_count(&cache, &risk, orders.len())?;
         }
 
         let pos_id = if orders.iter().all(Order::is_reduce_only) {
