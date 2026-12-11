@@ -474,3 +474,161 @@ async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() 
     );
     assert_eq!(final_status.1.positions.len(), 1);
 }
+
+#[test]
+fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+    use velod::order_planner::{OrderPlanner, PlanContext, PlannedSubmission};
+
+    let dir = TempDir::new().unwrap();
+    let parquet_path = write_l2_parquet(
+        dir.path(),
+        "btc_batch_l2.parquet",
+        &[
+            (1000, "50000.0", "50010.0"),
+            (2000, "50000.0", "50010.0"),
+            (3000, "49800.0", "49810.0"),
+            (4000, "50200.0", "50210.0"),
+        ],
+    );
+
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+    let trader_id = TraderId::from("TRADER-BT");
+    let sid = StrategyId::from("VELO-BT-BATCH-S2");
+
+    struct BatchTestHandler {
+        submitted: bool,
+        trader_id: TraderId,
+        instrument: nautilus_model::instruments::InstrumentAny,
+        strategy_id: StrategyId,
+        accepted_count: Arc<AtomicUsize>,
+        filled_count: Arc<AtomicUsize>,
+    }
+
+    impl BacktestStepHandler for BatchTestHandler {
+        fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput {
+            for ev in &input.execution_events {
+                match ev {
+                    StrategyExecutionEvent::OrderAccepted(_) => {
+                        self.accepted_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    StrategyExecutionEvent::OrderFilled(_) => {
+                        self.filled_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            if !self.submitted {
+                self.submitted = true;
+                let legs = vec![
+                    StrategyBatchOrder::Limit {
+                        side: OrderSide::Buy,
+                        amount: "0.01".into(),
+                        price: "49900".into(),
+                        tif: Some(StrategyTimeInForce::Gtc),
+                        reduce_only: false,
+                    },
+                    StrategyBatchOrder::Limit {
+                        side: OrderSide::Buy,
+                        amount: "0.01".into(),
+                        price: "49850".into(),
+                        tif: Some(StrategyTimeInForce::Gtc),
+                        reduce_only: false,
+                    },
+                ];
+                let PlannedSubmission::List {
+                    orders,
+                    params,
+                    risk,
+                } = OrderPlanner::plan_batch(
+                    &legs,
+                    &PlanContext {
+                        trader_id: self.trader_id,
+                        strategy_id: self.strategy_id,
+                        instrument: &self.instrument,
+                        quote: input.quote,
+                        mark_price: None,
+                        available_quote_balance: Some(Decimal::from(100_000)),
+                        open_position_qty: None,
+                        ts_init: UnixNanos::from(input.ts_event_ns),
+                    },
+                )
+                .unwrap()
+                else {
+                    panic!("expected batch list");
+                };
+                return BacktestStepOutput {
+                    commands: vec![BufferedStrategyCommand::SubmitOrderList {
+                        orders,
+                        position_id: None,
+                        params,
+                        risk,
+                    }],
+                    faulted: None,
+                };
+            }
+            BacktestStepOutput::default()
+        }
+    }
+
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let filled_count = Arc::new(AtomicUsize::new(0));
+    let registry = VenueRegistry::with_defaults();
+    let handler = BatchTestHandler {
+        submitted: false,
+        trader_id,
+        instrument,
+        strategy_id: sid,
+        accepted_count: Arc::clone(&accepted_count),
+        filled_count: Arc::clone(&filled_count),
+    };
+
+    let mut handle = BacktestHostHandle::spawn(
+        &registry,
+        decoder,
+        BacktestRunConfig {
+            job_id: 3,
+            trader_id,
+            venue: Venue::from("HYPERLIQUID"),
+            parquet_path,
+            from_ms: 1000,
+            to_ms: 5000,
+            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch { chunk_frames: 4 },
+            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            strategies: vec![MountedBacktestStrategy {
+                strategy_id: sid,
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: inst_id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: vec![],
+                },
+                handler: Box::new(handler),
+                telemetry: BridgeTelemetry::default(),
+            }],
+        },
+    )
+    .unwrap();
+    let status = handle.wait_blocking();
+    assert_eq!(
+        status.state,
+        ReplayState::Completed,
+        "Backtest failed: {:?}",
+        status.error
+    );
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.fills.len(),
+        2,
+        "Both limit legs in batch SubmitOrderList must fill when price drops to 49810"
+    );
+    assert!(accepted_count.load(Ordering::SeqCst) >= 2);
+    assert_eq!(filled_count.load(Ordering::SeqCst), 2);
+}

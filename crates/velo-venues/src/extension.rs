@@ -75,6 +75,7 @@ pub struct VenueTwapHistoryEntry {
     pub reduce_only: bool,
     pub randomize: bool,
     pub status: VenueTwapStatus,
+    pub ts_created: UnixNanos,
     pub ts_event: UnixNanos,
 }
 
@@ -117,6 +118,16 @@ pub struct VenuePositionDetails {
     pub margin_used: Option<Money>,
     pub leverage: Option<u32>,
     pub mode: Option<VenueMarginMode>,
+}
+
+/// Account-wide position snapshot across all supported clearinghouses (default perpetuals +
+/// HIP-3 dexes) with explicit per-instrument coverage tracking so failed or missing
+/// clearinghouse snapshots are NEVER mistaken for flat positions.
+#[derive(Clone, Debug, Default)]
+pub struct VenuePositionSnapshot {
+    pub positions: Vec<VenuePositionDetails>,
+    pub covered_instruments: HashSet<InstrumentId>,
+    pub failed_clearinghouses: Vec<String>,
 }
 
 /// Venue-specific extension operations outside standard Nautilus `TradingCommand`s.
@@ -215,6 +226,18 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
+    /// Queries account-wide TWAP history in a single venue request and resolves entries against
+    /// `instruments` (used during startup risk reconciliation).
+    async fn query_all_twap_history(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_all_twap_history",
+        ))
+    }
+
     /// Resolves whether a persisted TWAP ID has reached a terminal state on the venue.
     async fn twap_terminal_for_recovery(
         &self,
@@ -270,6 +293,19 @@ pub trait VenueExtension: Debug + Send + Sync {
         Err(VenueError::unsupported_on_venue(
             self.venue(),
             "query_position_details",
+        ))
+    }
+
+    /// Queries authoritative account-wide position snapshots across ALL supported clearinghouses
+    /// (e.g. Hyperliquid default perpetuals + every HIP-3 dex present in `instruments`),
+    /// reporting exact instrument coverage and any failed clearinghouses.
+    async fn query_all_position_snapshots(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<VenuePositionSnapshot> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_all_position_snapshots",
         ))
     }
 

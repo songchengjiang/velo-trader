@@ -1720,3 +1720,41 @@ fn parses_strategy_parameters_and_reduction_flags() {
     assert_eq!(parameters[1].name, "max_inv");
     assert_eq!(parameters[1].value.unit, Unit::QuoteAmount);
 }
+
+#[test]
+fn resolve_twap_parses_bind_and_dismiss_and_rejects_invalid_inputs() {
+    let bind = compile("resolve twap 7 91001").unwrap();
+    assert_eq!(
+        bind.action,
+        Action::ResolveTwap {
+            attempt_seq: 7,
+            twap_id: Some(91001),
+        }
+    );
+    assert_eq!(bind.required_capabilities, [RequiredCapability::Trade]);
+    let wire = serde_json::to_value(&bind.action).unwrap();
+    assert_eq!(serde_json::from_value::<Action>(wire).unwrap(), bind.action);
+
+    let dismiss = compile("resolve twap 3 none for BTC").unwrap();
+    assert_eq!(
+        dismiss.action,
+        Action::ResolveTwap {
+            attempt_seq: 3,
+            twap_id: None,
+        }
+    );
+    assert_eq!(dismiss.instrument.as_deref(), Some("BTC"));
+
+    for bad in [
+        "resolve",
+        "resolve twap",
+        "resolve twap 1",
+        "resolve twap 0 91001",
+        "resolve twap -1 91001",
+        "resolve twap 1 0",
+        "resolve twap 1 abc",
+        "resolve order 1 91001",
+    ] {
+        assert!(compile(bad).is_err(), "{bad}");
+    }
+}

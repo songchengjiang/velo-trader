@@ -511,3 +511,1146 @@ export default VeloStrategy({
 
     daemon.stop();
 }
+
+#[test]
+fn e2e_ts_strategy_batch_orders_work_in_backtest_and_paper() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    fs::write(
+        strat_dir.join("batch_trader.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let placed = false;
+
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (!placed) {
+      placed = true;
+      void ctx.trade
+        .batch({
+          orders: [
+            { kind: "market", side: "BUY", amount: "0.01000" },
+            { kind: "market", side: "BUY", amount: "0.02000" },
+          ],
+        })
+        .then((reply) => {
+          const ex = reply.exchange;
+          ctx.log(
+            `batch_reply kind=${ex?.kind} accepted=${ex?.data?.accepted} filled=${ex?.data?.filled} total=${ex?.data?.orders?.length}`,
+          );
+        })
+        .catch((err) => {
+          ctx.log(`batch_err ${String(err)}`);
+        });
+    }
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      ctx.log(`batch_filled ${ev.order_side} ${ev.last_qty}`);
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // 1. Paper LiveNode with real TS strategy calling `ctx.trade.batch(...)`
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(&strat_dir),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, start_ev) = daemon.cli("strat start batch_trader for btc");
+    let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let run = daemon.strategy_until(&run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "batch_reply kind=order_batch accepted=0 filled=2 total=2")
+                && logs
+                    .iter()
+                    .filter(|l| l.as_str().is_some_and(|s| s.starts_with("batch_filled BUY")))
+                    .count()
+                    >= 2
+        })
+    });
+    let logs: Vec<&str> = run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        logs.contains(&"batch_reply kind=order_batch accepted=0 filled=2 total=2"),
+        "Expected structured order_batch reply in TS strategy: {logs:?}"
+    );
+
+    let (_, pos_ev) = daemon.cli("query positions");
+    let positions = pos_ev["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1, "Expected net 0.03 BTC position: {positions:?}");
+    assert_eq!(positions[0]["quantity"], "0.03000");
+
+    let (_, stop_ev) = daemon.cli(&format!("strat stop {run_id}"));
+    assert_eq!(stop_ev["result"]["exchange"]["data"][0]["state"], "stopped");
+    daemon.stop();
+
+    // 2. BacktestEngine with the exact same TS strategy (`ctx.trade.batch(...)`)
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("batch_bt.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 1000, "100.0", "101.0"),
+            (T0 + 2000, "100.0", "102.0"),
+        ],
+    );
+    let bt_daemon = E2eDaemon::spawn(Environment::Backtest, &["--execute"], Some(&strat_dir), &[]);
+    bt_daemon.cli("bt account balance 10000");
+    bt_daemon.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 3000
+    ));
+    let (_, bt_start_ev) = bt_daemon.cli("strat start batch_trader for btc");
+    let bt_run_id = bt_start_ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt_daemon.cli("bt start");
+    let finished = bt_daemon.event("backtest_finished");
+    assert_eq!(finished["status"]["state"], "completed", "{finished}");
+    assert_eq!(finished["summary"]["fills_count"], 2, "{finished}");
+
+    let bt_run = bt_daemon.strategy_until(&bt_run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .filter(|l| l.as_str().is_some_and(|s| s.starts_with("batch_filled BUY")))
+                .count()
+                == 2
+        })
+    });
+    let bt_logs: Vec<&str> = bt_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_logs.contains(&"batch_reply kind=order_batch accepted=0 filled=2 total=2"),
+        "Historical BacktestEngine batch Promise must return real simulated order_batch outcome: {bt_logs:?}"
+    );
+    assert!(
+        bt_logs.contains(&"batch_filled BUY 0.01000") && bt_logs.contains(&"batch_filled BUY 0.02000"),
+        "Both batch legs must fill in BacktestEngine: {bt_logs:?}"
+    );
+    bt_daemon.stop();
+}
+
+#[test]
+fn e2e_batch_dependencies_receipts_and_offline_paper_market_legs() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // 1. Paper LiveNode: partial batch rejection MUST block dependent `after` order!
+    fs::write(
+        strat_dir.join("paper_partial_dep.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const batch = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.01000" },
+        // Post-only (alo) buy far above ask is rejected by SimulatedExecutionClient -> partial batch failure!
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "999999", tif: "alo" },
+      ],
+    });
+    batch.then((reply) => {
+      const d = reply.exchange?.data;
+      ctx.log(`paper_batch filled=${d?.filled} rejected=${d?.rejected}`);
+    });
+    ctx.trade
+      .market({ side: "BUY", amount: "0.05000", after: batch })
+      .then(() => ctx.log("paper_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`paper_dep_blocked code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let paper_sim = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(&strat_dir),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    let (_, ps_start) = paper_sim.cli("strat start paper_partial_dep for btc");
+    let ps_run_id = ps_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ps_run = paper_sim.strategy_until(&ps_run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "paper_dep_blocked code=trade_dependency_failed")
+        })
+    });
+    let ps_logs: Vec<&str> = ps_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        ps_logs.contains(&"paper_batch filled=1 rejected=1"),
+        "Expected partial batch rejection in Paper LiveNode: {ps_logs:?}"
+    );
+    assert!(
+        !ps_logs.contains(&"paper_dep_unexpected_ok"),
+        "Dependent order must NOT execute after partial batch rejection: {ps_logs:?}"
+    );
+    let (_, ps_pos) = paper_sim.cli("query positions");
+    let positions = ps_pos["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(
+        positions[0]["quantity"], "0.01000",
+        "Only leg 0 (0.01) may fill; dependent 0.05 order must be blocked"
+    );
+    paper_sim.cli(&format!("strat stop {ps_run_id}"));
+    paper_sim.stop();
+
+    // 2. Default Offline Paper (`--environment paper --offline` WITHOUT VELO_PAPER_SIM):
+    //    batch containing market legs must succeed using the deterministic fixture quote!
+    fs::write(
+        strat_dir.join("offline_paper_batch_mkt.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    ctx.trade
+      .batch({
+        orders: [
+          { kind: "market", side: "BUY", amount: "0.010" },
+          { kind: "market", side: "SELL", amount: "100$" },
+        ],
+      })
+      .then((reply) => {
+        const ex = reply.exchange;
+        ctx.log(`offline_paper_ok kind=${ex?.kind} accepted=${ex?.data?.accepted} total=${ex?.data?.orders?.length}`);
+      })
+      .catch((err) => ctx.log(`offline_paper_err ${err?.code}:${err?.message}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let paper_offline = E2eDaemon::spawn(Environment::Paper, &["--offline"], Some(&strat_dir), &[]);
+    let (_, po_start) = paper_offline.cli("strat start offline_paper_batch_mkt for btc");
+    let po_run_id = po_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let po_run = paper_offline.strategy_until(&po_run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "offline_paper_ok kind=order_batch accepted=2 total=2")
+        })
+    });
+    let po_logs: Vec<&str> = po_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        po_logs.contains(&"offline_paper_ok kind=order_batch accepted=2 total=2"),
+        "Default offline Paper batch market legs must succeed: {po_logs:?}"
+    );
+    paper_offline.cli(&format!("strat stop {po_run_id}"));
+    paper_offline.stop();
+
+    // 3. Backtest AND Replay: batch Promise returns `order_batch` details AND `after` dependencies
+    //    are strictly enforced (succeeding prerequisite runs dependent; failing prerequisite blocks it).
+    fs::write(
+        strat_dir.join("hist_batch_deps.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+
+    const goodBatch = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.01000" },
+        { kind: "market", side: "BUY", amount: "0.02000" },
+      ],
+    });
+    goodBatch.then((reply) => {
+      const ex = reply.exchange;
+      const firstCid = ex?.data?.orders?.[0]?.client_order_id || "";
+      ctx.log(`hist_good_batch kind=${ex?.kind} filled=${ex?.data?.filled} accepted=${ex?.data?.accepted} has_cid=${firstCid.length > 0}`);
+    });
+    ctx.trade
+      .market({ side: "BUY", amount: "0.03000", after: goodBatch })
+      .then(() => ctx.log("hist_good_dep_ok"))
+      .catch((err) => ctx.log(`hist_good_dep_err ${err?.code}`));
+
+    // Failing prerequisite batch (invalid price "0") must cancel dependent `after` order!
+    const badBatch = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "0" },
+      ],
+    });
+    badBatch.catch((err) => ctx.log(`hist_bad_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.04000", after: badBatch })
+      .then(() => ctx.log("hist_bad_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`hist_bad_dep_blocked code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("hist_batch_deps.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+        ],
+    );
+
+    // 3a. Backtest mode
+    let bt = E2eDaemon::spawn(Environment::Backtest, &["--execute"], Some(&strat_dir), &[]);
+    bt.cli("bt account balance 10000");
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, bt_start) = bt.cli("strat start hist_batch_deps for btc");
+    let bt_run_id = bt_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let bt_done = bt.event("backtest_finished");
+    assert_eq!(bt_done["status"]["state"], "completed", "{bt_done}");
+    assert_eq!(
+        bt_done["summary"]["fills_count"], 3,
+        "Good batch (2 legs) + good dependent (1 leg) = 3 fills; blocked dependent must NOT fill"
+    );
+    let bt_run = bt.strategy_until(&bt_run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "hist_bad_dep_blocked code=trade_dependency_failed")
+        })
+    });
+    let bt_logs: Vec<&str> = bt_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bt_logs.contains(&"hist_good_batch kind=order_batch filled=2 accepted=0 has_cid=true"),
+        "Backtest batch Promise must include real order_batch receipt: {bt_logs:?}"
+    );
+    assert!(bt_logs.contains(&"hist_good_dep_ok"), "{bt_logs:?}");
+    assert!(
+        bt_logs.contains(&"hist_bad_dep_blocked code=trade_dependency_failed"),
+        "{bt_logs:?}"
+    );
+    assert!(!bt_logs.contains(&"hist_bad_dep_unexpected_ok"), "{bt_logs:?}");
+    bt.stop();
+
+    // 3b. Replay mode
+    let rp = E2eDaemon::spawn(Environment::Replay, &["--execute"], Some(&strat_dir), &[]);
+    rp.cli("replay account balance 10000");
+    rp.cli(&format!(
+        "replay input \"{}\" from {} to {} speed 10",
+        parquet_path.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, rp_start) = rp.cli("strat start hist_batch_deps for btc");
+    let rp_run_id = rp_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rp.cli("replay start");
+    let rp_done = rp.event("replay_finished");
+    assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
+    assert_eq!(
+        rp_done["summary"]["fills_count"], 3,
+        "Replay must also fill only 3 orders (2 good batch + 1 good dependent)"
+    );
+    let rp_run = rp.strategy_until(&rp_run_id, |r| {
+        r["recent_logs"].as_array().is_some_and(|logs| {
+            logs.iter()
+                .any(|l| l == "hist_bad_dep_blocked code=trade_dependency_failed")
+        })
+    });
+    let rp_logs: Vec<&str> = rp_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rp_logs.contains(&"hist_good_batch kind=order_batch filled=2 accepted=0 has_cid=true"),
+        "Replay batch Promise must include real order_batch receipt: {rp_logs:?}"
+    );
+    assert!(rp_logs.contains(&"hist_good_dep_ok"), "{rp_logs:?}");
+    assert!(
+        rp_logs.contains(&"hist_bad_dep_blocked code=trade_dependency_failed"),
+        "{rp_logs:?}"
+    );
+    assert!(!rp_logs.contains(&"hist_bad_dep_unexpected_ok"), "{rp_logs:?}");
+    rp.stop();
+}
+
+#[test]
+fn e2e_backtest_and_replay_settle_batches_from_real_risk_and_post_only_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // Strategy A: Planning succeeds, but leg 1 is a crossing `alo` (post-only) limit order
+    // rejected by `SimulatedExchange` -> receipt MUST report rejected=1 (not accepted) and
+    // dependent `after` order MUST be blocked!
+    fs::write(
+        strat_dir.join("hist_post_only_dep.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const batch = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.01000" },
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "105", tif: "alo" },
+      ],
+    });
+    batch
+      .then((reply) => {
+        const d = reply.exchange?.data;
+        ctx.log(`post_only_batch accepted=${d?.accepted} filled=${d?.filled} rejected=${d?.rejected}`);
+      })
+      .catch((err) => ctx.log(`post_only_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.05000", after: batch })
+      .then(() => ctx.log("post_only_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`post_only_dep_blocked code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Strategy B: Planning succeeds, but batch notional ($10.05) exceeds `--max-order-notional 5`
+    // in `RiskAdmissionGate` -> batch Promise MUST reject (not resolve accepted) and tiny
+    // dependent `after` order ($1.00, which would pass risk alone) MUST be blocked!
+    fs::write(
+        strat_dir.join("hist_risk_denied_dep.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const batch = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.10000" },
+      ],
+    });
+    batch
+      .then(() => ctx.log("risk_batch_unexpected_ok"))
+      .catch((err) => ctx.log(`risk_batch_denied code=${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.01000", after: batch })
+      .then(() => ctx.log("risk_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`risk_dep_blocked code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("hist_real_settlement.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+            (T0 + 150, "100.0", "103.0"),
+        ],
+    );
+
+    for (env, prefix, done_event, extra_input) in [
+        (Environment::Backtest, "bt", "backtest_finished", ""),
+        (Environment::Replay, "replay", "replay_finished", " speed 10"),
+    ] {
+        // Case A: post-only rejection in SimulatedExchange
+        let d_po = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        d_po.cli(&format!("{prefix} account balance 10000"));
+        d_po.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_path.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_po) = d_po.cli("strat start hist_post_only_dep for btc");
+        let run_id_po = start_po["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d_po.cli(&format!("{prefix} start"));
+        let done_po = d_po.event(done_event);
+        assert_eq!(done_po["status"]["state"], "completed", "{done_po}");
+        assert_eq!(
+            done_po["summary"]["fills_count"], 1,
+            "{prefix}: only leg 0 (market) may fill; crossing post-only rejected & dependent blocked"
+        );
+        let run_po = d_po.strategy_until(&run_id_po, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "post_only_dep_blocked code=trade_dependency_failed")
+            })
+        });
+        let logs_po: Vec<&str> = run_po["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs_po.contains(&"post_only_batch accepted=0 filled=1 rejected=1"),
+            "{prefix}: batch receipt must reflect actual post-only rejection: {logs_po:?}"
+        );
+        assert!(
+            !logs_po.contains(&"post_only_dep_unexpected_ok"),
+            "{prefix}: dependent order must not run after post-only batch rejection: {logs_po:?}"
+        );
+        d_po.stop();
+
+        // Case B: RiskAdmissionGate denial (`--max-order-notional 5`)
+        let d_risk = E2eDaemon::spawn(
+            env,
+            &["--execute", "--max-order-notional", "5"],
+            Some(&strat_dir),
+            &[],
+        );
+        d_risk.cli(&format!("{prefix} account balance 10000"));
+        d_risk.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_path.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_risk) = d_risk.cli("strat start hist_risk_denied_dep for btc");
+        let run_id_risk = start_risk["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d_risk.cli(&format!("{prefix} start"));
+        let done_risk = d_risk.event(done_event);
+        assert_eq!(done_risk["status"]["state"], "completed", "{done_risk}");
+        assert_eq!(
+            done_risk["summary"]["fills_count"], 0,
+            "{prefix}: risk-denied batch AND its dependent order must produce 0 fills"
+        );
+        let run_risk = d_risk.strategy_until(&run_id_risk, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "risk_dep_blocked code=trade_dependency_failed")
+            })
+        });
+        let logs_risk: Vec<&str> = run_risk["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs_risk.iter().any(|l| l.starts_with("risk_batch_denied code=")),
+            "{prefix}: risk-denied batch Promise must reject: {logs_risk:?}"
+        );
+        assert!(
+            !logs_risk.contains(&"risk_batch_unexpected_ok"),
+            "{prefix}: risk-denied batch must NOT resolve accepted: {logs_risk:?}"
+        );
+        assert!(
+            !logs_risk.contains(&"risk_dep_unexpected_ok"),
+            "{prefix}: dependent order must NOT execute after risk-denied batch: {logs_risk:?}"
+        );
+        d_risk.stop();
+    }
+}
+
+#[test]
+fn e2e_backtest_and_replay_on_start_pause_resume_and_final_frame_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // 1. `on_start` submits a valid limit batch + `after` dependent order:
+    //    startup commands must execute on Frame 0 (first executable frame) and settle cleanly,
+    //    AND on the final frame a newly emitted unsubmitted batch + `after` dep must receive
+    //    explicit failure errors when the historical run ends!
+    fs::write(
+        strat_dir.join("hist_on_start_and_final.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let quotesSeen = 0;
+export default VeloStrategy({
+  on_start(ctx) {
+    const startBatch = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "105" },
+        { kind: "limit", side: "BUY", amount: "0.02000", price: "105" },
+      ],
+    });
+    startBatch
+      .then((reply) => {
+        const d = reply.exchange?.data;
+        ctx.log(`on_start_batch filled=${d?.filled} accepted=${d?.accepted}`);
+      })
+      .catch((err) => ctx.log(`on_start_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.03000", after: startBatch })
+      .then(() => ctx.log("on_start_dep_ok"))
+      .catch((err) => ctx.log(`on_start_dep_err ${err?.code}`));
+  },
+  on_quote(ctx, _quote) {
+    quotesSeen += 1;
+    // Emit an order batch + dependent order on the 3rd (final) frame: must NOT phantom-fill,
+    // and MUST receive explicit failure errors at run finish!
+    if (quotesSeen === 3) {
+      const finalBatch = ctx.trade.batch({
+        orders: [
+          { kind: "market", side: "BUY", amount: "0.04000" },
+        ],
+      });
+      finalBatch
+        .then(() => ctx.log("final_batch_unexpected_ok"))
+        .catch((err) => ctx.log(`final_batch_failed code=${err?.code}`));
+      ctx.trade
+        .market({ side: "BUY", amount: "0.05000", after: finalBatch })
+        .then(() => ctx.log("final_dep_unexpected_ok"))
+        .catch((err) => ctx.log(`final_dep_failed code=${err?.code}`));
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_start_final = dir.path().join("hist_start_final.parquet");
+    write_l2_parquet(
+        &parquet_start_final,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+        ],
+    );
+
+    for (env, prefix, done_event, extra_input) in [
+        (Environment::Backtest, "bt", "backtest_finished", ""),
+        (Environment::Replay, "replay", "replay_finished", " speed 10"),
+    ] {
+        let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        d.cli(&format!("{prefix} account balance 10000"));
+        d.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_start_final.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_ev) = d.cli("strat start hist_on_start_and_final for btc");
+        let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d.cli(&format!("{prefix} start"));
+        let done = d.event(done_event);
+        assert_eq!(done["status"]["state"], "completed", "{done}");
+        assert_eq!(
+            done["summary"]["fills_count"], 3,
+            "{prefix}: on_start batch (2) + on_start dep (1) = 3 fills; final-frame batch must not fill"
+        );
+
+        let run = d.strategy_until(&run_id, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "final_dep_failed code=trade_dependency_failed")
+            })
+        });
+        let logs: Vec<&str> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs.contains(&"on_start_batch filled=2 accepted=0"),
+            "{prefix}: on_start batch must execute on Frame 0 and settle: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"on_start_dep_ok"),
+            "{prefix}: on_start after-dependent order must settle cleanly: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"final_batch_failed code=backtest_ended_unsubmitted"),
+            "{prefix}: final-frame unsubmitted batch must receive explicit failure: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"final_dep_failed code=trade_dependency_failed"),
+            "{prefix}: final-frame after-dependent order must cascade failure: {logs:?}"
+        );
+        assert!(!logs.contains(&"final_batch_unexpected_ok"), "{logs:?}");
+        assert!(!logs.contains(&"final_dep_unexpected_ok"), "{logs:?}");
+        d.stop();
+    }
+
+    // 2. Pause -> receipt arrives while paused -> resume settles paused receipt & unblocks `after`!
+    fs::write(
+        strat_dir.join("replay_pause_resume_receipts.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    const b1 = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.01000" },
+        { kind: "market", side: "BUY", amount: "0.02000" },
+      ],
+    });
+    b1.then((reply) => {
+      const d = reply.exchange?.data;
+      ctx.log(`pause_batch_settled filled=${d?.filled} accepted=${d?.accepted}`);
+    }).catch((err) => ctx.log(`pause_batch_err ${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.03000", after: b1 })
+      .then(() => ctx.log("pause_dep_ok"))
+      .catch((err) => ctx.log(`pause_dep_err ${err?.code}`));
+    ctx.log("pause_test_emitted");
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let parquet_pause = dir.path().join("replay_pause_receipts.parquet");
+    write_l2_parquet(
+        &parquet_pause,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 400, "100.0", "101.0"),
+            (T0 + 800, "100.0", "102.0"),
+            (T0 + 1200, "100.0", "103.0"),
+            (T0 + 1600, "100.0", "104.0"),
+        ],
+    );
+
+    let rp = E2eDaemon::spawn(Environment::Replay, &["--execute"], Some(&strat_dir), &[]);
+    rp.cli("replay account balance 10000");
+    rp.cli(&format!(
+        "replay input \"{}\" from {} to {} speed 1",
+        parquet_pause.display(),
+        T0,
+        T0 + 2000
+    ));
+    let (_, rp_start) = rp.cli("strat start replay_pause_resume_receipts for btc");
+    let rp_run_id = rp_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rp.cli("replay start");
+
+    // Wait for Frame 0 to emit batch + dep, then immediately pause strategy BEFORE Frame 1 fills it!
+    rp.strategy_until(&rp_run_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "pause_test_emitted"))
+    });
+    let (_, pause_ev) = rp.cli(&format!("strat pause {rp_run_id}"));
+    assert_eq!(pause_ev["result"]["exchange"]["data"][0]["state"], "paused");
+
+    // Let Frame 1 (+400ms) execute and deliver `b1`'s fill receipts while strategy is PAUSED!
+    std::thread::sleep(Duration::from_millis(650));
+
+    // Resume strategy -> must settle `b1`'s buffered receipt and unblock `after: b1` on Frame 2/3!
+    let (_, resume_ev) = rp.cli(&format!("strat resume {rp_run_id}"));
+    assert_eq!(resume_ev["result"]["exchange"]["data"][0]["state"], "running");
+
+    let rp_done = rp.event("replay_finished");
+    assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
+    assert_eq!(
+        rp_done["summary"]["fills_count"], 3,
+        "Replay pause/resume must settle paused batch receipt (2) and execute unblocked after-dep (1)"
+    );
+    let rp_run = rp.strategy_until(&rp_run_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "pause_dep_ok"))
+    });
+    let rp_logs: Vec<&str> = rp_run["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rp_logs.contains(&"pause_batch_settled filled=2 accepted=0"),
+        "Buffered pause-period batch receipt must settle upon resume: {rp_logs:?}"
+    );
+    assert!(
+        rp_logs.contains(&"pause_dep_ok"),
+        "Dependent after-order must unblock and fill upon resume: {rp_logs:?}"
+    );
+    rp.stop();
+}
+
+#[test]
+fn e2e_consecutive_backtest_runs_release_final_frame_risk_reservations_and_settle_zero_frame_on_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir(&strat_dir).unwrap();
+
+    // Strategy 1: Emits $1.00 buy on Frame 0 (fills) and $2.00 buy on Frame 2 (final frame ->
+    // abandoned in `next_frame_buffer`!). Under `--max-market-exposure 2.5`:
+    //   - Run 1 fills Frame 0 ($1.00) and abandons Frame 2 ($2.00 reservation MUST be released!).
+    //   - Run 2 on the SAME daemon emits $2.00 on Frame 0 -> MUST SUCCEED (would fail with
+    //     `risk_market_limit` if Run 1 leaked its $2.00 final-frame reservation!).
+    fs::write(
+        strat_dir.join("final_frame_leak_check.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let n = 0;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    n += 1;
+    if (n === 1) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.01000" })
+        .then(() => ctx.log("frame1_ok"))
+        .catch((err) => ctx.log(`frame1_err ${err?.code}`));
+    }
+    if (n === 3) {
+      ctx.trade
+        .market({ side: "BUY", amount: "0.01400" })
+        .then(() => ctx.log("frame3_unexpected_ok"))
+        .catch((err) => ctx.log(`frame3_failed code=${err?.code}`));
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        strat_dir.join("run2_fresh_open.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (ran) return;
+    ran = true;
+    ctx.trade
+      .market({ side: "BUY", amount: "0.02000" })
+      .then(() => ctx.log("run2_open_ok"))
+      .catch((err) => ctx.log(`run2_open_err ${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Strategy 2: Emits an `on_start` limit batch + `after` dependent order on a 0-frame run!
+    fs::write(
+        strat_dir.join("zero_frame_on_start.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  on_start(ctx) {
+    const startBatch = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "0.02000", price: "105" },
+      ],
+    });
+    startBatch
+      .then(() => ctx.log("zero_start_unexpected_ok"))
+      .catch((err) => ctx.log(`zero_start_failed code=${err?.code}`));
+    ctx.trade
+      .market({ side: "BUY", amount: "0.01000", after: startBatch })
+      .then(() => ctx.log("zero_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`zero_dep_failed code=${err?.code}`));
+  },
+  on_quote(_ctx, _quote) {},
+});
+"#,
+    )
+    .unwrap();
+
+    const T0: i64 = 1_704_083_260_000;
+    let parquet_path = dir.path().join("consecutive_and_zero.parquet");
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 50, "100.0", "101.0"),
+            (T0 + 100, "100.0", "102.0"),
+        ],
+    );
+
+    // 1. Consecutive Backtest runs on the SAME daemon with tight `--max-market-exposure 2.5`:
+    let bt = E2eDaemon::spawn(
+        Environment::Backtest,
+        &["--execute", "--max-market-exposure", "2.5"],
+        Some(&strat_dir),
+        &[],
+    );
+    bt.cli("bt account balance 10000");
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, s1) = bt.cli("strat start final_frame_leak_check for btc");
+    let run1_id = s1["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let done1 = bt.event("backtest_finished");
+    assert_eq!(done1["status"]["state"], "completed", "{done1}");
+    assert_eq!(done1["summary"]["fills_count"], 1, "{done1}");
+    let r1 = bt.strategy_until(&run1_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "frame3_failed code=backtest_ended_unsubmitted"))
+    });
+    assert_eq!(r1["state"], "stopped");
+
+    // 2. Zero-frame run on the SAME daemon (time window outside Parquet range -> 0 frames!):
+    //    `on_start` batch + `after` dep MUST settle with explicit failures & leak 0 reservations!
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0 + 10_000,
+        T0 + 20_000
+    ));
+    let (_, s_zero) = bt.cli("strat start zero_frame_on_start for btc");
+    let zero_id = s_zero["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let done_zero = bt.event("backtest_finished");
+    assert_eq!(done_zero["status"]["state"], "completed", "{done_zero}");
+    assert_eq!(done_zero["summary"]["fills_count"], 0, "{done_zero}");
+    let r_zero = bt.strategy_until(&zero_id, |r| {
+        r["state"] == "stopped"
+            && r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "zero_dep_failed code=trade_dependency_failed")
+            })
+    });
+    let zero_logs: Vec<&str> = r_zero["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        zero_logs.contains(&"zero_start_failed code=backtest_ended_unsubmitted"),
+        "0-frame run must fail unsettled on_start trade explicitly: {zero_logs:?}"
+    );
+    assert!(
+        zero_logs.contains(&"zero_dep_failed code=trade_dependency_failed"),
+        "0-frame run must cascade failure to after-dependent trade: {zero_logs:?}"
+    );
+    assert!(!zero_logs.contains(&"zero_start_unexpected_ok"), "{zero_logs:?}");
+
+    // 3. Second real Backtest run on the SAME daemon (`0.02 BTC = $2.01 <= $2.50`):
+    //    MUST succeed — proving ZERO leaked RiskAdmissionGate reservations from Run 1 or 0-frame run!
+    bt.cli(&format!(
+        "bt input \"{}\" from {} to {}",
+        parquet_path.display(),
+        T0,
+        T0 + 500
+    ));
+    let (_, s2) = bt.cli("strat start run2_fresh_open for btc");
+    let run2_id = s2["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bt.cli("bt start");
+    let done2 = bt.event("backtest_finished");
+    assert_eq!(done2["status"]["state"], "completed", "{done2}");
+    assert_eq!(
+        done2["summary"]["fills_count"], 1,
+        "Run 2 must fill without false risk_market_limit from leaked Run 1 / 0-frame reservations"
+    );
+    let r2 = bt.strategy_until(&run2_id, |r| {
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "run2_open_ok"))
+    });
+    assert_eq!(r2["state"], "stopped");
+    bt.stop();
+}
+
+/// Regression (Fix 3): Backtest & Replay batch IOC partial fill + canceled remainder MUST NOT
+/// be reported as `filled: 1` and MUST block dependent `after` orders with
+/// `trade_dependency_failed`!
+#[test]
+fn e2e_backtest_and_replay_batch_ioc_partial_fill_reports_canceled_and_blocks_after() {
+    const T0: i64 = 1_700_000_000_000;
+    let dir = tempfile::TempDir::new().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+
+    // Strategy submits a 2.5 BTC IOC batch leg against a book with only 2.0 BTC ask depth:
+    // 2.0 BTC fills and 0.5 BTC is canceled -> receipt MUST show `filled=0 canceled=1` and
+    // `outcome.status="canceled"` (`filled_qty="2.00000"`), and `after` MUST fail!
+    fs::write(
+        strat_dir.join("hist_ioc_partial_batch.ts"),
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let sent = false;
+export default VeloStrategy({
+  on_quote(ctx, _quote) {
+    if (sent) return;
+    sent = true;
+    const b1 = ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "2.50000", price: "105.0", tif: "ioc" },
+      ],
+    });
+    b1.then((reply) => {
+      const d = reply.exchange?.data;
+      const leg = d?.orders?.[0]?.outcome;
+      ctx.log(
+        `ioc_batch filled=${d?.filled} canceled=${d?.canceled} accepted=${d?.accepted} leg_status=${leg?.status} filled_qty=${leg?.data?.filled_qty}`
+      );
+    }).catch((err) => ctx.log(`ioc_batch_err code=${err?.code}`));
+    ctx.trade
+      .limit({ side: "BUY", amount: "0.01000", price: "99.0", tif: "gtc", after: b1 })
+      .then(() => ctx.log("ioc_dep_unexpected_ok"))
+      .catch((err) => ctx.log(`ioc_dep_failed code=${err?.code}`));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let parquet_path = dir.path().join("ioc_partial_depth.parquet");
+    // `write_l2_parquet` writes bid/ask depth = 2.0 BTC at each frame!
+    write_l2_parquet(
+        &parquet_path,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "100.0", "101.0"),
+            (T0 + 200, "100.0", "101.5"),
+        ],
+    );
+
+    for (env, prefix, done_event, extra_input) in [
+        (Environment::Backtest, "bt", "backtest_finished", ""),
+        (Environment::Replay, "replay", "replay_finished", " speed 100"),
+    ] {
+        let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        d.cli(&format!("{prefix} account balance 100000"));
+        d.cli(&format!(
+            "{prefix} input \"{}\" from {} to {}{extra_input}",
+            parquet_path.display(),
+            T0,
+            T0 + 500
+        ));
+        let (_, start_ev) = d.cli("strat start hist_ioc_partial_batch for btc");
+        let run_id = start_ev["result"]["exchange"]["data"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        d.cli(&format!("{prefix} start"));
+        let done = d.event(done_event);
+        assert_eq!(done["status"]["state"], "completed", "{done}");
+        // Only the 2.0 BTC partial fill occurs; the dependent `after` order MUST NOT execute!
+        assert_eq!(done["summary"]["fills_count"], 1, "{prefix}: {done}");
+
+        let run = d.strategy_until(&run_id, |r| {
+            r["recent_logs"].as_array().is_some_and(|logs| {
+                logs.iter()
+                    .any(|l| l == "ioc_dep_failed code=trade_dependency_failed")
+            })
+        });
+        let logs: Vec<&str> = run["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs.iter().any(|l| l.starts_with("ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2")),
+            "{prefix}: partial IOC batch leg must report canceled (not filled) with partial filled_qty: {logs:?}"
+        );
+        assert!(
+            logs.contains(&"ioc_dep_failed code=trade_dependency_failed"),
+            "{prefix}: dependent after order must be blocked on canceled partial IOC leg: {logs:?}"
+        );
+        assert!(
+            !logs.contains(&"ioc_dep_unexpected_ok"),
+            "{prefix}: dependent after order must NOT succeed: {logs:?}"
+        );
+        d.stop();
+    }
+}

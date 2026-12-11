@@ -30,7 +30,8 @@ use nautilus_model::{
     enums::{AccountType, OrderSide, TimeInForce, TradingState},
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
-    orders::{LimitOrder, OrderAny},
+    instruments::Instrument,
+    orders::{LimitOrder, Order, OrderAny},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -77,10 +78,34 @@ struct MockVenueState {
     open_orders: Mutex<Vec<MockOpenOrder>>,
     position_szi: Mutex<String>,
     leverage: AtomicU64,
+    verify_sqlite_on_order: Mutex<Option<std::path::PathBuf>>,
+    verify_sqlite_min_intents_on_order: AtomicU64,
+    sqlite_missing_at_venue_recv: AtomicU64,
+    reject_price_exact: Mutex<Option<String>>,
+    fill_first_non_trigger_order: AtomicBool,
+    ws_broadcast: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
+    twap_history: Mutex<Vec<Value>>,
+    twap_history_http_count: AtomicU64,
+    fail_twap_history_times: AtomicU64,
+    delay_next_clearinghouse_response: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    on_first_twap_history_advance: Mutex<Option<(String, Vec<Value>)>>,
+    fail_next_twap_order_ambiguous: AtomicBool,
+    partial_fill_ioc_qty: Mutex<Option<String>>,
+    enable_hip3_dex: AtomicBool,
+    hip3_position_szi: Mutex<String>,
+    fail_hip3_clearinghouse_times: AtomicU64,
+    hip3_twap_history: Mutex<Vec<Value>>,
+    on_first_hip3_twap_history_advance: Mutex<Option<(String, Vec<Value>, u64)>>,
 }
 
 impl MockVenueState {
     fn new() -> Arc<Self> {
+        let (tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
             next_oid: AtomicU64::new(90_000),
             drop_ws: AtomicBool::new(false),
@@ -89,7 +114,31 @@ impl MockVenueState {
             open_orders: Mutex::new(Vec::new()),
             position_szi: Mutex::new("0.1".to_owned()),
             leverage: AtomicU64::new(5),
+            verify_sqlite_on_order: Mutex::new(None),
+            verify_sqlite_min_intents_on_order: AtomicU64::new(0),
+            sqlite_missing_at_venue_recv: AtomicU64::new(0),
+            reject_price_exact: Mutex::new(None),
+            fill_first_non_trigger_order: AtomicBool::new(false),
+            ws_broadcast: Mutex::new(Some(tx)),
+            twap_history: Mutex::new(Vec::new()),
+            twap_history_http_count: AtomicU64::new(0),
+            fail_twap_history_times: AtomicU64::new(0),
+            delay_next_clearinghouse_response: Mutex::new(None),
+            on_first_twap_history_advance: Mutex::new(None),
+            fail_next_twap_order_ambiguous: AtomicBool::new(false),
+            partial_fill_ioc_qty: Mutex::new(None),
+            enable_hip3_dex: AtomicBool::new(false),
+            hip3_position_szi: Mutex::new("0.0".to_owned()),
+            fail_hip3_clearinghouse_times: AtomicU64::new(0),
+            hip3_twap_history: Mutex::new(Vec::new()),
+            on_first_hip3_twap_history_advance: Mutex::new(None),
         })
+    }
+
+    fn push_ws_event(&self, event: Value) {
+        if let Some(tx) = self.ws_broadcast.lock().unwrap().as_ref() {
+            let _ = tx.send(event);
+        }
     }
 
     fn record_action(&self, action: Value) {
@@ -151,22 +200,38 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                     .unwrap_or("");
 
                 let resp_json = match req_type {
-                    "allPerpMetas" => json!([{
-                        "universe": [
-                            {
-                                "name": "BTC",
-                                "szDecimals": 4,
-                                "maxLeverage": 50,
-                                "onlyIsolated": false
-                            },
-                            {
-                                "name": "ETH",
-                                "szDecimals": 3,
-                                "maxLeverage": 25,
-                                "onlyIsolated": false
-                            }
-                        ]
-                    }]),
+                    "allPerpMetas" => {
+                        let mut metas = vec![json!({
+                            "universe": [
+                                {
+                                    "name": "BTC",
+                                    "szDecimals": 4,
+                                    "maxLeverage": 50,
+                                    "onlyIsolated": false
+                                },
+                                {
+                                    "name": "ETH",
+                                    "szDecimals": 3,
+                                    "maxLeverage": 25,
+                                    "onlyIsolated": false
+                                }
+                            ]
+                        })];
+                        if state.enable_hip3_dex.load(Ordering::SeqCst) {
+                            metas.push(json!({
+                                "universe": [
+                                    {
+                                        "name": "xyz:TSLA",
+                                        "szDecimals": 2,
+                                        "maxLeverage": 10,
+                                        "onlyIsolated": false
+                                    }
+                                ],
+                                "collateralToken": 0
+                            }));
+                        }
+                        Value::Array(metas)
+                    }
                     "meta" => json!({
                         "universe": [
                             {
@@ -221,9 +286,82 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                         ],
                         "universe": []
                     }),
-                    "perpDexs" => json!([null]),
+                    "perpDexs" => {
+                        if state.enable_hip3_dex.load(Ordering::SeqCst) {
+                            json!([null, { "name": "xyz" }])
+                        } else {
+                            json!([null])
+                        }
+                    }
                     "clearinghouseState" => {
+                        let req_dex = req_json.get("dex").and_then(Value::as_str);
+                        if req_dex == Some("xyz") {
+                            let should_fail = state
+                                .fail_hip3_clearinghouse_times
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                    if v > 0 { Some(v - 1) } else { None }
+                                })
+                                .is_ok();
+                            if should_fail {
+                                json!({ "error": "simulated hip3 clearinghouse outage" })
+                            } else {
+                                let szi = state.hip3_position_szi.lock().unwrap().clone();
+                                let pos_val = Decimal::from_str_exact(&szi)
+                                    .map(|d| (d.abs() * Decimal::from(200)).normalize().to_string())
+                                    .unwrap_or_else(|_| "0.0".to_owned());
+                                let asset_positions = if szi != "0.0" && szi != "0" {
+                                    json!([{
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": "xyz:TSLA",
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": "200.0",
+                                            "leverage": { "type": "cross", "value": 5 },
+                                            "liquidationPx": "100.0",
+                                            "marginUsed": "400.0",
+                                            "maxLeverage": 10,
+                                            "positionValue": pos_val,
+                                            "returnOnEquity": "0.0",
+                                            "szi": szi,
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    }])
+                                } else {
+                                    json!([])
+                                };
+                                json!({
+                                    "assetPositions": asset_positions,
+                                    "crossMaintenanceMarginUsed": "0.0",
+                                    "crossMarginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "0.0",
+                                        "totalNtlPos": "0.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "marginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "0.0",
+                                        "totalNtlPos": "0.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "time": 1_700_000_000_000u64,
+                                    "withdrawable": "100000.0"
+                                })
+                            }
+                        } else {
                         let szi = state.position_szi.lock().unwrap().clone();
+                        let delay_gate = state
+                            .delay_next_clearinghouse_response
+                            .lock()
+                            .unwrap()
+                            .take();
+                        if let Some((started_tx, release_rx)) = delay_gate {
+                            let _ = started_tx.send(());
+                            let _ = release_rx.await;
+                        }
+                        let pos_val = Decimal::from_str_exact(&szi)
+                            .map(|d| (d.abs() * Decimal::from(50_000)).normalize().to_string())
+                            .unwrap_or_else(|_| "5000.0".to_owned());
                         let asset_positions = if szi != "0.0" && szi != "0" {
                             json!([{
                                 "type": "oneWay",
@@ -235,7 +373,7 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                                     "liquidationPx": "25000.0",
                                     "marginUsed": "500.0",
                                     "maxLeverage": 50,
-                                    "positionValue": "5000.0",
+                                    "positionValue": pos_val,
                                     "returnOnEquity": "0.0",
                                     "szi": szi,
                                     "unrealizedPnl": "0.0"
@@ -262,6 +400,7 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                             "time": 1_700_000_000_000u64,
                             "withdrawable": "100000.0"
                         })
+                        }
                     }
                     "frontendOpenOrders" | "openOrders" => {
                         let orders = state.open_orders.lock().unwrap();
@@ -294,28 +433,109 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                         "balances": []
                     }),
                     "userAbstraction" => json!("disabled"),
-                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" | "twapHistory" => {
+                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
                         json!([])
                     }
-                    "l2Book" => json!({
-                        "coin": req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC"),
-                        "time": 1_700_000_000_000u64,
-                        "levels": [
-                            [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
-                            [{ "px": "50001.0", "sz": "2.0", "n": 1 }]
-                        ]
-                    }),
-                    "activeAssetData" => json!({
-                        "user": "0x0000000000000000000000000000000000000001",
-                        "coin": req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC"),
-                        "leverage": {
-                            "type": "cross",
-                            "value": state.leverage.load(Ordering::Relaxed)
-                        },
-                        "maxTradeSzs": ["10.0", "10.0"],
-                        "availableToTrade": ["100000.0", "100000.0"],
-                        "markPx": "50000.0"
-                    }),
+                    "twapHistory" => {
+                        state.twap_history_http_count.fetch_add(1, Ordering::SeqCst);
+                        let req_dex = req_json.get("dex").and_then(Value::as_str);
+                        if req_dex == Some("xyz") {
+                            if let Some((new_szi, new_rows, fail_ch_times)) = state
+                                .on_first_hip3_twap_history_advance
+                                .lock()
+                                .unwrap()
+                                .take()
+                            {
+                                *state.hip3_position_szi.lock().unwrap() = new_szi;
+                                *state.hip3_twap_history.lock().unwrap() = new_rows;
+                                if fail_ch_times > 0 {
+                                    state
+                                        .fail_hip3_clearinghouse_times
+                                        .store(fail_ch_times, Ordering::SeqCst);
+                                }
+                            }
+                            let req_user = req_json
+                                .get("user")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x0000000000000000000000000000000000000001");
+                            let mut rows = state.hip3_twap_history.lock().unwrap().clone();
+                            for row in &mut rows {
+                                if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut)
+                                {
+                                    st.insert("user".to_owned(), json!(req_user));
+                                }
+                            }
+                            Value::Array(rows)
+                        } else {
+                        if let Some((new_szi, new_rows)) =
+                            state.on_first_twap_history_advance.lock().unwrap().take()
+                        {
+                            *state.position_szi.lock().unwrap() = new_szi;
+                            *state.twap_history.lock().unwrap() = new_rows;
+                        }
+                        let should_fail = state
+                            .fail_twap_history_times
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
+                            })
+                            .is_ok();
+                        if should_fail {
+                            json!({ "error": "simulated twapHistory outage" })
+                        } else {
+                            let req_user = req_json
+                                .get("user")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x0000000000000000000000000000000000000001");
+                            let mut rows = state.twap_history.lock().unwrap().clone();
+                            for row in &mut rows {
+                                if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut)
+                                {
+                                    st.insert("user".to_owned(), json!(req_user));
+                                }
+                            }
+                            Value::Array(rows)
+                        }
+                        }
+                    }
+                    "l2Book" => {
+                        let coin = req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                        let (bid, ask) = if coin == "ETH" {
+                            ("2999.0", "3001.0")
+                        } else if coin == "xyz:TSLA" {
+                            ("199.9", "200.1")
+                        } else {
+                            ("49999.0", "50001.0")
+                        };
+                        json!({
+                            "coin": coin,
+                            "time": 1_700_000_000_000u64,
+                            "levels": [
+                                [{ "px": bid, "sz": "2.0", "n": 1 }],
+                                [{ "px": ask, "sz": "2.0", "n": 1 }]
+                            ]
+                        })
+                    }
+                    "activeAssetData" => {
+                        let coin = req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                        let mark_px = if coin == "ETH" {
+                            "3000.0"
+                        } else if coin == "xyz:TSLA" {
+                            "200.0"
+                        } else {
+                            "50000.0"
+                        };
+                        json!({
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "coin": coin,
+                            "leverage": {
+                                "type": "cross",
+                                "value": state.leverage.load(Ordering::Relaxed)
+                            },
+                            "maxTradeSzs": ["10.0", "10.0"],
+                            "availableToTrade": ["100000.0", "100000.0"],
+                            "markPx": mark_px
+                        })
+                    }
                     _ => json!({}),
                 };
 
@@ -348,6 +568,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                     let _ = ws.close(None).await;
                     return;
                 }
+                let mut push_rx = state
+                    .ws_broadcast
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(tokio::sync::broadcast::Sender::subscribe);
                 loop {
                     let next_msg = tokio::select! {
                         () = state.drop_notify.notified() => {
@@ -355,6 +581,15 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                 let _ = ws.close(None).await;
                                 break;
                             }
+                            continue;
+                        }
+                        Ok(pushed) = async {
+                            match push_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let _ = ws.send(Message::Text(pushed.to_string().into())).await;
                             continue;
                         }
                         msg = ws.next() => msg,
@@ -415,6 +650,45 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             .get("c")
                                             .and_then(Value::as_str)
                                             .map(ToOwned::to_owned);
+                                        if let (Some(c), Some(db_path)) = (
+                                            &cloid,
+                                            state.verify_sqlite_on_order.lock().unwrap().clone(),
+                                        ) {
+                                            let conn = rusqlite::Connection::open_with_flags(
+                                                &db_path,
+                                                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                                            )
+                                            .expect("open sqlite read-only on venue recv");
+                                            let count: i64 = conn
+                                                .query_row(
+                                                    "SELECT COUNT(*) FROM order_intents WHERE cloid = ?1 COLLATE NOCASE",
+                                                    rusqlite::params![c],
+                                                    |row| row.get(0),
+                                                )
+                                                .unwrap_or(0);
+                                            if count == 0 {
+                                                state
+                                                    .sqlite_missing_at_venue_recv
+                                                    .fetch_add(1, Ordering::SeqCst);
+                                            }
+                                            let min_intents = state
+                                                .verify_sqlite_min_intents_on_order
+                                                .load(Ordering::SeqCst);
+                                            if min_intents > 0 && o.pointer("/t/trigger").is_none() {
+                                                let total_intents: i64 = conn
+                                                    .query_row(
+                                                        "SELECT COUNT(*) FROM order_intents WHERE client_order_id LIKE 'VELO-%'",
+                                                        [],
+                                                        |row| row.get(0),
+                                                    )
+                                                    .unwrap_or(0);
+                                                if (total_intents as u64) < min_intents {
+                                                    state
+                                                        .sqlite_missing_at_venue_recv
+                                                        .fetch_add(1, Ordering::SeqCst);
+                                                }
+                                            }
+                                        }
                                         let side_str =
                                             if o.get("b").and_then(Value::as_bool).unwrap_or(true) {
                                                 "B"
@@ -426,11 +700,141 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             .and_then(Value::as_str)
                                             .unwrap_or("50000.0")
                                             .to_owned();
+                                        let reject_target =
+                                            state.reject_price_exact.lock().unwrap().clone();
+                                        if reject_target.as_deref() == Some(limit_px.as_str()) {
+                                            statuses.push(json!({
+                                                "error": "Post only order would have immediately matched"
+                                            }));
+                                            continue;
+                                        }
                                         let sz = o
                                             .get("s")
                                             .and_then(Value::as_str)
                                             .unwrap_or("0.1")
                                             .to_owned();
+                                        let is_trigger = o.pointer("/t/trigger").is_some();
+                                        let is_ioc = o.pointer("/t/limit/tif").and_then(Value::as_str)
+                                            == Some("Ioc");
+                                        let partial_ioc_sz = if is_ioc {
+                                            state.partial_fill_ioc_qty.lock().unwrap().take()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(partial_sz) = partial_ioc_sz {
+                                            let rem_sz = Decimal::from_str_exact(&sz)
+                                                .ok()
+                                                .zip(Decimal::from_str_exact(&partial_sz).ok())
+                                                .map(|(a, b)| (a - b).max(Decimal::ZERO).normalize().to_string())
+                                                .unwrap_or_else(|| "0.5".to_owned());
+                                            let mut filled = json!({
+                                                "totalSz": partial_sz,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+                                            let mut fill_obj = json!({
+                                                "coin": "BTC",
+                                                "px": limit_px,
+                                                "sz": partial_sz,
+                                                "side": side_str,
+                                                "time": 1_700_000_000_000u64,
+                                                "startPosition": "0.0",
+                                                "dir": "Open Long",
+                                                "closedPnl": "0.0",
+                                                "hash": "0x02",
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": oid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                            let mut cancel_order_obj = json!({
+                                                "coin": "BTC",
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": rem_sz,
+                                                "oid": oid,
+                                                "timestamp": 1_700_000_000_001u64,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                cancel_order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": cancel_order_obj,
+                                                "status": "canceled",
+                                                "statusTimestamp": 1_700_000_000_001u64
+                                            }));
+                                            continue;
+                                        }
+                                        let fill_now = is_ioc
+                                            || (!is_trigger
+                                                && state
+                                                    .fill_first_non_trigger_order
+                                                    .swap(false, Ordering::SeqCst));
+                                        if fill_now {
+                                            let mut filled = json!({
+                                                "totalSz": sz,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+                                            let mut order_obj = json!({
+                                                "coin": "BTC",
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": "0.0",
+                                                "oid": oid,
+                                                "timestamp": 1_700_000_000_000u64,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": order_obj,
+                                                "status": "filled",
+                                                "statusTimestamp": 1_700_000_000_000u64
+                                            }));
+                                            let mut fill_obj = json!({
+                                                "coin": "BTC",
+                                                "px": limit_px,
+                                                "sz": sz,
+                                                "side": side_str,
+                                                "time": 1_700_000_000_000u64,
+                                                "startPosition": "0.0",
+                                                "dir": "Open Long",
+                                                "closedPnl": "0.0",
+                                                "hash": "0x01",
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": oid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                            continue;
+                                        }
                                         state.open_orders.lock().unwrap().push(MockOpenOrder {
                                             oid,
                                             cloid: cloid.clone(),
@@ -438,7 +842,7 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             side: side_str.to_owned(),
                                             limit_px: limit_px.clone(),
                                             sz: sz.clone(),
-                                            is_trigger: o.pointer("/t/trigger").is_some(),
+                                            is_trigger,
                                             is_position_tpsl: action
                                                 .get("grouping")
                                                 .and_then(Value::as_str)
@@ -467,10 +871,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             "statusTimestamp": 1_700_000_000_000u64
                                         }));
                                     }
-                                    ws_pushes.push(json!({
-                                        "channel": "orderUpdates",
-                                        "data": updates
-                                    }));
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
                                     json!({
                                         "status": "ok",
                                         "response": {
@@ -506,18 +912,30 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                     })
                                 }
                                 "twapOrder" => {
-                                    let twap_id = state.next_oid.fetch_add(1, Ordering::Relaxed);
-                                    json!({
-                                        "status": "ok",
-                                        "response": {
-                                            "type": "twapOrder",
-                                            "data": {
-                                                "status": {
-                                                    "running": { "twapId": twap_id }
+                                    if state
+                                        .fail_next_twap_order_ambiguous
+                                        .swap(false, Ordering::SeqCst)
+                                    {
+                                        json!({
+                                            "status": "ok",
+                                            "response": {
+                                                "type": "ambiguous_simulated_timeout"
+                                            }
+                                        })
+                                    } else {
+                                        let twap_id = state.next_oid.fetch_add(1, Ordering::Relaxed);
+                                        json!({
+                                            "status": "ok",
+                                            "response": {
+                                                "type": "twapOrder",
+                                                "data": {
+                                                    "status": {
+                                                        "running": { "twapId": twap_id }
+                                                    }
                                                 }
                                             }
-                                        }
-                                    })
+                                        })
+                                    }
                                 }
                                 "twapCancel" => {
                                     json!({
@@ -573,6 +991,10 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {
+    static LIVE_NODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (tx, mut rx) = mpsc::channel::<Result<(), String>>(1);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -630,6 +1052,8 @@ fn make_live_config(
         max_order_notional,
         max_market_exposure,
         clear_risk_limits: false,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
     }
 }
 
@@ -733,6 +1157,7 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
     );
 
     // Reopen database (simulating restart) and verify order intent reloads
+    db.flush_writes().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -957,5 +1382,3307 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
 
         http_task2.abort();
         ws_task2.abort();
+    });
+}
+
+#[test]
+fn sqlite_cloid_matches_ws_wire_payload_and_crash_recovery_reconciles_by_cloid() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_s1 = db_path.clone();
+
+    let captured_order: Arc<Mutex<Option<(ClientOrderId, String, u64)>>> =
+        Arc::new(Mutex::new(None));
+    let captured_s1 = Arc::clone(&captured_order);
+
+    // Session 1: submit a real limit order, verify SQLite order_intents.cloid matches
+    // the exact Hyperliquid WS wire payload `cloid` byte-for-byte.
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path_s1, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_for_test = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let cmd = parse_command("limit buy 0.1 at 49000").unwrap();
+            let res = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::Order(report)) = res.exchange else {
+                panic!("Expected OrderStatusReport, got {:?}", res.exchange);
+            };
+            let cid = report.client_order_id.expect("client_order_id present");
+            let oid: u64 = report.venue_order_id.as_str().parse().expect("numeric oid");
+
+            // Extract wire cloid directly from the raw WS order action received by Mock Venue.
+            let actions = state_for_test.actions();
+            let wire_cloid = actions
+                .iter()
+                .find(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .and_then(|a| a["orders"][0]["c"].as_str())
+                .expect("WS order payload must include cloid")
+                .to_owned();
+
+            // Verify byte-for-byte equality with SQLite order_intents.cloid and cloid index lookup.
+            let db = ctx.intent_db().expect("intent_db enabled");
+            let intents = db.list_order_intents().unwrap();
+            let row = intents
+                .iter()
+                .find(|r| r.client_order_id == cid)
+                .expect("order intent must be persisted in SQLite");
+            assert_eq!(
+                row.cloid, wire_cloid,
+                "SQLite order_intents.cloid must match Hyperliquid WS wire cloid byte-for-byte"
+            );
+            assert_eq!(
+                velo_venues::Cloid::from_client_order_id(cid).to_hex(),
+                wire_cloid
+            );
+            let found_by_cloid = db
+                .find_order_intent_by_cloid(&wire_cloid)
+                .unwrap()
+                .expect("find_order_intent_by_cloid must resolve the persisted order");
+            assert_eq!(found_by_cloid.client_order_id, cid);
+
+            *captured_s1.lock().unwrap() = Some((cid, wire_cloid, oid));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+
+    let (expected_cid, expected_cloid, expected_oid) = captured_order
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Session 1 must capture submitted order");
+
+    // Session 2 (crash recovery): fresh LiveNodeHost using ONLY the persisted SQLite intent DB
+    // + Mock Venue returning the open order identified by `oid` and `cloid`.
+    let db_path_s2 = db_path.clone();
+    run_isolated_local_test(move || async move {
+        let state2 = MockVenueState::new();
+        state2.open_orders.lock().unwrap().push(MockOpenOrder {
+            oid: expected_oid,
+            cloid: Some(expected_cloid.clone()),
+            coin: "BTC".to_owned(),
+            side: "B".to_owned(),
+            limit_px: "49000.0".to_owned(),
+            sz: "0.1".to_owned(),
+            is_trigger: false,
+            is_position_tpsl: false,
+        });
+        let (http_addr2, http_task2) = spawn_mock_http_server(Arc::clone(&state2)).await;
+        let (ws_addr2, ws_task2) = spawn_mock_ws_server(Arc::clone(&state2)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg2 = make_live_config(http_addr2, ws_addr2, db_path_s2, None, None);
+        let host2 = LiveNodeHost::build(&registry, cfg2).unwrap();
+
+        host2
+            .run_hosted(|ctx| async move {
+                wait_until_running(&ctx).await;
+
+                // Verify LiveNode startup reconciliation matched the venue order's cloid back
+                // to the persisted ClientOrderId and updated its VenueOrderId + Accepted state.
+                let cache = ctx.cache.borrow();
+                let reconciled = cache
+                    .order(&expected_cid)
+                    .expect("persisted order must be present in Cache after restart");
+                assert_eq!(
+                    reconciled.venue_order_id(),
+                    Some(nautilus_model::identifiers::VenueOrderId::from(
+                        expected_oid.to_string().as_str()
+                    )),
+                    "reconciliation must bind venue_order_id via cloid match"
+                );
+                assert_eq!(
+                    reconciled.status(),
+                    nautilus_model::enums::OrderStatus::Accepted,
+                    "reconciled open order must be Accepted"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        http_task2.abort();
+        ws_task2.abort();
+    });
+}
+
+#[test]
+fn order_intent_is_committed_in_sqlite_before_venue_receives_ws_frame() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_for_venue = db_path.clone();
+
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        *state.verify_sqlite_on_order.lock().unwrap() = Some(db_path_for_venue);
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            for i in 0..15 {
+                let price = 48_000 + i * 10;
+                let cmd = parse_command(&format!("limit buy 0.01 at {price}")).unwrap();
+                let res = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+                assert!(matches!(res.exchange, Some(ExchangeResult::Order(_))));
+            }
+
+            assert_eq!(
+                state_check
+                    .sqlite_missing_at_venue_recv
+                    .load(Ordering::SeqCst),
+                0,
+                "Every order intent must be committed in SQLite WAL BEFORE the WS frame reaches the venue"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn persistence_fence_blocks_venue_submission_on_sqlite_write_failure() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_trigger = db_path.clone();
+
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Inject a genuine SQLite write failure via BEFORE INSERT trigger.
+            {
+                let raw = rusqlite::Connection::open(&db_path_trigger).unwrap();
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_live_order_insert
+                     BEFORE INSERT ON order_intents
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated disk full');
+                     END;",
+                )
+                .unwrap();
+            }
+
+            let actions_before = state_check.actions().len();
+            let cmd = parse_command("limit buy 0.05 at 48500").unwrap();
+            let err = ctx
+                .execute_manual_command(&cmd, Some("BTC"))
+                .await
+                .expect_err("order must fail when SQLite intent persistence fails");
+            assert_eq!(err.code, "order_rejected", "unexpected error: {err:?}");
+            assert!(
+                err.message.contains("Order intent persistence failed")
+                    && err.message.contains("simulated disk full"),
+                "unexpected persistence error message: {err:?}"
+            );
+            assert_eq!(
+                state_check.actions().len(),
+                actions_before,
+                "Order with failed SQLite persistence must NEVER be sent to the venue"
+            );
+
+            // Now clear the transient SQLite failure and verify BOTH a normal opening order AND a
+            // `reduce-only` exit order succeed (no permanent sticky failure lockup).
+            {
+                let raw = rusqlite::Connection::open(&db_path_trigger).unwrap();
+                raw.execute_batch("DROP TRIGGER fail_live_order_insert;")
+                    .unwrap();
+            }
+
+            let reduce_cmd = parse_command("limit sell 0.05 at 51500 reduce").unwrap();
+            let reduce_res = ctx
+                .execute_manual_command(&reduce_cmd, Some("BTC"))
+                .await
+                .expect("reduce-only order must succeed after transient SQLite recovery");
+            assert!(matches!(reduce_res.exchange, Some(ExchangeResult::Order(_))));
+
+            let normal_cmd = parse_command("limit buy 0.02 at 48600").unwrap();
+            let normal_res = ctx
+                .execute_manual_command(&normal_cmd, Some("BTC"))
+                .await
+                .expect("normal order must succeed after transient SQLite recovery");
+            assert!(matches!(normal_res.exchange, Some(ExchangeResult::Order(_))));
+
+            assert_eq!(
+                state_check.actions().len(),
+                actions_before + 2,
+                "Both recovered orders (reduce-only + normal) must reach the venue"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn batch_order_list_sends_single_ws_action_with_persistence_and_partial_rejection() {
+    use velo_command::{
+        protocol::OrderBatchOutcome,
+        strategy::{StrategyBatchOrder, StrategyExecutionEvent, StrategyTimeInForce},
+    };
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join(".velo-testnet.sqlite3");
+    let db_path_for_venue = db_path.clone();
+
+    run_isolated_local_test(move || async move {
+        let state = MockVenueState::new();
+        *state.verify_sqlite_on_order.lock().unwrap() = Some(db_path_for_venue);
+        *state.reject_price_exact.lock().unwrap() = Some("49200".to_owned());
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let sid = StrategyId::from("VELO-STRAT-BATCH-TEST");
+            let (market_tx, _market_rx) = mpsc::channel(64);
+            let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            let legs = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49000".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                // This leg matches reject_price_exact = "49200" -> venue rejects ONLY this leg!
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49200".into(),
+                    tif: Some(StrategyTimeInForce::Alo),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    price: "51000".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    price: "51100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+
+            let db = ctx.intent_db().unwrap();
+            let writes_before = db.write_count();
+            let intents_before = db.list_order_intents().unwrap().len();
+            let batch = ctx.execute_strategy_batch(sid, &legs, &btc).await.unwrap();
+            assert_eq!(batch.orders.len(), 5);
+            assert_eq!(batch.accepted, 4, "expected 4 accepted legs: {batch:?}");
+            assert_eq!(batch.rejected, 1, "expected 1 rejected leg: {batch:?}");
+            assert_eq!(batch.denied, 0);
+            assert_eq!(batch.unknown, 0);
+
+            // Verify exact per-leg statuses and error reporting
+            assert!(matches!(batch.orders[0].outcome, OrderBatchOutcome::Accepted(_)));
+            assert!(matches!(batch.orders[1].outcome, OrderBatchOutcome::Accepted(_)));
+            match &batch.orders[2].outcome {
+                OrderBatchOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "order_rejected");
+                    assert!(err.message.contains("Post only"));
+                }
+                other => panic!("expected leg 2 Rejected, got {other:?}"),
+            }
+            assert!(matches!(batch.orders[3].outcome, OrderBatchOutcome::Accepted(_)));
+            assert!(matches!(batch.orders[4].outcome, OrderBatchOutcome::Accepted(_)));
+
+            // 1. Verify Hyperliquid received ALL 5 orders in ONE single WS `order` action!
+            let order_actions: Vec<Value> = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .collect();
+            assert_eq!(
+                order_actions.len(),
+                1,
+                "5-order batch must consume exactly 1 WS order action, got {}",
+                order_actions.len()
+            );
+            assert_eq!(order_actions[0]["grouping"].as_str(), Some("na"));
+            let wire_orders = order_actions[0]["orders"].as_array().unwrap();
+            assert_eq!(wire_orders.len(), 5);
+
+            // 2. Verify persistence fence ensured ALL 5 intents were in SQLite BEFORE WS frame arrived
+            assert_eq!(
+                state_check
+                    .sqlite_missing_at_venue_recv
+                    .load(Ordering::SeqCst),
+                0
+            );
+
+            // 3. Verify rejected leg intent was cleaned up from SQLite (`on_order_rejected` ->
+            //    `cleanup_terminal`), leaving +4 accepted intents with exact wire cloids, and
+            //    total SQLite writes = 5 `add_order` + 1 `delete_order` (zero writes on the 4 ACKs).
+            let intents = db.list_order_intents().unwrap();
+            assert_eq!(
+                intents.len() - intents_before,
+                4,
+                "Rejected leg intent must be deleted from SQLite, leaving 4 new accepted intents"
+            );
+            assert_eq!(
+                db.write_count() - writes_before,
+                6,
+                "5 add_order + 1 delete_order (rejected leg) = 6 writes; 4 ACKs perform 0 writes"
+            );
+            let rejected_cid = ClientOrderId::from(batch.orders[2].client_order_id.as_str());
+            assert!(
+                intents.iter().all(|r| r.client_order_id != rejected_cid),
+                "Rejected leg intent must not remain in SQLite"
+            );
+            for idx in [0usize, 1, 3, 4] {
+                let cid = ClientOrderId::from(batch.orders[idx].client_order_id.as_str());
+                let wire_cloid = wire_orders[idx]["c"].as_str().unwrap();
+                let row = intents
+                    .iter()
+                    .find(|r| r.client_order_id == cid)
+                    .expect("accepted batch leg intent must exist in SQLite");
+                assert_eq!(row.cloid, wire_cloid);
+            }
+
+            // 4. Verify strategy execution callback channel received 4 OrderAccepted + 1 OrderRejected
+            let mut accepted_evts = 0usize;
+            let mut rejected_evts = 0usize;
+            while let Ok(ev) = exec_rx.try_recv() {
+                match ev {
+                    StrategyExecutionEvent::OrderAccepted(_) => accepted_evts += 1,
+                    StrategyExecutionEvent::OrderRejected(_) => rejected_evts += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(accepted_evts, 4);
+            assert_eq!(rejected_evts, 1);
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
+    use tokio::sync::mpsc;
+    use velo_command::{
+        protocol::OrderBatchOutcome,
+        strategy::{StrategyBatchOrder, StrategyTimeInForce},
+    };
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            // Seed deterministic exact bid=50000.00 / ask=50000.00 quote in LiveNode Cache
+            // so each market leg's outbound Hyperliquid IOC limit price is exact.
+            ctx.cache
+                .borrow_mut()
+                .add_quote(QuoteTick::new(
+                    btc.id(),
+                    Price::from("50000.00"),
+                    Price::from("50000.00"),
+                    Quantity::from("1.0000"),
+                    Quantity::from("1.0000"),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                ))
+                .unwrap();
+
+            let sid = StrategyId::from("VELO-STRAT-BATCH-SLIPPAGE");
+            let (market_tx, _market_rx) = mpsc::channel(64);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            // Batch containing 4 market legs with DIFFERENT slippage settings + 1 limit leg:
+            //   leg 0: BUY market 10 bps  -> 50000 * (1 + 0.001) = 50050
+            //   leg 1: BUY market 200 bps -> 50000 * (1 + 0.020) = 51000
+            //   leg 2: BUY market default (50 bps)  -> 50000 * (1 + 0.005) = 50250
+            //   leg 3: SELL market 20 bps -> 50000 * (1 - 0.002) = 49900
+            //   leg 4: BUY limit @ 48000  -> 48000 (unaffected by slippage)
+            let legs = vec![
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(10),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(200),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: None,
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Market {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(20),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48000".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+
+            let batch = ctx.execute_strategy_batch(sid, &legs, &btc).await.unwrap();
+            assert_eq!(batch.orders.len(), 5);
+            assert_eq!(batch.filled, 4, "4 IOC market legs should fill: {batch:?}");
+            assert_eq!(batch.accepted, 1, "1 GTC limit leg should rest accepted: {batch:?}");
+            assert!(
+                batch.orders[..4]
+                    .iter()
+                    .all(|o| matches!(o.outcome, OrderBatchOutcome::Filled(_)))
+            );
+            assert!(matches!(batch.orders[4].outcome, OrderBatchOutcome::Accepted(_)));
+
+            let order_actions: Vec<Value> = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .collect();
+            assert_eq!(order_actions.len(), 1, "Must pack into 1 WS order action");
+            let wire_orders = order_actions[0]["orders"].as_array().unwrap();
+            assert_eq!(wire_orders.len(), 5);
+
+            let wire_prices: Vec<&str> = wire_orders
+                .iter()
+                .map(|o| o["p"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                wire_prices,
+                vec!["50050", "51000", "50250", "49900", "48000"],
+                "Each market leg must derive its outbound IOC limit price from its own slippage_bps cap"
+            );
+            for idx in 0..4 {
+                assert_eq!(
+                    wire_orders[idx]["t"]["limit"]["tif"].as_str(),
+                    Some("Ioc"),
+                    "Market leg {idx} must be IOC"
+                );
+            }
+            assert_eq!(
+                wire_orders[4]["t"]["limit"]["tif"].as_str(),
+                Some("Gtc"),
+                "Limit leg must retain GTC"
+            );
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn mixed_single_and_batch_submissions_share_per_leg_submit_rate_limit() {
+    use tokio::sync::mpsc;
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("intents.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let mut cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        // Tight per-leg submit rate limit: 5 order legs per second shared across single + batch.
+        cfg.max_order_submit_rate = Some("5/00:00:01".to_owned());
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            wait_until_running(&ctx).await;
+
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let sid = StrategyId::from("VELO-STRAT-RATE-LIMIT");
+            let (market_tx, _market_rx) = mpsc::channel(64);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            // 1. Submit 2 single orders -> uses 2/5 legs.
+            let single1 = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&single1, Some("BTC"))
+                .await
+                .expect("1st single order (1/5) must succeed");
+            let single2 = parse_command("limit buy 0.01 at 48010").unwrap();
+            ctx.execute_manual_command(&single2, Some("BTC"))
+                .await
+                .expect("2nd single order (2/5) must succeed");
+
+            // 2. Submit a 3-leg batch -> uses 2 + 3 = 5/5 legs (packs into 1 WS action).
+            let batch3 = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48100".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48110".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48120".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+            let res3 = ctx
+                .execute_strategy_batch(sid, &batch3, &btc)
+                .await
+                .expect("3-leg batch (5/5) must succeed");
+            assert_eq!(res3.accepted, 3);
+
+            let actions_at_cap = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(actions_at_cap, 3, "2 single + 1 batch = 3 WS order actions");
+
+            // 3. Next single order (6 > 5) AND next 2-leg batch (7 > 5) must both be denied
+            //    BEFORE reaching the venue!
+            let single3 = parse_command("limit buy 0.01 at 48020").unwrap();
+            let err_single = ctx
+                .execute_manual_command(&single3, Some("BTC"))
+                .await
+                .expect_err("6th leg in 1s window must be denied");
+            assert_eq!(err_single.code, "order_denied");
+            assert!(err_single.message.contains("Order submit rate limit exceeded"));
+
+            let batch2 = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48200".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48210".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+            let err_batch = ctx
+                .execute_strategy_batch(sid, &batch2, &btc)
+                .await
+                .expect_err("Over-limit batch must be denied by per-leg submit rate limit");
+            assert_eq!(err_batch.code, "order_denied");
+
+            let actions_after_denials = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(
+                actions_after_denials, actions_at_cap,
+                "Rate-limited orders/batches must not reach the venue"
+            );
+
+            // 4. Once the 1s sliding window expires, a 4-leg batch succeeds.
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
+            let batch4 = vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48300".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48310".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48320".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "48330".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+            ];
+            let res4 = ctx
+                .execute_strategy_batch(sid, &batch4, &btc)
+                .await
+                .expect("4-leg batch must succeed after sliding window resets");
+            assert_eq!(res4.accepted, 4);
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn normal_tpsl_blocks_parent_when_child_sqlite_write_fails() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("normal_tpsl_child_fail.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+        let db_path_check = db_path.clone();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Abort ONLY the SL child write; parent + TP would otherwise succeed.
+            {
+                let raw = rusqlite::Connection::open(&db_path_check).unwrap();
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_sl_child_intent
+                     BEFORE INSERT ON order_intents
+                     WHEN NEW.client_order_id LIKE 'VELO-SL-%'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated SL child SQLite failure');
+                     END;",
+                )
+                .unwrap();
+            }
+
+            let bracket = parse_command("limit buy 0.05 at 49000 sl 45000 tp 55000").unwrap();
+            let err = ctx
+                .execute_manual_command(&bracket, Some("BTC"))
+                .await
+                .expect_err("NormalTpsl parent must be blocked when a TP/SL child fails SQLite persistence");
+            assert!(
+                err.message.contains("SQLite")
+                    || err.message.contains("persisted")
+                    || err.message.contains("simulated SL child SQLite failure"),
+                "expected persistence failure reason, got: {err:?}"
+            );
+
+            let order_actions = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(
+                order_actions, 0,
+                "parent MUST NOT be dispatched to mock venue when SL child failed persistence"
+            );
+
+            // Atomic OrderList rollback + rejection cleanup must leave 0 orphan bracket intents in SQLite.
+            let db = ctx.intent_db().unwrap();
+            let _ = db.flush_writes();
+            let bracket_intents: Vec<_> = db
+                .list_order_intents()
+                .unwrap()
+                .into_iter()
+                .filter(|i| i.client_order_id.as_str().starts_with("VELO-"))
+                .collect();
+            assert!(
+                bracket_intents.is_empty(),
+                "no orphan parent/child intent may remain in SQLite after bracket persistence failure, got: {bracket_intents:?}"
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn normal_tpsl_waits_for_all_children_persisted_and_fences_child_dispatch_on_parent_fill() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("normal_tpsl_delayed_child.sqlite3");
+
+        let state = MockVenueState::new();
+        *state.verify_sqlite_on_order.lock().unwrap() = Some(db_path.clone());
+        // Parent + SL + TP = 3 intent rows MUST all be committed in SQLite BEFORE mock venue sees parent!
+        state
+            .verify_sqlite_min_intents_on_order
+            .store(3, Ordering::SeqCst);
+        // Immediately fill the parent order at mock venue to trigger `spawn_staged_children`!
+        state
+            .fill_first_non_trigger_order
+            .store(true, Ordering::SeqCst);
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+        let db_path_lock = db_path.clone();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Hold a brief SQLite IMMEDIATE write lock on a separate thread so the background
+            // writer thread cannot commit the bracket intents until the lock releases (simulating
+            // delayed child persistence). The parent WS dispatch must wait on the group fence!
+            let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let lock_thread = std::thread::spawn(move || {
+                let mut conn = rusqlite::Connection::open(&db_path_lock).unwrap();
+                conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                let _ = lock_acquired_tx.send(());
+                std::thread::sleep(Duration::from_millis(80));
+                tx.commit().unwrap();
+            });
+            lock_acquired_rx.recv().unwrap();
+
+            let bracket = parse_command("limit buy 0.05 at 49000 sl 45000 tp 55000").unwrap();
+            ctx.execute_manual_command(&bracket, Some("BTC"))
+                .await
+                .expect("NormalTpsl bracket must succeed once delayed SQLite persistence commits");
+            lock_thread.join().unwrap();
+
+            // Wait for parent fill -> `spawn_staged_children` to dispatch the 2 TP/SL trigger orders.
+            let mut dispatched_children = false;
+            for _ in 0..60 {
+                let order_actions: Vec<Value> = state_check
+                    .actions()
+                    .into_iter()
+                    .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                    .collect();
+                if order_actions.len() >= 2 {
+                    let parent_orders = order_actions[0]
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .unwrap();
+                    let child_orders = order_actions[1]
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .unwrap();
+                    assert_eq!(parent_orders.len(), 1, "first WS action must be parent leg");
+                    assert_eq!(
+                        child_orders.len(),
+                        2,
+                        "second WS action after parent fill must dispatch both SL and TP children"
+                    );
+                    assert!(
+                        child_orders.iter().all(|o| o.pointer("/t/trigger").is_some()),
+                        "dispatched children must be TP/SL trigger orders: {child_orders:?}"
+                    );
+                    dispatched_children = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                dispatched_children,
+                "timed out waiting for parent fill to trigger staged TP/SL child dispatch; actions={:?}",
+                state_check.actions()
+            );
+
+            assert_eq!(
+                state_check
+                    .sqlite_missing_at_venue_recv
+                    .load(Ordering::SeqCst),
+                0,
+                "ALL 3 bracket intents (parent + SL + TP) must be committed in SQLite BEFORE mock venue receives parent or children"
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn close_all_and_native_twap_enforce_per_leg_submit_rate_without_stale_recovery_attempts() {
+    use velo_command::protocol::CloseBatchOutcome;
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("close_all_twap_rate.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let mut cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        cfg.max_order_submit_rate = Some("1/00:00:01".to_owned());
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Consume the 1/1s submit rate quota with a normal limit order.
+            let open_order = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&open_order, Some("BTC"))
+                .await
+                .expect("1st order (1/1s) must succeed");
+            let order_actions_after_first = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(order_actions_after_first, 1);
+
+            // 2. `close all` MUST enforce the same per-leg submit rate quota as normal `close`.
+            let close_all = parse_command("close all").unwrap();
+            let close_res = ctx
+                .execute_manual_command(&close_all, Some("BTC"))
+                .await
+                .expect("close all returns per-position CloseBatchResult");
+            let Some(ExchangeResult::CloseBatch(batch)) = close_res.exchange else {
+                panic!("expected CloseBatch result, got: {close_res:?}");
+            };
+            assert_eq!(batch.items.len(), 1, "mock venue seeded 1 open BTC position");
+            match &batch.items[0].outcome {
+                CloseBatchOutcome::Failed(err) => {
+                    assert_eq!(err.code, "order_denied");
+                    assert!(
+                        err.message.contains("Order submit rate limit exceeded"),
+                        "unexpected close all failure: {err:?}"
+                    );
+                }
+                other => panic!("expected rate-limited CloseBatchOutcome::Failed, got: {other:?}"),
+            }
+            let order_actions_after_close_all = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(
+                order_actions_after_close_all, order_actions_after_first,
+                "rate-limited close all must not dispatch an order to the venue"
+            );
+
+            // 3. Opening native TWAP denied by submit rate limit MUST NOT leave a stale pending
+            //    attempt in SQLite or `query recovery`.
+            let twap_cmd = parse_command("twap buy 0.01 over 5").unwrap();
+            let twap_err = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect_err("rate-limited opening native TWAP must be denied");
+            assert_eq!(twap_err.code, "order_denied");
+            assert!(
+                twap_err.message.contains("Order submit rate limit exceeded"),
+                "unexpected TWAP rate limit error: {twap_err:?}"
+            );
+
+            let pending_native = ctx
+                .intent_db()
+                .unwrap()
+                .pending_native_attempts()
+                .unwrap();
+            assert!(
+                pending_native.is_empty(),
+                "rate-limited TWAP must not leave pending native_order_attempts: {pending_native:?}"
+            );
+            let recovery_cmd = parse_command("query recovery").unwrap();
+            let recovery_res = ctx
+                .execute_manual_command(&recovery_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::RecoveryStatus(status)) = recovery_res.exchange else {
+                panic!("expected RecoveryStatus, got: {recovery_res:?}");
+            };
+            assert_eq!(
+                status.native_unconfirmed_count, 0,
+                "query recovery must report 0 unconfirmed native attempts after rate-limited TWAP: {status:?}"
+            );
+            assert_eq!(ctx.recovery_status().native_unconfirmed_count, 0);
+            let twap_actions = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("twapOrder"))
+                .count();
+            assert_eq!(twap_actions, 0, "rate-limited TWAP must not reach venue");
+
+            // 4. After the 1s sliding window resets, `close all` succeeds normally.
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
+            let close_ok = ctx
+                .execute_manual_command(&close_all, Some("BTC"))
+                .await
+                .expect("close all after rate window reset must succeed");
+            let Some(ExchangeResult::CloseBatch(ok_batch)) = close_ok.exchange else {
+                panic!("expected CloseBatch result, got: {close_ok:?}");
+            };
+            assert_eq!(ok_batch.items.len(), 1);
+            assert!(
+                matches!(ok_batch.items[0].outcome, CloseBatchOutcome::Submitted(_)),
+                "expected CloseBatchOutcome::Submitted after window reset, got: {:?}",
+                ok_batch.items[0].outcome
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn normal_tpsl_children_still_dispatch_after_260_unrelated_sqlite_failures_evict_history() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("normal_tpsl_eviction_proof.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+        let db_path_check = db_path.clone();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit a resting NormalTpsl bracket in the background on LocalSet: parent rests on
+            //    mock venue and latches its shared group PersistenceBarrier `verified = true` for
+            //    parent + SL + TP, while SL/TP remain staged waiting for the parent fill.
+            let bracket = parse_command("limit buy 0.05 at 49000 sl 45000 tp 55000").unwrap();
+            let ctx_submit = ctx.clone();
+            let bracket_task = tokio::task::spawn_local(async move {
+                ctx_submit.execute_manual_command(&bracket, Some("BTC")).await
+            });
+
+            // Wait until the resting parent order arrives at mock venue (proof parent passed fence!).
+            let mut parent_open = None;
+            for _ in 0..80 {
+                if let Some(open) = state_check.open_orders.lock().unwrap().first().cloned() {
+                    parent_open = Some(open);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let parent_open = parent_open.expect("resting parent order must arrive at mock venue");
+            let parent_cloid = parent_open
+                .cloid
+                .clone()
+                .expect("resting parent must carry CLOID");
+
+            // 2. Trigger >= 265 distinct unrelated SQLite write failure ranges to overflow
+            //    MAX_FAILED_SEQ_RANGES (256) and push `evicted_failed_through_seq` past the
+            //    original bracket's committed sequence range!
+            {
+                let raw = rusqlite::Connection::open(&db_path_check).unwrap();
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_unrelated_intents
+                     BEFORE INSERT ON order_intents
+                     WHEN NEW.client_order_id LIKE 'VELO-UNRELATED-FAIL-%'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated unrelated transient failure');
+                     END;",
+                )
+                .unwrap();
+            }
+
+            let db = ctx.intent_db().unwrap();
+            let fence = db.persistence_fence();
+            for i in 0..265u32 {
+                let failing_order = OrderAny::Limit(LimitOrder::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    ClientOrderId::from(format!("VELO-UNRELATED-FAIL-{i:03}").as_str()),
+                    OrderSide::Buy,
+                    Quantity::from("0.0100"),
+                    Price::from("48000.00"),
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                ));
+                db.add_order(&failing_order, None).unwrap();
+                let fail_seq = fence.current_seq();
+                // Wait for each failure to register as a distinct failed_ranges entry!
+                assert!(fence.wait_persisted(fail_seq).await.is_err());
+            }
+
+            // 3. Recover SQLite (drop trigger) and verify normal writes commit again.
+            {
+                let raw = rusqlite::Connection::open(&db_path_check).unwrap();
+                raw.execute_batch("DROP TRIGGER fail_unrelated_intents;")
+                    .unwrap();
+            }
+            let recovered_order = OrderAny::Limit(LimitOrder::new(
+                TraderId::from("TRADER-001"),
+                StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                ClientOrderId::from("VELO-RECOVERED-AFTER-265"),
+                OrderSide::Buy,
+                Quantity::from("0.0100"),
+                Price::from("48000.00"),
+                TimeInForce::Gtc,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+            ));
+            db.add_order(&recovered_order, None).unwrap();
+            fence
+                .wait_persisted(fence.current_seq())
+                .await
+                .expect("DB must be recovered before delayed parent fill");
+
+            // 4. Now fill the long-resting parent order via mock WS `userEvents`!
+            //    Both TP and SL staged children MUST still dispatch cleanly despite >256
+            //    intervening failure evictions!
+            state_check.push_ws_event(json!({
+                "channel": "userEvents",
+                "data": {
+                    "fills": [{
+                        "coin": "BTC",
+                        "px": parent_open.limit_px,
+                        "sz": parent_open.sz,
+                        "side": parent_open.side,
+                        "time": 1_700_000_000_100u64,
+                        "startPosition": "0.1",
+                        "dir": "Open Long",
+                        "closedPnl": "0.0",
+                        "hash": "0x02",
+                        "oid": parent_open.oid,
+                        "crossed": false,
+                        "fee": "0.0",
+                        "tid": parent_open.oid + 100,
+                        "feeToken": "USDC",
+                        "cloid": parent_cloid,
+                    }]
+                }
+            }));
+
+            let mut dispatched_children = false;
+            for _ in 0..60 {
+                let order_actions: Vec<Value> = state_check
+                    .actions()
+                    .into_iter()
+                    .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                    .collect();
+                if order_actions.len() >= 2 {
+                    let child_orders = order_actions[1]
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .unwrap();
+                    assert_eq!(
+                        child_orders.len(),
+                        2,
+                        "both TP and SL children must dispatch after delayed parent fill"
+                    );
+                    assert!(
+                        child_orders.iter().all(|o| o.pointer("/t/trigger").is_some()),
+                        "dispatched children must be TP/SL trigger orders: {child_orders:?}"
+                    );
+                    dispatched_children = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                dispatched_children,
+                "staged TP/SL children were falsely blocked after >256 unrelated failure evictions! actions={:?}",
+                state_check.actions()
+            );
+            bracket_task
+                .await
+                .unwrap()
+                .expect("NormalTpsl bracket command must complete cleanly once staged children ACK");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn opening_native_twap_holds_exposure_until_terminal_while_reduce_only_succeeds() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("native_twap_exposure.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        // Existing mock position = 0.1 BTC @ ~50,000 = $5,000 observed exposure.
+        // Set max_market_exposure = $30,000 -> $25,000 remaining headroom!
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Opening TWAP #1: 0.4 BTC @ 50,000 = $20,000 ($5k + $20k = $25k <= $30k) -> OK!
+            let twap1_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+            let twap1_res = ctx
+                .execute_manual_command(&twap1_cmd, Some("BTC"))
+                .await
+                .expect("first opening TWAP within exposure limit must succeed");
+            let twap1_id = match twap1_res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 2. Immediately submit Opening TWAP #2: 0.2 BTC @ 50,000 = $10,000.
+            //    Total = $5k + $20k (reserved TWAP #1) + $10k = $35k > $30k -> MUST BE REJECTED!
+            let twap2_cmd = parse_command("twap buy 0.2 over 5").unwrap();
+            let err2 = ctx
+                .execute_manual_command(&twap2_cmd, Some("BTC"))
+                .await
+                .expect_err("second concurrent opening TWAP exceeding max_market_exposure must be denied");
+            assert_eq!(err2.code, "risk_market_limit", "got: {err2:?}");
+            assert_eq!(
+                ctx.recovery_status().native_unconfirmed_count,
+                0,
+                "rejected TWAP must not leave a stale pending native attempt"
+            );
+
+            // 3. Reduce-only TWAP MUST still succeed while opening exposure is reserved, and must
+            //    not leak any exposure reservation.
+            let reduce_cmd = parse_command("twap sell 0.05 over 5 reduce").unwrap();
+            let reduce_res = ctx
+                .execute_manual_command(&reduce_cmd, Some("BTC"))
+                .await
+                .expect("reduce-only TWAP must succeed even near max_market_exposure");
+            assert!(matches!(
+                reduce_res.exchange,
+                Some(ExchangeResult::TwapPlaced(p)) if p.reduce_only
+            ));
+
+            // 4. Cancel TWAP #1 -> cancel ACK alone holds reservation until venue `twapHistory`
+            //    confirms terminal `terminated` with `executedSz: 0` -> Opening TWAP #2 ($10k) succeeds!
+            let cancel1_cmd = parse_command(&format!("cancel twap {twap1_id}")).unwrap();
+            ctx.execute_manual_command(&cancel1_cmd, Some("BTC"))
+                .await
+                .expect("cancel twap 1 must succeed");
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": {
+                    "status": "terminated",
+                    "description": ""
+                },
+                "time": 1_700_000_010_000u64,
+                "twapId": twap1_id
+            }));
+            let twap2_res = ctx
+                .execute_manual_command(&twap2_cmd, Some("BTC"))
+                .await
+                .expect("opening TWAP #2 must succeed after TWAP #1 reaches zero-fill terminated in twapHistory");
+            let twap2_id = match twap2_res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 5. While TWAP #2 ($10k) is running, Opening TWAP #3 ($20k) exceeds $30k ($5k+$10k+$20k=$35k).
+            let err3 = ctx
+                .execute_manual_command(&twap1_cmd, Some("BTC"))
+                .await
+                .expect_err("TWAP #3 must be rejected while TWAP #2 holds $10k reservation");
+            assert_eq!(err3.code, "risk_market_limit", "got: {err3:?}");
+
+            // 6. Once venue `twapHistory` reports TWAP #2 reached terminal `finished`, reconciliation
+            //    releases TWAP #2's reservation and Opening TWAP #3 ($20k) succeeds!
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.2",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": {
+                    "status": "finished",
+                    "description": ""
+                },
+                "time": 1_700_000_300_000u64,
+                "twapId": twap2_id
+            }));
+            let twap3_res = ctx
+                .execute_manual_command(&twap1_cmd, Some("BTC"))
+                .await
+                .expect("TWAP #3 must succeed after TWAP #2 reaches terminal finished in twapHistory");
+            assert!(matches!(
+                twap3_res.exchange,
+                Some(ExchangeResult::TwapPlaced(_))
+            ));
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_restart_exposure.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        // 1. Daemon #1 submits an opening native TWAP (0.4 BTC = $20k) under max_market_exposure = $30k
+        //    (existing position 0.1 BTC = $5k -> total $25k), then shuts down while TWAP is STILL running!
+        let twap1_id = Arc::new(AtomicU64::new(0));
+        {
+            let cfg1 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host1 = LiveNodeHost::build(&registry, cfg1).unwrap();
+            let state1 = Arc::clone(&state);
+            let id_slot = Arc::clone(&twap1_id);
+            host1
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+                    let twap1 = parse_command("twap buy 0.4 over 5").unwrap();
+                    let res = ctx
+                        .execute_manual_command(&twap1, Some("BTC"))
+                        .await
+                        .expect("Daemon #1 opening TWAP must succeed");
+                    let tid = match res.exchange {
+                        Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                        other => panic!("expected TwapPlaced, got: {other:?}"),
+                    };
+                    id_slot.store(tid, Ordering::SeqCst);
+                    // Mock venue keeps this TWAP `activated` across daemon restart!
+                    state1.twap_history.lock().unwrap().push(json!({
+                        "state": {
+                            "coin": "BTC",
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "side": "B",
+                            "sz": "0.4",
+                            "executedSz": "0.0",
+                            "executedNtl": "0.0",
+                            "minutes": 5,
+                            "reduceOnly": false,
+                            "randomize": false,
+                            "timestamp": 1_700_000_000_000u64
+                        },
+                        "status": { "status": "activated", "description": "" },
+                        "time": 1_700_000_000_000u64,
+                        "twapId": tid
+                    }));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // 2. Daemon #2 restarts on the SAME SQLite DB + mock venue!
+        //    Startup reconciliation MUST restore `twap1_id` ($20k) into `RiskAdmissionGate`!
+        {
+            let cfg2 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host2 = LiveNodeHost::build(&registry, cfg2).unwrap();
+            let state2 = Arc::clone(&state);
+            host2
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+                    let btc = ctx.resolve_instrument("BTC").unwrap();
+
+                    let sid = StrategyId::from("VELO-STRAT-TWAP-RISK");
+                    let (market_tx, _market_rx) = mpsc::channel(16);
+                    let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+                    let bridge = VeloStrategyBridge::new_live(
+                        sid,
+                        BridgeSubscriptions {
+                            instrument_id: btc.id(),
+                            quotes: false,
+                            trades: false,
+                            book_deltas: false,
+                            bar_types: vec![],
+                        },
+                        market_tx,
+                        exec_tx,
+                        BridgeLiveWaiters::new(),
+                        ctx.risk_gate(),
+                        ctx.intent_db(),
+                        BridgeTelemetry::default(),
+                    );
+                    ctx.attach_strategy(bridge).unwrap();
+
+                    // 2a. Hot-path TS opening orders within remaining headroom ($5k+$20k+$1.5k <= $30k)
+                    //     MUST succeed with ZERO synchronous `twapHistory` HTTP calls!
+                    let http_before = state2.twap_history_http_count.load(Ordering::SeqCst);
+                    for px in ["48000", "48010", "48020"] {
+                        let cmd = parse_command(&format!("limit buy 0.01 at {px}")).unwrap();
+                        ctx.execute_strategy_command(sid, &cmd, &btc)
+                            .await
+                            .expect("small TS opening order within headroom must succeed");
+                    }
+                    let http_after = state2.twap_history_http_count.load(Ordering::SeqCst);
+                    assert_eq!(
+                        http_after, http_before,
+                        "hot-path TS opening orders must NOT issue synchronous twapHistory HTTP calls"
+                    );
+
+                    // 2b. Over-limit TS opening order ($10k -> $5k + $20k + $1.44k + $10k > $30k)
+                    //     AND over-limit manual opening TWAP MUST BOTH be rejected after restart!
+                    let big_ts = parse_command("limit buy 0.2 at 50000").unwrap();
+                    let ts_err = ctx
+                        .execute_strategy_command(sid, &big_ts, &btc)
+                        .await
+                        .expect_err("restarted daemon must enforce restored active TWAP on TS path");
+                    assert_eq!(ts_err.code, "risk_market_limit", "got: {ts_err:?}");
+
+                    let big_twap = parse_command("twap buy 0.2 over 5").unwrap();
+                    let twap_err = ctx
+                        .execute_manual_command(&big_twap, Some("BTC"))
+                        .await
+                        .expect_err("restarted daemon must enforce restored active TWAP on TWAP path");
+                    assert_eq!(twap_err.code, "risk_market_limit", "got: {twap_err:?}");
+
+                    // 2c. Reduce-only TWAP MUST still succeed!
+                    let red_twap = parse_command("twap sell 0.05 over 5 reduce").unwrap();
+                    ctx.execute_manual_command(&red_twap, Some("BTC"))
+                        .await
+                        .expect("reduce-only TWAP must remain available after restart");
+
+                    // 2d. Simulate an `OutcomeUnknown` opening TWAP persisted in SQLite before crash!
+                    ctx.intent_db()
+                        .unwrap()
+                        .record_native_attempt(btc.id(), "twap BUY 0.4000 5m")
+                        .unwrap();
+
+                    ctx.remove_strategy(&sid).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // 3. Daemon #3 restarts with EMPTY `twapHistory` (no confirmed `twapId`), but SQLite still
+        //    holds the unconfirmed `OutcomeUnknown` opening TWAP attempt (0.4 BTC = $20k):
+        //    must remain fail-closed against over-limit opening while allowing `reduce-only`!
+        state.twap_history.lock().unwrap().clear();
+        {
+            let cfg3 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host3 = LiveNodeHost::build(&registry, cfg3).unwrap();
+            host3
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+
+                    let over_open = parse_command("limit buy 0.2 at 50000").unwrap();
+                    let err = ctx
+                        .execute_manual_command(&over_open, Some("BTC"))
+                        .await
+                        .expect_err("unconfirmed OutcomeUnknown opening TWAP must remain conservatively reserved across restart");
+                    assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+                    let red_order = parse_command("limit sell 0.05 at 52000 reduce").unwrap();
+                    ctx.execute_manual_command(&red_order, Some("BTC"))
+                        .await
+                        .expect("reduce-only order must still succeed with unknown-receipt TWAP");
+
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_account_recovery_failure_retry_loads_all_instruments_atomically() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_acct_retry.sqlite3");
+
+        let state = MockVenueState::new();
+        // Venue ALREADY has running opening TWAPs on BOTH BTC (0.4 BTC = $20k) and ETH (8 ETH = $24k)!
+        *state.twap_history.lock().unwrap() = vec![
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 10,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": 1_700_000_000_000u64,
+                "twapId": 77001
+            }),
+            json!({
+                "state": {
+                    "coin": "ETH",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "8.0",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 10,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": 1_700_000_000_000u64,
+                "twapId": 77002
+            }),
+        ];
+        // Fail the FIRST `twapHistory` call (startup reconciliation!) so account-wide recovery
+        // enters fail-closed retry mode; the retry succeeds!
+        state.fail_twap_history_times.store(1, Ordering::SeqCst);
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Trigger opening on BTC (0.2 BTC = $10k): retry MUST perform full account-wide
+            //    `twapHistory` reconciliation loading BOTH BTC ($20k) AND ETH ($24k) atomically!
+            //    BTC total = $5k (pos) + $20k (restored TWAP 77001) + $10k = $35k > $30k -> REJECT!
+            let btc_over = parse_command("limit buy 0.2 at 50000").unwrap();
+            let err_btc = ctx
+                .execute_manual_command(&btc_over, Some("BTC"))
+                .await
+                .expect_err("BTC opening after retry must enforce restored BTC TWAP 77001");
+            assert_eq!(err_btc.code, "risk_market_limit", "got: {err_btc:?}");
+
+            // 2. ETH opening (3 ETH = $9k): ETH total = $24k (restored TWAP 77002) + $9k = $33k > $30k
+            //    MUST ALSO be rejected (proving retry loaded ALL instruments, not just BTC)!
+            let eth_over = parse_command("limit buy 3.0 at 3000 for ETH").unwrap();
+            let err_eth = ctx
+                .execute_manual_command(&eth_over, Some("ETH"))
+                .await
+                .expect_err("ETH opening after BTC retry must enforce restored ETH TWAP 77002");
+            assert_eq!(err_eth.code, "risk_market_limit", "got: {err_eth:?}");
+
+            // 3. Hot-path small opening within remaining headroom (0.01 BTC = $500 -> $25.5k <= $30k)
+            //    succeeds with ZERO extra `twapHistory` HTTP calls!
+            let http_before = state_check.twap_history_http_count.load(Ordering::SeqCst);
+            let btc_small = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&btc_small, Some("BTC"))
+                .await
+                .expect("small BTC opening within reconciled headroom must succeed");
+            assert_eq!(
+                state_check.twap_history_http_count.load(Ordering::SeqCst),
+                http_before,
+                "healthy hot-path opening after account reconciliation must make 0 twapHistory HTTP calls"
+            );
+
+            // 4. Reduce-only remains available.
+            let red = parse_command("limit sell 0.05 at 52000 reduce").unwrap();
+            ctx.execute_manual_command(&red, Some("BTC"))
+                .await
+                .expect("reduce-only order must remain available");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_cancel_ack_holds_reservation_until_terminal_history_and_authoritative_position_sync() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_cancel_ack_sync.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        // Existing BTC pos = 0.1 ($5k); max_market_exposure = $30k -> $25k headroom.
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit opening TWAP 0.4 BTC ($20k).
+            let twap_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect("opening TWAP must succeed");
+            let twap_id = match res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 2. Cancel TWAP -> cancel ACK returns BEFORE `twapHistory` shows terminal status!
+            //    Cancel ACK carries NO executed_qty -> MUST NOT drop the $20k reservation!
+            let cancel_cmd = parse_command(&format!("cancel twap {twap_id}")).unwrap();
+            ctx.execute_manual_command(&cancel_cmd, Some("BTC"))
+                .await
+                .expect("cancel twap ACK succeeds");
+
+            // Attempting to open 0.3 BTC ($15k -> $5k + $20k + $15k = $40k > $30k) MUST BE REJECTED!
+            let open_30 = parse_command("limit buy 0.3 at 50000").unwrap();
+            let err_after_ack = ctx
+                .execute_manual_command(&open_30, Some("BTC"))
+                .await
+                .expect_err("cancel ACK alone must NOT release TWAP exposure before terminal history");
+            assert_eq!(err_after_ack.code, "risk_market_limit", "got: {err_after_ack:?}");
+
+            // 3. Venue now reports terminal `terminated` with PARTIAL FILL `executedSz: "0.2"`,
+            //    and authoritative `clearinghouseState` reflects `0.3` (0.1 initial + 0.2 TWAP fill),
+            //    while local `Cache` STILL lags at `0.1`!
+            *state_check.position_szi.lock().unwrap() = "0.3".to_owned();
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "terminated", "description": "" },
+                "time": 1_700_000_060_000u64,
+                "twapId": twap_id
+            }));
+
+            // Proposing 0.4 BTC ($20k): true exposure is 0.3 ($15k) + 0.4 ($20k) = $35k > $30k!
+            // Because local Cache (0.1) < authoritative post-terminal venue position (0.3), the
+            // terminal TWAP's 0.2 ($10k) executed exposure MUST stay reserved -> REJECT!
+            let open_40 = parse_command("limit buy 0.4 at 50000").unwrap();
+            let err_before_sync = ctx
+                .execute_manual_command(&open_40, Some("BTC"))
+                .await
+                .expect_err("must keep terminal partial-fill TWAP reserved while Cache lags venue position");
+            assert_eq!(err_before_sync.code, "risk_market_limit", "got: {err_before_sync:?}");
+
+            // 4. Delayed 0.2 BTC fill arrives in local `Cache` (Cache pos 0.1 -> 0.3 == venue 0.3)!
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let existing_pos = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let mut updated = existing_pos;
+                let fill = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-DELAYED-FILL-1"),
+                    nautilus_model::identifiers::VenueOrderId::from("99001"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-T-1"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_061_000_000_000u64),
+                    UnixNanos::from(1_700_000_061_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill);
+                cache.update_position(&updated).unwrap();
+            }
+
+            // Now Cache (0.3) == authoritative post-terminal venue position (0.3) -> terminal TWAP
+            // reservation safely releases! Opening 0.25 BTC ($12.5k -> $15k + $12.5k = $27.5k <= $30k)
+            // SUCCEEDS, while 0.4 BTC ($20k -> $35k > $30k) is still rejected by observed position!
+            let open_25 = parse_command("limit buy 0.25 at 50000").unwrap();
+            ctx.execute_manual_command(&open_25, Some("BTC"))
+                .await
+                .expect("after authoritative post-terminal position sync, valid opening within headroom must succeed");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_parallel_regular_order_fill_never_shrinks_twap_reservation_until_authoritative_terminal() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_parallel_fill_no_heuristic.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        // Existing BTC pos = 0.1 ($5k); max_market_exposure = $35k (0.7 BTC @ $50k).
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(35_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit opening TWAP 0.4 BTC ($20k -> $5k + $20k = $25k <= $35k).
+            let twap_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect("opening TWAP 0.4 BTC must succeed");
+            let twap_id = match res.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced, got: {other:?}"),
+            };
+
+            // 2. Venue `twapHistory` reports TWAP still `activated` with `executedSz: "0.2"`
+            //    (NOT yet in local Cache!).
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": 1_700_000_030_000u64,
+                "twapId": twap_id
+            }));
+
+            // 3. Simultaneously, an UNRELATED regular 0.2 BTC order fills and lands in local Cache
+            //    (Cache pos grows 0.1 -> 0.3 = $15k; true exposure is 0.3 + 0.4 TWAP = 0.7 BTC = $35k!).
+            state_check
+                .fill_first_non_trigger_order
+                .store(true, Ordering::SeqCst);
+            let reg_order = parse_command("limit buy 0.2 at 50000").unwrap();
+            ctx.execute_manual_command(&reg_order, Some("BTC"))
+                .await
+                .expect("parallel regular 0.2 BTC order ($5k + $20k + $10k = $35k) must succeed");
+
+            // Wait until the regular 0.2 BTC fill updates Cache position to 0.3.
+            for _ in 0..40 {
+                let qty: Decimal = ctx
+                    .cache
+                    .borrow()
+                    .positions_open(None, None, None, None, None)
+                    .into_iter()
+                    .map(|p| p.quantity.as_decimal().abs())
+                    .sum();
+                if qty >= Decimal::from_str_exact("0.3").unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 4. Refresh `query twap` so `twapHistory` (`executedSz: 0.2`, `activated`) is observed.
+            let q_twap = parse_command("query twap").unwrap();
+            ctx.execute_manual_command(&q_twap, Some("BTC")).await.unwrap();
+
+            // 5. CRITICAL CHECK (P1-3): An extra 0.2 BTC ($10k) opening order MUST BE REJECTED!
+            //    The regular order's 0.2 BTC position growth MUST NOT be misattributed to the TWAP!
+            let extra_open = parse_command("limit buy 0.2 at 50000").unwrap();
+            let err_extra = ctx
+                .execute_manual_command(&extra_open, Some("BTC"))
+                .await
+                .expect_err("regular order 0.2 BTC fill must NOT shrink running TWAP reservation");
+            assert_eq!(err_extra.code, "risk_market_limit", "got: {err_extra:?}");
+
+            // 6. Now TWAP terminates with ONLY 0.2 BTC executed (0.2 BTC unfilled canceled),
+            //    authoritative venue `clearinghouseState` = 0.5 (0.1 init + 0.2 reg + 0.2 TWAP),
+            //    and the TWAP's 0.2 fill lands in local Cache (Cache = 0.5 == venue 0.5):
+            //    total exposure is now 0.5 BTC ($25k), so a 0.15 BTC ($7.5k -> $32.5k <= $35k)
+            //    opening order now SUCCEEDS!
+            *state_check.position_szi.lock().unwrap() = "0.5".to_owned();
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "finished", "description": "" },
+                "time": 1_700_000_090_000u64,
+                "twapId": twap_id
+            }));
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let mut updated = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let fill = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-PARALLEL-FILL-2"),
+                    nautilus_model::identifiers::VenueOrderId::from("99002"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-T-2"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_091_000_000_000u64),
+                    UnixNanos::from(1_700_000_091_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill);
+                cache.update_position(&updated).unwrap();
+            }
+
+            let post_term_open = parse_command("limit buy 0.15 at 50000").unwrap();
+            ctx.execute_manual_command(&post_term_open, Some("BTC"))
+                .await
+                .expect("after terminal TWAP + authoritative position sync, valid opening must succeed");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_concurrent_position_snapshot_never_releases_later_terminal_twap() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_concurrent_snapshot_race.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        // Existing BTC pos = 0.1 ($5k); max_market_exposure = $30k (0.6 BTC @ $50k).
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Submit TWO opening TWAPs on BTC: A (0.2 BTC = $10k) and B (0.2 BTC = $10k).
+            let twap_cmd = parse_command("twap buy 0.2 over 5").unwrap();
+            let res_a = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect("TWAP A must succeed");
+            let twap_a = match res_a.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced A, got: {other:?}"),
+            };
+            let res_b = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect("TWAP B must succeed");
+            let twap_b = match res_b.exchange {
+                Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                other => panic!("expected TwapPlaced B, got: {other:?}"),
+            };
+
+            // 2. TWAP A finishes with executedSz = 0.2, venue pos becomes 0.3, AND A's 0.2 fill
+            //    arrives in local Cache (Cache = 0.3 = $15k). TWAP B is still `activated`!
+            *state_check.position_szi.lock().unwrap() = "0.3".to_owned();
+            *state_check.twap_history.lock().unwrap() = vec![
+                json!({
+                    "state": {
+                        "coin": "BTC",
+                        "user": "0x0000000000000000000000000000000000000001",
+                        "side": "B",
+                        "sz": "0.2",
+                        "executedSz": "0.2",
+                        "executedNtl": "10000.0",
+                        "minutes": 5,
+                        "reduceOnly": false,
+                        "randomize": false,
+                        "timestamp": 1_700_000_000_000u64
+                    },
+                    "status": { "status": "finished", "description": "" },
+                    "time": 1_700_000_030_000u64,
+                    "twapId": twap_a
+                }),
+                json!({
+                    "state": {
+                        "coin": "BTC",
+                        "user": "0x0000000000000000000000000000000000000001",
+                        "side": "B",
+                        "sz": "0.2",
+                        "executedSz": "0.0",
+                        "executedNtl": "0.0",
+                        "minutes": 5,
+                        "reduceOnly": false,
+                        "randomize": false,
+                        "timestamp": 1_700_000_001_000u64
+                    },
+                    "status": { "status": "activated", "description": "" },
+                    "time": 1_700_000_030_000u64,
+                    "twapId": twap_b
+                }),
+            ];
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let mut updated = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let fill_a = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-A-FILL-1"),
+                    nautilus_model::identifiers::VenueOrderId::from("99101"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-A-T-1"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_031_000_000_000u64),
+                    UnixNanos::from(1_700_000_031_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill_a);
+                cache.update_position(&updated).unwrap();
+            }
+
+            // 3. Arm delay gate on Snapshot A (`clearinghouseState` returning 0.3).
+            let (snap_a_started_tx, snap_a_started_rx) = tokio::sync::oneshot::channel();
+            let (snap_a_release_tx, snap_a_release_rx) = tokio::sync::oneshot::channel();
+            *state_check.delay_next_clearinghouse_response.lock().unwrap() =
+                Some((snap_a_started_tx, snap_a_release_rx));
+
+            // 4. Task 1 queries `twap` -> marks A terminal & initiates Snapshot A (paused at 0.3).
+            let ctx_t1 = ctx.clone();
+            let task1 = tokio::task::spawn_local(async move {
+                let q = parse_command("query twap").unwrap();
+                ctx_t1.execute_manual_command(&q, Some("BTC")).await
+            });
+            timeout(Duration::from_secs(5), snap_a_started_rx)
+                .await
+                .expect("Snapshot A must start")
+                .unwrap();
+
+            // 5. WHILE Snapshot A (0.3) IS IN FLIGHT, TWAP B finishes with executedSz = 0.2
+            //    (venue pos advances to 0.5, while local Cache STILL lags at 0.3!).
+            *state_check.position_szi.lock().unwrap() = "0.5".to_owned();
+            state_check.twap_history.lock().unwrap().push(json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.2",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_001_000u64
+                },
+                "status": { "status": "finished", "description": "" },
+                "time": 1_700_000_040_000u64,
+                "twapId": twap_b
+            }));
+            let q = parse_command("query twap").unwrap();
+            ctx.execute_manual_command(&q, Some("BTC"))
+                .await
+                .expect("Task 2 query twap must succeed");
+
+            // 6. Release delayed Snapshot A (0.3 == Cache 0.3): MUST release ONLY A, NEVER B!
+            snap_a_release_tx.send(()).unwrap();
+            task1.await.unwrap().expect("Task 1 query twap must succeed");
+
+            // 7. Opening 0.2 BTC ($10k -> true total $35k > $30k) MUST BE REJECTED because B stays reserved!
+            let over_open = parse_command("limit buy 0.2 at 50000").unwrap();
+            let err = ctx
+                .execute_manual_command(&over_open, Some("BTC"))
+                .await
+                .expect_err("stale Snapshot A must NOT release later-terminal TWAP B");
+            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+            // 8. Once TWAP B's 0.2 fill arrives in Cache (0.5 == venue 0.5), a fresh post-B
+            //    snapshot releases B and a valid 0.08 BTC ($4k -> $29k <= $30k) opening succeeds!
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let mut updated = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let fill_b = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-B-FILL-1"),
+                    nautilus_model::identifiers::VenueOrderId::from("99102"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-B-T-1"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_045_000_000_000u64),
+                    UnixNanos::from(1_700_000_045_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill_b);
+                cache.update_position(&updated).unwrap();
+            }
+            let valid_open = parse_command("limit buy 0.08 at 50000").unwrap();
+            ctx.execute_manual_command(&valid_open, Some("BTC"))
+                .await
+                .expect("after B's fill arrives and post-B snapshot confirms sync, valid opening must succeed");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_cold_start_terminal_fill_between_bootstrap_and_twap_history_is_reserved() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_cold_start_terminal_gap.sqlite3");
+
+        let state = MockVenueState::new();
+        // Position bootstrap (`clearinghouseState` #1) sees 0.1 BTC ($5k).
+        // Strictly BETWEEN bootstrap and startup `twapHistory`, TWAP 88001 fills its final 0.2 BTC
+        // and becomes terminal `finished` (`position_szi` advances to "0.3" = $15k), while local
+        // Cache still holds only the bootstrapped 0.1 BTC!
+        *state.on_first_twap_history_advance.lock().unwrap() = Some((
+            "0.3".to_owned(),
+            vec![json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.2",
+                    "executedSz": "0.2",
+                    "executedNtl": "10000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "finished", "description": "" },
+                "time": 1_700_000_010_000u64,
+                "twapId": 88001
+            })],
+        ));
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Opening 0.4 BTC ($20k -> true total $35k > $30k) MUST BE REJECTED!
+            let over_open = parse_command("limit buy 0.4 at 50000").unwrap();
+            let err = ctx
+                .execute_manual_command(&over_open, Some("BTC"))
+                .await
+                .expect_err("cold-start terminal TWAP fill between bootstrap and twapHistory must block over-limit opening");
+            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+            // 2. Reduce-only remains available.
+            let red = parse_command("limit sell 0.05 at 52000 reduce").unwrap();
+            ctx.execute_manual_command(&red, Some("BTC"))
+                .await
+                .expect("reduce-only order must remain available");
+
+            // 3. Once delayed 0.2 BTC fill arrives in Cache (0.3 == venue 0.3), valid opening
+            //    0.25 BTC ($12.5k -> $27.5k <= $30k) succeeds!
+            {
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let mut cache = ctx.cache.borrow_mut();
+                let mut updated = cache
+                    .positions_open(None, Some(&btc.id()), None, None, None)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let fill = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    btc.id(),
+                    ClientOrderId::from("TWAP-COLD-START-FILL-1"),
+                    nautilus_model::identifiers::VenueOrderId::from("99201"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("TWAP-COLD-T-1"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("0.2000"),
+                    Price::from("50000.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_015_000_000_000u64),
+                    UnixNanos::from(1_700_000_015_000_000_000u64),
+                    false,
+                    Some(updated.id),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                updated.apply(&fill);
+                cache.update_position(&updated).unwrap();
+            }
+
+            let valid_open = parse_command("limit buy 0.25 at 50000").unwrap();
+            ctx.execute_manual_command(&valid_open, Some("BTC"))
+                .await
+                .expect("after delayed fill syncs Cache to 0.3 == venue 0.3, valid opening must succeed");
+
+            // 4. Healthy hot-path opening within remaining headroom makes 0 extra twapHistory HTTP calls!
+            let http_before = state_check.twap_history_http_count.load(Ordering::SeqCst);
+            let small_open = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&small_open, Some("BTC"))
+                .await
+                .expect("healthy hot-path opening after sync must succeed");
+            assert_eq!(
+                state_check.twap_history_http_count.load(Ordering::SeqCst),
+                http_before,
+                "healthy hot-path opening must perform 0 twapHistory HTTP calls"
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn batch_ioc_partial_fill_canceled_remainder_is_not_reported_filled_and_blocks_after() {
+    use velo_command::{
+        protocol::OrderBatchOutcome,
+        strategy::{StrategyBatchOrder, StrategyTimeInForce},
+    };
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("batch_ioc_partial_cancel.sqlite3");
+
+        let state = MockVenueState::new();
+        // Configure mock WS server to partially fill the IOC leg (2.0 out of 2.5 BTC) and cancel
+        // the 0.5 BTC remainder!
+        *state.partial_fill_ioc_qty.lock().unwrap() = Some("2.0".to_owned());
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+
+            let sid = StrategyId::from("VELO-STRAT-IOC-PARTIAL");
+            let (market_tx, _market_rx) = mpsc::channel(16);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            let batch = ctx
+                .execute_strategy_batch(
+                    sid,
+                    &[StrategyBatchOrder::Limit {
+                        side: OrderSide::Buy,
+                        amount: "2.5".into(),
+                        price: "50100".into(),
+                        tif: Some(StrategyTimeInForce::Ioc),
+                        reduce_only: false,
+                    }],
+                    &btc,
+                )
+                .await
+                .expect("partial IOC batch must return OrderBatchResult");
+
+            assert_eq!(batch.filled, 0, "partial IOC leg must NOT count as filled: {batch:?}");
+            assert_eq!(batch.canceled, 1, "partial IOC leg must count as canceled: {batch:?}");
+            assert_eq!(batch.accepted, 0, "{batch:?}");
+            match &batch.orders[0].outcome {
+                OrderBatchOutcome::Canceled(rep) => {
+                    assert_eq!(rep.order_status, nautilus_model::enums::OrderStatus::Canceled);
+                    assert_eq!(rep.filled_qty.as_decimal(), Decimal::from(2));
+                    assert_eq!(rep.quantity.as_decimal(), Decimal::from_str_exact("2.5").unwrap());
+                }
+                other => panic!("expected OrderBatchOutcome::Canceled, got: {other:?}"),
+            }
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn unknown_receipt_native_twap_never_auto_claims_and_requires_explicit_resolution() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_unknown_no_heuristic.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. Daemon #1 submits TWO opening TWAPs (A = 0.4 BTC, B = 0.4 BTC) whose receipts are
+        //    both lost (`OutcomeUnknown`). SQLite records two pending attempts (#1 and #2).
+        {
+            let cfg1 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(50_000)),
+            );
+            let host1 = LiveNodeHost::build(&registry, cfg1).unwrap();
+            let state1 = Arc::clone(&state);
+            host1
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+
+                    for _ in 0..2 {
+                        state1
+                            .fail_next_twap_order_ambiguous
+                            .store(true, Ordering::SeqCst);
+                        let twap_cmd = parse_command("twap buy 0.4 over 5").unwrap();
+                        let err = ctx
+                            .execute_manual_command(&twap_cmd, Some("BTC"))
+                            .await
+                            .expect_err("simulated lost receipt must return OutcomeUnknown");
+                        assert!(
+                            err.code.contains("unknown"),
+                            "expected unknown outcome error, got: {err:?}"
+                        );
+                    }
+
+                    assert_eq!(ctx.recovery_status().native_unconfirmed_count, 2);
+                    // `query pending` MUST expose the unconfirmed TWAP attempts (`TWAP-UNKNOWN-<seq>`)
+                    // so the operator can inspect and explicitly resolve them!
+                    let pending = ctx.pending_orders();
+                    let unknown_ids: Vec<&str> = pending
+                        .orders
+                        .iter()
+                        .map(|p| p.request_id.as_str())
+                        .collect();
+                    assert!(
+                        unknown_ids.contains(&"TWAP-UNKNOWN-1")
+                            && unknown_ids.contains(&"TWAP-UNKNOWN-2"),
+                        "query pending must list TWAP-UNKNOWN-<seq> attempts: {unknown_ids:?}"
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // 2. Negative Case 1 (earlier terminated 0-fill decoy) + Negative Case 2 (missing local
+        //    `created_at_ms` NULL in legacy SQLite AND venue `timestamp: 0`) + Negative Case 3
+        //    (overlapping candidates `A -> {X}`, `B -> {X, Y}`) + Negative Case 4 (real TWAP
+        //    arrives late after decoy):
+        //    - Set local `created_at_ms = NULL` on attempt #1 to simulate legacy DB rows.
+        //    - Populate `twapHistory` with:
+        //      * Decoy X (`twapId: 91000`, earlier timestamp `now_ms - 60_000`, terminated, 0 fill)
+        //      * Decoy Z (`twapId: 91009`, `timestamp: 0`, terminated, 0 fill)
+        //      * Candidate Y (`twapId: 91012`, `timestamp: now_ms`, running)
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE native_order_attempts SET created_at_ms = NULL WHERE sequence = 1",
+                [],
+            )
+            .unwrap();
+        }
+        *state.twap_history.lock().unwrap() = vec![
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": now_ms.saturating_sub(60_000)
+                },
+                "status": { "status": "terminated", "description": "" },
+                "time": now_ms.saturating_sub(50_000),
+                "twapId": 91000
+            }),
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 0
+                },
+                "status": { "status": "terminated", "description": "" },
+                "time": 0,
+                "twapId": 91009
+            }),
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.4",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": now_ms
+                },
+                "status": { "status": "activated", "description": "" },
+                "time": now_ms + 1_000,
+                "twapId": 91012
+            }),
+        ];
+
+        // 3. Daemon #2 restarts with `max_market_exposure = $50,000`:
+        //    - Existing BTC position = 0.1 ($5k), two unknown TWAPs = 0.4 + 0.4 ($40k), plus
+        //      running 91012 ($20k) -> way above $50k!
+        //    - Startup reconciliation + `query twap` + opening attempt MUST NEVER heuristically
+        //      claim 91000/91009/91012, MUST keep `native_unconfirmed_count == 2`, and MUST NOT
+        //      mutate SQLite `venue_order_id`!
+        //    - Even when the real TWAP (`twapId: 91020`, `activated`) arrives LATE after decoys,
+        //      unknown reservations remain strictly held!
+        //    - Then explicit operator resolution:
+        //      * `resolve twap 1 91020` binds attempt #1 -> tracked `active_twaps[91020]`;
+        //        when 91020 later finishes with `executedSz = 0.2`, Cache (0.1) still lags venue
+        //        (0.3) so 0.2 BTC stays held in `TerminalAwaitingPositionSync` until Cache syncs!
+        //      * `resolve twap 2 none` explicitly dismisses attempt #2 as not accepted by venue!
+        {
+            let cfg2 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host2 = LiveNodeHost::build(&registry, cfg2).unwrap();
+            let state2 = Arc::clone(&state);
+            let db_path2 = db_path.clone();
+            host2
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+
+                    // Verify none of the decoys/missing-timestamp/overlapping candidates were claimed!
+                    assert_eq!(
+                        ctx.recovery_status().native_unconfirmed_count,
+                        2,
+                        "automatic startup reconciliation must NEVER heuristically claim OutcomeUnknown TWAPs"
+                    );
+                    let q_twap = parse_command("query twap").unwrap();
+                    ctx.execute_manual_command(&q_twap, Some("BTC")).await.unwrap();
+                    assert_eq!(
+                        ctx.recovery_status().native_unconfirmed_count,
+                        2,
+                        "query twap must NEVER heuristically claim OutcomeUnknown TWAPs"
+                    );
+
+                    // Opening must be blocked while unknown attempts remain unverified!
+                    let open_20 = parse_command("limit buy 0.2 at 50000").unwrap();
+                    let err = ctx
+                        .execute_manual_command(&open_20, Some("BTC"))
+                        .await
+                        .expect_err("unknown TWAPs must block over-limit opening despite decoy rows");
+                    assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+                    // Verify SQLite still has BOTH attempts pending with NULL venue_order_id & rejection!
+                    {
+                        let conn = rusqlite::Connection::open(&db_path2).unwrap();
+                        let pending_null: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM native_order_attempts WHERE venue_order_id IS NULL AND rejection IS NULL",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            pending_null, 2,
+                            "SQLite must not be mutated with guessed venue_order_id"
+                        );
+                    }
+
+                    // Negative Case 4: real TWAP (`91020`, running) arrives late after decoys,
+                    // while `91012` terminates with 0 fill -> unknown attempts STILL stay pending!
+                    state2.twap_history.lock().unwrap().push(json!({
+                        "state": {
+                            "coin": "BTC",
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "side": "B",
+                            "sz": "0.4",
+                            "executedSz": "0.0",
+                            "executedNtl": "0.0",
+                            "minutes": 5,
+                            "reduceOnly": false,
+                            "randomize": false,
+                            "timestamp": now_ms + 15_000
+                        },
+                        "status": { "status": "terminated", "description": "" },
+                        "time": now_ms + 16_000,
+                        "twapId": 91012
+                    }));
+                    state2.twap_history.lock().unwrap().push(json!({
+                        "state": {
+                            "coin": "BTC",
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "side": "B",
+                            "sz": "0.4",
+                            "executedSz": "0.0",
+                            "executedNtl": "0.0",
+                            "minutes": 5,
+                            "reduceOnly": false,
+                            "randomize": false,
+                            "timestamp": now_ms + 18_000
+                        },
+                        "status": { "status": "activated", "description": "" },
+                        "time": now_ms + 18_000,
+                        "twapId": 91020
+                    }));
+                    ctx.execute_manual_command(&q_twap, Some("BTC")).await.unwrap();
+                    assert_eq!(ctx.recovery_status().native_unconfirmed_count, 2);
+
+                    // Positive Case A: Operator verifies on venue that attempt #2 was never
+                    // accepted -> `resolve twap 2 none` clears attempt #2 cleanly!
+                    let dismiss_2 = parse_command("resolve twap 2 none").unwrap();
+                    ctx.execute_manual_command(&dismiss_2, Some("BTC"))
+                        .await
+                        .expect("resolve twap 2 none must succeed");
+                    assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+
+                    // Positive Case B: Operator verifies on venue that attempt #1 is `91020`,
+                    // which has now finished with `executedSz = 0.2` (venue position = 0.3 while
+                    // local Cache still holds 0.1):
+                    // `resolve twap 1 91020` binds `91020` in SQLite AND hands exposure into
+                    // normal tracked `TerminalAwaitingPositionSync`!
+                    *state2.position_szi.lock().unwrap() = "0.3".to_owned();
+                    state2.twap_history.lock().unwrap().push(json!({
+                        "state": {
+                            "coin": "BTC",
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "side": "B",
+                            "sz": "0.4",
+                            "executedSz": "0.2",
+                            "executedNtl": "10000.0",
+                            "minutes": 5,
+                            "reduceOnly": false,
+                            "randomize": false,
+                            "timestamp": now_ms + 18_000
+                        },
+                        "status": { "status": "finished", "description": "" },
+                        "time": now_ms + 30_000,
+                        "twapId": 91020
+                    }));
+                    let bind_1 = parse_command("resolve twap 1 91020").unwrap();
+                    ctx.execute_manual_command(&bind_1, Some("BTC"))
+                        .await
+                        .expect("resolve twap 1 91020 must succeed");
+                    assert_eq!(ctx.recovery_status().native_unconfirmed_count, 0);
+
+                    // Because Cache (0.1 = $5k) still lags venue (0.3 = $15k), bound `91020`
+                    // MUST keep its 0.2 BTC ($10k) reservation in `TerminalAwaitingPositionSync`,
+                    // so opening 0.35 BTC ($17.5k -> $5k + $10k + $17.5k = $32.5k > $30k) is blocked!
+                    let over_limit = parse_command("limit buy 0.35 at 50000").unwrap();
+                    let err_lag = ctx
+                        .execute_manual_command(&over_limit, Some("BTC"))
+                        .await
+                        .expect_err("bound partial-fill TWAP must stay reserved while Cache lags venue");
+                    assert_eq!(err_lag.code, "risk_market_limit", "got: {err_lag:?}");
+
+                    // `reduce_only` remains usable while awaiting position sync.
+                    let reduce_ok = parse_command("limit sell 0.05 at 55000 reduce").unwrap();
+                    ctx.execute_manual_command(&reduce_ok, Some("BTC"))
+                        .await
+                        .expect("reduce_only must remain usable");
+
+                    // Once Cache receives the 0.2 BTC fill (0.1 -> 0.3 == venue 0.3), a valid
+                    // 0.25 BTC ($12.5k -> $15k + $12.5k = $27.5k <= $30k) opening succeeds!
+                    {
+                        let btc = ctx.resolve_instrument("BTC").unwrap();
+                        let mut cache = ctx.cache.borrow_mut();
+                        let mut updated = cache
+                            .positions_open(None, Some(&btc.id()), None, None, None)
+                            .into_iter()
+                            .next()
+                            .unwrap()
+                            .clone();
+                        let fill = nautilus_model::events::OrderFilled::new(
+                            TraderId::from("TRADER-001"),
+                            StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                            btc.id(),
+                            ClientOrderId::from("TWAP-RESOLVE-FILL-1"),
+                            nautilus_model::identifiers::VenueOrderId::from("99401"),
+                            AccountId::from("HYPERLIQUID-001"),
+                            nautilus_model::identifiers::TradeId::from("TWAP-RESOLVE-T-1"),
+                            OrderSide::Buy,
+                            nautilus_model::enums::OrderType::Market,
+                            Quantity::from("0.2000"),
+                            Price::from("50000.00"),
+                            nautilus_model::types::Currency::USDC(),
+                            nautilus_model::enums::LiquiditySide::Taker,
+                            UUID4::new(),
+                            UnixNanos::from(1_700_000_050_000_000_000u64),
+                            UnixNanos::from(1_700_000_050_000_000_000u64),
+                            false,
+                            Some(updated.id),
+                            Some(Money::from("0.00 USDC")),
+                            None,
+                        );
+                        updated.apply(&fill);
+                        cache.update_position(&updated).unwrap();
+                    }
+                    let valid_open = parse_command("limit buy 0.25 at 50000").unwrap();
+                    ctx.execute_manual_command(&valid_open, Some("BTC"))
+                        .await
+                        .expect("after bound TWAP syncs Cache to 0.3 == venue 0.3, valid opening must succeed");
+
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // 4. Daemon #3 restarts: SQLite has 0 pending attempts and ZERO residual unknown exposure!
+        state.open_orders.lock().unwrap().clear();
+        {
+            let cfg3 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path,
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host3 = LiveNodeHost::build(&registry, cfg3).unwrap();
+            host3
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+                    assert_eq!(
+                        ctx.recovery_status().native_unconfirmed_count,
+                        0,
+                        "restarted daemon must have 0 residual pending native attempts"
+                    );
+                    let open_25 = parse_command("limit buy 0.25 at 50000").unwrap();
+                    ctx.execute_manual_command(&open_25, Some("BTC"))
+                        .await
+                        .expect("after restart with resolved SQLite and synced 0.3 position, valid 0.25 BTC opening must succeed");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn hip3_startup_reconciliation_covers_all_clearinghouses_and_fails_closed_on_partial_outage() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("hip3_startup_reconcile.sqlite3");
+
+        let state = MockVenueState::new();
+        state.enable_hip3_dex.store(true, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.0".to_owned();
+        *state.hip3_position_szi.lock().unwrap() = "0.0".to_owned();
+
+        // Simulate a HIP-3 (`xyz:TSLA`) terminal TWAP fill (20 shares @ $200 = $4,000) occurring
+        // STRICTLY AFTER position bootstrap (Cache has 0 xyz:TSLA) and right before `twapHistory`
+        // for dex `"xyz"` returns! Default clearinghouse (`BTC`) remains 0.0 throughout!
+        *state.on_first_hip3_twap_history_advance.lock().unwrap() = Some((
+            "20.0".to_owned(),
+            vec![json!({
+                "state": {
+                    "coin": "xyz:TSLA",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "20.0",
+                    "executedSz": "20.0",
+                    "executedNtl": "4000.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "finished", "description": "" },
+                "time": 1_700_000_005_000u64,
+                "twapId": 95001
+            })],
+            // Fail the post-`twapHistory` HIP-3 clearinghouse snapshot ONCE during startup so we
+            // first verify partial clearinghouse outage (default succeeds, HIP-3 fails) NEVER
+            // clears `twap_reconcile_required` and NEVER treats `xyz:TSLA` as flat!
+            1,
+        ));
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        // Limit = $5,000 per market.
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(5_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let tsla = ctx
+                .resolve_instrument("xyz:TSLA")
+                .expect("HIP-3 instrument xyz:TSLA must be loaded from allPerpMetas");
+            assert_eq!(tsla.raw_symbol().as_str(), "xyz:TSLA");
+
+            // 1. Startup HIP-3 clearinghouse snapshot failed once while default succeeded ->
+            //    `twap_reconcile_required` MUST STILL BE TRUE (fail-closed, never treated flat)!
+            assert!(
+                ctx.risk_gate().needs_account_twap_reconcile(),
+                "HIP-3 clearinghouse outage must keep twap_reconcile_required = true"
+            );
+
+            // 2. First opening attempt on `xyz:TSLA` (`limit buy 10 at 200` = $2,000) triggers
+            //    account-wide retry across BOTH clearinghouses: HIP-3 clearinghouse now succeeds
+            //    and reports 20.0 xyz:TSLA ($4,000) vs local Cache 0.0 -> installs $4,000 lag
+            //    reservation -> $4,000 + $2,000 = $6,000 > $5,000 -> MUST BE REJECTED!
+            let over_tsla = parse_command("limit buy 10 at 200").unwrap();
+            let err = ctx
+                .execute_manual_command(&over_tsla, Some("xyz:TSLA"))
+                .await
+                .expect_err("HIP-3 terminal fill between bootstrap and twapHistory must block over-limit opening");
+            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+            assert!(
+                !ctx.risk_gate().needs_account_twap_reconcile(),
+                "once both clearinghouses succeed, account-wide gate clears while xyz:TSLA lag stays reserved"
+            );
+
+            // 3. Default clearinghouse instrument (`BTC`, 0 position) within $5,000 still succeeds
+            //    without being permanently wedged by `xyz:TSLA`'s position lag!
+            let btc_ok = parse_command("limit buy 0.05 at 50000").unwrap();
+            ctx.execute_manual_command(&btc_ok, Some("BTC"))
+                .await
+                .expect("BTC opening within $5k limit must succeed once all clearinghouses reconciled");
+
+            // 4. Inject the delayed 20.0 xyz:TSLA position into local Cache (Cache == venue 20.0)
+            //    -> valid `limit buy 4 at 200` ($4,000 + $800 = $4,800 <= $5,000) now succeeds!
+            {
+                let fill = nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TRADER-001"),
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    tsla.id(),
+                    ClientOrderId::from("HIP3-COLD-START-FILL-1"),
+                    nautilus_model::identifiers::VenueOrderId::from("95901"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    nautilus_model::identifiers::TradeId::from("HIP3-COLD-T-1"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("20.00"),
+                    Price::from("200.00"),
+                    nautilus_model::types::Currency::USDC(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_020_000_000_000u64),
+                    UnixNanos::from(1_700_000_020_000_000_000u64),
+                    false,
+                    Some(nautilus_model::identifiers::PositionId::from(
+                        "HIP3-TSLA-POS-1",
+                    )),
+                    Some(Money::from("0.00 USDC")),
+                    None,
+                );
+                let pos = nautilus_model::position::Position::new(&tsla, fill);
+                ctx.cache
+                    .borrow_mut()
+                    .add_position(&pos, nautilus_model::enums::OmsType::Netting)
+                    .unwrap();
+            }
+
+            let valid_tsla = parse_command("limit buy 4 at 200").unwrap();
+            ctx.execute_manual_command(&valid_tsla, Some("xyz:TSLA"))
+                .await
+                .expect("after HIP-3 Cache catches up to venue 20.0, valid $800 opening must succeed");
+            assert!(
+                state_check
+                    .actions()
+                    .iter()
+                    .any(|a| a.get("type").and_then(Value::as_str) == Some("order")),
+                "valid HIP-3 order must reach mock venue"
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn batch_buy_market_and_trigger_market_signed_prices_never_exceed_risk_budget() {
+    use velo_command::strategy::StrategyBatchOrder;
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("batch_signed_price_cap.sqlite3");
+
+        let state = MockVenueState::new();
+        *state.position_szi.lock().unwrap() = "0.0".to_owned();
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        // max_order_notional = $10,410 (so 0.2 @ 52,000 raw = $10,400 <= limit,
+        // but 0.2 @ 52,260 with +50 bps slippage = $10,452 > limit!).
+        // max_market_exposure = $50,000.
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            Some(Decimal::from(10_410)),
+            Some(Decimal::from(50_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+
+            // Seed exact quote: bid = 49999.00, ask = 50000.00.
+            let initial_quote = QuoteTick::new(
+                btc.id(),
+                Price::from("49999.00"),
+                Price::from("50000.00"),
+                Quantity::from("5.0000"),
+                Quantity::from("5.0000"),
+                UnixNanos::from(1_700_000_001_000_000_000u64),
+                UnixNanos::from(1_700_000_001_000_000_000u64),
+            );
+            ctx.cache.borrow_mut().add_quote(initial_quote).unwrap();
+
+            let sid = StrategyId::from("VELO-STRAT-CAP-CHECK");
+            let (market_tx, _market_rx) = mpsc::channel(16);
+            let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+            let bridge = VeloStrategyBridge::new_live(
+                sid,
+                BridgeSubscriptions {
+                    instrument_id: btc.id(),
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                market_tx,
+                exec_tx,
+                BridgeLiveWaiters::new(),
+                ctx.risk_gate(),
+                ctx.intent_db(),
+                BridgeTelemetry::default(),
+            );
+            ctx.attach_strategy(bridge).unwrap();
+
+            // 1. Over-limit BUY batch stop-market & take-profit-market MUST be rejected using
+            //    the +50 bps slippage-inclusive outbound limit price ($10,452 > $10,410)!
+            let err_stop = ctx
+                .execute_strategy_batch(
+                    sid,
+                    &[StrategyBatchOrder::Stop {
+                        side: OrderSide::Buy,
+                        amount: "0.2".into(),
+                        trigger: "52000".into(),
+                        limit_price: None,
+                        reduce_only: false,
+                    }],
+                    &btc,
+                )
+                .await
+                .expect_err("BUY batch stop-market exceeding max_order_notional after +50bps slippage must be rejected");
+            assert_eq!(err_stop.code, "risk_order_limit", "got: {err_stop:?}");
+
+            let err_take = ctx
+                .execute_strategy_batch(
+                    sid,
+                    &[StrategyBatchOrder::Take {
+                        side: OrderSide::Buy,
+                        amount: "0.2".into(),
+                        trigger: "52000".into(),
+                        limit_price: None,
+                        reduce_only: false,
+                    }],
+                    &btc,
+                )
+                .await
+                .expect_err("BUY batch take-profit-market exceeding max_order_notional after +50bps slippage must be rejected");
+            assert_eq!(err_take.code, "risk_order_limit", "got: {err_take:?}");
+            assert!(
+                state_check.actions().is_empty(),
+                "rejected trigger-market orders must never be sent to venue"
+            );
+
+            // 2. Admitted batch with BUY stop-market (`50000` -> cap `50250`), BUY take-profit-market
+            //    (`48000` -> cap `48240`), and BUY market (`50000`, `100 bps` -> cap `50500`):
+            //    verify EVERY actual signed WS wire `p` satisfies `signed_p <= risk_approved_budget_px`!
+            ctx.execute_strategy_batch(
+                sid,
+                &[
+                    StrategyBatchOrder::Stop {
+                        side: OrderSide::Buy,
+                        amount: "0.2".into(),
+                        trigger: "50000".into(),
+                        limit_price: None,
+                        reduce_only: false,
+                    },
+                    StrategyBatchOrder::Take {
+                        side: OrderSide::Buy,
+                        amount: "0.2".into(),
+                        trigger: "48000".into(),
+                        limit_price: None,
+                        reduce_only: false,
+                    },
+                    StrategyBatchOrder::Market {
+                        side: OrderSide::Buy,
+                        amount: "0.2".into(),
+                        slippage_bps: Some(100),
+                        reduce_only: false,
+                    },
+                ],
+                &btc,
+            )
+            .await
+            .expect("within-limit batch must succeed");
+
+            let actions = state_check.actions();
+            let first_order_action = actions
+                .iter()
+                .find(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .expect("expected signed WS order action");
+            let wire_orders = first_order_action["orders"].as_array().unwrap();
+            assert_eq!(wire_orders.len(), 3, "wire orders: {wire_orders:?}");
+
+            let p0 = Decimal::from_str_exact(wire_orders[0]["p"].as_str().unwrap()).unwrap();
+            let p1 = Decimal::from_str_exact(wire_orders[1]["p"].as_str().unwrap()).unwrap();
+            let p2 = Decimal::from_str_exact(wire_orders[2]["p"].as_str().unwrap()).unwrap();
+            assert_eq!(p0, Decimal::from(50_250), "BUY stop-market signed price");
+            assert_eq!(p1, Decimal::from(48_240), "BUY take-profit-market signed price");
+            assert_eq!(p2, Decimal::from(50_500), "BUY market 100bps signed price");
+            assert!(p0 * Decimal::from_str_exact("0.2").unwrap() <= Decimal::from(10_410));
+            assert!(p1 * Decimal::from_str_exact("0.2").unwrap() <= Decimal::from(10_410));
+            assert!(p2 * Decimal::from_str_exact("0.2").unwrap() <= Decimal::from(10_410));
+
+            // 3. Upward quote jump DURING `admit_with_twap_reconcile` MUST NOT cause the signed
+            //    outbound IOC limit price `p` to exceed the risk-approved budget cap (`50250`)!
+            //    Seed an active TWAP that fills 0.0 and terminates so `admit_with_twap_reconcile`
+            //    pauses on `delay_next_clearinghouse_response` while we jump the cached ask quote
+            //    from `$50,000` to `$55,000` (+10%)!
+            ctx.risk_gate().bind_native_twap(
+                &ClientOrderId::from("TWAP-QUOTE-JUMP-SEED"),
+                96001,
+                btc.id(),
+                Decimal::from_str_exact("0.9").unwrap(), // $45k -> forces reconcile on next open!
+                Decimal::from(50_000),
+            );
+            // Make `96001` finish with `executedSz = 0.01` so `admit_with_twap_reconcile` calls
+            // `sync_terminal_twap_positions` -> hits `delay_next_clearinghouse_response`!
+            *state_check.position_szi.lock().unwrap() = "0.0".to_owned();
+            *state_check.twap_history.lock().unwrap() = vec![json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": "0x0000000000000000000000000000000000000001",
+                    "side": "B",
+                    "sz": "0.9",
+                    "executedSz": "0.01",
+                    "executedNtl": "500.0",
+                    "minutes": 5,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": "finished", "description": "" },
+                "time": 1_700_000_005_000u64,
+                "twapId": 96001
+            })];
+            let (ch_started_tx, ch_started_rx) = tokio::sync::oneshot::channel();
+            let (ch_release_tx, ch_release_rx) = tokio::sync::oneshot::channel();
+            *state_check.delay_next_clearinghouse_response.lock().unwrap() =
+                Some((ch_started_tx, ch_release_rx));
+
+            let action_count_before = state_check.actions().len();
+            let jump_legs = [StrategyBatchOrder::Market {
+                side: OrderSide::Buy,
+                amount: "0.2".into(),
+                slippage_bps: Some(50), // budgeted at 50000 * 1.005 = 50250 ($10,050 <= $10,410)!
+                reduce_only: false,
+            }];
+            let submit_fut = ctx.execute_strategy_batch(sid, &jump_legs, &btc);
+            tokio::pin!(submit_fut);
+
+            // Mid-flight quote jump to $51,900:
+            // - Nautilus `RiskEngine` sees 0.2 * $51,900 = $10,380 <= $10,410 and ALLOWS the order.
+            // - Without our cap, Hyperliquid would sign 51,900 * 1.005 = 52,159.50 ($10,431.90 > $10,410)!
+            // - With `PARAMS_ORDER_LIMIT_PRICE_CAP`, Hyperliquid MUST clamp signed `p` to <= 50,250!
+            let jumped_quote = QuoteTick::new(
+                btc.id(),
+                Price::from("51899.00"),
+                Price::from("51900.00"),
+                Quantity::from("5.0000"),
+                Quantity::from("5.0000"),
+                UnixNanos::from(1_700_000_010_000_000_000u64),
+                UnixNanos::from(1_700_000_010_000_000_000u64),
+            );
+            let mut ch_started_rx = Some(ch_started_rx);
+            let mut ch_release_tx = Some(ch_release_tx);
+            let batch_res = loop {
+                tokio::select! {
+                    res = &mut submit_fut => break res,
+                    _ = async {
+                        if let Some(rx) = ch_started_rx.take() {
+                            let _ = rx.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        // Mid-flight during `admit_with_twap_reconcile`: jump quote to $51,900!
+                        ctx.cache.borrow_mut().add_quote(jumped_quote).unwrap();
+                        if let Some(tx) = ch_release_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            };
+            batch_res.expect("batch market order after reconcile release must succeed");
+
+            let post_actions = state_check.actions();
+            let jumped_action = post_actions[action_count_before..]
+                .iter()
+                .find(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .expect("expected signed WS order action for quote-jump batch");
+            let jumped_p = Decimal::from_str_exact(
+                jumped_action["orders"][0]["p"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert!(
+                jumped_p <= Decimal::from(50_250),
+                "signed wire IOC price MUST be clamped <= risk-approved cap 50250 despite quote jump to 51900, got {jumped_p}"
+            );
+            assert_eq!(
+                jumped_p,
+                Decimal::from(50_250),
+                "signed wire IOC price must lock to exact risk-approved cap 50250"
+            );
+
+            ctx.remove_strategy(&sid).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
     });
 }

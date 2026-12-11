@@ -559,6 +559,26 @@ export interface ScaleResult {
   readonly orders: readonly ScaleOrderResult[];
 }
 
+export type OrderBatchOutcome =
+  | { readonly status: "accepted" | "filled" | "canceled"; readonly data: OrderStatusReport }
+  | { readonly status: "denied" | "rejected" | "unknown"; readonly data: CommandError };
+
+export interface OrderBatchItem {
+  readonly client_order_id: string;
+  readonly outcome: OrderBatchOutcome;
+}
+
+export interface OrderBatchResult {
+  readonly instrument: string;
+  readonly accepted: number;
+  readonly filled: number;
+  readonly canceled: number;
+  readonly denied: number;
+  readonly rejected: number;
+  readonly unknown: number;
+  readonly orders: readonly OrderBatchItem[];
+}
+
 export interface TwapPlacedResult {
   readonly instrument: string;
   readonly side: OrderSide;
@@ -631,6 +651,7 @@ interface ExchangeReply<Kind extends string, Data> {
 
 export type TradeExchangeResult =
   | ExchangeReply<"order", OrderStatusReport>
+  | ExchangeReply<"order_batch", OrderBatchResult>
   | ExchangeReply<"scale", ScaleResult>
   | ExchangeReply<"protected_entry", ProtectedEntryResult>
   | ExchangeReply<"amend", AmendResult>
@@ -728,6 +749,53 @@ export interface TradeCloseOptions extends TradeDependencyOptions {
 export interface TradeProtectOptions
   extends TradeCloseOptions, Required<TradeProtectionOptions> {}
 
+export interface BatchMarketOrderOptions {
+  readonly kind: "market";
+  readonly side: OrderSide;
+  readonly amount: TradeAmount;
+  /** Optional slippage cap in basis points (`0..=10000`); defaults to 50 bps when omitted. */
+  readonly slippage_bps?: number;
+  readonly reduce_only?: boolean;
+}
+
+export interface BatchLimitOrderOptions {
+  readonly kind: "limit";
+  readonly side: OrderSide;
+  readonly amount: TradeAmount;
+  readonly price: DecimalString;
+  readonly tif?: "gtc" | "ioc" | "alo";
+  readonly reduce_only?: boolean;
+}
+
+export interface BatchStopOrderOptions {
+  readonly kind: "stop";
+  readonly side: OrderSide;
+  /** Explicit order quantity is required for batch stops (use single `ctx.trade.stop` without `amount` for dynamic whole-position stops). */
+  readonly amount: TradeAmount;
+  readonly trigger: DecimalString;
+  readonly limit_price?: DecimalString;
+  readonly reduce_only?: boolean;
+}
+
+export interface BatchTakeOrderOptions {
+  readonly kind: "take";
+  readonly side: OrderSide;
+  readonly amount: TradeAmount;
+  readonly trigger: DecimalString;
+  readonly limit_price?: DecimalString;
+  readonly reduce_only?: boolean;
+}
+
+export type BatchOrderOptions =
+  | BatchMarketOrderOptions
+  | BatchLimitOrderOptions
+  | BatchStopOrderOptions
+  | BatchTakeOrderOptions;
+
+export interface TradeBatchOptions extends TradeDependencyOptions {
+  readonly orders: readonly BatchOrderOptions[];
+}
+
 /** Submit trades for the bound instrument during `on_start` and market callbacks. Handle results with `then` or `catch`. */
 export interface StrategyTrading {
   market(options: TradeMarketOptions): Promise<TradeResult>;
@@ -735,6 +803,12 @@ export interface StrategyTrading {
   stop(options: TradeStopOptions): Promise<TradeResult>;
   take(options: TradeTakeOptions): Promise<TradeResult>;
   scale(options: TradeScaleOptions): Promise<TradeResult>;
+  /**
+   * Submit 1..=50 independent orders packed into one WebSocket batch action (consuming 1 WS rate
+   * token). Legs are transmitted together, but matched, partially filled, canceled, or rejected
+   * independently on the venue (not all-or-nothing atomic execution).
+   */
+  batch(options: TradeBatchOptions): Promise<TradeResult>;
   twap(options: TradeTwapOptions): Promise<TradeResult>;
   trailing(options: TradeTrailingOptions): Promise<TradeResult>;
   /** Cancel a specific order, including from `on_stop`. */

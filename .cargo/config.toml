@@ -1,3 +1,0 @@
-[build]
-# The service and engine dylib share the pinned Rust standard library at runtime.
-rustflags = ["-C", "prefer-dynamic"]
