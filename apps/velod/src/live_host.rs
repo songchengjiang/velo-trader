@@ -1110,8 +1110,24 @@ impl LiveNodeContext {
                     .try_make_qty_from_decimal(qty_dec, Some(true))
                     .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
 
+                // Check risk + per-leg submit rate limit BEFORE recording a native recovery
+                // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
+                let twap_cid = ClientOrderId::from(
+                    format!("TWAP-{}", nautilus_core::UUID4::new()).as_str(),
+                );
+                let proposed = crate::risk_gate::ProposedRiskOrder {
+                    client_order_id: twap_cid,
+                    instrument_id: inst.id(),
+                    reduce_only: command.reduce_only,
+                    notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
+                };
+                {
+                    let cache = self.cache.borrow();
+                    self.risk_gate.admit_with_leg_count(&cache, &[proposed], 1)?;
+                }
+
                 // Persist native attempt before dispatch for crash recovery!
-                let attempt_seq = self
+                let attempt_seq = match self
                     .intent_db
                     .as_ref()
                     .map(|db| {
@@ -1121,21 +1137,13 @@ impl LiveNodeContext {
                         )
                     })
                     .transpose()
-                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
-
-                // Risk check if opening
-                if !command.reduce_only {
-                    let proposed = crate::risk_gate::ProposedRiskOrder {
-                        client_order_id: ClientOrderId::from(
-                            format!("TWAP-{}", attempt_seq.unwrap_or(0)).as_str(),
-                        ),
-                        instrument_id: inst.id(),
-                        reduce_only: false,
-                        notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
-                    };
-                    let cache = self.cache.borrow();
-                    self.risk_gate.admit(&cache, &[proposed])?;
-                }
+                {
+                    Ok(seq) => seq,
+                    Err(e) => {
+                        self.risk_gate.release(&twap_cid);
+                        return Err(CommandError::new("journal_error", e.to_string()));
+                    }
+                };
 
                 match ext
                     .submit_native_twap(
@@ -1151,6 +1159,7 @@ impl LiveNodeContext {
                     .await
                 {
                     Ok(twap_id) => {
+                        self.risk_gate.release(&twap_cid);
                         if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
                             let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
                         }
@@ -1166,10 +1175,11 @@ impl LiveNodeContext {
                         return Ok(result);
                     }
                     Err(err) => {
-                        if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq)
-                            && !matches!(err, velo_venues::VenueError::OutcomeUnknown { .. })
-                        {
-                            let _ = db.resolve_native_rejected(seq, &err.to_string());
+                        if !matches!(err, velo_venues::VenueError::OutcomeUnknown { .. }) {
+                            self.risk_gate.release(&twap_cid);
+                            if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
+                                let _ = db.resolve_native_rejected(seq, &err.to_string());
+                            }
                         }
                         return Err(venue_err_to_cmd(err));
                     }
@@ -2171,7 +2181,24 @@ impl LiveNodeContext {
                 ts_init: get_atomic_clock_realtime().get_time_ns(),
             };
             match OrderPlanner::plan(&close_cmd, &plan_ctx) {
-                Ok(PlannedSubmission::Single { order, params, .. }) => {
+                Ok(PlannedSubmission::Single {
+                    order,
+                    params,
+                    risk,
+                }) => {
+                    // Enforce the same per-leg submit rate quota as single `close` orders (while
+                    // `reduce_only: true` continues to bypass pause / opening exposure limits).
+                    let gate_result = {
+                        let cache = self.cache.borrow();
+                        self.risk_gate.admit_with_leg_count(&cache, &risk, 1)
+                    };
+                    if let Err(err) = gate_result {
+                        items.push(velo_command::protocol::CloseBatchItem {
+                            instrument: inst.id(),
+                            outcome: velo_command::protocol::CloseBatchOutcome::Failed(err),
+                        });
+                        continue;
+                    }
                     match self.submit_via_manual_desk(order, params) {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
                             Ok(Ok(

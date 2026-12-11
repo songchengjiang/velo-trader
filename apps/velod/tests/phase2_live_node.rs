@@ -2065,3 +2065,134 @@ fn normal_tpsl_waits_for_all_children_persisted_and_fences_child_dispatch_on_par
         ws_task.abort();
     });
 }
+
+#[test]
+fn close_all_and_native_twap_enforce_per_leg_submit_rate_without_stale_recovery_attempts() {
+    use velo_command::protocol::CloseBatchOutcome;
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("close_all_twap_rate.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let mut cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        cfg.max_order_submit_rate = Some("1/00:00:01".to_owned());
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. Consume the 1/1s submit rate quota with a normal limit order.
+            let open_order = parse_command("limit buy 0.01 at 48000").unwrap();
+            ctx.execute_manual_command(&open_order, Some("BTC"))
+                .await
+                .expect("1st order (1/1s) must succeed");
+            let order_actions_after_first = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(order_actions_after_first, 1);
+
+            // 2. `close all` MUST enforce the same per-leg submit rate quota as normal `close`.
+            let close_all = parse_command("close all").unwrap();
+            let close_res = ctx
+                .execute_manual_command(&close_all, Some("BTC"))
+                .await
+                .expect("close all returns per-position CloseBatchResult");
+            let Some(ExchangeResult::CloseBatch(batch)) = close_res.exchange else {
+                panic!("expected CloseBatch result, got: {close_res:?}");
+            };
+            assert_eq!(batch.items.len(), 1, "mock venue seeded 1 open BTC position");
+            match &batch.items[0].outcome {
+                CloseBatchOutcome::Failed(err) => {
+                    assert_eq!(err.code, "order_denied");
+                    assert!(
+                        err.message.contains("Order submit rate limit exceeded"),
+                        "unexpected close all failure: {err:?}"
+                    );
+                }
+                other => panic!("expected rate-limited CloseBatchOutcome::Failed, got: {other:?}"),
+            }
+            let order_actions_after_close_all = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .count();
+            assert_eq!(
+                order_actions_after_close_all, order_actions_after_first,
+                "rate-limited close all must not dispatch an order to the venue"
+            );
+
+            // 3. Opening native TWAP denied by submit rate limit MUST NOT leave a stale pending
+            //    attempt in SQLite or `query recovery`.
+            let twap_cmd = parse_command("twap buy 0.01 over 5").unwrap();
+            let twap_err = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .expect_err("rate-limited opening native TWAP must be denied");
+            assert_eq!(twap_err.code, "order_denied");
+            assert!(
+                twap_err.message.contains("Order submit rate limit exceeded"),
+                "unexpected TWAP rate limit error: {twap_err:?}"
+            );
+
+            let pending_native = ctx
+                .intent_db()
+                .unwrap()
+                .pending_native_attempts()
+                .unwrap();
+            assert!(
+                pending_native.is_empty(),
+                "rate-limited TWAP must not leave pending native_order_attempts: {pending_native:?}"
+            );
+            let recovery_cmd = parse_command("query recovery").unwrap();
+            let recovery_res = ctx
+                .execute_manual_command(&recovery_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::RecoveryStatus(status)) = recovery_res.exchange else {
+                panic!("expected RecoveryStatus, got: {recovery_res:?}");
+            };
+            assert_eq!(
+                status.native_unconfirmed_count, 0,
+                "query recovery must report 0 unconfirmed native attempts after rate-limited TWAP: {status:?}"
+            );
+            assert_eq!(ctx.recovery_status().native_unconfirmed_count, 0);
+            let twap_actions = state_check
+                .actions()
+                .into_iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("twapOrder"))
+                .count();
+            assert_eq!(twap_actions, 0, "rate-limited TWAP must not reach venue");
+
+            // 4. After the 1s sliding window resets, `close all` succeeds normally.
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
+            let close_ok = ctx
+                .execute_manual_command(&close_all, Some("BTC"))
+                .await
+                .expect("close all after rate window reset must succeed");
+            let Some(ExchangeResult::CloseBatch(ok_batch)) = close_ok.exchange else {
+                panic!("expected CloseBatch result, got: {close_ok:?}");
+            };
+            assert_eq!(ok_batch.items.len(), 1);
+            assert!(
+                matches!(ok_batch.items[0].outcome, CloseBatchOutcome::Submitted(_)),
+                "expected CloseBatchOutcome::Submitted after window reset, got: {:?}",
+                ok_batch.items[0].outcome
+            );
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
