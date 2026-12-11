@@ -644,6 +644,89 @@ impl VenueExtension for HyperliquidExtension {
         Ok(history)
     }
 
+    async fn query_all_twap_history(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+        if instruments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let handle = self.require_exec_handle()?;
+        let request = InfoRequest {
+            request_type: HyperliquidInfoRequestType::TwapHistory,
+            params: InfoRequestParams::OpenOrders(OpenOrdersParams {
+                user: handle.account_address.clone(),
+                dex: None,
+            }),
+        };
+        let response = handle
+            .send_info_request_raw(&request)
+            .await
+            .map_err(map_transport_error)?;
+        let rows: Vec<WsTwapHistoryData> =
+            serde_json::from_value(response).map_err(|e| VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!("Malformed TWAP history response: {e}"),
+            })?;
+        let user = &handle.account_address;
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+        let mut by_coin: std::collections::HashMap<ustr::Ustr, &InstrumentAny> =
+            std::collections::HashMap::with_capacity(instruments.len());
+        for inst in instruments {
+            by_coin.insert(inst.raw_symbol().inner(), inst);
+        }
+        let mut history = Vec::new();
+        for row in &rows {
+            if !row.state.user.eq_ignore_ascii_case(user) {
+                return Err(VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: "The venue returned TWAP history for a different account".to_owned(),
+                });
+            }
+            let Some(&instrument) = by_coin.get(&row.state.coin) else {
+                continue;
+            };
+            let parsed = parse_ws_twap_history_row(row, user, true, Some(instrument), ts_init)
+                .map_err(|e| VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: format!("Could not parse TWAP history row: {e}"),
+                })?;
+            let status = match parsed.status {
+                HyperliquidTwapStatus::Activated => VenueTwapStatus::Activated,
+                HyperliquidTwapStatus::Finished => VenueTwapStatus::Finished,
+                HyperliquidTwapStatus::Terminated => VenueTwapStatus::Terminated,
+                HyperliquidTwapStatus::Error => VenueTwapStatus::Error,
+                HyperliquidTwapStatus::Unknown => VenueTwapStatus::Unknown,
+            };
+            let quantity = Quantity::from_decimal_dp(parsed.size, instrument.size_precision())
+                .map_err(|e| VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: format!("Invalid TWAP size: {e}"),
+                })?;
+            let executed_qty =
+                Quantity::from_decimal_dp(parsed.executed_size, instrument.size_precision())
+                    .map_err(|e| VenueError::InvalidSnapshot {
+                        venue: *HYPERLIQUID_VENUE,
+                        message: format!("Invalid TWAP executed size: {e}"),
+                    })?;
+            history.push(VenueTwapHistoryEntry {
+                twap_id: parsed.twap_id,
+                instrument_id: parsed.instrument_id.unwrap_or_else(|| instrument.id()),
+                side: parsed.side,
+                quantity,
+                executed_qty,
+                executed_notional: parsed.executed_notional,
+                minutes: parsed.minutes,
+                reduce_only: parsed.reduce_only,
+                randomize: parsed.randomize,
+                status,
+                ts_event: parsed.ts_event,
+            });
+        }
+        history.sort_by_key(|entry| Reverse(entry.ts_event));
+        Ok(history)
+    }
+
     async fn twap_terminal_for_recovery(
         &self,
         instrument: &InstrumentAny,

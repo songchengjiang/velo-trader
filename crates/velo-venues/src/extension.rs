@@ -215,6 +215,18 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
+    /// Queries account-wide TWAP history in a single venue request and resolves entries against
+    /// `instruments` (used during startup risk reconciliation).
+    async fn query_all_twap_history(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_all_twap_history",
+        ))
+    }
+
     /// Resolves whether a persisted TWAP ID has reached a terminal state on the venue.
     async fn twap_terminal_for_recovery(
         &self,

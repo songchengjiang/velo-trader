@@ -85,6 +85,7 @@ struct MockVenueState {
     fill_first_non_trigger_order: AtomicBool,
     ws_broadcast: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
     twap_history: Mutex<Vec<Value>>,
+    twap_history_http_count: AtomicU64,
 }
 
 impl MockVenueState {
@@ -105,6 +106,7 @@ impl MockVenueState {
             fill_first_non_trigger_order: AtomicBool::new(false),
             ws_broadcast: Mutex::new(Some(tx)),
             twap_history: Mutex::new(Vec::new()),
+            twap_history_http_count: AtomicU64::new(0),
         })
     }
 
@@ -320,6 +322,7 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                         json!([])
                     }
                     "twapHistory" => {
+                        state.twap_history_http_count.fetch_add(1, Ordering::SeqCst);
                         let req_user = req_json
                             .get("user")
                             .and_then(Value::as_str)
@@ -2561,6 +2564,200 @@ fn opening_native_twap_holds_exposure_until_terminal_while_reduce_only_succeeds(
         })
         .await
         .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
+    use velod::bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge,
+    };
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_restart_exposure.sqlite3");
+
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        // 1. Daemon #1 submits an opening native TWAP (0.4 BTC = $20k) under max_market_exposure = $30k
+        //    (existing position 0.1 BTC = $5k -> total $25k), then shuts down while TWAP is STILL running!
+        let twap1_id = Arc::new(AtomicU64::new(0));
+        {
+            let cfg1 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host1 = LiveNodeHost::build(&registry, cfg1).unwrap();
+            let state1 = Arc::clone(&state);
+            let id_slot = Arc::clone(&twap1_id);
+            host1
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+                    let twap1 = parse_command("twap buy 0.4 over 5").unwrap();
+                    let res = ctx
+                        .execute_manual_command(&twap1, Some("BTC"))
+                        .await
+                        .expect("Daemon #1 opening TWAP must succeed");
+                    let tid = match res.exchange {
+                        Some(ExchangeResult::TwapPlaced(p)) => p.twap_id,
+                        other => panic!("expected TwapPlaced, got: {other:?}"),
+                    };
+                    id_slot.store(tid, Ordering::SeqCst);
+                    // Mock venue keeps this TWAP `activated` across daemon restart!
+                    state1.twap_history.lock().unwrap().push(json!({
+                        "state": {
+                            "coin": "BTC",
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "side": "B",
+                            "sz": "0.4",
+                            "executedSz": "0.0",
+                            "executedNtl": "0.0",
+                            "minutes": 5,
+                            "reduceOnly": false,
+                            "randomize": false,
+                            "timestamp": 1_700_000_000_000u64
+                        },
+                        "status": { "status": "activated", "description": "" },
+                        "time": 1_700_000_000_000u64,
+                        "twapId": tid
+                    }));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // 2. Daemon #2 restarts on the SAME SQLite DB + mock venue!
+        //    Startup reconciliation MUST restore `twap1_id` ($20k) into `RiskAdmissionGate`!
+        {
+            let cfg2 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host2 = LiveNodeHost::build(&registry, cfg2).unwrap();
+            let state2 = Arc::clone(&state);
+            host2
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+                    let btc = ctx.resolve_instrument("BTC").unwrap();
+
+                    let sid = StrategyId::from("VELO-STRAT-TWAP-RISK");
+                    let (market_tx, _market_rx) = mpsc::channel(16);
+                    let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+                    let bridge = VeloStrategyBridge::new_live(
+                        sid,
+                        BridgeSubscriptions {
+                            instrument_id: btc.id(),
+                            quotes: false,
+                            trades: false,
+                            book_deltas: false,
+                            bar_types: vec![],
+                        },
+                        market_tx,
+                        exec_tx,
+                        BridgeLiveWaiters::new(),
+                        ctx.risk_gate(),
+                        ctx.intent_db(),
+                        BridgeTelemetry::default(),
+                    );
+                    ctx.attach_strategy(bridge).unwrap();
+
+                    // 2a. Hot-path TS opening orders within remaining headroom ($5k+$20k+$1.5k <= $30k)
+                    //     MUST succeed with ZERO synchronous `twapHistory` HTTP calls!
+                    let http_before = state2.twap_history_http_count.load(Ordering::SeqCst);
+                    for px in ["48000", "48010", "48020"] {
+                        let cmd = parse_command(&format!("limit buy 0.01 at {px}")).unwrap();
+                        ctx.execute_strategy_command(sid, &cmd, &btc)
+                            .await
+                            .expect("small TS opening order within headroom must succeed");
+                    }
+                    let http_after = state2.twap_history_http_count.load(Ordering::SeqCst);
+                    assert_eq!(
+                        http_after, http_before,
+                        "hot-path TS opening orders must NOT issue synchronous twapHistory HTTP calls"
+                    );
+
+                    // 2b. Over-limit TS opening order ($10k -> $5k + $20k + $1.44k + $10k > $30k)
+                    //     AND over-limit manual opening TWAP MUST BOTH be rejected after restart!
+                    let big_ts = parse_command("limit buy 0.2 at 50000").unwrap();
+                    let ts_err = ctx
+                        .execute_strategy_command(sid, &big_ts, &btc)
+                        .await
+                        .expect_err("restarted daemon must enforce restored active TWAP on TS path");
+                    assert_eq!(ts_err.code, "risk_market_limit", "got: {ts_err:?}");
+
+                    let big_twap = parse_command("twap buy 0.2 over 5").unwrap();
+                    let twap_err = ctx
+                        .execute_manual_command(&big_twap, Some("BTC"))
+                        .await
+                        .expect_err("restarted daemon must enforce restored active TWAP on TWAP path");
+                    assert_eq!(twap_err.code, "risk_market_limit", "got: {twap_err:?}");
+
+                    // 2c. Reduce-only TWAP MUST still succeed!
+                    let red_twap = parse_command("twap sell 0.05 over 5 reduce").unwrap();
+                    ctx.execute_manual_command(&red_twap, Some("BTC"))
+                        .await
+                        .expect("reduce-only TWAP must remain available after restart");
+
+                    // 2d. Simulate an `OutcomeUnknown` opening TWAP persisted in SQLite before crash!
+                    ctx.intent_db()
+                        .unwrap()
+                        .record_native_attempt(btc.id(), "twap BUY 0.4000 5m")
+                        .unwrap();
+
+                    ctx.remove_strategy(&sid).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // 3. Daemon #3 restarts with EMPTY `twapHistory` (no confirmed `twapId`), but SQLite still
+        //    holds the unconfirmed `OutcomeUnknown` opening TWAP attempt (0.4 BTC = $20k):
+        //    must remain fail-closed against over-limit opening while allowing `reduce-only`!
+        state.twap_history.lock().unwrap().clear();
+        {
+            let cfg3 = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(30_000)),
+            );
+            let host3 = LiveNodeHost::build(&registry, cfg3).unwrap();
+            host3
+                .run_hosted(move |ctx| async move {
+                    wait_until_running(&ctx).await;
+
+                    let over_open = parse_command("limit buy 0.2 at 50000").unwrap();
+                    let err = ctx
+                        .execute_manual_command(&over_open, Some("BTC"))
+                        .await
+                        .expect_err("unconfirmed OutcomeUnknown opening TWAP must remain conservatively reserved across restart");
+                    assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+                    let red_order = parse_command("limit sell 0.05 at 52000 reduce").unwrap();
+                    ctx.execute_manual_command(&red_order, Some("BTC"))
+                        .await
+                        .expect("reduce-only order must still succeed with unknown-receipt TWAP");
+
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
 
         http_task.abort();
         ws_task.abort();

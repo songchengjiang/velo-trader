@@ -12,7 +12,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -48,14 +48,47 @@ pub struct RiskAdmissionGate {
     opening_gates: Arc<Mutex<Vec<OrderGate>>>,
 }
 
+/// Active opening native TWAP tracked by quantity (valued at live reference price) with
+/// cache-lag protection so `twapHistory` leading local `Cache` positions never undercounts exposure.
+#[derive(Clone, Debug)]
+struct ActiveNativeTwap {
+    instrument_id: InstrumentId,
+    /// Remaining contract quantity when admitted (or restored on startup).
+    total_qty: Decimal,
+    /// Executed quantity already reflected in `Cache` at startup restore (`0` for newly submitted).
+    baseline_executed_qty: Decimal,
+    /// Monotonic max executed quantity since `baseline_executed_qty` reported by `twapHistory`.
+    reported_executed_qty: Decimal,
+    /// Absolute open position quantity in `Cache` when admitted/restored.
+    baseline_position_qty: Decimal,
+    /// Fallback reference price if `Cache` has no live quote yet.
+    fallback_ref_px: Decimal,
+    /// Set once venue confirmed terminal (`Finished`/`Terminated`/`Error`) or `cancel twap` ok.
+    terminal: bool,
+}
+
+/// Opening native TWAP whose submission returned `OutcomeUnknown` (transport timeout/disconnect)
+/// or was loaded as an unconfirmed SQLite attempt across restart; stays conservatively reserved
+/// until resolved.
+#[derive(Clone, Debug)]
+struct UnknownNativeTwap {
+    instrument_id: InstrumentId,
+    qty: Option<Decimal>,
+    fallback_ref_px: Decimal,
+}
+
 #[derive(Debug, Default)]
 struct RiskGateState {
     settings: AccountRiskSettings,
-    /// In-flight or backtest-buffered opening reservations keyed by `(InstrumentId, ClientOrderId)`.
+    /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
-    /// Initial reserved notional for each active opening native TWAP (`twap_id -> notional`) so
-    /// repeated `twapHistory` reconciliations shrink remaining notional idempotently.
-    twap_initial_notionals: HashMap<u64, Decimal>,
+    /// Active opening native TWAPs keyed by venue `twap_id`, valued by remaining qty × live price.
+    active_twaps: BTreeMap<u64, ActiveNativeTwap>,
+    /// Unconfirmed / unknown-receipt opening native TWAPs (fail-closed exposure protection).
+    unknown_twaps: HashMap<ClientOrderId, UnknownNativeTwap>,
+    /// Set if startup TWAP history reconciliation failed while `max_market_exposure` is active
+    /// (blocks new openings fail-closed until reconciled, while `reduce_only` remains allowed).
+    twap_reconcile_required: bool,
     /// Optional per-order-leg sliding-window submit rate limiter shared across single orders,
     /// brackets/scales, and batch `SubmitOrderList` submissions.
     submit_rate_limiter: Option<OrderSubmitRateLimiter>,
@@ -170,7 +203,9 @@ impl RiskAdmissionGate {
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
                 reservations: HashMap::new(),
-                twap_initial_notionals: HashMap::new(),
+                active_twaps: BTreeMap::new(),
+                unknown_twaps: HashMap::new(),
+                twap_reconcile_required: false,
                 submit_rate_limiter: None,
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
@@ -192,7 +227,9 @@ impl RiskAdmissionGate {
                     max_market_exposure,
                 },
                 reservations: HashMap::new(),
-                twap_initial_notionals: HashMap::new(),
+                active_twaps: BTreeMap::new(),
+                unknown_twaps: HashMap::new(),
+                twap_reconcile_required: false,
                 submit_rate_limiter: None,
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
@@ -345,84 +382,176 @@ impl RiskAdmissionGate {
             .remove(client_order_id);
     }
 
-    /// Re-keys an admitted opening native TWAP reservation from its temporary pre-dispatch ID
-    /// to its confirmed venue `twap_id` so its exposure remains reserved until terminal state.
-    pub fn bind_native_twap(&self, temp_cid: &ClientOrderId, twap_id: u64) {
+    /// Binds an admitted opening native TWAP to its confirmed venue `twap_id`, tracking remaining
+    /// quantity against live prices and local `Cache` position growth until confirmed terminal.
+    pub fn bind_native_twap(
+        &self,
+        cache: &Cache,
+        temp_cid: &ClientOrderId,
+        twap_id: u64,
+        instrument_id: InstrumentId,
+        total_qty: Decimal,
+        fallback_ref_px: Decimal,
+    ) {
+        let baseline_position_qty = observed_position_qty(cache, instrument_id);
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if let Some((inst, notional)) = guard.reservations.remove(temp_cid) {
-            guard
-                .reservations
-                .insert(Self::native_twap_cid(twap_id), (inst, notional));
-            guard.twap_initial_notionals.insert(twap_id, notional);
+        guard.reservations.remove(temp_cid);
+        guard.active_twaps.insert(
+            twap_id,
+            ActiveNativeTwap {
+                instrument_id,
+                total_qty,
+                baseline_executed_qty: Decimal::ZERO,
+                reported_executed_qty: Decimal::ZERO,
+                baseline_position_qty,
+                fallback_ref_px,
+                terminal: false,
+            },
+        );
+    }
+
+    /// Restores a still-running opening native TWAP discovered during startup reconciliation from
+    /// venue `twapHistory` so daemon restarts preserve active TWAP exposure.
+    pub fn restore_active_native_twap(
+        &self,
+        cache: &Cache,
+        twap_id: u64,
+        instrument_id: InstrumentId,
+        total_qty: Decimal,
+        executed_qty: Decimal,
+        fallback_ref_px: Decimal,
+    ) {
+        let remaining_qty = (total_qty - executed_qty).max(Decimal::ZERO);
+        if remaining_qty.is_zero() {
+            return;
+        }
+        let baseline_position_qty = observed_position_qty(cache, instrument_id);
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        guard
+            .active_twaps
+            .entry(twap_id)
+            .or_insert(ActiveNativeTwap {
+                instrument_id,
+                total_qty: remaining_qty,
+                baseline_executed_qty: executed_qty,
+                reported_executed_qty: Decimal::ZERO,
+                baseline_position_qty,
+                fallback_ref_px,
+                terminal: false,
+            });
+    }
+
+    /// Converts an opening native TWAP whose submission returned `OutcomeUnknown` (or was loaded
+    /// as an unconfirmed SQLite attempt on restart) into a conservative fail-closed reservation.
+    pub fn mark_native_twap_unknown(
+        &self,
+        cid: ClientOrderId,
+        instrument_id: InstrumentId,
+        qty: Option<Decimal>,
+        fallback_ref_px: Decimal,
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        guard.reservations.remove(&cid);
+        guard.unknown_twaps.insert(
+            cid,
+            UnknownNativeTwap {
+                instrument_id,
+                qty,
+                fallback_ref_px,
+            },
+        );
+    }
+
+    /// Marks whether startup TWAP history reconciliation failed (fail-closed for new openings
+    /// when `max_market_exposure` is enabled until a subsequent reconciliation succeeds).
+    pub fn set_twap_reconcile_required(&self, required: bool) {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .twap_reconcile_required = required;
+    }
+
+    /// Marks a native TWAP as canceled by operator/API; releases immediately if no unreflected
+    /// fills remain, otherwise retains only the unreflected executed quantity until `Cache` syncs.
+    pub fn release_native_twap(&self, twap_id: u64) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if let Some(twap) = guard.active_twaps.get_mut(&twap_id) {
+            twap.terminal = true;
+            if twap.reported_executed_qty.is_zero() {
+                guard.active_twaps.remove(&twap_id);
+            }
         }
     }
 
-    /// Releases an active native TWAP exposure reservation once canceled or confirmed terminal.
-    pub fn release_native_twap(&self, twap_id: u64) {
-        let mut guard = self.state.lock().expect("risk gate state poisoned");
-        guard.reservations.remove(&Self::native_twap_cid(twap_id));
-        guard.twap_initial_notionals.remove(&twap_id);
-    }
-
-    /// Returns `true` if any active native TWAP opening reservation exists for `instrument_id`.
+    /// Returns `true` if any active native TWAP opening reservation exists for `instrument_id`
+    /// or if startup TWAP reconciliation still needs a retry.
     #[must_use]
     pub fn has_active_native_twaps(&self, instrument_id: InstrumentId) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
-        guard.reservations.iter().any(|(cid, (inst, _))| {
-            *inst == instrument_id && cid.as_str().starts_with("TWAP-ID-")
-        })
+        guard.twap_reconcile_required
+            || guard
+                .active_twaps
+                .values()
+                .any(|t| t.instrument_id == instrument_id)
     }
 
-    /// Reconciles active native TWAP exposure reservations against venue `twapHistory` rows:
-    /// releases reservations for TWAPs that reached a known terminal state (`Finished`,
-    /// `Terminated`, `Error`) and shrinks still-running reservations by `executed_notional`
-    /// (since filled slices are already reflected in `Cache` positions).
+    /// Reconciles active native TWAP tracking against venue `twapHistory` rows.
+    ///
+    /// Updates `reported_executed_qty` and `terminal` flags monotonically without prematurely
+    /// dropping exposure whose fills have not yet landed in local `Cache` positions.
     pub fn reconcile_native_twap_history(
         &self,
+        cache: &Cache,
         entries: &[velo_venues::VenueTwapHistoryEntry],
     ) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        let mut terminal_ids = std::collections::HashSet::new();
-        let mut executed_by_id: HashMap<u64, Decimal> = HashMap::new();
+        guard.twap_reconcile_required = false;
+
+        let mut terminal_ids = HashSet::new();
+        let mut executed_qty_by_id: HashMap<u64, Decimal> = HashMap::new();
 
         for row in entries {
             let Some(twap_id) = row.twap_id else {
                 continue;
             };
-            match row.status {
+            let exec_qty = row.executed_qty.as_decimal();
+            let entry = executed_qty_by_id.entry(twap_id).or_insert(Decimal::ZERO);
+            if exec_qty > *entry {
+                *entry = exec_qty;
+            }
+            if matches!(
+                row.status,
                 velo_venues::VenueTwapStatus::Finished
-                | velo_venues::VenueTwapStatus::Terminated
-                | velo_venues::VenueTwapStatus::Error => {
-                    terminal_ids.insert(twap_id);
-                }
-                velo_venues::VenueTwapStatus::Activated => {
-                    let entry = executed_by_id.entry(twap_id).or_insert(Decimal::ZERO);
-                    if row.executed_notional > *entry {
-                        *entry = row.executed_notional;
-                    }
-                }
-                velo_venues::VenueTwapStatus::Unknown => {}
+                    | velo_venues::VenueTwapStatus::Terminated
+                    | velo_venues::VenueTwapStatus::Error
+            ) {
+                terminal_ids.insert(twap_id);
             }
         }
 
-        for twap_id in terminal_ids {
-            guard.reservations.remove(&Self::native_twap_cid(twap_id));
-            guard.twap_initial_notionals.remove(&twap_id);
-        }
-        for (twap_id, executed_notional) in executed_by_id {
-            if executed_notional > Decimal::ZERO
-                && let Some(&initial_notional) = guard.twap_initial_notionals.get(&twap_id)
-                && let Some((_, reserved_notional)) =
-                    guard.reservations.get_mut(&Self::native_twap_cid(twap_id))
-            {
-                let remaining = (initial_notional - executed_notional).max(Decimal::ZERO);
-                *reserved_notional = remaining;
+        for (twap_id, twap) in &mut guard.active_twaps {
+            if let Some(&venue_exec_qty) = executed_qty_by_id.get(twap_id) {
+                let new_exec = (venue_exec_qty - twap.baseline_executed_qty).max(Decimal::ZERO);
+                if new_exec > twap.reported_executed_qty {
+                    twap.reported_executed_qty = new_exec;
+                }
+            }
+            if terminal_ids.contains(twap_id) {
+                twap.terminal = true;
             }
         }
-    }
 
-    fn native_twap_cid(twap_id: u64) -> ClientOrderId {
-        ClientOrderId::from(format!("TWAP-ID-{twap_id}").as_str())
+        // Prune terminal TWAPs whose reported executed quantity is already reflected in `Cache`.
+        let instruments: Vec<InstrumentId> = guard
+            .active_twaps
+            .values()
+            .map(|t| t.instrument_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for inst_id in instruments {
+            let _ = compute_and_prune_twap_exposure(&mut guard, cache, inst_id);
+        }
     }
 
     /// Checks a batch of proposed orders against `paused`, `max_order_notional`,
@@ -489,6 +618,13 @@ impl RiskAdmissionGate {
 
             // Per-market gross exposure check: observed (positions + open orders) + reserved + proposed <= limit
             if let Some(limit) = settings.max_market_exposure {
+                if guard.twap_reconcile_required {
+                    return Err(CommandError::new(
+                        "risk_market_limit",
+                        "Unable to verify active native TWAP exposure from venue; refusing opening order until TWAP history reconciles",
+                    ));
+                }
+
                 let mut proposed_by_inst: HashMap<InstrumentId, Decimal> = HashMap::new();
                 for order in &opening_orders {
                     let notional = order.notional.ok_or_else(|| {
@@ -507,7 +643,7 @@ impl RiskAdmissionGate {
 
                 for (instrument_id, proposed) in proposed_by_inst {
                     let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
-                    let reserved: Decimal = guard
+                    let regular_reserved: Decimal = guard
                         .reservations
                         .iter()
                         .filter(|(cid, (inst, _))| {
@@ -515,6 +651,13 @@ impl RiskAdmissionGate {
                         })
                         .map(|(_, (_, notional))| *notional)
                         .fold(Decimal::ZERO, |acc, v| acc + v);
+                    let twap_reserved =
+                        compute_and_prune_twap_exposure(&mut guard, cache, instrument_id)?;
+                    let reserved = regular_reserved
+                        .checked_add(twap_reserved)
+                        .ok_or_else(|| {
+                            CommandError::new("risk_unavailable", "Reserved market exposure overflow")
+                        })?;
                     let total = observed
                         .checked_add(reserved)
                         .and_then(|v| v.checked_add(proposed))
@@ -550,6 +693,85 @@ impl RiskAdmissionGate {
 
         Ok(())
     }
+}
+
+fn observed_position_qty(cache: &Cache, instrument_id: InstrumentId) -> Decimal {
+    cache
+        .positions_open(None, Some(&instrument_id), None, None, None)
+        .into_iter()
+        .map(|p| p.quantity.as_decimal().abs())
+        .fold(Decimal::ZERO, |acc, q| acc + q)
+}
+
+/// Computes mark-to-market reserved exposure for active + unknown-receipt native TWAPs on
+/// `instrument_id` using remaining quantity × live reference price, never deducting fills that
+/// have not yet landed in local `Cache` positions. Prunes terminal TWAPs once fully reflected.
+fn compute_and_prune_twap_exposure(
+    guard: &mut RiskGateState,
+    cache: &Cache,
+    instrument_id: InstrumentId,
+) -> Result<Decimal, CommandError> {
+    let cur_pos_qty = observed_position_qty(cache, instrument_id);
+    let live_ref_px = cache.quote(&instrument_id).map(|q| {
+        (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+    });
+
+    let mut total = Decimal::ZERO;
+
+    // 1. Unknown-receipt / unconfirmed opening native TWAPs (fail-closed)
+    for unknown in guard
+        .unknown_twaps
+        .values()
+        .filter(|u| u.instrument_id == instrument_id)
+    {
+        let qty = unknown.qty.ok_or_else(|| {
+            CommandError::new(
+                "risk_market_limit",
+                format!(
+                    "Unconfirmed opening native TWAP with unknown size exists on {instrument_id}; refusing new opening order"
+                ),
+            )
+        })?;
+        let px = live_ref_px.unwrap_or(unknown.fallback_ref_px);
+        total = total
+            .checked_add(qty * px)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "TWAP exposure overflow"))?;
+    }
+
+    // 2. Active confirmed opening native TWAPs, distributing observed cache position growth FIFO
+    //    so concurrent TWAPs never double-credit the same fill and history-ahead-of-cache never
+    //    reduces exposure before fills land in `Cache`.
+    let mut credited_growth = Decimal::ZERO;
+    let mut to_remove = Vec::new();
+    for (&twap_id, twap) in &guard.active_twaps {
+        if twap.instrument_id != instrument_id {
+            continue;
+        }
+        let available_growth =
+            (cur_pos_qty - twap.baseline_position_qty - credited_growth).max(Decimal::ZERO);
+        let confirmed_in_cache = twap.reported_executed_qty.min(available_growth);
+        credited_growth += confirmed_in_cache;
+
+        let unreflected_qty = if twap.terminal {
+            (twap.reported_executed_qty - confirmed_in_cache).max(Decimal::ZERO)
+        } else {
+            (twap.total_qty - confirmed_in_cache).max(Decimal::ZERO)
+        };
+        if twap.terminal && unreflected_qty.is_zero() {
+            to_remove.push(twap_id);
+            continue;
+        }
+        let px = live_ref_px.unwrap_or(twap.fallback_ref_px);
+        total = total
+            .checked_add(unreflected_qty * px)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "TWAP exposure overflow"))?;
+    }
+
+    for twap_id in to_remove {
+        guard.active_twaps.remove(&twap_id);
+    }
+
+    Ok(total)
 }
 
 /// Computes observed gross exposure for `instrument_id` directly from Nautilus `Cache`:
@@ -620,5 +842,220 @@ mod tests {
         // without consuming the 2 freed slots, so a 2-leg batch immediately after succeeds!
         assert!(limiter.try_acquire(3, t0 + Duration::from_millis(1_015)).is_err());
         limiter.try_acquire(2, t0 + Duration::from_millis(1_015)).unwrap();
+    }
+
+    #[test]
+    fn native_twap_remaining_qty_live_price_and_history_ahead_of_cache_protection() {
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            data::QuoteTick,
+            enums::{LiquiditySide, OrderSide, OrderType, PositionSide},
+            events::OrderFilled,
+            identifiers::{AccountId, StrategyId, TradeId, TraderId, VenueOrderId},
+            instruments::{CryptoPerpetual, InstrumentAny},
+            position::Position,
+            types::{Currency, Money, Price, Quantity},
+        };
+        use velo_venues::{VenueTwapHistoryEntry, VenueTwapStatus};
+
+        let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let inst = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::build_checked(
+                inst_id,
+                inst_id.symbol,
+                Currency::BTC(),
+                Currency::USDC(),
+                Currency::USDC(),
+                false,
+                2,
+                4,
+                Price::from("0.01"),
+                Quantity::from("0.0001"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UnixNanos::from(1u64),
+                UnixNanos::from(1u64),
+            )
+            .unwrap(),
+        );
+
+        let mut cache = Cache::default();
+        cache.add_instrument(inst.clone()).unwrap();
+        cache
+            .add_quote(QuoteTick::new(
+                inst_id,
+                Price::from("50000.00"),
+                Price::from("50000.00"),
+                Quantity::from("1.0000"),
+                Quantity::from("1.0000"),
+                UnixNanos::from(10u64),
+                UnixNanos::from(10u64),
+            ))
+            .unwrap();
+
+        let gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(30_000)));
+        let cid1 = ClientOrderId::from("TWAP-TMP-1");
+        gate.admit_with_leg_count(
+            &cache,
+            &[ProposedRiskOrder {
+                client_order_id: cid1,
+                instrument_id: inst_id,
+                reduce_only: false,
+                notional: Some(Decimal::from(20_000)),
+            }],
+            1,
+        )
+        .unwrap();
+        gate.bind_native_twap(
+            &cache,
+            &cid1,
+            90001,
+            inst_id,
+            Decimal::from_str_exact("0.4").unwrap(),
+            Decimal::from(50_000),
+        );
+
+        // 1. Price surges $50,000 -> $80,000 AND `twapHistory` reports 0.1 BTC executed BEFORE
+        //    the fill arrives in local `Cache`!
+        cache
+            .add_quote(QuoteTick::new(
+                inst_id,
+                Price::from("80000.00"),
+                Price::from("80000.00"),
+                Quantity::from("1.0000"),
+                Quantity::from("1.0000"),
+                UnixNanos::from(20u64),
+                UnixNanos::from(20u64),
+            ))
+            .unwrap();
+        gate.reconcile_native_twap_history(
+            &cache,
+            &[VenueTwapHistoryEntry {
+                twap_id: Some(90001),
+                instrument_id: inst_id,
+                side: OrderSide::Buy,
+                quantity: Quantity::from("0.4000"),
+                executed_qty: Quantity::from("0.1000"),
+                executed_notional: Decimal::from(8_000),
+                minutes: 5,
+                reduce_only: false,
+                randomize: false,
+                status: VenueTwapStatus::Activated,
+                ts_event: UnixNanos::from(20u64),
+            }],
+        );
+
+        // History is ahead of `Cache` (0 pos): ALL 0.4 BTC valued at live $80,000 = $32,000 > $30k!
+        let err_ahead = gate
+            .admit_with_leg_count(
+                &cache,
+                &[ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("OPEN-AHEAD"),
+                    instrument_id: inst_id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(1)),
+                }],
+                1,
+            )
+            .expect_err("history ahead of cache must NOT drop unreflected TWAP exposure");
+        assert_eq!(err_ahead.code, "risk_market_limit");
+
+        // 2. Even if `twapHistory` reports `Finished` (executed_qty = 0.2) BEFORE fills land in
+        //    `Cache`, the unreflected 0.2 × $80,000 = $16,000 MUST remain reserved!
+        gate.reconcile_native_twap_history(
+            &cache,
+            &[VenueTwapHistoryEntry {
+                twap_id: Some(90001),
+                instrument_id: inst_id,
+                side: OrderSide::Buy,
+                quantity: Quantity::from("0.4000"),
+                executed_qty: Quantity::from("0.2000"),
+                executed_notional: Decimal::from(16_000),
+                minutes: 5,
+                reduce_only: false,
+                randomize: false,
+                status: VenueTwapStatus::Finished,
+                ts_event: UnixNanos::from(30u64),
+            }],
+        );
+        let err_fin_ahead = gate
+            .admit_with_leg_count(
+                &cache,
+                &[ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("OPEN-FIN-AHEAD"),
+                    instrument_id: inst_id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(15_000)),
+                }],
+                1,
+            )
+            .expect_err("terminal TWAP with unreflected fills must keep reserving until Cache updates");
+        assert_eq!(err_fin_ahead.code, "risk_market_limit");
+
+        // Reduce-only order MUST still succeed!
+        gate.admit_with_leg_count(
+            &cache,
+            &[ProposedRiskOrder {
+                client_order_id: ClientOrderId::from("REDUCE-OK"),
+                instrument_id: inst_id,
+                reduce_only: true,
+                notional: Some(Decimal::from(50_000)),
+            }],
+            1,
+        )
+        .expect("reduce-only order must always bypass max_market_exposure");
+
+        // 3. Once the 0.2 BTC fill lands in `Cache` (0.2 × $80k = $16k observed), the terminal
+        //    TWAP reservation drops to $0 and a $14k opening order ($16k + $14k = $30k) succeeds!
+        let fill = OrderFilled::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            ClientOrderId::from("FILL-TWAP-1"),
+            VenueOrderId::from("90001"),
+            AccountId::from("HYPERLIQUID-001"),
+            TradeId::from("T-1"),
+            OrderSide::Buy,
+            OrderType::Market,
+            Quantity::from("0.2000"),
+            Price::from("80000.00"),
+            Currency::USDC(),
+            LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(35u64),
+            UnixNanos::from(35u64),
+            false,
+            Some(nautilus_model::identifiers::PositionId::from("POS-BTC-1")),
+            Some(Money::from("0.00 USDC")),
+            None,
+        );
+        let pos = Position::new(&inst, fill);
+        assert_eq!(pos.side, PositionSide::Long);
+        cache
+            .add_position(&pos, nautilus_model::enums::OmsType::Netting)
+            .unwrap();
+
+        gate.admit_with_leg_count(
+            &cache,
+            &[ProposedRiskOrder {
+                client_order_id: ClientOrderId::from("OPEN-AFTER-SYNC"),
+                instrument_id: inst_id,
+                reduce_only: false,
+                notional: Some(Decimal::from(14_000)),
+            }],
+            1,
+        )
+        .expect("once Cache reflects terminal TWAP fills, reservation must release cleanly");
+        assert!(!gate.has_active_native_twaps(inst_id));
     }
 }

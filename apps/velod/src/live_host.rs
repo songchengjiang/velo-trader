@@ -526,6 +526,9 @@ impl LiveNodeHost {
                             ready_ctx
                                 .risk_gate
                                 .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
+                            ready_ctx
+                                .reconcile_startup_native_twaps(&instrument_ids)
+                                .await;
                             if let Some(gate) = &ready_ctx.recovery_gate {
                                 gate.open(gate.state().generation);
                             }
@@ -955,7 +958,10 @@ impl LiveNodeContext {
                             .await
                             .map_err(|_| CommandError::new("exchange_query_timeout", "TWAP query timed out"))?
                             .map_err(venue_err_to_cmd)?;
-                        self.risk_gate.reconcile_native_twap_history(&rows);
+                        {
+                            let cache = self.cache.borrow();
+                            self.risk_gate.reconcile_native_twap_history(&cache, &rows);
+                        }
                         result.exchange = Some(ExchangeResult::TwapHistory(
                             rows.into_iter()
                                 .map(|r| TwapHistoryRow {
@@ -1111,15 +1117,10 @@ impl LiveNodeContext {
                     .try_make_qty_from_decimal(qty_dec, Some(true))
                     .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
 
-                // Reconcile any active opening TWAP reservations against venue history before
-                // checking `max_market_exposure` so completed/terminated TWAPs release promptly
-                // while still-running TWAPs keep their unfilled notional reserved.
-                if !command.reduce_only {
-                    self.reconcile_active_native_twaps(&inst).await;
-                }
-
                 // Check risk + per-leg submit rate limit BEFORE recording a native recovery
                 // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
+                // Uses optimistic in-memory check first and only reconciles `twapHistory` on
+                // demand if blocked by an active native TWAP reservation.
                 let twap_cid = ClientOrderId::from(
                     format!("TWAP-{}", nautilus_core::UUID4::new()).as_str(),
                 );
@@ -1129,21 +1130,19 @@ impl LiveNodeContext {
                     reduce_only: command.reduce_only,
                     notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
                 };
-                {
-                    let cache = self.cache.borrow();
-                    self.risk_gate.admit_with_leg_count(&cache, &[proposed], 1)?;
-                }
+                self.admit_with_twap_reconcile(&inst, &[proposed], 1)
+                    .await?;
 
                 // Persist native attempt before dispatch for crash recovery!
+                let attempt_intent = if command.reduce_only {
+                    format!("twap {side} {qty} {}m reduce", minutes)
+                } else {
+                    format!("twap {side} {qty} {}m", minutes)
+                };
                 let attempt_seq = match self
                     .intent_db
                     .as_ref()
-                    .map(|db| {
-                        db.record_native_attempt(
-                            inst.id(),
-                            &format!("twap {side} {qty} {}m", minutes),
-                        )
-                    })
+                    .map(|db| db.record_native_attempt(inst.id(), &attempt_intent))
                     .transpose()
                 {
                     Ok(seq) => seq,
@@ -1168,9 +1167,17 @@ impl LiveNodeContext {
                 {
                     Ok(twap_id) => {
                         if !command.reduce_only {
-                            // Keep opening TWAP exposure reserved under `twap_id` until canceled
-                            // or confirmed terminal via `twapHistory`!
-                            self.risk_gate.bind_native_twap(&twap_cid, twap_id);
+                            // Keep opening TWAP exposure reserved by remaining qty × live ref price
+                            // until canceled or confirmed terminal AND reflected in `Cache`!
+                            let cache = self.cache.borrow();
+                            self.risk_gate.bind_native_twap(
+                                &cache,
+                                &twap_cid,
+                                twap_id,
+                                inst.id(),
+                                qty.as_decimal(),
+                                ref_px.as_decimal(),
+                            );
                         }
                         if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
                             let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
@@ -1187,7 +1194,18 @@ impl LiveNodeContext {
                         return Ok(result);
                     }
                     Err(err) => {
-                        if !matches!(err, velo_venues::VenueError::OutcomeUnknown { .. }) {
+                        if matches!(err, velo_venues::VenueError::OutcomeUnknown { .. }) {
+                            if !command.reduce_only {
+                                // Fail-closed: preserve unknown-receipt opening TWAP exposure
+                                // across live calls and restarts until resolved.
+                                self.risk_gate.mark_native_twap_unknown(
+                                    twap_cid,
+                                    inst.id(),
+                                    Some(qty.as_decimal()),
+                                    ref_px.as_decimal(),
+                                );
+                            }
+                        } else {
                             self.risk_gate.release(&twap_cid);
                             if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
                                 let _ = db.resolve_native_rejected(seq, &err.to_string());
@@ -1263,13 +1281,7 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
-                if risk.iter().any(|r| !r.reduce_only) {
-                    self.reconcile_active_native_twaps(&inst).await;
-                }
-                {
-                    let cache = self.cache.borrow();
-                    self.risk_gate.admit_with_leg_count(&cache, &risk, 1)?;
-                }
+                self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
                 let rx = self.submit_via_manual_desk(order, params)?;
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
                     .await
@@ -1292,14 +1304,8 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
-                if risk.iter().any(|r| !r.reduce_only) {
-                    self.reconcile_active_native_twaps(&inst).await;
-                }
-                {
-                    let cache = self.cache.borrow();
-                    self.risk_gate
-                        .admit_with_leg_count(&cache, &risk, orders.len())?;
-                }
+                self.admit_with_twap_reconcile(&inst, &risk, orders.len())
+                    .await?;
                 let receivers = self.submit_list_via_manual_desk(orders, params)?;
                 let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
                 let acks = join_all(receivers.into_iter().map(|(_, rx)| async move {
@@ -1657,10 +1663,7 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
-                {
-                    let cache = self.cache.borrow();
-                    self.risk_gate.admit_with_leg_count(&cache, &risk, 1)?;
-                }
+                self.admit_with_twap_reconcile(instrument, &risk, 1).await?;
                 let pos_id = if order.is_reduce_only() {
                     let cache = self.cache.borrow();
                     cache
@@ -1722,14 +1725,8 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
-                if risk.iter().any(|r| !r.reduce_only) {
-                    self.reconcile_active_native_twaps(instrument).await;
-                }
-                {
-                    let cache = self.cache.borrow();
-                    self.risk_gate
-                        .admit_with_leg_count(&cache, &risk, orders.len())?;
-                }
+                self.admit_with_twap_reconcile(instrument, &risk, orders.len())
+                    .await?;
                 let receivers = {
                     let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
                         &strategy_id.inner(),
@@ -1844,14 +1841,8 @@ impl LiveNodeContext {
             ));
         };
 
-        if risk.iter().any(|r| !r.reduce_only) {
-            self.reconcile_active_native_twaps(instrument).await;
-        }
-        {
-            let cache = self.cache.borrow();
-            self.risk_gate
-                .admit_with_leg_count(&cache, &risk, orders.len())?;
-        }
+        self.admit_with_twap_reconcile(instrument, &risk, orders.len())
+            .await?;
 
         let pos_id = if orders.iter().all(Order::is_reduce_only) {
             open_pos_id
@@ -2163,6 +2154,36 @@ impl LiveNodeContext {
         }
     }
 
+    /// Shared optimistic admission across manual, native TWAP, and TS strategy single/batch paths.
+    ///
+    /// Performs ZERO HTTP calls on the hot path; only queries `twapHistory` on demand when an
+    /// opening order is actually blocked by `max_market_exposure` AND an active native TWAP
+    /// reservation (or failed startup TWAP reconciliation) exists for `inst`.
+    async fn admit_with_twap_reconcile(
+        &self,
+        inst: &InstrumentAny,
+        risk: &[crate::risk_gate::ProposedRiskOrder],
+        leg_count: usize,
+    ) -> Result<(), CommandError> {
+        let first_attempt = {
+            let cache = self.cache.borrow();
+            self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
+        };
+        match first_attempt {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.code == "risk_market_limit"
+                    && risk.iter().any(|r| !r.reduce_only)
+                    && self.risk_gate.has_active_native_twaps(inst.id()) =>
+            {
+                self.reconcile_active_native_twaps(inst).await;
+                let cache = self.cache.borrow();
+                self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
         if !self.risk_gate.has_active_native_twaps(inst.id()) {
             return;
@@ -2173,8 +2194,142 @@ impl LiveNodeContext {
         if let Ok(Ok(rows)) =
             timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(inst, None)).await
         {
-            self.risk_gate.reconcile_native_twap_history(&rows);
+            let cache = self.cache.borrow();
+            self.risk_gate.reconcile_native_twap_history(&cache, &rows);
         }
+    }
+
+    /// Startup reconciliation restoring active opening native TWAPs (from venue `twapHistory`)
+    /// and unconfirmed `OutcomeUnknown` opening TWAP attempts (from SQLite `native_order_attempts`)
+    /// into `RiskAdmissionGate` before `recovery_gate` opens after a daemon restart.
+    async fn reconcile_startup_native_twaps(&self, instrument_ids: &[InstrumentId]) {
+        let has_exposure_limit = self.risk_gate.settings().max_market_exposure.is_some();
+        let pending_attempts = self
+            .intent_db
+            .as_ref()
+            .and_then(|db| db.pending_native_attempts().ok())
+            .unwrap_or_default();
+        if !has_exposure_limit && pending_attempts.is_empty() {
+            return;
+        }
+
+        let instruments: Vec<InstrumentAny> = {
+            let cache = self.cache.borrow();
+            instrument_ids
+                .iter()
+                .filter_map(|id| cache.instrument(id).cloned())
+                .collect()
+        };
+
+        // 1. Restore still-running opening TWAPs from venue `twapHistory` (single account request).
+        if let Ok(ext) = self.require_extension(self.primary_venue) {
+            match timeout(VENUE_QUERY_TIMEOUT, ext.query_all_twap_history(&instruments)).await {
+                Ok(Ok(rows)) => {
+                    self.risk_gate.set_twap_reconcile_required(false);
+                    let mut terminal_ids = std::collections::HashSet::new();
+                    for row in &rows {
+                        if let Some(twap_id) = row.twap_id
+                            && matches!(
+                                row.status,
+                                velo_venues::VenueTwapStatus::Finished
+                                    | velo_venues::VenueTwapStatus::Terminated
+                                    | velo_venues::VenueTwapStatus::Error
+                            )
+                        {
+                            terminal_ids.insert(twap_id);
+                        }
+                    }
+                    let mut restored_ids = std::collections::HashSet::new();
+                    for row in &rows {
+                        let Some(twap_id) = row.twap_id else {
+                            continue;
+                        };
+                        if row.reduce_only
+                            || terminal_ids.contains(&twap_id)
+                            || !restored_ids.insert(twap_id)
+                        {
+                            continue;
+                        }
+                        if matches!(
+                            row.status,
+                            velo_venues::VenueTwapStatus::Activated
+                                | velo_venues::VenueTwapStatus::Unknown
+                        ) {
+                            let ref_px = self.resolve_twap_startup_ref_px(row.instrument_id, Some(row)).await;
+                            let cache = self.cache.borrow();
+                            self.risk_gate.restore_active_native_twap(
+                                &cache,
+                                twap_id,
+                                row.instrument_id,
+                                row.quantity.as_decimal(),
+                                row.executed_qty.as_decimal(),
+                                ref_px,
+                            );
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Fail-closed when `max_market_exposure` is configured and startup TWAP
+                    // history cannot be verified from the venue!
+                    if has_exposure_limit {
+                        self.risk_gate.set_twap_reconcile_required(true);
+                    }
+                }
+            }
+        }
+
+        // 2. Restore any unconfirmed `OutcomeUnknown` opening TWAP attempts from SQLite fail-closed.
+        for attempt in pending_attempts {
+            if !attempt.intent.starts_with("twap ") || attempt.intent.ends_with(" reduce") {
+                continue;
+            }
+            let Ok(inst_id) = attempt.instrument_id.parse::<InstrumentId>() else {
+                continue;
+            };
+            let parsed_qty = parse_native_twap_intent_qty(&attempt.intent);
+            let ref_px = self.resolve_twap_startup_ref_px(inst_id, None).await;
+            self.risk_gate.mark_native_twap_unknown(
+                ClientOrderId::from(format!("TWAP-UNKNOWN-{}", attempt.sequence).as_str()),
+                inst_id,
+                parsed_qty,
+                ref_px,
+            );
+        }
+    }
+
+    async fn resolve_twap_startup_ref_px(
+        &self,
+        inst_id: InstrumentId,
+        row: Option<&velo_venues::VenueTwapHistoryEntry>,
+    ) -> Decimal {
+        {
+            let cache = self.cache.borrow();
+            if let Some(q) = cache.quote(&inst_id) {
+                return (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO;
+            }
+            if let Some(pos) = cache
+                .positions_open(None, Some(&inst_id), None, None, None)
+                .into_iter()
+                .find(|p| !p.quantity.is_zero())
+                && let Ok(px) = Decimal::try_from(pos.avg_px_open)
+                && px > Decimal::ZERO
+            {
+                return px;
+            }
+        }
+        let inst_opt = self.cache.borrow().instrument(&inst_id).cloned();
+        if let Some(inst) = inst_opt
+            && let Ok(q) = self.query_quote(&inst).await
+        {
+            return (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO;
+        }
+        if let Some(r) = row
+            && r.executed_qty.as_decimal() > Decimal::ZERO
+            && r.executed_notional > Decimal::ZERO
+        {
+            return r.executed_notional / r.executed_qty.as_decimal();
+        }
+        Decimal::ONE
     }
 
     async fn close_all_positions(&self) -> Result<CloseBatchResult, CommandError> {
@@ -2409,6 +2564,17 @@ pub fn instrument_to_info(inst: &InstrumentAny) -> InstrumentInfo {
         price_increment: inst.price_increment(),
         size_increment: inst.size_increment(),
     }
+}
+
+/// Parses contract quantity from a persisted native TWAP intent (`"twap <SIDE> <QTY> <MIN>m[ reduce]"`).
+fn parse_native_twap_intent_qty(intent: &str) -> Option<Decimal> {
+    let mut parts = intent.split_whitespace();
+    if parts.next()? != "twap" {
+        return None;
+    }
+    let _side = parts.next()?;
+    let qty_str = parts.next()?;
+    Decimal::from_str_exact(qty_str).ok().filter(|q| *q > Decimal::ZERO)
 }
 
 /// Helper loading credentials for a `(venue, environment)` via [`CredentialsStore`].
