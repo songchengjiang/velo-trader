@@ -30,8 +30,8 @@ use velo_command::{
 };
 use velo_engine::{
     backtest_host::{
-        BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
-        MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
+        BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestReturnStats, BacktestRunConfig,
+        BacktestRunMode, MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
     risk_gate::RiskAdmissionGate,
@@ -104,6 +104,14 @@ pub struct RunArgs {
     #[arg(long = "max-market-exposure", value_parser = positive_decimal, value_name = "DECIMAL")]
     max_market_exposure: Option<Decimal>,
 
+    /// Override a declared strategy parameter (`<KEY=VALUE>`, repeatable, single-strategy only).
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    params: Vec<String>,
+
+    /// Optional periodic return bucket size in milliseconds for Sharpe statistics (e.g. 3600000).
+    #[arg(long = "return-bucket-ms", value_parser = positive_u64, value_name = "MS")]
+    return_bucket_ms: Option<u64>,
+
     /// Emit fixed top-level JSON schema (`{ status, summary, strategies }`) to stdout.
     #[arg(long)]
     json: bool,
@@ -116,11 +124,40 @@ fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
         .ok_or("Enter a positive decimal amount")
 }
 
+fn positive_u64(input: &str) -> Result<u64, &'static str> {
+    input
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or("Enter a positive integer")
+}
+
+fn parse_raw_params(entries: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut parsed = BTreeMap::new();
+    for entry in entries {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("Invalid --param {entry:?}: expected KEY=VALUE"));
+        };
+        if key.is_empty() {
+            return Err(format!(
+                "Invalid --param {entry:?}: parameter key cannot be empty"
+            ));
+        }
+        if parsed.contains_key(key) {
+            return Err(format!("Duplicate --param key '{key}'"));
+        }
+        parsed.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(parsed)
+}
+
 #[derive(Debug, Serialize)]
 struct BacktestJsonOutput {
     status: &'static str,
     summary: BacktestSummary,
     strategies: Vec<StrategyStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_stats: Option<BacktestReturnStats>,
 }
 
 pub fn run_cli() -> ExitCode {
@@ -137,6 +174,13 @@ pub fn run_cli() -> ExitCode {
 }
 
 fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
+    let raw_params = parse_raw_params(&args.params)?;
+    if !raw_params.is_empty() && args.strategies.len() > 1 {
+        return Err(
+            "--param overrides are only supported for single-strategy runs; specify a single --strategy"
+                .to_owned(),
+        );
+    }
     if !args.parquet.is_file() {
         return Err(format!(
             "Input Parquet file not found: {}",
@@ -214,7 +258,8 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             BTreeMap::new(),
             guard_config,
             status_tx,
-        );
+        )
+        .with_raw_params(raw_params.clone());
         mounted.push(MountedBacktestStrategy {
             strategy_id,
             handler: MountedHandler::Factory(Box::new(factory)),
@@ -239,11 +284,12 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
         strategies: mounted,
     };
 
-    let mut handle = BacktestHostHandle::spawn_with_stop_flag(
+    let mut handle = BacktestHostHandle::spawn_with_options(
         &registry,
         decoder,
         run_cfg,
         Arc::clone(&stop_flag),
+        args.return_bucket_ms,
     )
     .map_err(|err| format!("Failed to start backtest engine: {err}"))?;
 
@@ -281,6 +327,11 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
     let final_status = handle.wait_blocking();
     let snapshot = handle.snapshot();
     let summary = final_status.summary.unwrap_or(snapshot.summary);
+    let return_stats = if args.return_bucket_ms.is_some() {
+        snapshot.return_stats
+    } else {
+        None
+    };
     let strategies: Vec<StrategyStatus> = status_receivers
         .into_iter()
         .map(|rx| rx.borrow().clone())
@@ -298,6 +349,7 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             status: status_label,
             summary,
             strategies,
+            return_stats,
         };
         let encoded = serde_json::to_string_pretty(&payload)
             .map_err(|err| format!("Failed to serialize backtest JSON output: {err}"))?;
@@ -309,6 +361,7 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             status_label,
             final_status.error.as_deref(),
             &summary,
+            return_stats.as_ref(),
             &strategies,
         )
         .map_err(|err| err.to_string())?;
@@ -325,6 +378,7 @@ fn write_human_summary(
     status: &str,
     engine_error: Option<&str>,
     summary: &BacktestSummary,
+    return_stats: Option<&BacktestReturnStats>,
     strategies: &[StrategyStatus],
 ) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -368,6 +422,23 @@ fn write_human_summary(
         "  {:<28} {}",
         "Pending Unsubmitted", summary.pending_unsubmitted_commands
     )?;
+    if let Some(stats) = return_stats {
+        let sharpe_str = stats.sharpe.map_or_else(
+            || {
+                stats
+                    .sharpe_unavailable_reason
+                    .as_deref()
+                    .unwrap_or("unavailable")
+                    .to_owned()
+            },
+            |s| format!("{s:.4}"),
+        );
+        writeln!(
+            out,
+            "  {:<28} {} (bucket={}ms, n={})",
+            "Sharpe", sharpe_str, stats.bucket_ms, stats.sample_count
+        )?;
+    }
     if let Some(error) = engine_error {
         writeln!(out, "  {:<28} {}", "Engine Error", error)?;
     }
@@ -394,4 +465,134 @@ fn write_human_summary(
         }
     }
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use velo_command::strategy::{StrategyParamSpec, StrategyParamType};
+
+    use super::*;
+    use crate::in_process_ts::coerce_cli_params;
+
+    #[test]
+    fn parse_raw_params_validates_syntax_and_duplicates() {
+        let parsed = parse_raw_params(&[
+            "fast=5".to_owned(),
+            "spread=0.01".to_owned(),
+            "tag=a=b".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.get("fast").map(String::as_str), Some("5"));
+        assert_eq!(parsed.get("spread").map(String::as_str), Some("0.01"));
+        assert_eq!(parsed.get("tag").map(String::as_str), Some("a=b"));
+
+        assert!(parse_raw_params(&["missing_equals".to_owned()]).is_err());
+        assert!(parse_raw_params(&["=123".to_owned()]).is_err());
+        assert!(parse_raw_params(&["fast=5".to_owned(), "fast=10".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn positive_u64_rejects_zero_and_non_numeric() {
+        assert_eq!(positive_u64("1"), Ok(1));
+        assert_eq!(positive_u64("3600000"), Ok(3_600_000));
+        assert!(positive_u64("0").is_err());
+        assert!(positive_u64("-5").is_err());
+        assert!(positive_u64("abc").is_err());
+    }
+
+    #[test]
+    fn coerce_cli_params_handles_all_declared_types_and_rejects_invalid() {
+        let mut schema = BTreeMap::new();
+        schema.insert(
+            "num".to_owned(),
+            StrategyParamSpec {
+                param_type: StrategyParamType::Number,
+                default: json!(1.5),
+                min: None,
+                max: None,
+                unit: None,
+                allowed: None,
+                description: None,
+            },
+        );
+        schema.insert(
+            "int".to_owned(),
+            StrategyParamSpec {
+                param_type: StrategyParamType::Integer,
+                default: json!(5),
+                min: None,
+                max: None,
+                unit: None,
+                allowed: None,
+                description: None,
+            },
+        );
+        schema.insert(
+            "dec".to_owned(),
+            StrategyParamSpec {
+                param_type: StrategyParamType::Decimal,
+                default: json!("0.01"),
+                min: None,
+                max: None,
+                unit: None,
+                allowed: None,
+                description: None,
+            },
+        );
+        schema.insert(
+            "flag".to_owned(),
+            StrategyParamSpec {
+                param_type: StrategyParamType::Boolean,
+                default: json!(false),
+                min: None,
+                max: None,
+                unit: None,
+                allowed: None,
+                description: None,
+            },
+        );
+        schema.insert(
+            "mode".to_owned(),
+            StrategyParamSpec {
+                param_type: StrategyParamType::String,
+                default: json!("maker"),
+                min: None,
+                max: None,
+                unit: None,
+                allowed: None,
+                description: None,
+            },
+        );
+
+        let raw = BTreeMap::from([
+            ("num".to_owned(), "2.25".to_owned()),
+            ("int".to_owned(), "-10".to_owned()),
+            ("dec".to_owned(), "0.025".to_owned()),
+            ("flag".to_owned(), "true".to_owned()),
+            ("mode".to_owned(), "taker".to_owned()),
+        ]);
+        let coerced = coerce_cli_params(&schema, &raw).unwrap();
+        assert_eq!(coerced["num"], json!(2.25));
+        assert_eq!(coerced["int"], json!(-10));
+        assert_eq!(coerced["dec"], json!("0.025"));
+        assert_eq!(coerced["flag"], json!(true));
+        assert_eq!(coerced["mode"], json!("taker"));
+
+        assert!(
+            coerce_cli_params(&schema, &BTreeMap::from([("unknown".into(), "1".into())])).is_err()
+        );
+        assert!(
+            coerce_cli_params(&schema, &BTreeMap::from([("num".into(), "NaN".into())])).is_err()
+        );
+        assert!(
+            coerce_cli_params(&schema, &BTreeMap::from([("int".into(), "1.5".into())])).is_err()
+        );
+        assert!(
+            coerce_cli_params(&schema, &BTreeMap::from([("dec".into(), "1e5".into())])).is_err()
+        );
+        assert!(
+            coerce_cli_params(&schema, &BTreeMap::from([("flag".into(), "yes".into())])).is_err()
+        );
+    }
 }
