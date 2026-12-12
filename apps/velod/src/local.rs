@@ -219,6 +219,7 @@ impl LiveHotSwapController {
         smart_orders: &Rc<SmartOrderManager>,
         stop_accepting: &mut watch::Receiver<()>,
     ) -> Result<(LiveNodeContext, HostedLiveNode), StartHostFailure> {
+        let is_live_exec = req.connect_execution;
         let host = self
             .factory
             .build_host(req)
@@ -245,6 +246,15 @@ impl LiveHotSwapController {
                     return Err(StartHostFailure::Failed(CommandError::new(
                         err_code,
                         format!("failed to commit risk limits to intent database: {err}"),
+                    )));
+                }
+                if is_live_exec && let Err(err) = smart_orders.recover_from_db().await {
+                    smart_orders.detach_context();
+                    drop(ctx);
+                    let _ = hosted.stop_and_dispose().await;
+                    return Err(StartHostFailure::Failed(CommandError::new(
+                        err_code,
+                        format!("failed to recover persisted smart orders: {}", err.message),
                     )));
                 }
                 Ok((ctx, hosted))
@@ -346,6 +356,12 @@ impl LiveHotSwapController {
                     format!("failed to read persisted emergency stop state: {err}"),
                 )
             })?;
+            db.load_active_smart_order_parents().map_err(|err| {
+                CommandError::new(
+                    code,
+                    format!("failed to read persisted smart orders: {err}"),
+                )
+            })?;
         }
 
         // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
@@ -445,7 +461,6 @@ impl LiveHotSwapController {
             .await
         {
             Ok((new_ctx, new_hosted)) => {
-                smart_orders.recover_from_db().await;
                 let settings = new_ctx.risk_gate.settings();
                 let db = new_ctx.db_health();
                 let account_id = new_ctx.account_id.to_string();

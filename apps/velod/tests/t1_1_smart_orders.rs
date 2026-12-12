@@ -928,7 +928,7 @@ fn replay_e2e_chase_swarm_and_local_twap_run_on_deterministic_replay_clock() {
                     // Slow speed initially so we can pause after frame 1 and submit algos cleanly.
                     speed: dec("10"),
                 },
-                risk_gate: RiskAdmissionGate::in_memory(None, None),
+                risk_gate: RiskAdmissionGate::in_memory(Some(Decimal::from(1_000)), None),
                 strategies: vec![],
             },
         )
@@ -943,6 +943,21 @@ fn replay_e2e_chase_swarm_and_local_twap_run_on_deterministic_replay_clock() {
         .await
         .unwrap();
         handle.pause().await.unwrap();
+
+        // Replay Chase upfront `max_order_notional` parity: oversized Chase ($2,500 > $1,000) MUST
+        // reject upfront with `risk_order_limit` rather than inserting a failed parent.
+        let oversized_chase_err = handle
+            .execute_manual_command(
+                parse_command("chase buy 0.050 to 50015 for BTC").unwrap(),
+                Some("BTC".into()),
+            )
+            .await
+            .expect_err("oversized Replay Chase must reject upfront with risk_order_limit");
+        assert_eq!(oversized_chase_err.code, "risk_order_limit");
+        assert!(
+            handle.snapshot().smart_orders.is_empty(),
+            "rejected oversized Replay Chase must not leave a failed parent behind"
+        );
 
         // Submit irregular Swarm (3 slices over 2s of sim time), LocalTwap (3 slices over 3s of sim time),
         // and Chase (buy 0.010 to 50015 -> will clamp at 50015 when bid rises past 50020!).
@@ -1077,6 +1092,13 @@ fn mock_live_chase_cancel_confirm_partial_fill_during_cancel_and_strict_price_bo
             ctx.wait_until_running(Duration::from_secs(10))
                 .await
                 .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open after startup reconciliation");
 
             let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             let initial_quote = QuoteTick::new(
@@ -1139,11 +1161,13 @@ fn mock_live_chase_cancel_confirm_partial_fill_during_cancel_and_strict_price_bo
             // Wait for cancel-confirm + fill-reconcile + replacement Child 1 at clamped 50050 for 0.006!
             timeout(Duration::from_secs(5), async {
                 loop {
-                    let open = state.open_orders.lock().unwrap();
-                    if open.len() == 1 && dec(&open[0].limit_px) == dec("50050") {
+                    let ready = {
+                        let open = state.open_orders.lock().unwrap();
+                        open.len() == 1 && dec(&open[0].limit_px) == dec("50050")
+                    };
+                    if ready {
                         break;
                     }
-                    drop(open);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
@@ -1291,8 +1315,7 @@ fn live_local_twap_crash_restart_has_zero_burst_catchup_and_expires_past_deadlin
             })
             .await
             .unwrap();
-            let pid = pid_slot.borrow().clone();
-            pid
+            pid_slot.borrow().clone()
         };
 
         // Phase 2: Restart at t = 131_000ms (all 3 remaining slices were missed during downtime,
@@ -1330,7 +1353,7 @@ fn live_local_twap_crash_restart_has_zero_burst_catchup_and_expires_past_deadlin
                 let mgr = Rc::new(SmartOrderManager::new());
                 mgr.set_test_clock_ms(Some(131_000));
                 mgr.attach_context(&ctx);
-                mgr.recover_from_db().await;
+                mgr.recover_from_db().await.unwrap();
 
                 // Wait for the single rescheduled slice at t=131_000 to fill (0.0025 -> cum 0.0050).
                 timeout(Duration::from_secs(3), async {
@@ -1408,7 +1431,7 @@ fn live_local_twap_crash_restart_has_zero_burst_catchup_and_expires_past_deadlin
                 let mgr = Rc::new(SmartOrderManager::new());
                 mgr.set_test_clock_ms(Some(150_000));
                 mgr.attach_context(&ctx);
-                mgr.recover_from_db().await;
+                mgr.recover_from_db().await.unwrap();
 
                 let expired = mgr
                     .query_parents(Some("BTC"))
@@ -1516,7 +1539,7 @@ fn live_owner_epoch_bump_on_restore_halts_recovered_smart_orders_fail_closed() {
 
             let mgr = Rc::new(SmartOrderManager::new());
             mgr.attach_context(&ctx);
-            mgr.recover_from_db().await;
+            mgr.recover_from_db().await.unwrap();
 
             let halted = mgr
                 .query_parents(Some("BTC"))
@@ -1658,6 +1681,287 @@ fn live_nuke_all_freezes_smart_order_manager_via_emergency_stop_participant() {
             let persisted = db.load_smart_order_parents(10).unwrap();
             let row = persisted.iter().find(|r| r.parent_id == parent_id).unwrap();
             assert_eq!(row.status, "halted");
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn live_recovery_reconciles_open_chase_partial_fill_at_tight_exposure_and_halts_on_missing_price() {
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::{
+        enums::{LiquiditySide, OrderSide, OrderType, TimeInForce},
+        events::{OrderAccepted, OrderEventAny, OrderFilled},
+        identifiers::{PositionId, StrategyId, TradeId, VenueOrderId},
+        orders::{LimitOrder, OrderAny},
+        position::Position,
+    };
+
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("recovery-tight-exposure.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let sol_id = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
+
+        let chase_cid_str = smart_orders::child_client_order_id("ALGO-RECOVER-CHASE", 0, 0);
+        {
+            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+            // 1. Active Chase parent (total_qty = 0.020 at $50,000 = $1,000 == exact max_market_exposure!)
+            //    whose child is already open on the venue and received an offline 0.005 partial fill.
+            let mut chase = smart_orders::SmartOrderParent::new_chase(
+                smart_orders::SmartOrderParams {
+                    parent_id: "ALGO-RECOVER-CHASE".into(),
+                    account_id: account_id.to_string(),
+                    instrument_id: btc_id.to_string(),
+                    side: OrderSide::Buy,
+                    reduce_only: false,
+                    total_qty: dec("0.020"),
+                    size_increment: dec("0.001"),
+                    price_increment: dec("1"),
+                    deadline_ms: None,
+                    price_bound: Some(dec("50000")),
+                    owner_epoch: db.owner_epoch(),
+                    run_epoch: 1,
+                    seed: 1,
+                    now_ms: 1_700_000_000_000,
+                },
+                1,
+            )
+            .unwrap();
+            let actions = chase.on_tick(
+                1_700_000_000_000,
+                Some(smart_orders::MarketQuote {
+                    bid: dec("50000"),
+                    ask: dec("50001"),
+                }),
+            );
+            assert_eq!(actions.len(), 1);
+            assert_eq!(chase.active_child_id.as_deref(), Some(chase_cid_str.as_str()));
+            db.upsert_smart_order_parent(
+                &velo_engine::smart_order_planner::parent_to_persisted(&chase).unwrap(),
+            )
+            .unwrap();
+
+            // 2. Active LocalTwap with NO `price_bound` on an instrument with NO cached quote ->
+            //    MUST halt fail-closed under `max_market_exposure` (never using a `$1` fallback!).
+            let twap_no_px = smart_orders::SmartOrderParent::new_local_twap(
+                smart_orders::SmartOrderParams {
+                    parent_id: "ALGO-RECOVER-NOPX".into(),
+                    account_id: account_id.to_string(),
+                    instrument_id: sol_id.to_string(),
+                    side: OrderSide::Buy,
+                    reduce_only: false,
+                    total_qty: dec("0.10"),
+                    size_increment: dec("0.01"),
+                    price_increment: dec("0.01"),
+                    deadline_ms: Some(9_999_999_999_999),
+                    price_bound: None,
+                    owner_epoch: db.owner_epoch(),
+                    run_epoch: 1,
+                    seed: 2,
+                    now_ms: 1_700_000_000_000,
+                },
+                2,
+                60_000,
+            )
+            .unwrap();
+            db.upsert_smart_order_parent(
+                &velo_engine::smart_order_planner::parent_to_persisted(&twap_no_px).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Boot live host with exact tight `max_market_exposure = $1,000` and 1/60s submit rate limit.
+        let host = LiveNodeHost::build_offline_live_for_test(
+            &registry,
+            TraderId::from("TRADER-RECOVER-TIGHT"),
+            venue,
+            account_id,
+            true,
+            Some(&db_path),
+            None,
+            None,
+            Some(Decimal::from(1_000)),
+            false,
+            true, // defer watcher auto-recovery so we seed Cache before invoking recover_from_db
+            Some("1/00:01:00"),
+            None,
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.risk_gate.needs_account_twap_reconcile() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("startup TWAP reconciliation did not complete");
+            assert_eq!(
+                ctx.risk_gate.settings().max_market_exposure,
+                Some(Decimal::from(1_000))
+            );
+
+            // Seed BTC open child order (0.020 total, 0.005 offline filled, 0.015 leaves at $50,000)
+            // + matching 0.005 position -> observed exposure = $250 + $750 = $1,000 (exact cap!).
+            let btc_inst = ctx.cache.borrow().instrument(&btc_id).unwrap().clone();
+            let cid = nautilus_model::identifiers::ClientOrderId::from(chase_cid_str.as_str());
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                ctx.trader_id,
+                StrategyId::from("VELO-MANUAL-001"),
+                btc_id,
+                cid,
+                OrderSide::Buy,
+                Quantity::from("0.02000"),
+                Price::from("50000.0"),
+                TimeInForce::Gtc,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(10u64),
+            ));
+            order
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    ctx.trader_id,
+                    StrategyId::from("VELO-MANUAL-001"),
+                    btc_id,
+                    cid,
+                    VenueOrderId::from("V-RECOVER-1"),
+                    account_id,
+                    UUID4::new(),
+                    UnixNanos::from(11u64),
+                    UnixNanos::from(11u64),
+                    false,
+                )))
+                .unwrap();
+            let partial_fill = OrderFilled::new(
+                ctx.trader_id,
+                StrategyId::from("VELO-MANUAL-001"),
+                btc_id,
+                cid,
+                VenueOrderId::from("V-RECOVER-1"),
+                account_id,
+                TradeId::from("T-OFFLINE-1"),
+                OrderSide::Buy,
+                OrderType::Limit,
+                Quantity::from("0.00500"),
+                Price::from("50000.0"),
+                Currency::USDC(),
+                LiquiditySide::Maker,
+                UUID4::new(),
+                UnixNanos::from(12u64),
+                UnixNanos::from(12u64),
+                false,
+                Some(PositionId::from("POS-OFFLINE-1")),
+                Some(Money::new(0.0, Currency::USDC())),
+                None,
+            );
+            order
+                .apply(OrderEventAny::Filled(partial_fill.clone()))
+                .unwrap();
+            let pos = Position::new(&btc_inst, partial_fill);
+            {
+                let mut cache = ctx.cache.borrow_mut();
+                cache.add_order(order, None, None, false).unwrap();
+                cache
+                    .add_position(&pos, nautilus_model::enums::OmsType::Netting)
+                    .unwrap();
+                cache
+                    .add_quote(QuoteTick::new(
+                        btc_id,
+                        Price::from("50000.0"),
+                        Price::from("50000.0"),
+                        Quantity::from("5.00000"),
+                        Quantity::from("5.00000"),
+                        UnixNanos::from(15u64),
+                        UnixNanos::from(15u64),
+                    ))
+                    .unwrap();
+            }
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            mgr.recover_from_db().await.unwrap();
+
+            // Verify Part A: Chase stayed ACTIVE (zero double-counting false halt!), reconciled the
+            // offline 0.005 partial fill (remaining = 0.015), did NOT submit a second child, and
+            // preserved the 1/60s submit rate-limit token!
+            let all = mgr.query_parents(None).unwrap();
+            let chase_rec = all
+                .iter()
+                .find(|a| a.parent_id == "ALGO-RECOVER-CHASE")
+                .unwrap();
+            assert_eq!(
+                chase_rec.status, "active",
+                "open Chase at exact max_market_exposure must NOT double-count or halt: {chase_rec:?}"
+            );
+            assert_eq!(chase_rec.filled_qty, dec("0.005"));
+            assert_eq!(chase_rec.remaining_qty, dec("0.015"));
+            assert_eq!(
+                chase_rec.active_child_id.as_deref(),
+                Some(chase_cid_str.as_str())
+            );
+            assert_eq!(
+                ctx.cache
+                    .borrow()
+                    .orders(None, Some(&btc_id), None, None, None)
+                    .len(),
+                1,
+                "must NOT double-submit a second child order during recovery"
+            );
+            ctx.risk_gate
+                .check_submit_rate_limit(1)
+                .expect("recovery of already-open child must NOT consume submit rate-limit tokens");
+
+            // Verify Part B: LocalTwap without `price_bound` or quote under `max_market_exposure`
+            // halted fail-closed with an explicit missing-price error (no `$1` fallback!).
+            let nopx_rec = all
+                .iter()
+                .find(|a| a.parent_id == "ALGO-RECOVER-NOPX")
+                .unwrap();
+            assert_eq!(nopx_rec.status, "halted", "{nopx_rec:?}");
+            assert!(
+                nopx_rec
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("missing authoritative price"),
+                "expected missing authoritative price error, got {:?}",
+                nopx_rec.last_error
+            );
 
             mgr.shutdown().await;
             Ok(())

@@ -160,6 +160,7 @@ pub struct LiveNodeContext {
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
+    pub(crate) defer_smart_order_recovery: bool,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
 }
@@ -305,13 +306,15 @@ fn spawn_ready_watcher(
                             if nuke_cancelled {
                                 break;
                             }
-                            let algo_cancelled = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                _ = ready_ctx.recover_smart_orders_on_startup() => false,
-                            };
-                            if algo_cancelled {
-                                break;
+                            if !ready_ctx.defer_smart_order_recovery {
+                                let algo_cancelled = tokio::select! {
+                                    biased;
+                                    () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                    _ = ready_ctx.recover_smart_orders_on_startup() => false,
+                                };
+                                if algo_cancelled {
+                                    break;
+                                }
                             }
                         }
                         if ready_ctx.live_execution_enabled {
@@ -701,6 +704,7 @@ impl LiveNodeHost {
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
+            defer_smart_order_recovery: cfg.defer_risk_limit_commit,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -895,6 +899,7 @@ impl LiveNodeHost {
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
+            defer_smart_order_recovery: false,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1145,6 +1150,7 @@ impl LiveNodeHost {
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
+            defer_smart_order_recovery: defer_risk_limit_commit,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1335,8 +1341,10 @@ impl LiveNodeContext {
     /// Recovers any persisted active smart-order parents from SQLite after startup reconciliation
     /// and emergency nuke recovery complete.
     pub async fn recover_smart_orders_on_startup(&self) {
-        if let Some(mgr) = self.smart_order_manager() {
-            mgr.recover_from_db().await;
+        if let Some(mgr) = self.smart_order_manager()
+            && let Err(err) = mgr.recover_from_db().await
+        {
+            eprintln!("velod live_host: smart-order startup recovery failed closed: {err}");
         }
     }
 

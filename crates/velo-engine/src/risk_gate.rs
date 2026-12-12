@@ -799,21 +799,154 @@ impl RiskAdmissionGate {
         Ok(())
     }
 
+    /// Restores a persisted parent-algo reservation during startup recovery without double-counting
+    /// an already-open venue child order or consuming submit rate-limit tokens.
+    ///
+    /// - `unallocated_remaining_notional` may be `0` when `recovered_open_child` is `Some(...)`
+    ///   (e.g. a `Chase` parent whose entire remaining quantity is already resting in `Cache`).
+    /// - When `recovered_open_child` is already present in `Cache::orders_open()`, its exposure is
+    ///   already counted in `observed_market_exposure`, so only `unallocated_remaining_notional` is
+    ///   added against `max_market_exposure`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if opening orders are blocked, inputs are non-positive, TWAP
+    /// reconciliation is pending under `max_market_exposure`, or total exposure exceeds the cap.
+    pub fn restore_parent_algo(
+        &self,
+        parent_id: &str,
+        instrument_id: InstrumentId,
+        unallocated_remaining_notional: Decimal,
+        recovered_open_child: Option<(ClientOrderId, Decimal)>,
+        cache: &Cache,
+        ref_price: Option<Decimal>,
+    ) -> Result<(), CommandError> {
+        if unallocated_remaining_notional < Decimal::ZERO {
+            return Err(CommandError::new(
+                "risk_price_unbounded",
+                "Smart-order unallocated notional must be non-negative for recovery",
+            ));
+        }
+        if let Some((_, open_notional)) = recovered_open_child
+            && open_notional <= Decimal::ZERO
+        {
+            return Err(CommandError::new(
+                "risk_price_unbounded",
+                "Recovered open smart-order child notional must be positive",
+            ));
+        }
+        if unallocated_remaining_notional <= Decimal::ZERO && recovered_open_child.is_none() {
+            return Err(CommandError::new(
+                "risk_price_unbounded",
+                "Smart-order recovery requires positive unallocated notional or an open child order",
+            ));
+        }
+        if let Some(px) = ref_price
+            && px <= Decimal::ZERO
+        {
+            return Err(CommandError::new(
+                "risk_price_unbounded",
+                "Smart-order reference price must be positive for recovery",
+            ));
+        }
+
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if guard.settings.paused {
+            return Err(CommandError::new(
+                "risk_paused",
+                "Opening orders are paused for this account. Use 'resume' to resume opening.",
+            ));
+        }
+        if guard.nuke_in_progress {
+            return Err(CommandError::new(
+                "nuke_in_progress",
+                "Opening orders are blocked while an emergency nuke task is in progress.",
+            ));
+        }
+        if guard.restored_reconcile_required {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+            ));
+        }
+        if let Some(limit) = guard.settings.max_market_exposure {
+            if guard.twap_reconcile_required {
+                return Err(CommandError::new(
+                    "risk_market_limit",
+                    "Unable to verify active native TWAP exposure from venue; refusing recovered smart order until TWAP history reconciles",
+                ));
+            }
+            let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+            let existing_reserved =
+                compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id)?;
+            let existing_parent = guard
+                .parent_algos
+                .get(parent_id)
+                .map_or(Decimal::ZERO, |p| {
+                    parent_reservation_exposure(p, &active_cids)
+                });
+            let net_reserved = existing_reserved - existing_parent;
+            let uncounted_open_child = recovered_open_child
+                .as_ref()
+                .filter(|(cid, _)| !active_cids.contains(cid))
+                .map_or(Decimal::ZERO, |(_, n)| *n);
+            let additional = unallocated_remaining_notional
+                .checked_add(uncounted_open_child)
+                .ok_or_else(|| CommandError::new("risk_unavailable", "Market exposure overflow"))?;
+            let total = observed
+                .checked_add(net_reserved)
+                .and_then(|v| v.checked_add(additional))
+                .ok_or_else(|| CommandError::new("risk_unavailable", "Market exposure overflow"))?;
+            if total > limit {
+                return Err(CommandError::new(
+                    "risk_market_limit",
+                    format!(
+                        "Market exposure exceeds {limit} (venue {observed}, reserved {net_reserved}, recovered {additional})"
+                    ),
+                ));
+            }
+        }
+
+        let mut allocated_children = HashMap::new();
+        if let Some((cid, open_notional)) = recovered_open_child {
+            allocated_children.insert(cid, open_notional);
+        }
+        guard.parent_algos.insert(
+            parent_id.to_owned(),
+            ParentAlgoReservation {
+                instrument_id,
+                reserved_remaining_notional: unallocated_remaining_notional,
+                allocated_children,
+                active: true,
+            },
+        );
+        Ok(())
+    }
+
     /// Transfers child-order notional budget from `parent_id`'s `reserved_remaining_notional`
     /// into `allocated_children[child_cid]` (enforcing `paused`/`nuke`/`restore` latches,
-    /// per-child `max_order_notional`, and the shared submit rate limiter) WITHOUT double-counting
-    /// parent + child exposure.
+    /// `twap_reconcile_required`, per-child `max_order_notional`, market-exposure overflow when
+    /// price moves above the original parent reservation, and the shared submit rate limiter)
+    /// WITHOUT double-counting parent + child exposure.
     ///
     /// # Errors
     ///
     /// Returns [`CommandError`] if opening orders are blocked, the parent reservation is missing,
-    /// `child_notional` exceeds `max_order_notional`, or the submit rate limit is exceeded.
+    /// `child_notional` is non-positive or exceeds `max_order_notional`, overflow would breach
+    /// `max_market_exposure`, or the submit rate limit is exceeded.
     pub fn allocate_child_from_parent(
         &self,
         parent_id: &str,
         child_cid: ClientOrderId,
         child_notional: Decimal,
+        cache: &Cache,
     ) -> Result<(), CommandError> {
+        if child_notional <= Decimal::ZERO {
+            return Err(CommandError::new(
+                "risk_price_unbounded",
+                "Smart-order child notional must be positive for risk allocation",
+            ));
+        }
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         if guard.settings.paused {
             return Err(CommandError::new(
@@ -841,15 +974,44 @@ impl RiskAdmissionGate {
                 format!("Order notional {child_notional} exceeds the per-order limit {limit}"),
             ));
         }
-        if !guard
-            .parent_algos
-            .get(parent_id)
-            .is_some_and(|parent| parent.active)
-        {
-            return Err(CommandError::new(
-                "risk_unavailable",
-                format!("No active parent algo budget reservation for {parent_id}"),
-            ));
+        let (instrument_id, reserved_remaining_notional) = match guard.parent_algos.get(parent_id) {
+            Some(parent) if parent.active => {
+                (parent.instrument_id, parent.reserved_remaining_notional)
+            }
+            _ => {
+                return Err(CommandError::new(
+                    "risk_unavailable",
+                    format!("No active parent algo budget reservation for {parent_id}"),
+                ));
+            }
+        };
+        if let Some(limit) = guard.settings.max_market_exposure {
+            if guard.twap_reconcile_required {
+                return Err(CommandError::new(
+                    "risk_market_limit",
+                    "Unable to verify active native TWAP exposure from venue; refusing smart-order child until TWAP history reconciles",
+                ));
+            }
+            let overflow = (child_notional - reserved_remaining_notional).max(Decimal::ZERO);
+            if overflow > Decimal::ZERO {
+                let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+                let existing_reserved =
+                    compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id)?;
+                let total = observed
+                    .checked_add(existing_reserved)
+                    .and_then(|v| v.checked_add(overflow))
+                    .ok_or_else(|| {
+                        CommandError::new("risk_unavailable", "Market exposure overflow")
+                    })?;
+                if total > limit {
+                    return Err(CommandError::new(
+                        "risk_market_limit",
+                        format!(
+                            "Market exposure exceeds {limit} (venue {observed}, reserved {existing_reserved}, child overflow {overflow})"
+                        ),
+                    ));
+                }
+            }
         }
         if let Some(limiter) = guard.submit_rate_limiter.as_mut() {
             limiter.try_acquire(1, Instant::now())?;
@@ -2308,7 +2470,7 @@ mod tests {
         // 2. Child exceeding per-child max_order_notional ($700 > $600) is rejected cleanly.
         let child_too_big = ClientOrderId::from("VELO-ALGO-1-S0-A0");
         let per_order_err = gate
-            .allocate_child_from_parent("ALGO-1", child_too_big, Decimal::from(700))
+            .allocate_child_from_parent("ALGO-1", child_too_big, Decimal::from(700), &cache)
             .unwrap_err();
         assert_eq!(per_order_err.code, "risk_order_limit");
         assert_eq!(
@@ -2318,7 +2480,7 @@ mod tests {
 
         // 3. Allocate Child 0 for $500 -> total exposure stays $1,000 (not $1,500!).
         let child0 = ClientOrderId::from("VELO-ALGO-1-S0-A0");
-        gate.allocate_child_from_parent("ALGO-1", child0, Decimal::from(500))
+        gate.allocate_child_from_parent("ALGO-1", child0, Decimal::from(500), &cache)
             .unwrap();
         assert_eq!(
             gate.parent_algo_reserved_exposure(&cache, inst_id),
@@ -2413,7 +2575,7 @@ mod tests {
 
         // 5. Re-peg Child 1 for $500 reuses exact parent budget ($800 -> $300 remaining + $500 child1).
         let child1 = ClientOrderId::from("VELO-ALGO-1-S1-A0");
-        gate.allocate_child_from_parent("ALGO-1", child1, Decimal::from(500))
+        gate.allocate_child_from_parent("ALGO-1", child1, Decimal::from(500), &cache)
             .unwrap();
         assert_eq!(
             gate.parent_algo_reserved_exposure(&cache, inst_id),
@@ -2427,6 +2589,193 @@ mod tests {
             Decimal::from(500)
         );
         gate.settle_parent_child("ALGO-1", &child1, Decimal::ZERO, Decimal::from(500));
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::ZERO
+        );
+    }
+
+    #[test]
+    fn allocate_child_enforces_overflow_and_twap_reconcile_without_leaking_budget_or_rate() {
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            events::OrderAccepted,
+            identifiers::{AccountId, StrategyId, TraderId, VenueOrderId},
+            instruments::{CryptoPerpetual, InstrumentAny},
+            orders::{LimitOrder, OrderAny},
+            types::{Currency, Price, Quantity},
+        };
+
+        let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let inst = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::build_checked(
+                inst_id,
+                inst_id.symbol,
+                Currency::BTC(),
+                Currency::USDC(),
+                Currency::USDC(),
+                false,
+                2,
+                4,
+                Price::from("0.01"),
+                Quantity::from("0.0001"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UnixNanos::from(1u64),
+                UnixNanos::from(1u64),
+            )
+            .unwrap(),
+        );
+        let mut cache = Cache::default();
+        cache.add_instrument(inst).unwrap();
+
+        // Tight exposure cap $1,000, generous per-order cap $2,000, and 1-leg/60s rate limit so
+        // any leaked token consumption on a rejected allocation is immediately detectable!
+        let gate =
+            RiskAdmissionGate::in_memory(Some(Decimal::from(2_000)), Some(Decimal::from(1_000)));
+        gate.set_order_submit_rate("1/00:01:00").unwrap();
+
+        // Reserve $900 for parent ALGO-OVERFLOW ($100 headroom under $1,000 cap).
+        gate.reserve_parent_algo(
+            "ALGO-OVERFLOW",
+            inst_id,
+            Decimal::from(900),
+            &cache,
+            Some(Decimal::from(50_000)),
+        )
+        .unwrap();
+
+        // Non-positive child notional must fail closed before rate-limit acquisition.
+        let non_pos = gate
+            .allocate_child_from_parent(
+                "ALGO-OVERFLOW",
+                ClientOrderId::from("VELO-ALGO-OV-ZERO"),
+                Decimal::ZERO,
+                &cache,
+            )
+            .unwrap_err();
+        assert_eq!(non_pos.code, "risk_price_unbounded");
+
+        // Price spikes so child slice now costs $1,050 (overflow = $150; $900 + $150 = $1,050 > $1,000).
+        // Must reject with `risk_market_limit` WITHOUT mutating parent budget or consuming rate token!
+        let overflow_err = gate
+            .allocate_child_from_parent(
+                "ALGO-OVERFLOW",
+                ClientOrderId::from("VELO-ALGO-OV-1"),
+                Decimal::from(1_050),
+                &cache,
+            )
+            .unwrap_err();
+        assert_eq!(overflow_err.code, "risk_market_limit");
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::from(900),
+            "rejected overflow must not mutate parent reserved budget"
+        );
+
+        // Pending TWAP reconciliation must also reject fail-closed without consuming rate token.
+        gate.set_twap_reconcile_required(true);
+        let twap_err = gate
+            .allocate_child_from_parent(
+                "ALGO-OVERFLOW",
+                ClientOrderId::from("VELO-ALGO-OV-2"),
+                Decimal::from(500),
+                &cache,
+            )
+            .unwrap_err();
+        assert_eq!(twap_err.code, "risk_market_limit");
+        gate.set_twap_reconcile_required(false);
+
+        // Now a valid $950 child (overflow = $50; $900 + $50 = $950 <= $1,000) MUST succeed using
+        // the single preserved rate-limit token!
+        gate.allocate_child_from_parent(
+            "ALGO-OVERFLOW",
+            ClientOrderId::from("VELO-ALGO-OV-3"),
+            Decimal::from(950),
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::from(950)
+        );
+        gate.release_parent_algo("ALGO-OVERFLOW");
+        gate.settle_parent_child(
+            "ALGO-OVERFLOW",
+            &ClientOrderId::from("VELO-ALGO-OV-3"),
+            Decimal::ZERO,
+            Decimal::from(950),
+        );
+
+        // Verify `restore_parent_algo` does NOT double-count an open child in Cache or consume
+        // any rate-limit tokens (even though the 1/60s rate limit is already exhausted!).
+        let open_cid = ClientOrderId::from("VELO-ALGO-RESTORE-S0-A0");
+        let mut open_order = OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-1"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            open_cid,
+            OrderSide::Buy,
+            Quantity::from("0.0200"), // 0.02 * $50,000 = $1,000 (exact cap!)
+            Price::from("50000.00"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(20u64),
+        ));
+        open_order
+            .apply(nautilus_model::events::OrderEventAny::Accepted(
+                OrderAccepted::new(
+                    TraderId::from("TRADER-1"),
+                    StrategyId::from("VELO-MANUAL-001"),
+                    inst_id,
+                    open_cid,
+                    VenueOrderId::from("V-RESTORE"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    UUID4::new(),
+                    UnixNanos::from(21u64),
+                    UnixNanos::from(21u64),
+                    false,
+                ),
+            ))
+            .unwrap();
+        cache.add_order(open_order, None, None, false).unwrap();
+
+        gate.restore_parent_algo(
+            "ALGO-RESTORE",
+            inst_id,
+            Decimal::ZERO,
+            Some((open_cid, Decimal::from(1_000))),
+            &cache,
+            Some(Decimal::from(50_000)),
+        )
+        .expect("restore_parent_algo must allow open child at exact max_market_exposure without double counting or consuming rate limit");
+        // Because `open_cid` is already counted in `Cache::orders_open()`, net parent reserved == 0!
         assert_eq!(
             gate.parent_algo_reserved_exposure(&cache, inst_id),
             Decimal::ZERO

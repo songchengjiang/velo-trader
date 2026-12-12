@@ -64,7 +64,7 @@ const CANCEL_ALGO_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACTIVE_POLL_INTERVAL_MS: u64 = 25;
 
 enum BusEvent {
-    Order(OrderEventAny),
+    Order(Box<OrderEventAny>),
     Quote(QuoteTick),
 }
 
@@ -198,7 +198,7 @@ impl SmartOrderManager {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let order_tx = event_tx.clone();
         let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
-            let _ = order_tx.send(BusEvent::Order(event.clone()));
+            let _ = order_tx.send(BusEvent::Order(Box::new(event.clone())));
         });
         msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), order_handler.clone(), None);
 
@@ -520,12 +520,10 @@ impl SmartOrderManager {
             let deadline = Instant::now() + CANCEL_ALGO_WAIT_TIMEOUT;
             loop {
                 let notified = self.state_notify.notified();
-                let done = self
-                    .state
-                    .borrow()
-                    .parents
-                    .get(parent_id)
-                    .is_none_or(|p| p.status.is_terminal());
+                let done = self.state.borrow().parents.get(parent_id).is_none_or(|p| {
+                    p.status.is_terminal()
+                        || (p.status == SmartOrderStatus::Canceling && !p.awaiting_cancel_confirm)
+                });
                 if done {
                     break;
                 }
@@ -606,34 +604,45 @@ impl SmartOrderManager {
         self.state_notify.notify_waiters();
     }
 
-    /// Startup recovery invoked after live `connect` reaches `NodeState::Running` and startup
-    /// reconciliation has populated `Cache`.
+    /// Startup recovery invoked after live `connect` reaches `NodeState::Running`, startup
+    /// reconciliation has populated `Cache`, and staged risk limits have been committed.
     ///
+    /// - Fails closed (pausing opening orders and returning `Err`) if reading persisted smart
+    ///   orders or order intents from SQLite fails.
     /// - If `owner_epoch` advanced (e.g. after DB restore), or account is paused/latched, or
     ///   `nuke` / restore reconciliation is active -> transitions recovered parents fail-closed to
     ///   `Halted` (zero slices emitted!).
-    /// - Reconciles any persisted `active_child_id` against `Cache` and `order_intents` before
-    ///   emitting any new slice (never double-submitting!).
+    /// - Reconciles any persisted `active_child_id` (including offline partial fills) against
+    ///   `Cache` and `order_intents` before rescheduling or restoring risk reservations (never
+    ///   double-submitting or double-counting open venue orders!).
     /// - For `LocalTwap`: reschedules remaining slices strictly forward over remaining time with
     ///   ZERO burst catch-up (or marks `Expired` if past deadline).
-    pub async fn recover_from_db(&self) {
+    /// - Under `max_market_exposure`, never uses a synthetic `$1` fallback price when no
+    ///   authoritative positive price is available; halts the recovered parent fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if loading persisted smart orders or order intents from SQLite
+    /// fails.
+    pub async fn recover_from_db(&self) -> Result<(), CommandError> {
         let Ok(ctx) = self.current_ctx() else {
-            return;
+            return Ok(());
         };
         let Some(db) = ctx.intent_db.clone() else {
-            return;
+            return Ok(());
         };
-        let rows = match db.load_active_smart_order_parents() {
-            Ok(rows) => rows,
-            Err(err) => {
-                eprintln!(
-                    "velod smart_order_manager: failed to load active smart orders on startup: {err}"
-                );
-                return;
-            }
-        };
+        let rows = db.load_active_smart_order_parents().map_err(|err| {
+            let _ = ctx.risk_gate.set_paused(true, Some(&ctx.risk_engine));
+            eprintln!(
+                "velod smart_order_manager: failed to load active smart orders on startup: {err}"
+            );
+            CommandError::new(
+                "algo_recovery_failed",
+                format!("Failed to load active smart orders on startup: {err}"),
+            )
+        })?;
         if rows.is_empty() {
-            return;
+            return Ok(());
         }
 
         let now_ms = self.now_ms();
@@ -645,7 +654,16 @@ impl SmartOrderManager {
 
         let pending_intent_cids: HashSet<ClientOrderId> = db
             .list_order_intents()
-            .unwrap_or_default()
+            .map_err(|err| {
+                let _ = ctx.risk_gate.set_paused(true, Some(&ctx.risk_engine));
+                eprintln!(
+                    "velod smart_order_manager: failed to load order intents on startup: {err}"
+                );
+                CommandError::new(
+                    "algo_recovery_failed",
+                    format!("Failed to load order intents during smart-order recovery: {err}"),
+                )
+            })?
             .into_iter()
             .map(|row| row.client_order_id)
             .collect();
@@ -713,9 +731,20 @@ impl SmartOrderManager {
                 continue;
             };
 
-            // 2. Reconcile any in-flight active child order against Cache & order_intents so we
-            //    NEVER double-submit an already-dispatched slice!
-            let mut recovered_open_child: Option<(ClientOrderId, Decimal)> = None;
+            let live_quote_px = ctx
+                .cache
+                .borrow()
+                .quote(&inst_id)
+                .map(|q| match parent.side {
+                    OrderSide::Buy => q.ask_price.as_decimal(),
+                    OrderSide::Sell => q.bid_price.as_decimal(),
+                })
+                .filter(|p| *p > Decimal::ZERO);
+
+            // 2. Reconcile any in-flight active child order (including offline partial fills)
+            //    against Cache & order_intents so we NEVER double-submit an already-dispatched slice!
+            let mut recovered_open_child: Option<(ClientOrderId, Decimal, Decimal)> = None;
+            let mut open_order_px: Option<Decimal> = None;
             if let Some(active_cid_str) = parent.active_child_id.clone() {
                 let active_cid = ClientOrderId::from(active_cid_str.as_str());
                 let cache_order = {
@@ -762,12 +791,39 @@ impl SmartOrderManager {
                             // LocalTwap rescheduling & risk reservation complete.
                             let _ = parent.on_child_event(ev, now_ms, None);
                         } else {
-                            // Still open on venue: keep tracking it without submitting another child!
-                            let ref_px = px
+                            // Reconcile offline partial fills BEFORE rescheduling and risk recovery.
+                            if filled_qty > parent.active_child_filled_qty {
+                                let _ = parent.on_child_event(
+                                    ChildOrderEvent::Filled {
+                                        client_order_id: active_cid_str.clone(),
+                                        cum_filled_qty: filled_qty,
+                                        is_closed: false,
+                                    },
+                                    now_ms,
+                                    None,
+                                );
+                            }
+                            open_order_px = px.filter(|p| *p > Decimal::ZERO);
+                            let open_ref_px = open_order_px
                                 .or(parent.active_child_price)
                                 .or(parent.price_bound)
-                                .unwrap_or(Decimal::ONE);
-                            recovered_open_child = Some((active_cid, leaves_qty * ref_px));
+                                .or(live_quote_px)
+                                .filter(|p| *p > Decimal::ZERO);
+                            if !parent.reduce_only
+                                && settings.max_market_exposure.is_some()
+                                && open_ref_px.is_none()
+                            {
+                                let _ = parent.halt(
+                                    now_ms,
+                                    format!(
+                                        "Halted on startup: missing authoritative price for open child {active_cid_str} under max_market_exposure"
+                                    ),
+                                );
+                            } else if leaves_qty > Decimal::ZERO {
+                                let px_for_notional = open_ref_px.unwrap_or(Decimal::ONE);
+                                recovered_open_child =
+                                    Some((active_cid, leaves_qty, leaves_qty * px_for_notional));
+                            }
                         }
                     }
                     None => {
@@ -791,49 +847,53 @@ impl SmartOrderManager {
                 parent.reschedule_local_twap_on_restart(now_ms);
             }
 
-            // 4. Re-reserve remaining opening budget in RiskAdmissionGate (fail closed to Halted if denied).
+            // 4. Restore remaining opening budget in RiskAdmissionGate without double-counting an
+            //    already-open Cache child or consuming submit rate-limit tokens.
             if parent.status.is_active()
                 && !parent.reduce_only
                 && parent.remaining_qty > Decimal::ZERO
             {
-                let ref_px = {
-                    let cache = ctx.cache.borrow();
-                    parent
-                        .price_bound
-                        .or_else(|| {
-                            cache.quote(&inst_id).map(|q| match parent.side {
-                                OrderSide::Buy => q.ask_price.as_decimal(),
-                                OrderSide::Sell => q.bid_price.as_decimal(),
-                            })
-                        })
-                        .filter(|p| *p > Decimal::ZERO)
-                        .unwrap_or(Decimal::ONE)
-                };
-                let rem_notional = parent.remaining_qty * ref_px;
-                let reserve_res = {
-                    let cache = ctx.cache.borrow();
-                    ctx.risk_gate.reserve_parent_algo(
-                        &parent.parent_id,
-                        inst_id,
-                        rem_notional,
-                        &cache,
-                        Some(ref_px),
-                    )
-                };
-                if let Err(err) = reserve_res {
+                let open_leaves_qty =
+                    recovered_open_child.map_or(Decimal::ZERO, |(_, leaves, _)| leaves);
+                let unallocated_qty = (parent.remaining_qty - open_leaves_qty).max(Decimal::ZERO);
+                let authoritative_px = open_order_px
+                    .or(parent.active_child_price)
+                    .or(parent.price_bound)
+                    .or(live_quote_px)
+                    .filter(|p| *p > Decimal::ZERO);
+
+                if settings.max_market_exposure.is_some() && authoritative_px.is_none() {
                     let _ = parent.halt(
                         now_ms,
-                        format!(
-                            "Halted on startup: risk reservation rejected ({})",
-                            err.message
-                        ),
+                        "Halted on startup: missing authoritative price for smart-order recovery under max_market_exposure",
                     );
-                } else if let Some((open_cid, open_notional)) = recovered_open_child {
-                    let _ = ctx.risk_gate.allocate_child_from_parent(
-                        &parent.parent_id,
-                        open_cid,
-                        open_notional,
-                    );
+                } else {
+                    let effective_ref_px = authoritative_px.unwrap_or(Decimal::ONE);
+                    let unallocated_notional = unallocated_qty * effective_ref_px;
+                    let open_child_arg =
+                        recovered_open_child.map(|(cid, _, notional)| (cid, notional));
+                    if unallocated_notional > Decimal::ZERO || open_child_arg.is_some() {
+                        let restore_res = {
+                            let cache = ctx.cache.borrow();
+                            ctx.risk_gate.restore_parent_algo(
+                                &parent.parent_id,
+                                inst_id,
+                                unallocated_notional,
+                                open_child_arg,
+                                &cache,
+                                Some(effective_ref_px),
+                            )
+                        };
+                        if let Err(err) = restore_res {
+                            let _ = parent.halt(
+                                now_ms,
+                                format!(
+                                    "Halted on startup: risk reservation rejected ({})",
+                                    err.message
+                                ),
+                            );
+                        }
+                    }
                 }
             }
 
@@ -842,7 +902,8 @@ impl SmartOrderManager {
             let should_run = parent.status == SmartOrderStatus::Active;
             {
                 let mut st = self.state.borrow_mut();
-                if let Some((open_cid, open_notional)) = recovered_open_child
+                if let Some((open_cid, _, open_notional)) = recovered_open_child
+                    && parent.status.is_active()
                     && parent.active_child_id.is_some()
                 {
                     st.children.insert(
@@ -874,6 +935,24 @@ impl SmartOrderManager {
         }
         self.wake_driver.notify_one();
         self.state_notify.notify_waiters();
+        Ok(())
+    }
+
+    fn persist_parent_strict(
+        &self,
+        ctx: &LiveNodeContext,
+        parent: &SmartOrderParent,
+    ) -> Result<(), CommandError> {
+        if let Some(db) = &ctx.intent_db {
+            let row = parent_to_persisted(parent)?;
+            db.upsert_smart_order_parent(&row).map_err(|err| {
+                CommandError::new(
+                    "algo_persist_failed",
+                    format!("Failed to persist smart order {}: {err}", parent.parent_id),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn persist_parent_best_effort(&self, ctx: &LiveNodeContext, parent: &SmartOrderParent) {
@@ -906,7 +985,7 @@ impl SmartOrderManager {
                 }
             }
             BusEvent::Order(order_event) => {
-                self.handle_order_event(order_event);
+                self.handle_order_event(*order_event);
             }
         }
     }
@@ -985,7 +1064,7 @@ impl SmartOrderManager {
                 },
                 true,
             )),
-            OrderEventAny::CancelRejected(_) | OrderEventAny::CancelDenied(_) => {
+            OrderEventAny::CancelRejected(r) => {
                 if cache_closed {
                     Some((
                         ChildOrderEvent::Canceled {
@@ -998,7 +1077,34 @@ impl SmartOrderManager {
                 } else {
                     if let Some(parent) = self.state.borrow_mut().parents.get_mut(&parent_id) {
                         parent.awaiting_cancel_confirm = false;
+                        parent.last_error =
+                            Some(format!("Cancel rejected for child {cid}: {}", r.reason));
+                        parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        self.persist_parent_best_effort(&ctx, parent);
                     }
+                    self.state_notify.notify_waiters();
+                    None
+                }
+            }
+            OrderEventAny::CancelDenied(d) => {
+                if cache_closed {
+                    Some((
+                        ChildOrderEvent::Canceled {
+                            client_order_id: cid.to_string(),
+                            cum_filled_qty: cache_filled_qty,
+                            reason: None,
+                        },
+                        true,
+                    ))
+                } else {
+                    if let Some(parent) = self.state.borrow_mut().parents.get_mut(&parent_id) {
+                        parent.awaiting_cancel_confirm = false;
+                        parent.last_error =
+                            Some(format!("Cancel denied for child {cid}: {}", d.reason));
+                        parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        self.persist_parent_best_effort(&ctx, parent);
+                    }
+                    self.state_notify.notify_waiters();
                     None
                 }
             }
@@ -1150,12 +1256,11 @@ impl SmartOrderManager {
                     {
                         let mut st = self.state.borrow_mut();
                         if let Some(parent) = st.parents.get_mut(parent_id) {
+                            parent.rollback_undispatched_submit(client_order_id, now_ms);
                             parent.pause(now_ms);
-                            parent.active_child_id = None;
-                            parent.active_child_qty = Decimal::ZERO;
-                            parent.active_child_price = None;
                             self.persist_parent_best_effort(ctx, parent);
                         }
+                        self.state_notify.notify_waiters();
                         continue;
                     }
                     let Some(ref inst) = instrument else {
@@ -1192,8 +1297,9 @@ impl SmartOrderManager {
                     let alloc_res = if reduce_only {
                         ctx.risk_gate.check_submit_rate_limit(1)
                     } else {
+                        let cache = ctx.cache.borrow();
                         ctx.risk_gate
-                            .allocate_child_from_parent(parent_id, cid, notional)
+                            .allocate_child_from_parent(parent_id, cid, notional, &cache)
                     };
                     if let Err(err) = alloc_res {
                         self.fail_child_sync(
@@ -1206,13 +1312,36 @@ impl SmartOrderManager {
                         continue;
                     }
 
-                    // Persist parent with active_child_id BEFORE wire dispatch so restart never
-                    // double-submits this slice!
-                    {
+                    // Persist parent with active_child_id STRICTLY BEFORE wire dispatch so
+                    // restart never double-submits this slice!
+                    let persist_res = {
                         let st = self.state.borrow();
                         if let Some(parent) = st.parents.get(parent_id) {
-                            self.persist_parent_best_effort(ctx, parent);
+                            self.persist_parent_strict(ctx, parent)
+                        } else {
+                            Err(CommandError::new(
+                                "algo_not_found",
+                                format!("Smart order {parent_id:?} disappeared before dispatch"),
+                            ))
                         }
+                    };
+                    if let Err(err) = persist_res {
+                        if !reduce_only {
+                            ctx.risk_gate.settle_parent_child(
+                                parent_id,
+                                &cid,
+                                Decimal::ZERO,
+                                notional,
+                            );
+                        }
+                        self.fail_child_sync(
+                            ctx,
+                            parent_id,
+                            client_order_id.clone(),
+                            err.message,
+                            now_ms,
+                        );
+                        continue;
                     }
 
                     self.state.borrow_mut().children.insert(
@@ -1250,6 +1379,16 @@ impl SmartOrderManager {
                     let cid = ClientOrderId::from(client_order_id.as_str());
                     let existing = ctx.cache.borrow().order(&cid).map(|o| (*o).clone());
                     let Some(order) = existing else {
+                        let mut st = self.state.borrow_mut();
+                        if let Some(parent) = st.parents.get_mut(parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error = Some(format!(
+                                "Cancel child {client_order_id} failed: order missing from Cache"
+                            ));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                            self.persist_parent_best_effort(ctx, parent);
+                        }
+                        self.state_notify.notify_waiters();
                         continue;
                     };
                     if order.is_closed() {
@@ -1292,8 +1431,23 @@ impl SmartOrderManager {
                         }
                         continue;
                     }
-                    if let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&key) {
-                        let _ = desk.cancel_manual_order(&order, None);
+                    let cancel_res = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
+                        Some(mut desk) => desk.cancel_manual_order(&order, None),
+                        None => Err(anyhow::anyhow!(
+                            "VeloManualDesk actor missing while canceling child {client_order_id}"
+                        )),
+                    };
+                    if let Err(err) = cancel_res {
+                        let mut st = self.state.borrow_mut();
+                        if let Some(parent) = st.parents.get_mut(parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error = Some(format!(
+                                "Cancel child {client_order_id} dispatch failed: {err}"
+                            ));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                            self.persist_parent_best_effort(ctx, parent);
+                        }
+                        self.state_notify.notify_waiters();
                     }
                 }
             }

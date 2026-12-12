@@ -452,4 +452,76 @@ mod tests {
         assert_eq!(expired_twap.status, SmartOrderStatus::Expired);
         assert!(expired_twap.on_tick(15_000, None).is_empty());
     }
+
+    #[test]
+    fn swarm_rollback_undispatched_submit_preserves_slice_across_pause_and_resume() {
+        let mut swarm = SmartOrderParent::new_swarm(
+            base_params(
+                "ALGO-ROLLBACK",
+                OrderSide::Buy,
+                "0.010",
+                None,
+                None,
+                42,
+                1_000,
+            ),
+            3,
+            3_000,
+            false,
+        )
+        .unwrap();
+
+        // Slice 0 emits at t=1_000 for 0.004, then hits a pause gate before wire dispatch.
+        let a0 = swarm.on_tick(1_000, None);
+        assert_eq!(a0.len(), 1);
+        let cid0 = match &a0[0] {
+            SmartOrderAction::SubmitChild {
+                client_order_id,
+                qty,
+                ..
+            } => {
+                assert_eq!(*qty, dec("0.004"));
+                client_order_id.clone()
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        swarm.rollback_undispatched_submit(&cid0, 1_000);
+        assert!(swarm.pause(1_000));
+        assert!(swarm.active_child_id.is_none());
+        assert_eq!(swarm.slice_index, 0);
+
+        // Resuming MUST re-emit slice 0 (0.004) so total filled across all 3 slices equals exact 0.010!
+        assert!(swarm.resume(1_500));
+        let mut filled = Decimal::ZERO;
+        let mut dispatched_slices = 0usize;
+        for ts in [1_500u64, 2_500, 4_500] {
+            let actions = swarm.on_tick(ts, None);
+            assert_eq!(actions.len(), 1, "expected slice at ts={ts}");
+            let (cid, qty) = match &actions[0] {
+                SmartOrderAction::SubmitChild {
+                    client_order_id,
+                    qty,
+                    ..
+                } => (client_order_id.clone(), *qty),
+                other => panic!("unexpected: {other:?}"),
+            };
+            filled += qty;
+            dispatched_slices += 1;
+            let _ = swarm.on_child_event(
+                ChildOrderEvent::Filled {
+                    client_order_id: cid,
+                    cum_filled_qty: qty,
+                    is_closed: true,
+                },
+                ts + 10,
+                None,
+            );
+        }
+        assert_eq!(dispatched_slices, 3);
+        assert_eq!(filled, dec("0.010"));
+        assert_eq!(swarm.status, SmartOrderStatus::Completed);
+        assert_eq!(swarm.filled_qty, dec("0.010"));
+        assert_eq!(swarm.remaining_qty, Decimal::ZERO);
+    }
 }

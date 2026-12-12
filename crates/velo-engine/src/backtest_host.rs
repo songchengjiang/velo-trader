@@ -1854,7 +1854,7 @@ impl ReplaySmartOrders {
                     },
                     true,
                 )),
-                OrderEventAny::CancelRejected(_) | OrderEventAny::CancelDenied(_) => {
+                OrderEventAny::CancelRejected(r) => {
                     if cache_closed {
                         Some((
                             ChildOrderEvent::Canceled {
@@ -1867,6 +1867,29 @@ impl ReplaySmartOrders {
                     } else {
                         if let Some(parent) = self.parents.get_mut(&parent_id) {
                             parent.awaiting_cancel_confirm = false;
+                            parent.last_error =
+                                Some(format!("Cancel rejected for child {cid}: {}", r.reason));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        }
+                        None
+                    }
+                }
+                OrderEventAny::CancelDenied(d) => {
+                    if cache_closed {
+                        Some((
+                            ChildOrderEvent::Canceled {
+                                client_order_id: cid.to_string(),
+                                cum_filled_qty: cache_filled_qty,
+                                reason: None,
+                            },
+                            true,
+                        ))
+                    } else {
+                        if let Some(parent) = self.parents.get_mut(&parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error =
+                                Some(format!("Cancel denied for child {cid}: {}", d.reason));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
                         }
                         None
                     }
@@ -1969,10 +1992,8 @@ impl ReplaySmartOrders {
                 } => {
                     if !reduce_only && risk_gate.settings().paused {
                         if let Some(parent) = self.parents.get_mut(parent_id) {
+                            parent.rollback_undispatched_submit(client_order_id, now_ms);
                             parent.pause(now_ms);
-                            parent.active_child_id = None;
-                            parent.active_child_qty = Decimal::ZERO;
-                            parent.active_child_price = None;
                         }
                         continue;
                     }
@@ -2007,7 +2028,8 @@ impl ReplaySmartOrders {
                     let alloc_res = if reduce_only {
                         risk_gate.check_submit_rate_limit(1)
                     } else {
-                        risk_gate.allocate_child_from_parent(parent_id, cid, notional)
+                        let cache = kernel.cache.borrow();
+                        risk_gate.allocate_child_from_parent(parent_id, cid, notional, &cache)
                     };
                     if let Err(err) = alloc_res {
                         if let Some(parent) = self.parents.get_mut(parent_id) {
@@ -2084,6 +2106,13 @@ impl ReplaySmartOrders {
                     let cid = ClientOrderId::from(client_order_id.as_str());
                     let existing = kernel.cache.borrow().order(&cid).map(|o| (*o).clone());
                     let Some(order) = existing else {
+                        if let Some(parent) = self.parents.get_mut(parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error = Some(format!(
+                                "Cancel child {client_order_id} failed: order missing from Cache"
+                            ));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        }
                         continue;
                     };
                     if order.is_closed() {
@@ -2119,10 +2148,23 @@ impl ReplaySmartOrders {
                         }
                         continue;
                     }
-                    if let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&key)
-                        && desk.cancel_manual_order(&order, None).is_ok()
-                    {
-                        acted = true;
+                    let cancel_res = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
+                        Some(mut desk) => desk.cancel_manual_order(&order, None),
+                        None => Err(anyhow::anyhow!(
+                            "VeloManualDesk actor missing while canceling child {client_order_id}"
+                        )),
+                    };
+                    match cancel_res {
+                        Ok(_) => acted = true,
+                        Err(err) => {
+                            if let Some(parent) = self.parents.get_mut(parent_id) {
+                                parent.awaiting_cancel_confirm = false;
+                                parent.last_error = Some(format!(
+                                    "Cancel child {client_order_id} dispatch failed: {err}"
+                                ));
+                                parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                            }
+                        }
                     }
                 }
             }
@@ -2277,6 +2319,18 @@ fn execute_backtest_manual_command(
                 1,
                 now_ms,
             )?;
+            if !parent.reduce_only
+                && parent.kind == smart_orders::SmartOrderKind::Chase
+                && let Some(max_order) = risk_gate.settings().max_order_notional
+                && parent_notional > max_order
+            {
+                return Err(CommandError::new(
+                    "risk_order_limit",
+                    format!(
+                        "Order notional {parent_notional} exceeds the per-order limit {max_order}"
+                    ),
+                ));
+            }
             if !parent.reduce_only {
                 let cache = engine.kernel().cache.borrow();
                 risk_gate.reserve_parent_algo(

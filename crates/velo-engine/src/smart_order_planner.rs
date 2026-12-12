@@ -143,6 +143,12 @@ pub fn build_smart_order_parent(
             target,
             deadline,
         } => {
+            if !*risk && stop.is_some() {
+                return Err(CommandError::new(
+                    "unsupported_command",
+                    "Non-risk `chase ... stop` is not supported; use `chase ... risk <amount> stop <price>` for risk-sized sizing or attach a separate stop order.",
+                ));
+            }
             let ref_px = reference_price_for_side(ctx, *side)?;
             let price_bound = resolve_chase_bound(ctx, *side, target, price_increment)?;
             let total_qty = if *risk {
@@ -156,7 +162,7 @@ pub fn build_smart_order_parent(
             };
             let deadline_ms = deadline
                 .as_ref()
-                .map(|expr| parse_positive_duration_ms(expr))
+                .map(parse_positive_duration_ms)
                 .transpose()?
                 .map(|dur| now_ms.saturating_add(dur));
 
@@ -731,4 +737,101 @@ fn parse_nonnegative_duration_ms(expr: &Expr) -> Result<u64, CommandError> {
         .to_u64()
         .ok_or_else(|| invalid("Duration exceeds supported range"))?;
     Ok(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        identifiers::InstrumentId,
+        instruments::CryptoPerpetual,
+        types::{Currency, Price, Quantity},
+    };
+    use velo_command::dsl::compile;
+
+    use super::*;
+
+    fn btc_instrument() -> InstrumentAny {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::build_checked(
+                id,
+                id.symbol,
+                Currency::BTC(),
+                Currency::USDC(),
+                Currency::USDC(),
+                false,
+                2,
+                4,
+                Price::from("0.01"),
+                Quantity::from("0.0001"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UnixNanos::from(1u64),
+                UnixNanos::from(1u64),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn non_risk_chase_with_stop_is_rejected_fail_closed() {
+        let inst = btc_instrument();
+        let quote = QuoteTick::new(
+            inst.id(),
+            Price::from("50000.00"),
+            Price::from("50001.00"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            UnixNanos::from(10u64),
+            UnixNanos::from(10u64),
+        );
+        let plan_ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-1"),
+            strategy_id: StrategyId::from("VELO-MANUAL-001"),
+            instrument: &inst,
+            quote: Some(quote),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(100_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(10u64),
+        };
+
+        // Non-risk `chase ... stop` MUST reject fail-closed rather than silently dropping `stop`.
+        let bad = compile("chase buy 0.01 stop 49000 to 50050 for BTC").unwrap();
+        let err = build_smart_order_parent(
+            &bad,
+            &plan_ctx,
+            "ALGO-BAD-STOP".into(),
+            "HYPERLIQUID-001".into(),
+            1,
+            1,
+            1_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unsupported_command");
+
+        // Risk-sized `chase ... risk ... stop` remains supported cleanly.
+        let good = compile("chase buy risk 100$ stop 49000 to 50050 for BTC").unwrap();
+        let (parent, _, _) = build_smart_order_parent(
+            &good,
+            &plan_ctx,
+            "ALGO-GOOD-RISK".into(),
+            "HYPERLIQUID-001".into(),
+            1,
+            1,
+            1_000,
+        )
+        .unwrap();
+        assert!(parent.total_qty > Decimal::ZERO);
+    }
 }

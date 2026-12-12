@@ -930,6 +930,54 @@ impl SmartOrderParent {
         false
     }
 
+    /// Rolls back a freshly emitted `SubmitChild` that was gated before wire dispatch (e.g. by
+    /// an opening `paused`/`nuke`/`restore` gate), restoring the scheduled slice's `dispatched`
+    /// flag so a subsequent `resume` does not drop the slice.
+    pub fn rollback_undispatched_submit(&mut self, client_order_id: &str, now_ms: u64) {
+        if self.active_child_id.as_deref() != Some(client_order_id) {
+            return;
+        }
+        self.active_child_id = None;
+        self.active_child_qty = Decimal::ZERO;
+        self.active_child_price = None;
+        self.active_child_filled_qty = Decimal::ZERO;
+        self.awaiting_cancel_confirm = false;
+        self.updated_at_ms = self.updated_at_ms.max(now_ms);
+
+        match &mut self.algo {
+            SmartOrderAlgoState::Chase { .. } => {}
+            SmartOrderAlgoState::Swarm { slices, .. } => {
+                if let Some(slice) = slices.iter_mut().rev().find(|s| {
+                    s.dispatched
+                        && child_client_order_id(&self.parent_id, s.slice_index, 0)
+                            == client_order_id
+                }) {
+                    slice.dispatched = false;
+                    if self.slice_index == slice.slice_index.saturating_add(1) {
+                        self.slice_index = slice.slice_index;
+                    }
+                }
+            }
+            SmartOrderAlgoState::LocalTwap {
+                slices,
+                next_slice_at_ms,
+                ..
+            } => {
+                if let Some(slice) = slices.iter_mut().rev().find(|s| {
+                    s.dispatched
+                        && child_client_order_id(&self.parent_id, s.slice_index, 0)
+                            == client_order_id
+                }) {
+                    slice.dispatched = false;
+                    *next_slice_at_ms = Some(slice.scheduled_at_ms);
+                    if self.slice_index == slice.slice_index.saturating_add(1) {
+                        self.slice_index = slice.slice_index;
+                    }
+                }
+            }
+        }
+    }
+
     /// Resumes a paused parent (used by `Action::Resume`), rescheduling `LocalTwap` without
     /// burst catch-up.
     pub fn resume(&mut self, now_ms: u64) -> bool {

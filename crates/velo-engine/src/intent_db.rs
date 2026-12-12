@@ -593,7 +593,7 @@ enum DbCommand {
     },
     UpsertSmartOrderParent {
         seq: u64,
-        row: PersistedSmartOrderParent,
+        row: Box<PersistedSmartOrderParent>,
         reply: SyncSender<anyhow::Result<()>>,
     },
     // FIFO-ordered reads (automatically flush all prior writes before reading)
@@ -2023,7 +2023,7 @@ impl VeloIntentDatabase {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::UpsertSmartOrderParent {
             seq,
-            row: row.clone(),
+            row: Box::new(row.clone()),
             reply,
         })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
