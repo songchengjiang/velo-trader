@@ -219,6 +219,7 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             strategy_id,
             handler: MountedHandler::Factory(Box::new(factory)),
             telemetry: BridgeTelemetry::default(),
+            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
         });
     }
 

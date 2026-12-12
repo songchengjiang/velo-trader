@@ -123,16 +123,17 @@ impl ReplayJobManager {
             .await
     }
 
-    /// Mounts a TS strategy with a 3-state [`velod::bridge::MountActivationGate`] checked both
-    /// before pre-mount queue insertion and on the `BacktestEngine` thread / `VeloStrategyBridge`.
+    /// Mounts a TS strategy with a 3-state [`velod::bridge::MountActivationGate`] carried directly
+    /// inside [`MountedBacktestStrategy`] through both pre-mount storage and `BacktestEngine`.
     pub async fn mount_strategy_with_gate(
         &self,
-        strategy: MountedBacktestStrategy,
+        mut strategy: MountedBacktestStrategy,
         activation_gate: velod::bridge::MountActivationGate,
     ) -> Result<(), CommandError> {
+        strategy.activation_gate = activation_gate;
         let active_handle = {
             let mut st = self.state.lock().await;
-            if activation_gate.is_cancelled() {
+            if strategy.activation_gate.is_cancelled() {
                 let _ = std::thread::Builder::new()
                     .name("velo-replay-cancel-drop".into())
                     .spawn(move || drop(strategy));
@@ -155,9 +156,7 @@ impl ReplayJobManager {
             }
         };
         if let Some(handle) = active_handle {
-            handle
-                .attach_strategy_with_gate(strategy, activation_gate)
-                .await?;
+            handle.attach_strategy(strategy).await?;
         }
         Ok(())
     }
@@ -218,6 +217,15 @@ impl ReplayJobManager {
                 .position(|s| s.strategy_id == strategy_id)
             {
                 let mut strat = st.pre_mounted.remove(idx);
+                if strat.activation_gate.is_cancelled() {
+                    let _ = std::thread::Builder::new()
+                        .name("velo-replay-cancel-drop".into())
+                        .spawn(move || drop(strat));
+                    return Err(CommandError::new(
+                        "strategy_control_unavailable",
+                        "Replay strategy mount was cancelled",
+                    ));
+                }
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 // Pre-mounted subprocess handlers own a nested Tokio runtime (`block_on`), so
                 // execute `poll_controls` on a non-Tokio OS thread while keeping `st` locked
@@ -485,9 +493,31 @@ impl ReplayJobManager {
                     "Configure an input Parquet file with `replay input <path> from <ms> to <ms>` first",
                 )
             })?;
-            let strategies = std::mem::take(&mut st.pre_mounted);
+            let raw_strategies = std::mem::take(&mut st.pre_mounted);
+            let mut strategies = Vec::with_capacity(raw_strategies.len());
+            let mut cancelled = Vec::new();
+            for strat in raw_strategies {
+                if strat.activation_gate.is_cancelled() {
+                    cancelled.push(strat);
+                } else {
+                    strategies.push(strat);
+                }
+            }
+            if !cancelled.is_empty() {
+                let _ = std::thread::Builder::new()
+                    .name("velo-replay-cancel-drop".into())
+                    .spawn(move || drop(cancelled));
+            }
             (input, st.initial_balance, strategies)
         };
+
+        let started_gates: Vec<(
+            nautilus_model::identifiers::StrategyId,
+            velod::bridge::MountActivationGate,
+        )> = strategies
+            .iter()
+            .map(|s| (s.strategy_id, s.activation_gate.clone()))
+            .collect();
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let decoder = velo_replay::default_decoder_for_venue(self.venue)
@@ -517,6 +547,13 @@ impl ReplayJobManager {
             st.active = Some(Arc::clone(&handle));
             st.last_status = Some(initial_status.clone());
             st.last_snapshot = Some(handle.snapshot());
+        }
+        // If any pre-mounted handover strategy's activation gate was cancelled concurrently while
+        // `replay start` was spawning (before `st.active` was published), enqueue detach now.
+        for (sid, gate) in started_gates {
+            if gate.is_cancelled() {
+                handle.enqueue_detach_strategy(sid);
+            }
         }
 
         // Spawn a lightweight completion watcher to report `replay_finished`.

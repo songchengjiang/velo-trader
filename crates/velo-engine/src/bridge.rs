@@ -1037,9 +1037,6 @@ impl VeloStrategyBridge {
                     _ => {}
                 }
             }
-            self.telemetry
-                .pending_unsubmitted_commands
-                .store(0, Ordering::Relaxed);
         }
     }
 
@@ -1100,6 +1097,9 @@ impl VeloStrategyBridge {
             let _ = handler.take_startup_commands();
         }
         self.release_buffered_backtest_reservations();
+        self.telemetry
+            .pending_unsubmitted_commands
+            .store(0, Ordering::Relaxed);
     }
 
     /// Submits targeted per-order cancellations strictly for the given strategy-owned

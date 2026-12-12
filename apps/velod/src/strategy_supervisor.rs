@@ -1876,6 +1876,11 @@ impl VeloStrategySupervisor {
 
         let telemetry = BridgeTelemetry::default();
         let telemetry_check = telemetry.clone();
+        let activation_gate = if deadline.is_some() {
+            velod::bridge::MountActivationGate::pending()
+        } else {
+            velod::bridge::MountActivationGate::committed()
+        };
         let mounted = MountedBacktestStrategy {
             strategy_id,
             handler: MountedHandler::Ready {
@@ -1883,19 +1888,19 @@ impl VeloStrategySupervisor {
                 handler,
             },
             telemetry,
+            activation_gate: activation_gate.clone(),
         };
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            activation_gate.cancel();
             drop(mounted);
             return Err(error(
                 "handover_timeout",
                 "Timed out before mounting replay target strategy",
             ));
         }
-        let activation_gate = if deadline.is_some() {
-            velod::bridge::MountActivationGate::pending()
-        } else {
-            velod::bridge::MountActivationGate::committed()
-        };
+        // Keep `activation_gate` strictly in `PENDING` throughout mount, status transition, and
+        // final validation so no startup order can flush and no market frame can step before the
+        // single atomic commit point right before returning `Ok(Running)`.
         let mount_res = match deadline {
             Some(dl) => match timeout_at(
                 dl,
@@ -1903,36 +1908,7 @@ impl VeloStrategySupervisor {
             )
             .await
             {
-                Ok(Ok(())) => {
-                    if Instant::now() >= dl {
-                        activation_gate.cancel();
-                        jobs.enqueue_detach_strategy(strategy_id).await;
-                        Err(error(
-                            "handover_timeout",
-                            "Handover deadline expired before replay target activation could commit",
-                        ))
-                    } else if let Some(fault_msg) = telemetry_check.fault.lock().unwrap().clone() {
-                        activation_gate.cancel();
-                        jobs.enqueue_detach_strategy(strategy_id).await;
-                        status_tx.send_modify(|s| {
-                            s.state = StrategyState::Faulted;
-                            s.last_error = Some(bounded_message(&fault_msg));
-                        });
-                        Ok(())
-                    } else if !is_active(status_rx.borrow().state) {
-                        activation_gate.cancel();
-                        jobs.enqueue_detach_strategy(strategy_id).await;
-                        Ok(())
-                    } else if !activation_gate.try_commit() {
-                        jobs.enqueue_detach_strategy(strategy_id).await;
-                        Err(error(
-                            "handover_timeout",
-                            "Replay target activation gate was cancelled before commit",
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
+                Ok(Ok(())) => Ok(()),
                 Ok(Err(err)) => {
                     activation_gate.cancel();
                     Err(err)
@@ -2139,6 +2115,39 @@ impl VeloStrategySupervisor {
         });
 
         let current = status_rx.borrow().clone();
+        if let Some(dl) = deadline {
+            // Single atomic handover confirmation & activation commit point:
+            // `activation_gate` is still `PENDING`, so zero startup orders have flushed and zero
+            // market callbacks have run. Commit `PENDING -> COMMITTED` ONLY when the final status
+            // is `Running`, no fault occurred, service is not closing, and deadline has not expired.
+            let bridge_faulted = telemetry_check.fault.lock().unwrap().is_some();
+            if runs.closing || Instant::now() >= dl {
+                activation_gate.cancel();
+                let _ = shutdown_tx.send(());
+                supervisor.abort();
+                jobs.enqueue_detach_strategy(strategy_id).await;
+                return Err(error(
+                    "handover_timeout",
+                    "Handover deadline expired before replay target activation could commit",
+                ));
+            }
+            if bridge_faulted || current.state != StrategyState::Running {
+                activation_gate.cancel();
+                let _ = shutdown_tx.send(());
+                supervisor.abort();
+                jobs.enqueue_detach_strategy(strategy_id).await;
+                return Ok(current);
+            }
+            if !activation_gate.try_commit() {
+                let _ = shutdown_tx.send(());
+                supervisor.abort();
+                jobs.enqueue_detach_strategy(strategy_id).await;
+                return Err(error(
+                    "handover_timeout",
+                    "Replay target activation gate was cancelled before commit",
+                ));
+            }
+        }
         runs.entries.push_front(ManagedRun {
             started,
             candle_interval: candle_interval.map(str::to_owned),
@@ -6509,10 +6518,10 @@ export default VeloStrategy({
   on_start(ctx) {
     const until = Date.now() + 1200;
     while (Date.now() < until) {}
-    ctx.trade.limit({ side: "buy", price: 50000, size: 0.01 });
+    ctx.trade.limit({ side: "BUY", amount: "0.01", price: "50000.0", tif: "gtc" });
   },
   on_quote(ctx) {
-    ctx.trade.limit({ side: "buy", price: 50000, size: 0.01 });
+    ctx.trade.limit({ side: "BUY", amount: "0.01", price: "50000.0", tif: "gtc" });
   },
 });
 "#,
@@ -6900,6 +6909,7 @@ export default VeloStrategy({ on_quote() {} });
                     }),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             })
             .await
             .unwrap();
@@ -7404,6 +7414,7 @@ export default VeloStrategy({ on_quote() {} });
                     }),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             })
             .await
             .unwrap();
@@ -7452,6 +7463,7 @@ export default VeloStrategy({ on_quote() {} });
                                 dropped: dropped_clone,
                             })),
                             telemetry: BridgeTelemetry::default(),
+                            activation_gate: gate_mount.clone(),
                         },
                         gate_mount,
                     )
@@ -7722,6 +7734,748 @@ export default VeloStrategy({
                         .contains("replay target exploded in on_start"),
                 "{}",
                 e2e_err.message
+            );
+        }));
+    }
+
+    #[test]
+    fn handover_premounted_replay_target_preserves_cancelled_activation_gate_across_replay_start() {
+        use std::{fs::File, rc::Rc, sync::mpsc as std_mpsc};
+
+        use arrow_array::{
+            Int64Array, RecordBatch,
+            builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+        };
+        use arrow_schema::{DataType, Field};
+        use nautilus_common::cache::Cache;
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            identifiers::{ClientOrderId, TraderId},
+            orders::{LimitOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+        use parquet::arrow::ArrowWriter;
+        use velo_command::dsl::{ReplayCommand, ReplayInput};
+        use velod::{
+            bridge::{
+                BacktestStepHandlerFactory, BacktestStepInput, BacktestStepOutput,
+                BufferedStrategyCommand, MountActivationGate,
+            },
+            risk_gate::ProposedRiskOrder,
+        };
+
+        struct PreMountOrderHandler {
+            instrument_id: InstrumentId,
+            strategy_id: StrategyId,
+            tag: &'static str,
+            startup_emitted: bool,
+            stepped: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl PreMountOrderHandler {
+            fn make_order(&self, suffix: &str) -> BufferedStrategyCommand {
+                let cid = ClientOrderId::from(format!("PREMOUNT-{}-{suffix}", self.tag).as_str());
+                let order = OrderAny::Limit(LimitOrder::new(
+                    TraderId::from("TRADER-REPLAY"),
+                    self.strategy_id,
+                    self.instrument_id,
+                    cid,
+                    OrderSide::Buy,
+                    Quantity::from("0.01"),
+                    Price::from("50000.0"),
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    nautilus_core::UUID4::new(),
+                    nautilus_core::UnixNanos::from(1),
+                ));
+                BufferedStrategyCommand::SubmitOrder {
+                    order,
+                    position_id: None,
+                    params: None,
+                    risk: vec![ProposedRiskOrder {
+                        client_order_id: cid,
+                        instrument_id: self.instrument_id,
+                        reduce_only: false,
+                        notional: Some(rust_decimal::Decimal::from(500)),
+                    }],
+                }
+            }
+        }
+
+        impl BacktestStepHandler for PreMountOrderHandler {
+            fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+                if self.startup_emitted {
+                    return Vec::new();
+                }
+                self.startup_emitted = true;
+                vec![self.make_order("START")]
+            }
+
+            fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+                self.stepped.store(true, Ordering::SeqCst);
+                BacktestStepOutput {
+                    commands: vec![self.make_order("STEP")],
+                    faulted: None,
+                }
+            }
+        }
+
+        impl Drop for PreMountOrderHandler {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct PreMountRaceFactory {
+            instrument_id: InstrumentId,
+            strategy_id: StrategyId,
+            entered_build: Option<oneshot::Sender<()>>,
+            release_build: std_mpsc::Receiver<()>,
+            stepped: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl BacktestStepHandlerFactory for PreMountRaceFactory {
+            fn build_on_engine_thread(
+                mut self: Box<Self>,
+                _cache: Rc<std::cell::RefCell<Cache>>,
+            ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
+                if let Some(tx) = self.entered_build.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release_build.recv();
+                Ok((
+                    Box::new(PreMountOrderHandler {
+                        instrument_id: self.instrument_id,
+                        strategy_id: self.strategy_id,
+                        tag: "B",
+                        startup_emitted: false,
+                        stepped: self.stepped,
+                        dropped: self.dropped,
+                    }),
+                    BridgeSubscriptions {
+                        instrument_id: self.instrument_id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parquet_path = dir.path().join("premount_cancelled_gate.parquet");
+        {
+            let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+                vec![
+                    Field::new("px", DataType::Utf8, false),
+                    Field::new("sz", DataType::Utf8, false),
+                    Field::new("n", DataType::Int32, false),
+                ],
+                8,
+            )));
+            for _ in 0..4 {
+                for price in ["50000.0", "50001.0"] {
+                    let side = levels.values();
+                    let level = side.values();
+                    level
+                        .field_builder::<StringBuilder>(0)
+                        .unwrap()
+                        .append_value(price);
+                    level
+                        .field_builder::<StringBuilder>(1)
+                        .unwrap()
+                        .append_value("2.00000");
+                    level
+                        .field_builder::<Int32Builder>(2)
+                        .unwrap()
+                        .append_value(1);
+                    level.append(true);
+                    side.append(true);
+                }
+                levels.append(true);
+            }
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "time",
+                    Arc::new(Int64Array::from(vec![1000, 2000, 3000, 4000])) as _,
+                ),
+                ("levels", Arc::new(levels.finish()) as _),
+            ])
+            .unwrap();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&parquet_path).unwrap(), batch.schema(), None)
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
+            let reporter = crate::reporting::Reporter::start().unwrap();
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
+            let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+            // Case A: Pre-mounted handover target whose gate is cancelled BEFORE `replay start`
+            // drains `st.pre_mounted` -> must be filtered/dropped without ever entering engine.
+            let gate_a = MountActivationGate::pending();
+            let stepped_a = Arc::new(AtomicBool::new(false));
+            let dropped_a = Arc::new(AtomicBool::new(false));
+            let strat_a_id = StrategyId::from("VELO-STRAT-PREMOUNT-A");
+            jobs.mount_strategy_with_gate(
+                MountedBacktestStrategy {
+                    strategy_id: strat_a_id,
+                    handler: MountedHandler::Ready {
+                        subscriptions: BridgeSubscriptions {
+                            instrument_id,
+                            quotes: true,
+                            trades: false,
+                            book_deltas: true,
+                            bar_types: vec![],
+                        },
+                        handler: Box::new(PreMountOrderHandler {
+                            instrument_id,
+                            strategy_id: strat_a_id,
+                            tag: "A",
+                            startup_emitted: false,
+                            stepped: Arc::clone(&stepped_a),
+                            dropped: Arc::clone(&dropped_a),
+                        }),
+                    },
+                    telemetry: BridgeTelemetry::default(),
+                    activation_gate: gate_a.clone(),
+                },
+                gate_a.clone(),
+            )
+            .await
+            .unwrap();
+
+            // Case B: Pre-mounted handover target whose gate is STILL PENDING when `replay start`
+            // drains `st.pre_mounted`, then gets cancelled mid-initialization on the engine thread!
+            let gate_b = MountActivationGate::pending();
+            let stepped_b = Arc::new(AtomicBool::new(false));
+            let dropped_b = Arc::new(AtomicBool::new(false));
+            let strat_b_id = StrategyId::from("VELO-STRAT-PREMOUNT-B");
+            let (entered_b_tx, entered_b_rx) = oneshot::channel();
+            let (release_b_tx, release_b_rx) = std_mpsc::channel();
+            jobs.mount_strategy_with_gate(
+                MountedBacktestStrategy {
+                    strategy_id: strat_b_id,
+                    handler: MountedHandler::Factory(Box::new(PreMountRaceFactory {
+                        instrument_id,
+                        strategy_id: strat_b_id,
+                        entered_build: Some(entered_b_tx),
+                        release_build: release_b_rx,
+                        stepped: Arc::clone(&stepped_b),
+                        dropped: Arc::clone(&dropped_b),
+                    })),
+                    telemetry: BridgeTelemetry::default(),
+                    activation_gate: gate_b.clone(),
+                },
+                gate_b.clone(),
+            )
+            .await
+            .unwrap();
+
+            // Cancel Case A before `replay start` consumes `pre_mounted`.
+            assert!(gate_a.cancel());
+
+            jobs.handle_replay(&ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: parquet_path.clone(),
+                    from: 0,
+                    to: 10_000,
+                    speed: rust_decimal::Decimal::from(1000),
+                },
+            })
+            .await
+            .unwrap();
+            jobs.handle_replay(&ReplayCommand::Start).await.unwrap();
+
+            // Wait until BacktestEngine has already popped Case B from `cfg.strategies` and
+            // entered `build_on_engine_thread`, then cancel `gate_b` BEFORE releasing build!
+            timeout(Duration::from_secs(5), entered_b_rx)
+                .await
+                .expect("Case B factory build entered on engine thread")
+                .unwrap();
+            assert!(gate_b.cancel());
+            let _ = release_b_tx.send(());
+
+            for _ in 0..100 {
+                let st = jobs
+                    .handle_replay(&ReplayCommand::Status { watch: false })
+                    .await
+                    .unwrap();
+                if matches!(
+                    st.state,
+                    velo_command::protocol::ReplayState::Completed
+                        | velo_command::protocol::ReplayState::Stopped
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            assert!(
+                !stepped_a.load(Ordering::SeqCst),
+                "pre-cancelled Case A must never step"
+            );
+            assert!(
+                !stepped_b.load(Ordering::SeqCst),
+                "mid-init cancelled Case B must remain inert via preserved MountActivationGate"
+            );
+            assert!(
+                dropped_a.load(Ordering::SeqCst),
+                "pre-cancelled Case A must be cleanly dropped"
+            );
+            let snap = jobs.latest_snapshot().await;
+            assert!(
+                snap.orders.is_empty(),
+                "neither cancelled pre-mounted target may submit orders, got {:?}",
+                snap.orders
+            );
+        }));
+    }
+
+    #[test]
+    fn handover_replay_atomic_commit_prevents_split_brain_orders_on_startup_order_and_first_frame_fault()
+     {
+        use std::{fs::File, sync::mpsc as std_mpsc};
+
+        use arrow_array::{
+            Int64Array, RecordBatch,
+            builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+        };
+        use arrow_schema::{DataType, Field};
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            identifiers::{ClientOrderId, TraderId},
+            orders::{LimitOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+        use parquet::arrow::ArrowWriter;
+        use velo_command::dsl::{ReplayCommand, ReplayInput};
+        use velod::{
+            bridge::{BacktestStepInput, BacktestStepOutput, BufferedStrategyCommand},
+            risk_gate::ProposedRiskOrder,
+        };
+
+        struct StartupOrderHandler {
+            instrument_id: InstrumentId,
+            strategy_id: StrategyId,
+            startup_emitted: bool,
+            stepped: Arc<AtomicBool>,
+        }
+
+        impl BacktestStepHandler for StartupOrderHandler {
+            fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+                if self.startup_emitted {
+                    return Vec::new();
+                }
+                self.startup_emitted = true;
+                let cid = ClientOrderId::from("ATOMIC-COMMIT-FAIL-START");
+                let order = OrderAny::Limit(LimitOrder::new(
+                    TraderId::from("TRADER-REPLAY"),
+                    self.strategy_id,
+                    self.instrument_id,
+                    cid,
+                    OrderSide::Buy,
+                    Quantity::from("0.01"),
+                    Price::from("50000.0"),
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    nautilus_core::UUID4::new(),
+                    nautilus_core::UnixNanos::from(1),
+                ));
+                vec![BufferedStrategyCommand::SubmitOrder {
+                    order,
+                    position_id: None,
+                    params: None,
+                    risk: vec![ProposedRiskOrder {
+                        client_order_id: cid,
+                        instrument_id: self.instrument_id,
+                        reduce_only: false,
+                        notional: Some(rust_decimal::Decimal::from(500)),
+                    }],
+                }]
+            }
+
+            fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+                self.stepped.store(true, Ordering::SeqCst);
+                BacktestStepOutput::default()
+            }
+        }
+
+        struct FramePauseStaller {
+            entered: Option<oneshot::Sender<()>>,
+            release: std_mpsc::Receiver<()>,
+        }
+
+        impl BacktestStepHandler for FramePauseStaller {
+            fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                    let _ = self.release.recv();
+                }
+                BacktestStepOutput::default()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parquet_path = dir.path().join("atomic_commit_replay.parquet");
+        {
+            let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+                vec![
+                    Field::new("px", DataType::Utf8, false),
+                    Field::new("sz", DataType::Utf8, false),
+                    Field::new("n", DataType::Int32, false),
+                ],
+                10,
+            )));
+            for _ in 0..5 {
+                for price in ["50000.0", "50001.0"] {
+                    let side = levels.values();
+                    let level = side.values();
+                    level
+                        .field_builder::<StringBuilder>(0)
+                        .unwrap()
+                        .append_value(price);
+                    level
+                        .field_builder::<StringBuilder>(1)
+                        .unwrap()
+                        .append_value("2.00000");
+                    level
+                        .field_builder::<Int32Builder>(2)
+                        .unwrap()
+                        .append_value(1);
+                    level.append(true);
+                    side.append(true);
+                }
+                levels.append(true);
+            }
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "time",
+                    Arc::new(Int64Array::from(vec![1000, 2000, 3000, 4000, 5000])) as _,
+                ),
+                ("levels", Arc::new(levels.finish()) as _),
+            ])
+            .unwrap();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&parquet_path).unwrap(), batch.schema(), None)
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
+            let reporter = crate::reporting::Reporter::start().unwrap();
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
+                environment: Environment::Replay,
+                jobs: Arc::clone(&jobs),
+            });
+            let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+            // Part A: Target emits a startup order and faults BEFORE atomic commit point
+            // (`status_tx` is Faulted when `start_replay_run_with_controls` checks confirmation):
+            // gate transitions `PENDING -> CANCELLED` (never committed!), handover returns error,
+            // and 0 orders are ever submitted/resting/filled on the replay engine!
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel();
+            jobs.mount_strategy(MountedBacktestStrategy {
+                strategy_id: StrategyId::from("VELO-STRAT-atomic-src-1"),
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                    handler: Box::new(FramePauseStaller {
+                        entered: Some(entered_tx),
+                        release: release_rx,
+                    }),
+                },
+                telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
+            })
+            .await
+            .unwrap();
+
+            jobs.handle_replay(&ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: parquet_path.clone(),
+                    from: 0,
+                    to: 10_000,
+                    speed: rust_decimal::Decimal::from(5),
+                },
+            })
+            .await
+            .unwrap();
+            jobs.handle_replay(&ReplayCommand::Start).await.unwrap();
+            timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = release_tx.send(());
+            jobs.handle_replay(&ReplayCommand::Pause).await.unwrap();
+
+            let failed_stepped = Arc::new(AtomicBool::new(false));
+            let failed_stepped_clone = Arc::clone(&failed_stepped);
+            let fail_target_id = StrategyId::from("VELO-STRAT-ATOMIC-FAIL");
+            let fail_initial = StrategyStatus {
+                name: "atomic_fail_target".into(),
+                instrument_id: Some(instrument_id),
+                run_id: "atomic-fail-1".into(),
+                version: "v1".into(),
+                state: StrategyState::Starting,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 0,
+                candle_interval: None,
+                recent_logs: Vec::new(),
+                last_error: None,
+                param_version: 1,
+                params: BTreeMap::new(),
+                param_schema: BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 2,
+            };
+            let fail_status = supervisor
+                .start_replay_run_with_controls(
+                    &jobs,
+                    10,
+                    fail_initial,
+                    None,
+                    None,
+                    fail_target_id,
+                    Arc::new(AtomicU64::new(2)),
+                    None,
+                    Some(Instant::now() + Duration::from_secs(5)),
+                    move |status_tx, _paused, _cancel| {
+                        // Simulate a target that emitted a startup order AND faulted before commit.
+                        status_tx.send_modify(|s| {
+                            s.state = StrategyState::Faulted;
+                            s.last_error = Some("faulted before atomic handover commit".into());
+                        });
+                        Ok((
+                            Box::new(StartupOrderHandler {
+                                instrument_id,
+                                strategy_id: fail_target_id,
+                                startup_emitted: false,
+                                stepped: failed_stepped_clone,
+                            }),
+                            BridgeSubscriptions {
+                                instrument_id,
+                                quotes: true,
+                                trades: false,
+                                book_deltas: true,
+                                bar_types: vec![],
+                            },
+                        ))
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(fail_status.state, StrategyState::Faulted);
+            let ho_err = supervisor
+                .confirm_handover_target(
+                    "src-1",
+                    "atomic_fail_target",
+                    &fail_status,
+                    instrument_id,
+                    2,
+                    0,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(ho_err.code, "handover_target_start_failed");
+
+            // Part B: Real end-to-end Replay handover where target emits a startup limit order in
+            // `on_start` AND immediately throws on its very first `on_quote` callback!
+            // Because `activation_gate` stays `PENDING` until atomic commit, handover MUST succeed
+            // cleanly (never split-brain `Err` with a resting order!), and the startup order then
+            // flushes post-handover on the next replay frame!
+            let workdir = tempfile::tempdir().unwrap();
+            let strat_dir = workdir.path().join("strategies");
+            std::fs::create_dir_all(&strat_dir).unwrap();
+            std::fs::create_dir_all(workdir.path().join("indicators")).unwrap();
+            std::fs::write(
+                strat_dir.join("startup_order_then_quote_fault.ts"),
+                r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.trade.limit({ side: "BUY", amount: "0.01", price: "50000.0", tif: "gtc" });
+  },
+  on_quote() {
+    throw new Error("post-handover first-frame fault");
+  },
+});
+"#,
+            )
+            .unwrap();
+
+            let exe = env::current_exe().unwrap();
+            let runner_name = format!("velo-runner{}", env::consts::EXE_SUFFIX);
+            let runner_bin = exe
+                .ancestors()
+                .find_map(|dir| {
+                    let candidate = dir.join(&runner_name);
+                    candidate.is_file().then_some(candidate)
+                })
+                .expect("built velo-runner binary in target directory");
+
+            let src_run_id = "atomic-src-1".to_owned();
+            let src_initial = StrategyStatus {
+                name: "atomic_src".into(),
+                instrument_id: Some(instrument_id),
+                run_id: src_run_id.clone(),
+                version: "v1".into(),
+                state: StrategyState::Running,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 0,
+                candle_interval: None,
+                recent_logs: Vec::new(),
+                last_error: None,
+                param_version: 1,
+                params: BTreeMap::new(),
+                param_schema: BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 1,
+            };
+            let (src_status_tx, src_status_rx) = watch::channel(src_initial);
+            let (src_cmd_tx, mut src_cmd_rx) = mpsc::channel::<Control>(8);
+            let src_status_task = src_status_tx.clone();
+            let src_sup_task = tokio::task::spawn_local(async move {
+                while let Some(ctrl) = src_cmd_rx.recv().await {
+                    match ctrl {
+                        Control::FreezeForHandover { reply, .. } => {
+                            src_status_task.send_modify(|s| s.state = StrategyState::Paused);
+                            let _ = reply.send(Ok(src_status_task.borrow().clone()));
+                        }
+                        Control::Lifecycle {
+                            action: ControlAction::Stop,
+                            reply,
+                        } => {
+                            src_status_task.send_modify(|s| s.state = StrategyState::Stopped);
+                            let _ = reply.send(Ok(src_status_task.borrow().clone()));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            {
+                let mut runs = supervisor.runs.lock().await;
+                runs.entries.push_front(ManagedRun {
+                    started: 1,
+                    candle_interval: None,
+                    workdir: Some(workdir.path().to_path_buf()),
+                    epoch_gate: Arc::new(AtomicU64::new(1)),
+                    status: src_status_rx,
+                    commands: src_cmd_tx,
+                    shutdown: None,
+                    supervisor: Some(src_sup_task),
+                });
+            }
+
+            let ho_ok = supervisor
+                .handover_with_options(
+                    &src_run_id,
+                    "startup_order_then_quote_fault",
+                    None,
+                    Some(workdir.path()),
+                    Some(runner_bin),
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ho_ok.from_run_id, src_run_id);
+
+            // Resume replay so frames 2..5 advance after handover commits!
+            jobs.handle_replay(&ReplayCommand::Resume).await.unwrap();
+
+            // Wait for replay to finish all frames.
+            for _ in 0..100 {
+                let st = jobs
+                    .handle_replay(&ReplayCommand::Status { watch: false })
+                    .await
+                    .unwrap();
+                if matches!(
+                    st.state,
+                    velo_command::protocol::ReplayState::Completed
+                        | velo_command::protocol::ReplayState::Stopped
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Part A failed target MUST have never stepped and submitted ZERO orders!
+            assert!(!failed_stepped.load(Ordering::SeqCst));
+            let snap = jobs.latest_snapshot().await;
+            assert!(
+                snap.orders
+                    .iter()
+                    .all(|o| o.client_order_id.map(|c| c.to_string()).as_deref()
+                        != Some("ATOMIC-COMMIT-FAIL-START")),
+                "failed pre-commit target must submit 0 orders, got {:?}",
+                snap.orders
+            );
+            // Part B atomically-committed target flushed its startup order cleanly post-handover!
+            assert!(
+                !snap.orders.is_empty(),
+                "committed handover target must flush its startup order on subsequent frames"
             );
         }));
     }

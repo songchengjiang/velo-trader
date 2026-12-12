@@ -113,6 +113,7 @@ pub struct MountedBacktestStrategy {
     pub strategy_id: StrategyId,
     pub handler: MountedHandler,
     pub telemetry: BridgeTelemetry,
+    pub activation_gate: MountActivationGate,
 }
 
 /// Configuration for starting a [`BacktestHost`] run.
@@ -155,7 +156,6 @@ pub enum BacktestControl {
     },
     AttachStrategy {
         strategy: MountedBacktestStrategy,
-        activation_gate: MountActivationGate,
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
     PollStrategyControls {
@@ -355,25 +355,24 @@ impl BacktestHostHandle {
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
-        self.attach_strategy_with_gate(strategy, MountActivationGate::committed())
-            .await
-    }
-
-    pub async fn attach_strategy_with_gate(
-        &self,
-        strategy: MountedBacktestStrategy,
-        activation_gate: MountActivationGate,
-    ) -> Result<(), CommandError> {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(BacktestControl::AttachStrategy {
                 strategy,
-                activation_gate,
                 reply: tx,
             })
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
         rx.await
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
+    pub async fn attach_strategy_with_gate(
+        &self,
+        mut strategy: MountedBacktestStrategy,
+        activation_gate: MountActivationGate,
+    ) -> Result<(), CommandError> {
+        strategy.activation_gate = activation_gate;
+        self.attach_strategy(strategy).await
     }
 
     /// Enqueues a best-effort non-blocking detach for `strategy_id` (used when an `attach_strategy`
@@ -501,6 +500,16 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut mounted_strategy_ids = Vec::with_capacity(cfg.strategies.len());
     let mut strategies_iter = cfg.strategies.into_iter();
     while let Some(strat) = strategies_iter.next() {
+        if strat.activation_gate.is_cancelled() {
+            match strat.handler {
+                MountedHandler::Factory(factory) => factory.abort_startup(),
+                MountedHandler::Ready { mut handler, .. } => {
+                    handler.on_finish_with_context(Vec::new(), Vec::new());
+                }
+            }
+            continue;
+        }
+        let activation_gate = strat.activation_gate;
         let built = match strat.handler {
             MountedHandler::Ready {
                 subscriptions,
@@ -513,13 +522,14 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         };
         let mount_res: anyhow::Result<()> = match built {
             Ok((handler, subscriptions)) => {
-                let bridge = VeloStrategyBridge::new_backtest(
+                let bridge = VeloStrategyBridge::new_backtest_with_activation_gate(
                     strat.strategy_id,
                     subscriptions,
                     handler,
                     cfg.latency_ms,
                     cfg.risk_gate.clone(),
                     strat.telemetry.clone(),
+                    activation_gate,
                 );
                 engine.add_strategy(bridge).map(|()| {
                     telemetries.push(strat.telemetry);
@@ -715,11 +725,8 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             was_stopped = true;
                             stopped_reply = Some(reply);
                         }
-                        BacktestControl::AttachStrategy {
-                            strategy,
-                            activation_gate,
-                            reply,
-                        } => {
+                        BacktestControl::AttachStrategy { strategy, reply } => {
+                            let activation_gate = strategy.activation_gate.clone();
                             if activation_gate.is_cancelled() {
                                 drop(strategy);
                                 let _ = reply.send(Err(CommandError::new(

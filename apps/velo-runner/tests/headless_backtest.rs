@@ -585,6 +585,7 @@ export default {
                 strategy_id: StrategyId::from("VELO-BT-CANCEL"),
                 handler: MountedHandler::Factory(Box::new(factory)),
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velo_engine::bridge::MountActivationGate::committed(),
             }],
         },
         Arc::clone(&stop_flag),

@@ -1524,6 +1524,7 @@ export default VeloStrategy({
                     handler: Box::new(sub_handler),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velo_engine::bridge::MountActivationGate::committed(),
             }],
         },
     )

@@ -182,6 +182,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                     }),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             })
             .await
             .unwrap();
@@ -359,6 +360,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                     }),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             })
             .await
             .unwrap();
