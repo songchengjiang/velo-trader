@@ -4495,8 +4495,7 @@ mod hot_swap_tests {
         );
     }
 
-    #[test]
-    fn hot_swap_slow_nuke_returns_in_progress_report_over_ipc_and_completes_in_background() {
+    fn run_slow_nuke_ipc_scenario(ns_prefix: &str, inject_terminal_sqlite_failure: bool) {
         use futures_util::{SinkExt, StreamExt};
         use rust_decimal::Decimal;
         use serde_json::{Value, json};
@@ -4518,7 +4517,7 @@ mod hot_swap_tests {
         let local = LocalSet::new();
         rt.block_on(local.run_until(async {
             let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("slow-nuke-ipc.sqlite3");
+            let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
 
             struct SlowNukeVenue {
                 btc_szi: std::sync::Mutex<Decimal>,
@@ -4981,7 +4980,7 @@ mod hot_swap_tests {
                 Some(exit_tx),
             ));
 
-            let ns = next_ns("slow-nuke-ipc");
+            let ns = next_ns(ns_prefix);
             let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
             let reporter = Reporter::start().unwrap();
@@ -5067,42 +5066,134 @@ mod hot_swap_tests {
                 dup_err.message
             );
 
-            // 3. Release the slow clearinghouse sweep -> background nuke closes the BTC position
-            //    and `query status` surfaces the SAME `task_id` in `CompletedLatched`!
-            venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
-            venue_state.ch_release.notify_waiters();
-
-            timeout(Duration::from_secs(10), async {
-                loop {
-                    let Reply::CommandResult { result, .. } =
-                        send_ipc_cmd(&endpoint, "query status").await
-                    else {
-                        panic!("expected query status ok");
-                    };
-                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
-                        && let Some(nuke) = st.nuke_task
-                        && nuke.task_id == in_progress_report.task_id
-                        && nuke.state == NukeTaskState::CompletedLatched
-                    {
-                        assert_eq!(st.state, RecoveryState::Ready);
-                        assert!(nuke.latched);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+            if inject_terminal_sqlite_failure {
+                // Inject a SQLite trigger that rejects terminal `nuke_tasks` updates (matching
+                // `step_06.rs`'s regression 13 trigger) AFTER the caller has already detached!
+                {
+                    let conn = rusqlite::Connection::open(&db_path).expect("open nuke sqlite db");
+                    conn.execute_batch(
+                        "CREATE TRIGGER reject_detached_terminal_nuke
+                         BEFORE UPDATE ON nuke_tasks
+                         WHEN NEW.state IN ('completed_latched', 'halted_for_manual_review')
+                         BEGIN
+                             SELECT RAISE(ABORT, 'simulated detached terminal nuke_tasks write rejection');
+                         END;",
+                    )
+                    .expect("install detached terminal rejection trigger");
                 }
-            })
-            .await
-            .expect("background nuke did not reach CompletedLatched in query status");
 
-            assert!(
-                venue_state.btc_szi.lock().unwrap().is_zero(),
-                "background force-close-all nuke must close the venue BTC position"
-            );
+                // 3. Release clearinghouseState -> background worker hits terminal write rejection,
+                //    exits, and MUST surface `HaltedForManualReview` + failure diagnostic in
+                //    `query status` while leaving the durable in-progress checkpoint untouched in
+                //    SQLite and rejecting `resume` with `nuke_recovery_required`!
+                venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                venue_state.ch_release.notify_waiters();
 
-            // 4. Explicit `resume` now succeeds cleanly!
-            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "resume").await else {
-                panic!("explicit resume must succeed once background nuke reaches CompletedLatched");
-            };
+                timeout(Duration::from_secs(10), async {
+                    loop {
+                        let Reply::CommandResult { result, .. } =
+                            send_ipc_cmd(&endpoint, "query status").await
+                        else {
+                            panic!("expected query status ok");
+                        };
+                        if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                            && let Some(nuke) = st.nuke_task
+                            && nuke.task_id == in_progress_report.task_id
+                            && nuke.state == NukeTaskState::HaltedForManualReview
+                        {
+                            assert!(nuke.latched, "account must remain latched: {nuke:?}");
+                            assert!(
+                                nuke.failure_reasons.iter().any(|r| {
+                                    r.contains("Background nuke task stopped with error")
+                                        && r.contains("restart velod to recover")
+                                }),
+                                "expected explicit detached failure diagnostic in query status: {:?}",
+                                nuke.failure_reasons
+                            );
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("detached background nuke failure did not surface HaltedForManualReview in query status");
+
+                // SQLite MUST still hold the untouched durable in-progress checkpoint!
+                let persisted_state: String = {
+                    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                    conn.query_row(
+                        "SELECT state FROM nuke_tasks WHERE task_id = ?1",
+                        [&in_progress_report.task_id],
+                        |row| row.get(0),
+                    )
+                    .expect("durable nuke_tasks row must exist")
+                };
+                assert!(
+                    !matches!(
+                        persisted_state.as_str(),
+                        "completed_latched" | "halted_for_manual_review"
+                    ),
+                    "SQLite checkpoint must stay at durable in-progress phase, got {persisted_state}"
+                );
+
+                // `resume` MUST fail closed with `nuke_recovery_required` citing the stopped task
+                // and restart/manual-review guidance!
+                let Reply::CommandError { error: rec_err } =
+                    send_ipc_cmd(&endpoint, "resume").await
+                else {
+                    panic!("resume must fail closed with nuke_recovery_required after detached failure");
+                };
+                assert_eq!(rec_err.code, "nuke_recovery_required", "{rec_err}");
+                assert!(
+                    rec_err.message.contains(&in_progress_report.task_id),
+                    "nuke_recovery_required must cite task_id: {}",
+                    rec_err.message
+                );
+                assert!(
+                    rec_err.message.contains("restart velod to recover"),
+                    "nuke_recovery_required must instruct operator to restart/inspect: {}",
+                    rec_err.message
+                );
+            } else {
+                // 3. Release the slow clearinghouse sweep -> background nuke closes the BTC position
+                //    and `query status` surfaces the SAME `task_id` in `CompletedLatched`!
+                venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                venue_state.ch_release.notify_waiters();
+
+                timeout(Duration::from_secs(10), async {
+                    loop {
+                        let Reply::CommandResult { result, .. } =
+                            send_ipc_cmd(&endpoint, "query status").await
+                        else {
+                            panic!("expected query status ok");
+                        };
+                        if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                            && let Some(nuke) = st.nuke_task
+                            && nuke.task_id == in_progress_report.task_id
+                            && nuke.state == NukeTaskState::CompletedLatched
+                        {
+                            assert_eq!(st.state, RecoveryState::Ready);
+                            assert!(nuke.latched);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("background nuke did not reach CompletedLatched in query status");
+
+                assert!(
+                    venue_state.btc_szi.lock().unwrap().is_zero(),
+                    "background force-close-all nuke must close the venue BTC position"
+                );
+
+                // 4. Explicit `resume` now succeeds cleanly!
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "resume").await else {
+                    panic!(
+                        "explicit resume must succeed once background nuke reaches CompletedLatched"
+                    );
+                };
+            }
 
             send_shutdown(&endpoint).await;
             timeout(Duration::from_secs(5), server)
@@ -5114,5 +5205,15 @@ mod hot_swap_tests {
             http_task.abort();
             ws_task.abort();
         }));
+    }
+
+    #[test]
+    fn hot_swap_slow_nuke_returns_in_progress_report_over_ipc_and_completes_in_background() {
+        run_slow_nuke_ipc_scenario("slow-nuke-ipc", false);
+    }
+
+    #[test]
+    fn hot_swap_slow_nuke_detached_terminal_write_failure_surfaces_status_and_requires_recovery() {
+        run_slow_nuke_ipc_scenario("slow-nuke-detached-fail", true);
     }
 }

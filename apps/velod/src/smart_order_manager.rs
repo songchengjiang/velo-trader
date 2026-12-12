@@ -1195,9 +1195,14 @@ impl SmartOrderManager {
         let now_ms = self.now_ms();
         let current_owner_epoch = ctx.owner_epoch();
         let settings = ctx.risk_gate.settings();
-        let hard_account_halt = settings.paused
-            || ctx.is_nuke_in_progress()
-            || ctx.risk_gate.restored_reconcile_required();
+        let active_nuke_latch = ctx
+            .nuke_state
+            .latest_report()
+            .is_some_and(|report| report.latched);
+        let hard_account_halt = ctx.is_nuke_in_progress()
+            || ctx.risk_gate.restored_reconcile_required()
+            || active_nuke_latch;
+        let reversible_operator_pause = settings.paused && !hard_account_halt;
         let pending_intent_cids: HashSet<ClientOrderId> = ctx
             .intent_db
             .as_ref()
@@ -1235,15 +1240,42 @@ impl SmartOrderManager {
                 continue;
             }
 
-            if hard_account_halt || parent.status != SmartOrderStatus::Active {
+            if hard_account_halt {
                 let reason = if ctx.is_nuke_in_progress() {
                     "Halted after startup reconciliation: emergency nuke in progress".to_owned()
                 } else if ctx.risk_gate.restored_reconcile_required() {
                     "Halted after startup reconciliation: post-restore reconciliation required"
                         .to_owned()
                 } else {
-                    "Halted after startup reconciliation: account is paused/latched".to_owned()
+                    "Halted after startup reconciliation: emergency nuke latch is active".to_owned()
                 };
+                let _ = parent.halt(now_ms, reason);
+                self.reconcile_halted_parent_on_recovery(
+                    ctx,
+                    parent,
+                    true,
+                    &pending_intent_cids,
+                    now_ms,
+                    &mut cancels_to_redrive,
+                );
+                continue;
+            }
+
+            if reversible_operator_pause || parent.status == SmartOrderStatus::Paused {
+                // Reversible operator `halt` without a hard nuke/restore/epoch halt: keep the
+                // parent parked (and its resting child untouched) until `Action::Resume` clears
+                // `paused = false` and re-invokes `complete_deferred_startup_recovery`.
+                let mut st = self.state.borrow_mut();
+                st.awaiting_startup_reconcile.insert(parent_id.clone());
+                st.parents.insert(parent_id, parent);
+                continue;
+            }
+
+            if parent.status != SmartOrderStatus::Active {
+                let reason = format!(
+                    "Halted after startup reconciliation: unexpected status {:?}",
+                    parent.status
+                );
                 let _ = parent.halt(now_ms, reason);
                 self.reconcile_halted_parent_on_recovery(
                     ctx,

@@ -128,6 +128,7 @@ pub(crate) struct NukeManagerState {
     latest_report: RefCell<Option<NukeReport>>,
     in_progress: Cell<bool>,
     background_task: RefCell<Option<tokio::task::AbortHandle>>,
+    detached_failure: RefCell<Option<String>>,
 }
 
 impl NukeManagerState {
@@ -173,6 +174,35 @@ impl NukeManagerState {
     pub(crate) fn abort_background_task(&self) {
         if let Some(handle) = self.background_task.borrow_mut().take() {
             handle.abort();
+        }
+    }
+
+    pub(crate) fn detached_failure(&self) -> Option<String> {
+        self.detached_failure.borrow().clone()
+    }
+
+    pub(crate) fn clear_detached_failure(&self) {
+        *self.detached_failure.borrow_mut() = None;
+    }
+
+    /// Surfaces an error from a detached background nuke task in memory while keeping the
+    /// durable in-progress checkpoint in SQLite untouched and the fail-closed latch armed.
+    pub(crate) fn record_detached_failure(&self, err: &CommandError) {
+        let summary = format!("{}: {}", err.code, err.message);
+        *self.detached_failure.borrow_mut() = Some(summary);
+        if let Some(report) = self.latest_report.borrow_mut().as_mut() {
+            let prior_state = report.state;
+            report.state = NukeTaskState::HaltedForManualReview;
+            report.latched = true;
+            report.verified_at_ms = None;
+            report.updated_at_ms = now_ms();
+            push_unique(
+                &mut report.failure_reasons,
+                format!(
+                    "Background nuke task stopped with error ({}): {}; durable checkpoint ({prior_state:?}) remains in SQLite — restart velod to recover or inspect manually.",
+                    err.code, err.message
+                ),
+            );
         }
     }
 
@@ -365,6 +395,7 @@ impl<'a> NukeManager<'a> {
             return Err(self.nuke_in_progress_error());
         };
         let in_progress = OwnedInProgressGuard::enter(self.ctx.clone());
+        self.ctx.nuke_state.clear_detached_failure();
 
         self.ctx
             .risk_gate
@@ -383,7 +414,9 @@ impl<'a> NukeManager<'a> {
                 .run_task(task_report, instrument_scope, false)
                 .await;
             bg_ctx.nuke_state.clear_background_task();
-            let _ = done_tx.send(res);
+            if let Err(Err(ref err)) = done_tx.send(res) {
+                bg_ctx.nuke_state.record_detached_failure(err);
+            }
         });
         self.ctx
             .nuke_state
@@ -419,6 +452,7 @@ impl<'a> NukeManager<'a> {
     ) -> Result<NukeReport, CommandError> {
         let _lock = self.ctx.nuke_state.run_lock.lock().await;
         let _in_progress = InProgressGuard::enter(self.ctx);
+        self.ctx.nuke_state.clear_detached_failure();
         let report = self.build_initial_report(force_close_all, instrument_scope);
         self.run_task(report, instrument_scope, false).await
     }
@@ -455,6 +489,15 @@ impl<'a> NukeManager<'a> {
             match db.load_latest_nuke_task() {
                 Ok(Some(task)) => {
                     if task.state.is_in_progress() {
+                        if let Some(reason) = self.ctx.nuke_state.detached_failure() {
+                            return Err(CommandError::new(
+                                "nuke_recovery_required",
+                                format!(
+                                    "Emergency nuke task {} stopped before completion ({reason}); durable checkpoint ({:?}) remains in SQLite — restart velod to recover or inspect manually.",
+                                    task.task_id, task.state
+                                ),
+                            ));
+                        }
                         return Err(CommandError::new(
                             "nuke_in_progress",
                             "Cannot resume opening orders while an emergency nuke task is in progress.",
@@ -481,6 +524,15 @@ impl<'a> NukeManager<'a> {
         };
 
         if let Some(mut report) = latest_report {
+            if let Some(reason) = self.ctx.nuke_state.detached_failure() {
+                return Err(CommandError::new(
+                    "nuke_recovery_required",
+                    format!(
+                        "Emergency nuke task {} stopped before completion ({reason}); restart velod to recover or inspect manually.",
+                        report.task_id
+                    ),
+                ));
+            }
             if report.state.is_in_progress() {
                 return Err(CommandError::new(
                     "nuke_in_progress",
@@ -535,6 +587,7 @@ impl<'a> NukeManager<'a> {
 
         if latest.state.is_in_progress() {
             let _in_progress = InProgressGuard::enter(self.ctx);
+            self.ctx.nuke_state.clear_detached_failure();
             let mut report = match try_report_from_persisted(&latest, &expected_account) {
                 Ok(r) => r,
                 Err(reason) => {

@@ -135,6 +135,8 @@ struct MockVenueState {
     current_bid_ask: Mutex<(String, String)>,
     bbo_tx: tokio::sync::broadcast::Sender<Value>,
     twap_seen: std::sync::atomic::AtomicBool,
+    fail_twap_history: std::sync::atomic::AtomicBool,
+    twap_fail_count: AtomicU64,
     hold_post_twap_ch: std::sync::atomic::AtomicBool,
     release_ch: tokio::sync::Notify,
 }
@@ -154,6 +156,8 @@ impl MockVenueState {
             current_bid_ask: Mutex::new((bid.to_owned(), ask.to_owned())),
             bbo_tx,
             twap_seen: std::sync::atomic::AtomicBool::new(false),
+            fail_twap_history: std::sync::atomic::AtomicBool::new(false),
+            twap_fail_count: AtomicU64::new(0),
             hold_post_twap_ch: std::sync::atomic::AtomicBool::new(false),
             release_ch: tokio::sync::Notify::new(),
         })
@@ -375,6 +379,17 @@ async fn spawn_mock_http_server(
                         json!(list)
                     }
                     "twapHistory" => {
+                        if state.fail_twap_history.load(Ordering::SeqCst) {
+                            state.twap_fail_count.fetch_add(1, Ordering::SeqCst);
+                            let body = r#"{"error":"simulated twapHistory outage"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
                         state.twap_seen.store(true, Ordering::SeqCst);
                         json!([])
                     }
@@ -5278,6 +5293,232 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
                 reserved_in_gate >= Decimal::from(500),
                 "RiskAdmissionGate reservation must be rebuilt on Ready (got {reserved_in_gate})"
             );
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    }));
+}
+
+#[test]
+fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir
+            .path()
+            .join("resume_completes_reconcile_paused_chase.sqlite3");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let make_cfg = |trader: &str| LiveNodeHostConfig {
+            trader_id: TraderId::from(trader),
+            venue: Venue::from("HYPERLIQUID"),
+            venue_env: VenueEnvironment::Testnet,
+            account_id: AccountId::from("HYPERLIQUID-001"),
+            live_options: VenueLiveOptions {
+                environment: VenueEnvironment::Testnet,
+                account_id: Some(AccountId::from("HYPERLIQUID-001")),
+                connect_execution: true,
+                base_url_http: Some(format!("http://{http_addr}")),
+                base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                ..VenueLiveOptions::default()
+            },
+            credentials: Some(test_credentials()),
+            intent_db_path: Some(db_path.clone()),
+            preopened_intent_db: None,
+            max_order_notional: None,
+            max_market_exposure: Some(Decimal::from(30_000)),
+            clear_risk_limits: false,
+            defer_risk_limit_commit: false,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+        };
+
+        // Session 1: Persist an active opening Chase with a resting child order at 50000.0.
+        let parent_id = {
+            let host = LiveNodeHost::build(&registry, make_cfg("TRADER-RESREC-S1")).unwrap();
+            let state_s1 = Arc::clone(&state);
+            let captured_id = Rc::new(std::cell::RefCell::new(String::new()));
+            let captured_id_inner = Rc::clone(&captured_id);
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(5), async {
+                    while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("recovery_gate did not open in session 1");
+                let mgr = Rc::new(SmartOrderManager::new());
+                mgr.attach_context(&ctx);
+
+                let cmd = parse_command("chase buy 0.010 to 50100 for BTC").unwrap();
+                let res = ctx
+                    .execute_manual_command(&cmd, Some("BTC"))
+                    .await
+                    .expect("submit opening chase");
+                let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                    panic!("expected SmartOrder summary");
+                };
+                assert_eq!(summary.status, "active");
+                *captured_id_inner.borrow_mut() = summary.parent_id.clone();
+
+                timeout(Duration::from_secs(3), async {
+                    while state_s1.open_orders.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("resting chase child did not arrive on venue");
+
+                mgr.shutdown().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            captured_id.borrow().clone()
+        };
+        assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+        let original_oid = state.open_orders.lock().unwrap()[0].oid;
+
+        // Session 2: Initial startup reconciliation FAILS (`twapHistory` HTTP 500) so the watcher
+        // sleeps in backoff with `reconcile_lock` free. Operator runs `halt`, then `twapHistory`
+        // recovers, then operator runs `resume` — `Action::Resume` itself acquires `reconcile_lock`
+        // and completes reconciliation BEFORE `set_paused(false)`. The parked Chase parent MUST
+        // NOT be terminally halted or have its resting child canceled; it must stay `active`,
+        // rebuild its RiskAdmissionGate reservation, and re-peg cleanly on a BBO move!
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.fail_twap_history.store(true, Ordering::SeqCst);
+        state.twap_fail_count.store(0, Ordering::SeqCst);
+        state.received_actions.lock().unwrap().clear();
+
+        let host = LiveNodeHost::build(&registry, make_cfg("TRADER-RESREC-S2")).unwrap();
+        let state_s2 = Arc::clone(&state);
+        let pid = parent_id.clone();
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !ctx
+                    .recovery_gate
+                    .as_ref()
+                    .is_some_and(|g| g.state().ready)
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open in degraded mode after twapHistory failure");
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::WaitingForReconciliation
+            );
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            mgr.recover_from_db().await.unwrap();
+
+            // Wait until the watcher has failed multiple times and entered the 1s-2s retry
+            // backoff so `reconcile_lock` is guaranteed free when `Action::Resume` runs.
+            timeout(Duration::from_secs(5), async {
+                while state_s2.twap_fail_count.load(Ordering::SeqCst) < 3 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("watcher did not enter retry backoff after twapHistory outage");
+
+            // 1. Run `Action::Halt` while parked in `WaitingForReconciliation`.
+            let halt_cmd = parse_command("halt").unwrap();
+            ctx.execute_manual_command(&halt_cmd, None)
+                .await
+                .expect("halt must succeed");
+            let paused = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == pid)
+                .expect("parked parent must exist");
+            assert_eq!(paused.status, "paused");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
+            assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
+
+            // 2. Restore `twapHistory` and immediately run `Action::Resume` — `Action::Resume`
+            //    acquires `reconcile_lock`, completes venue reconciliation while `paused == true`,
+            //    preserves the parked `Paused` parent, then clears `paused` and restores it!
+            state_s2.fail_twap_history.store(false, Ordering::SeqCst);
+            let resume_cmd = parse_command("resume").unwrap();
+            ctx.execute_manual_command(&resume_cmd, None)
+                .await
+                .expect("resume completing reconciliation must succeed");
+
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::Ready,
+                "Action::Resume must have completed venue reconciliation cleanly"
+            );
+            assert!(
+                state_s2.twap_seen.load(Ordering::SeqCst),
+                "twapHistory must have succeeded during Action::Resume"
+            );
+            let after_resume = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == pid)
+                .expect("parent must still exist");
+            assert_eq!(
+                after_resume.status, "active",
+                "parked Chase must NOT be halted when Action::Resume completes reconciliation: {after_resume:?}"
+            );
+            assert_eq!(
+                state_s2.open_orders.lock().unwrap().len(),
+                1,
+                "resting child must NOT have been canceled"
+            );
+
+            let empty_cache = nautilus_common::cache::Cache::default();
+            let reserved_in_gate = ctx
+                .risk_gate
+                .parent_algo_reserved_exposure(&empty_cache, btc_id);
+            assert!(
+                reserved_in_gate >= Decimal::from(500),
+                "RiskAdmissionGate parent reservation must be rebuilt immediately on resume (got {reserved_in_gate})"
+            );
+
+            // 3. Push a moved BBO tick and confirm the resumed Chase re-pegs cleanly to 50020!
+            state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_007_000);
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let orders = state_s2.open_orders.lock().unwrap();
+                    if orders.len() == 1 && orders[0].limit_px == "50020" {
+                        break;
+                    }
+                    drop(orders);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("Chase preserved across resume-driven reconciliation did not re-peg to 50020");
 
             mgr.shutdown().await;
             Ok(())

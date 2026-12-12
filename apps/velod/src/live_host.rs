@@ -1860,6 +1860,9 @@ impl LiveNodeContext {
                 self.nuke_state.sync_latched_flag(false);
                 if let Some(mgr) = self.smart_order_manager() {
                     mgr.on_resume();
+                    if !self.risk_gate.account_reconcile_blocking() {
+                        mgr.complete_deferred_startup_recovery(self);
+                    }
                 }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
