@@ -4,23 +4,36 @@
 //! Zero direct Hyperliquid coupling: interacts solely through [`LiveNodeContext`],
 //! [`BacktestJobManager`], and [`VeloStrategySupervisor`].
 
-use std::{future::Future, io, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+    io,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
+use rust_decimal::Decimal;
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Semaphore, mpsc, watch},
     time::timeout,
 };
 use velo_command::{
     dsl::{Action, CompiledCommand, StrategyCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, ControlRequest,
-        DaemonInfo, Environment, ExchangeResult, InstrumentPage, IpcRequest, Reply, Request,
+        AccountConnectionStatus, CancelBatchResult, CancelBatchStatus, CommandError, CommandResult,
+        ControlRequest, DaemonInfo, Environment, ExchangeResult, InstrumentPage, IpcRequest, Reply,
+        Request,
     },
 };
+use velo_venues::{BookFeedMode, VenueCredentials};
 
-use velod::live_host::{LiveNodeContext, instrument_to_info};
+use velod::{
+    intent_db::VeloIntentDatabase,
+    live_host::{HostedLiveNode, LiveNodeContext, LiveNodeHost, instrument_to_info},
+};
 
 use crate::{
     replay_manager::ReplayJobManager,
@@ -37,13 +50,661 @@ const MAX_CANCEL_MESSAGE_BYTES: usize = 400;
 #[cfg(test)]
 mod tests;
 
+/// Live `LiveNodeContext` slot shared between IPC dispatch and `VeloStrategySupervisor`
+/// so hot-swap transitions drop every clone of the old `LiveNodeContext` before rebuilding.
+#[derive(Clone)]
+pub struct LiveBackendSlot {
+    pub ctx: LiveNodeContext,
+    pub execute_enabled: bool,
+    pub ws_action_inflight: Option<usize>,
+}
+
+#[derive(Clone)]
+pub enum LiveSlotState {
+    Ready(Box<LiveBackendSlot>),
+    Transitioning,
+    Unavailable(String),
+}
+
+pub type SharedLiveState = Rc<RefCell<LiveSlotState>>;
+
+pub fn new_shared_live_state(
+    ctx: LiveNodeContext,
+    execute_enabled: bool,
+    ws_action_inflight: Option<usize>,
+) -> SharedLiveState {
+    Rc::new(RefCell::new(LiveSlotState::Ready(Box::new(
+        LiveBackendSlot {
+            ctx,
+            execute_enabled,
+            ws_action_inflight,
+        },
+    ))))
+}
+
+/// Startup execution presets applied when `connect` activates live trading (overridable inline).
+#[derive(Clone, Debug)]
+pub struct LiveConnectionPresets {
+    pub ws_action_inflight: usize,
+    pub max_order_notional: Option<Decimal>,
+    pub max_market_exposure: Option<Decimal>,
+    pub clear_risk_limits: bool,
+    pub max_order_submit_rate: String,
+    pub max_order_modify_rate: String,
+    pub book_feed: BookFeedMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveHostBuildRequest {
+    pub environment: Environment,
+    pub connect_execution: bool,
+    pub credentials: Option<VenueCredentials>,
+    pub preopened_intent_db: Option<VeloIntentDatabase>,
+    pub ws_action_inflight: usize,
+    pub max_order_notional: Option<Decimal>,
+    pub max_market_exposure: Option<Decimal>,
+    pub clear_risk_limits: bool,
+    pub defer_risk_limit_commit: bool,
+    pub max_order_submit_rate: String,
+    pub max_order_modify_rate: String,
+    pub book_feed: BookFeedMode,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectOverrides {
+    pub max_order_notional: Option<Decimal>,
+    pub max_market_exposure: Option<Decimal>,
+    pub clear_risk_limits: bool,
+    pub ws_action_inflight: Option<u16>,
+}
+
+/// Injectable builder & pre-validator for single-process in-place `LiveNodeHost` hot-swap.
+pub trait LiveHostFactory {
+    fn load_credentials(&self, environment: Environment) -> Result<VenueCredentials, CommandError>;
+    fn open_intent_db(
+        &self,
+        environment: Environment,
+    ) -> Result<Option<VeloIntentDatabase>, CommandError>;
+    fn build_host(&self, request: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError>;
+    fn startup_timeout(&self) -> Duration {
+        Duration::from_secs(20)
+    }
+}
+
+enum StartHostFailure {
+    Shutdown,
+    Failed(CommandError),
+}
+
+/// Coordinates single-flight, atomic, fail-closed `connect` / `disconnect` `LiveNodeHost` swaps
+/// on the single-threaded `LocalSet` without rebinding `LocalListener` or dropping client sessions.
+pub struct LiveHotSwapController {
+    environment: Environment,
+    presets: LiveConnectionPresets,
+    factory: Box<dyn LiveHostFactory>,
+    state: SharedLiveState,
+    active_host: RefCell<Option<HostedLiveNode>>,
+    unexpected_exit_tx: Option<mpsc::UnboundedSender<anyhow::Result<()>>>,
+    transition_lock: tokio::sync::Mutex<()>,
+    risk_presets_consumed: Cell<bool>,
+}
+
+impl LiveHotSwapController {
+    pub fn new(
+        environment: Environment,
+        presets: LiveConnectionPresets,
+        factory: Box<dyn LiveHostFactory>,
+        state: SharedLiveState,
+        initial_host: HostedLiveNode,
+        unexpected_exit_tx: Option<mpsc::UnboundedSender<anyhow::Result<()>>>,
+    ) -> Self {
+        Self {
+            environment,
+            presets,
+            factory,
+            state,
+            active_host: RefCell::new(Some(initial_host)),
+            unexpected_exit_tx,
+            transition_lock: tokio::sync::Mutex::new(()),
+            risk_presets_consumed: Cell::new(false),
+        }
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.transition_lock.try_lock().is_err()
+    }
+
+    /// Stops and disposes the currently active `HostedLiveNode` during daemon shutdown.
+    pub async fn shutdown_active_host(&self) -> anyhow::Result<()> {
+        *self.state.borrow_mut() = LiveSlotState::Transitioning;
+        let host = self.active_host.borrow_mut().take();
+        if let Some(host) = host {
+            host.stop_and_dispose().await
+        } else {
+            Ok(())
+        }
+    }
+
+    fn readonly_build_request(&self) -> LiveHostBuildRequest {
+        LiveHostBuildRequest {
+            environment: self.environment,
+            connect_execution: false,
+            credentials: None,
+            preopened_intent_db: None,
+            ws_action_inflight: self.presets.ws_action_inflight,
+            max_order_notional: None,
+            max_market_exposure: None,
+            clear_risk_limits: false,
+            defer_risk_limit_commit: false,
+            max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
+            max_order_modify_rate: self.presets.max_order_modify_rate.clone(),
+            book_feed: self.presets.book_feed,
+        }
+    }
+
+    fn execution_init_error_code(&self) -> &'static str {
+        match self.environment {
+            Environment::Testnet => "testnet_execution_init_failed",
+            Environment::Mainnet => "mainnet_execution_init_failed",
+            _ => "execution_init_failed",
+        }
+    }
+
+    async fn start_replacement_host(
+        &self,
+        req: LiveHostBuildRequest,
+        err_code: &'static str,
+        supervisor: &Rc<VeloStrategySupervisor>,
+        stop_accepting: &mut watch::Receiver<()>,
+    ) -> Result<(LiveNodeContext, HostedLiveNode), StartHostFailure> {
+        let host = self
+            .factory
+            .build_host(req)
+            .map_err(StartHostFailure::Failed)?;
+        let (ctx, mut hosted) = host.spawn_hosted(self.unexpected_exit_tx.clone());
+        register_supervisor_emergency_participant(&ctx, supervisor);
+        let wait_res = tokio::select! {
+            biased;
+            () = wait_stop_accepting(stop_accepting) => {
+                drop(ctx);
+                let _ = hosted.stop_and_dispose().await;
+                return Err(StartHostFailure::Shutdown);
+            }
+            res = hosted.wait_until_ready(&ctx, self.factory.startup_timeout()) => res,
+        };
+        match wait_res {
+            Ok(()) => {
+                if let Err(err) = ctx.risk_gate.commit_staged_risk_limits() {
+                    drop(ctx);
+                    let _ = hosted.stop_and_dispose().await;
+                    return Err(StartHostFailure::Failed(CommandError::new(
+                        err_code,
+                        format!("failed to commit risk limits to intent database: {err}"),
+                    )));
+                }
+                Ok((ctx, hosted))
+            }
+            Err(err) => {
+                drop(ctx);
+                let _ = hosted.stop_and_dispose().await;
+                Err(StartHostFailure::Failed(CommandError::new(
+                    err_code,
+                    err.to_string(),
+                )))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect(
+        &self,
+        overrides: ConnectOverrides,
+        supervisor: &Rc<VeloStrategySupervisor>,
+        command_permits: &Semaphore,
+        daemon_info: &RefCell<DaemonInfo>,
+        reports: &Reports,
+        stop_accepting: &mut watch::Receiver<()>,
+    ) -> Result<AccountConnectionStatus, CommandError> {
+        // 1. Single-flight transition guard BEFORE draining command permits (deadlock prevention).
+        let Ok(_transition_guard) = self.transition_lock.try_lock() else {
+            return Err(CommandError::new(
+                "transition_in_progress",
+                "A connect/disconnect transition is already in progress; retry shortly",
+            ));
+        };
+
+        // 2. Idempotency check BEFORE touching the running host.
+        {
+            let guard = self.state.borrow();
+            if let LiveSlotState::Ready(slot) = &*guard
+                && slot.execute_enabled
+            {
+                let active_settings = slot.ctx.risk_gate.settings();
+                let active_ws = slot
+                    .ws_action_inflight
+                    .unwrap_or(self.presets.ws_action_inflight);
+                let conflict = (overrides.clear_risk_limits
+                    && (active_settings.max_order_notional.is_some()
+                        || active_settings.max_market_exposure.is_some()))
+                    || overrides
+                        .max_order_notional
+                        .is_some_and(|v| active_settings.max_order_notional != Some(v))
+                    || overrides
+                        .max_market_exposure
+                        .is_some_and(|v| active_settings.max_market_exposure != Some(v))
+                    || overrides
+                        .ws_action_inflight
+                        .is_some_and(|v| active_ws != usize::from(v));
+                if conflict {
+                    return Err(CommandError::new(
+                        "already_connected",
+                        "Live execution is already connected with different risk or ws-inflight settings; run `disconnect` first before reconnecting with new overrides.",
+                    ));
+                }
+                return Ok(AccountConnectionStatus {
+                    environment: self.environment,
+                    connected: true,
+                    already_in_state: true,
+                    account_id: Some(slot.ctx.account_id.to_string()),
+                    max_order_notional: active_settings.max_order_notional,
+                    max_market_exposure: active_settings.max_market_exposure,
+                    ws_action_inflight: Some(active_ws),
+                    db: slot.ctx.db_health(),
+                });
+            }
+        }
+
+        // 3. Fail-closed active strategy check BEFORE stopping read-only host.
+        if supervisor.has_active_runs().await {
+            return Err(CommandError::new(
+                "active_strategies_present",
+                "Active strategies are running; stop them with `strat stop *` before running `connect`.",
+            ));
+        }
+
+        // 4. Pre-validate credentials & open/lock/validate intent DB BEFORE stopping read-only host.
+        let credentials = self.factory.load_credentials(self.environment)?;
+        let preopened_intent_db = self.factory.open_intent_db(self.environment)?;
+        if let Some(db) = &preopened_intent_db {
+            let code = self.execution_init_error_code();
+            db.load_risk_settings().map_err(|err| {
+                CommandError::new(
+                    code,
+                    format!("failed to read persisted risk settings: {err}"),
+                )
+            })?;
+            db.load_latest_nuke_task().map_err(|err| {
+                CommandError::new(
+                    code,
+                    format!("failed to read persisted emergency stop state: {err}"),
+                )
+            })?;
+        }
+
+        // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
+        let effective_ws = overrides
+            .ws_action_inflight
+            .map(usize::from)
+            .unwrap_or(self.presets.ws_action_inflight);
+        let presets_pending = !self.risk_presets_consumed.get();
+        let (effective_clear, effective_notional, effective_exposure) = if overrides
+            .clear_risk_limits
+        {
+            (true, None, None)
+        } else if overrides.max_order_notional.is_some() || overrides.max_market_exposure.is_some()
+        {
+            if presets_pending {
+                (
+                    false,
+                    overrides
+                        .max_order_notional
+                        .or(self.presets.max_order_notional),
+                    overrides
+                        .max_market_exposure
+                        .or(self.presets.max_market_exposure),
+                )
+            } else {
+                (
+                    false,
+                    overrides.max_order_notional,
+                    overrides.max_market_exposure,
+                )
+            }
+        } else if presets_pending {
+            if self.presets.clear_risk_limits {
+                (true, None, None)
+            } else {
+                (
+                    false,
+                    self.presets.max_order_notional,
+                    self.presets.max_market_exposure,
+                )
+            }
+        } else {
+            (false, None, None)
+        };
+
+        // 5. Drain all other in-flight DSL commands (control requests stay unblocked).
+        let _drain_permits = tokio::select! {
+            biased;
+            () = wait_stop_accepting(stop_accepting) => {
+                return Err(CommandError::new("shutting_down", "velod is shutting down"));
+            }
+            permits = command_permits.acquire_many((MAX_CONNECTIONS - 1) as u32) => {
+                permits.map_err(|_| CommandError::new("internal", "command semaphore closed"))?
+            }
+        };
+
+        // 6. Re-verify no active strategies started while draining.
+        if supervisor.has_active_runs().await {
+            return Err(CommandError::new(
+                "active_strategies_present",
+                "Active strategies are running; stop them with `strat stop *` before running `connect`.",
+            ));
+        }
+
+        // 7. Enter Transitioning, stop & dispose old LiveNodeHost (releases TLS + MessageBus).
+        *self.state.borrow_mut() = LiveSlotState::Transitioning;
+        let old_host = self.active_host.borrow_mut().take();
+        if let Some(old_host) = old_host {
+            let _ = old_host.stop_and_dispose().await;
+        }
+
+        // 8. Build & start execution LiveNodeHost (with fail-closed rollback to read-only on error).
+        let build_req = LiveHostBuildRequest {
+            environment: self.environment,
+            connect_execution: true,
+            credentials: Some(credentials),
+            preopened_intent_db,
+            ws_action_inflight: effective_ws,
+            max_order_notional: effective_notional,
+            max_market_exposure: effective_exposure,
+            clear_risk_limits: effective_clear,
+            defer_risk_limit_commit: true,
+            max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
+            max_order_modify_rate: self.presets.max_order_modify_rate.clone(),
+            book_feed: self.presets.book_feed,
+        };
+        let init_code = self.execution_init_error_code();
+        match self
+            .start_replacement_host(build_req, init_code, supervisor, stop_accepting)
+            .await
+        {
+            Ok((new_ctx, new_hosted)) => {
+                let settings = new_ctx.risk_gate.settings();
+                let db = new_ctx.db_health();
+                let account_id = new_ctx.account_id.to_string();
+
+                new_hosted.arm_unexpected_exit();
+                *self.active_host.borrow_mut() = Some(new_hosted);
+                *self.state.borrow_mut() = LiveSlotState::Ready(Box::new(LiveBackendSlot {
+                    ctx: new_ctx,
+                    execute_enabled: true,
+                    ws_action_inflight: Some(effective_ws),
+                }));
+                self.risk_presets_consumed.set(true);
+                {
+                    let mut info = daemon_info.borrow_mut();
+                    info.execute_enabled = true;
+                    info.ws_action_inflight = Some(effective_ws);
+                    info.max_order_notional = settings.max_order_notional;
+                    info.max_market_exposure = settings.max_market_exposure;
+                    info.db_health = db.clone();
+                }
+                let event = match self.environment {
+                    Environment::Mainnet => "mainnet_execution_ready",
+                    _ => "testnet_execution_ready",
+                };
+                reports.send(Report::Event(serde_json::json!({ "event": event })));
+
+                Ok(AccountConnectionStatus {
+                    environment: self.environment,
+                    connected: true,
+                    already_in_state: false,
+                    account_id: Some(account_id),
+                    max_order_notional: settings.max_order_notional,
+                    max_market_exposure: settings.max_market_exposure,
+                    ws_action_inflight: Some(effective_ws),
+                    db,
+                })
+            }
+            Err(StartHostFailure::Shutdown) => {
+                let mut info = daemon_info.borrow_mut();
+                info.execute_enabled = false;
+                info.db_health = None;
+                Err(CommandError::new("shutting_down", "velod is shutting down"))
+            }
+            Err(StartHostFailure::Failed(connect_err)) => {
+                // Fail-closed rollback: immediately restore read-only LiveNodeHost.
+                let ro_req = self.readonly_build_request();
+                match self
+                    .start_replacement_host(
+                        ro_req,
+                        "readonly_rollback_failed",
+                        supervisor,
+                        stop_accepting,
+                    )
+                    .await
+                {
+                    Ok((ro_ctx, ro_hosted)) => {
+                        ro_hosted.arm_unexpected_exit();
+                        *self.active_host.borrow_mut() = Some(ro_hosted);
+                        *self.state.borrow_mut() =
+                            LiveSlotState::Ready(Box::new(LiveBackendSlot {
+                                ctx: ro_ctx,
+                                execute_enabled: false,
+                                ws_action_inflight: Some(self.presets.ws_action_inflight),
+                            }));
+                        let presets_pending = !self.risk_presets_consumed.get();
+                        {
+                            let mut info = daemon_info.borrow_mut();
+                            info.execute_enabled = false;
+                            info.ws_action_inflight = Some(self.presets.ws_action_inflight);
+                            info.max_order_notional = if presets_pending {
+                                self.presets.max_order_notional
+                            } else {
+                                None
+                            };
+                            info.max_market_exposure = if presets_pending {
+                                self.presets.max_market_exposure
+                            } else {
+                                None
+                            };
+                            info.db_health = None;
+                        }
+                        Err(connect_err)
+                    }
+                    Err(StartHostFailure::Shutdown) => {
+                        let mut info = daemon_info.borrow_mut();
+                        info.execute_enabled = false;
+                        info.db_health = None;
+                        Err(CommandError::new("shutting_down", "velod is shutting down"))
+                    }
+                    Err(StartHostFailure::Failed(rollback_err)) => {
+                        let reason = format!(
+                            "{}; read-only rollback also failed: {}",
+                            connect_err.message, rollback_err.message
+                        );
+                        *self.state.borrow_mut() = LiveSlotState::Unavailable(reason.clone());
+                        let mut info = daemon_info.borrow_mut();
+                        info.execute_enabled = false;
+                        info.db_health = None;
+                        Err(CommandError::new(&connect_err.code, reason))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn disconnect(
+        &self,
+        supervisor: &Rc<VeloStrategySupervisor>,
+        command_permits: &Semaphore,
+        daemon_info: &RefCell<DaemonInfo>,
+        reports: &Reports,
+        stop_accepting: &mut watch::Receiver<()>,
+    ) -> Result<AccountConnectionStatus, CommandError> {
+        // 1. Single-flight transition guard BEFORE draining command permits.
+        let Ok(_transition_guard) = self.transition_lock.try_lock() else {
+            return Err(CommandError::new(
+                "transition_in_progress",
+                "A connect/disconnect transition is already in progress; retry shortly",
+            ));
+        };
+
+        // 2. Idempotency & emergency nuke in-progress check BEFORE touching the running host.
+        {
+            let guard = self.state.borrow();
+            if let LiveSlotState::Ready(slot) = &*guard {
+                if !slot.execute_enabled {
+                    return Ok(AccountConnectionStatus {
+                        environment: self.environment,
+                        connected: false,
+                        already_in_state: true,
+                        account_id: None,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        ws_action_inflight: None,
+                        db: None,
+                    });
+                }
+                if slot.ctx.is_nuke_in_progress() {
+                    return Err(CommandError::new(
+                        "nuke_in_progress",
+                        "Emergency `nuke` is in progress; wait for completion before running `disconnect`.",
+                    ));
+                }
+            }
+        }
+
+        // 3. Fail-closed active strategy check BEFORE stopping live host.
+        if supervisor.has_active_runs().await {
+            return Err(CommandError::new(
+                "active_strategies_present",
+                "Active strategies are running; stop them with `strat stop *` before running `disconnect`.",
+            ));
+        }
+
+        // 4. Drain all other in-flight DSL commands.
+        let _drain_permits = tokio::select! {
+            biased;
+            () = wait_stop_accepting(stop_accepting) => {
+                return Err(CommandError::new("shutting_down", "velod is shutting down"));
+            }
+            permits = command_permits.acquire_many((MAX_CONNECTIONS - 1) as u32) => {
+                permits.map_err(|_| CommandError::new("internal", "command semaphore closed"))?
+            }
+        };
+
+        // 5. Re-verify no emergency nuke or active strategies started while draining.
+        {
+            let guard = self.state.borrow();
+            if let LiveSlotState::Ready(slot) = &*guard
+                && slot.ctx.is_nuke_in_progress()
+            {
+                return Err(CommandError::new(
+                    "nuke_in_progress",
+                    "Emergency `nuke` is in progress; wait for completion before running `disconnect`.",
+                ));
+            }
+        }
+        if supervisor.has_active_runs().await {
+            return Err(CommandError::new(
+                "active_strategies_present",
+                "Active strategies are running; stop them with `strat stop *` before running `disconnect`.",
+            ));
+        }
+
+        // 6. Enter Transitioning, stop & dispose live LiveNodeHost (flushes WAL + unlocks DbFileLock).
+        *self.state.borrow_mut() = LiveSlotState::Transitioning;
+        let old_host = self.active_host.borrow_mut().take();
+        if let Some(old_host) = old_host {
+            let _ = old_host.stop_and_dispose().await;
+        }
+
+        // 7. Build & start read-only LiveNodeHost.
+        let ro_req = self.readonly_build_request();
+        match self
+            .start_replacement_host(ro_req, "disconnect_failed", supervisor, stop_accepting)
+            .await
+        {
+            Ok((ro_ctx, ro_hosted)) => {
+                ro_hosted.arm_unexpected_exit();
+                *self.active_host.borrow_mut() = Some(ro_hosted);
+                *self.state.borrow_mut() = LiveSlotState::Ready(Box::new(LiveBackendSlot {
+                    ctx: ro_ctx,
+                    execute_enabled: false,
+                    ws_action_inflight: Some(self.presets.ws_action_inflight),
+                }));
+                let presets_pending = !self.risk_presets_consumed.get();
+                {
+                    let mut info = daemon_info.borrow_mut();
+                    info.execute_enabled = false;
+                    info.ws_action_inflight = Some(self.presets.ws_action_inflight);
+                    info.max_order_notional = if presets_pending {
+                        self.presets.max_order_notional
+                    } else {
+                        None
+                    };
+                    info.max_market_exposure = if presets_pending {
+                        self.presets.max_market_exposure
+                    } else {
+                        None
+                    };
+                    info.db_health = None;
+                }
+                reports.send(Report::Event(
+                    serde_json::json!({ "event": "live_disconnected" }),
+                ));
+                Ok(AccountConnectionStatus {
+                    environment: self.environment,
+                    connected: false,
+                    already_in_state: false,
+                    account_id: None,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    ws_action_inflight: None,
+                    db: None,
+                })
+            }
+            Err(StartHostFailure::Shutdown) => {
+                let mut info = daemon_info.borrow_mut();
+                info.execute_enabled = false;
+                info.db_health = None;
+                Err(CommandError::new("shutting_down", "velod is shutting down"))
+            }
+            Err(StartHostFailure::Failed(err)) => {
+                *self.state.borrow_mut() = LiveSlotState::Unavailable(err.message.clone());
+                let mut info = daemon_info.borrow_mut();
+                info.execute_enabled = false;
+                info.db_health = None;
+                Err(err)
+            }
+        }
+    }
+}
+
+fn register_supervisor_emergency_participant(
+    ctx: &LiveNodeContext,
+    supervisor: &Rc<VeloStrategySupervisor>,
+) {
+    let participant: std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant> =
+        Rc::downgrade(supervisor)
+            as std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant>;
+    ctx.register_emergency_participant(participant);
+}
+
+async fn wait_stop_accepting(stop_accepting: &mut watch::Receiver<()>) {
+    let _ = stop_accepting.changed().await;
+}
+
 /// Active engine backend attached to the IPC listener.
 #[derive(Clone)]
 pub enum LocalBackend {
     /// Live (`testnet`/`mainnet`) or online/simulated `paper` hosted on Nautilus `LiveNode`.
     Live {
-        ctx: LiveNodeContext,
-        execute_enabled: bool,
+        state: SharedLiveState,
+        hot_swap: Option<Rc<LiveHotSwapController>>,
     },
     /// Historical `--environment replay` backed by `BacktestEngine`.
     Historical(Arc<ReplayJobManager>),
@@ -51,6 +712,20 @@ pub enum LocalBackend {
     OfflinePaperFixture,
     /// Offline `--environment testnet|mainnet --offline` mode (no live network clients).
     OfflineUnavailable,
+}
+
+impl LocalBackend {
+    fn is_transitioning(&self) -> bool {
+        match self {
+            Self::Live { state, hot_swap } => {
+                matches!(&*state.borrow(), LiveSlotState::Transitioning)
+                    || hot_swap
+                        .as_ref()
+                        .is_some_and(|ctrl| ctrl.is_transitioning())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Runs the local IPC accept loop on the current `LocalSet` until `shutdown` resolves or an
@@ -64,17 +739,36 @@ pub async fn run(
     reports: Reports,
     daemon_info: DaemonInfo,
 ) -> io::Result<()> {
+    run_with_node_exit(
+        listener,
+        environment,
+        shutdown,
+        backend,
+        reports,
+        daemon_info,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`run`] that also terminates cleanly if the active hosted `LiveNode` exits
+/// unexpectedly outside an intentional hot-swap transition.
+pub async fn run_with_node_exit(
+    listener: &mut LocalListener,
+    environment: Environment,
+    shutdown: impl Future<Output = io::Result<()>>,
+    backend: LocalBackend,
+    reports: Reports,
+    daemon_info: DaemonInfo,
+    mut unexpected_exit_rx: Option<mpsc::UnboundedReceiver<anyhow::Result<()>>>,
+) -> io::Result<()> {
     let total_connection_slots = MAX_CONNECTIONS + MAX_CONTROL_CONNECTIONS;
     let connection_permits = Arc::new(Semaphore::new(total_connection_slots));
     let command_permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let supervisor_backend = match &backend {
-        LocalBackend::Live {
-            ctx,
-            execute_enabled,
-        } => SupervisorBackend::Live {
+        LocalBackend::Live { state, .. } => SupervisorBackend::Live {
             environment,
-            ctx: ctx.clone(),
-            execute_enabled: *execute_enabled,
+            state: Rc::clone(state),
         },
         LocalBackend::Historical(jobs) => SupervisorBackend::Backtest {
             environment,
@@ -84,15 +778,14 @@ pub async fn run(
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
-    if let LocalBackend::Live { ctx, .. } = &backend {
-        let participant: std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant> =
-            Rc::downgrade(&supervisor)
-                as std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant>;
-        ctx.register_emergency_participant(participant);
+    if let LocalBackend::Live { state, .. } = &backend
+        && let LiveSlotState::Ready(slot) = &*state.borrow()
+    {
+        register_supervisor_emergency_participant(&slot.ctx, &supervisor);
     }
     let (accepting, stop_accepting) = watch::channel(());
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
-    let daemon_info = Arc::new(daemon_info);
+    let daemon_info = Rc::new(RefCell::new(daemon_info));
     tokio::pin!(shutdown);
 
     let result = loop {
@@ -101,6 +794,18 @@ pub async fn run(
             changed = ipc_shutdown_rx.changed() => {
                 if changed.is_err() || *ipc_shutdown_rx.borrow() {
                     break Ok(());
+                }
+            }
+            node_exit = async {
+                match unexpected_exit_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match node_exit {
+                    Some(Ok(())) => break Ok(()),
+                    Some(Err(err)) => break Err(io::Error::other(err.to_string())),
+                    None => unexpected_exit_rx = None,
                 }
             }
             connection = listener.accept() => {
@@ -113,7 +818,7 @@ pub async fn run(
                     let reports = reports.clone();
                     let supervisor = Rc::clone(&supervisor);
                     let stop_accepting = stop_accepting.clone();
-                    let daemon_info = Arc::clone(&daemon_info);
+                    let daemon_info = Rc::clone(&daemon_info);
                     let ipc_shutdown_tx = ipc_shutdown_tx.clone();
                     let command_permits = Arc::clone(&command_permits);
                     tokio::task::spawn_local(async move {
@@ -154,8 +859,8 @@ async fn serve(
     environment: Environment,
     backend: &LocalBackend,
     reports: &Reports,
-    supervisor: &VeloStrategySupervisor,
-    daemon_info: &DaemonInfo,
+    supervisor: &Rc<VeloStrategySupervisor>,
+    daemon_info: &RefCell<DaemonInfo>,
     command_permits: &Semaphore,
     ipc_shutdown_tx: watch::Sender<bool>,
     mut stop_accepting: watch::Receiver<()>,
@@ -166,7 +871,7 @@ async fn serve(
         request = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream)) => request,
     };
 
-    let request = match request {
+    let (request, expected_execute_mode) = match request {
         Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
             let reply = Reply::DaemonInfo {
                 info: effective_daemon_info(daemon_info, backend),
@@ -181,7 +886,10 @@ async fn serve(
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
             return;
         }
-        Ok(Ok(Some(IpcRequest::Command(request)))) => request,
+        Ok(Ok(Some(IpcRequest::GuardedCommand(guarded)))) => {
+            (guarded.guarded_command, Some(guarded.expected_execute_mode))
+        }
+        Ok(Ok(Some(IpcRequest::Command(request)))) => (request, None),
         Ok(Err(error)) => {
             let reply = Reply::CommandError {
                 error: frame_error(error),
@@ -195,20 +903,38 @@ async fn serve(
 
     // Never park DSL commands waiting for a command permit while holding one of the reserved
     // connection/control admission slots; reject overflow immediately so DaemonInfo/Shutdown
-    // remain guaranteed admission under full 32-command saturation.
+    // remain guaranteed admission under full 32-command saturation or active hot-swap transitions.
     let Ok(_command_permit) = command_permits.try_acquire() else {
-        let reply = Reply::CommandError {
-            error: CommandError::new(
+        let error = if backend.is_transitioning() {
+            CommandError::new(
+                "transition_in_progress",
+                "A connect/disconnect transition is already in progress; retry shortly",
+            )
+        } else {
+            CommandError::new(
                 "too_many_requests",
                 "velod is busy processing the maximum number of concurrent commands; retry shortly",
-            ),
+            )
         };
+        let reply = Reply::CommandError { error };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
         reports.send(Report::Command(reply));
         return;
     };
 
-    let mut reply = match dispatch_request(request, environment, backend, supervisor).await {
+    let mut reply = match dispatch_request(
+        request,
+        expected_execute_mode,
+        environment,
+        backend,
+        supervisor,
+        command_permits,
+        daemon_info,
+        reports,
+        &mut stop_accepting,
+    )
+    .await
+    {
         Ok((simulated, result)) => Reply::CommandResult { simulated, result },
         Err(error) => Reply::CommandError { error },
     };
@@ -230,15 +956,95 @@ async fn serve(
     }
 }
 
-fn effective_daemon_info(base: &DaemonInfo, backend: &LocalBackend) -> DaemonInfo {
-    let mut info = base.clone();
-    if let LocalBackend::Live { ctx, .. } = backend {
-        let settings = ctx.risk_gate.settings();
-        info.max_order_notional = settings.max_order_notional;
-        info.max_market_exposure = settings.max_market_exposure;
-        info.db_health = ctx.db_health();
+fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> DaemonInfo {
+    let mut info = base.borrow().clone();
+    if matches!(info.environment, Environment::Paper | Environment::Replay) {
+        info.execute_enabled = false;
+        info.ws_action_inflight = None;
+    }
+    if let LocalBackend::Live { state, .. } = backend
+        && let LiveSlotState::Ready(slot) = &*state.borrow()
+    {
+        let live_venue_exec = matches!(
+            info.environment,
+            Environment::Testnet | Environment::Mainnet
+        ) && slot.execute_enabled;
+        info.execute_enabled = live_venue_exec;
+        if live_venue_exec || info.environment == Environment::Paper {
+            let settings = slot.ctx.risk_gate.settings();
+            info.max_order_notional = settings.max_order_notional;
+            info.max_market_exposure = settings.max_market_exposure;
+            info.db_health = slot.ctx.db_health();
+        }
+        if live_venue_exec {
+            info.ws_action_inflight = slot.ws_action_inflight;
+        }
     }
     info
+}
+
+fn is_mode_guard_exempt_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Connect { .. }
+            | Action::Disconnect
+            | Action::Use { .. }
+            | Action::Query { .. }
+            | Action::Replay { .. }
+            | Action::Strategy {
+                command: StrategyCommand::Status { .. } | StrategyCommand::Commands { .. }
+            }
+    )
+}
+
+fn mode_changed_to_live_error() -> CommandError {
+    CommandError::new(
+        "mode_changed_to_live",
+        "Daemon mode changed to LIVE in another session; prompt refreshed. Re-enter the command to execute live.",
+    )
+}
+
+fn mode_changed_to_readonly_error() -> CommandError {
+    CommandError::new(
+        "mode_changed_to_readonly",
+        "Daemon mode changed to read-only in another session; prompt refreshed. Run `connect` to re-enable live execution.",
+    )
+}
+
+fn check_stale_execute_mode(
+    expected_execute_mode: Option<bool>,
+    environment: Environment,
+    backend: &LocalBackend,
+    action: &Action,
+) -> Result<(), CommandError> {
+    let Some(expected_live) = expected_execute_mode else {
+        return Ok(());
+    };
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet)
+        || is_mode_guard_exempt_action(action)
+    {
+        return Ok(());
+    }
+    match backend {
+        LocalBackend::Live { state, .. } => {
+            if let LiveSlotState::Ready(slot) = &*state.borrow() {
+                if !expected_live && slot.execute_enabled {
+                    return Err(mode_changed_to_live_error());
+                }
+                if expected_live && !slot.execute_enabled {
+                    return Err(mode_changed_to_readonly_error());
+                }
+            }
+        }
+        LocalBackend::OfflineUnavailable
+        | LocalBackend::OfflinePaperFixture
+        | LocalBackend::Historical(_) => {
+            if expected_live {
+                return Err(mode_changed_to_readonly_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cancel_batch_mut(reply: &mut Reply) -> Option<&mut CancelBatchResult> {
@@ -294,13 +1100,111 @@ fn limit_cancel_batch_reply(reply: &mut Reply) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     request: Request,
+    expected_execute_mode: Option<bool>,
     environment: Environment,
     backend: &LocalBackend,
-    supervisor: &VeloStrategySupervisor,
+    supervisor: &Rc<VeloStrategySupervisor>,
+    command_permits: &Semaphore,
+    daemon_info: &RefCell<DaemonInfo>,
+    reports: &Reports,
+    stop_accepting: &mut watch::Receiver<()>,
 ) -> Result<(bool, CommandResult), CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
+
+    // 0. Live execution hot-swap (`connect` / `disconnect`)
+    match &result.command.action {
+        Action::Connect {
+            max_order_notional,
+            max_market_exposure,
+            clear_risk_limits,
+            ws_action_inflight,
+        } => {
+            if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+                return Err(CommandError::new(
+                    "live_environment_required",
+                    "`connect` is only supported in `testnet` or `mainnet` environments",
+                ));
+            }
+            let status = match backend {
+                LocalBackend::OfflineUnavailable | LocalBackend::OfflinePaperFixture => {
+                    return Err(CommandError::new(
+                        "offline_mode_unsupported",
+                        "`connect` is unavailable in `--offline` mode; restart velod without `--offline`",
+                    ));
+                }
+                LocalBackend::Live {
+                    hot_swap: Some(controller),
+                    ..
+                } => {
+                    controller
+                        .connect(
+                            ConnectOverrides {
+                                max_order_notional: *max_order_notional,
+                                max_market_exposure: *max_market_exposure,
+                                clear_risk_limits: *clear_risk_limits,
+                                ws_action_inflight: *ws_action_inflight,
+                            },
+                            supervisor,
+                            command_permits,
+                            daemon_info,
+                            reports,
+                            stop_accepting,
+                        )
+                        .await?
+                }
+                _ => {
+                    return Err(CommandError::new(
+                        "live_environment_required",
+                        "`connect` is only supported in `testnet` or `mainnet` environments",
+                    ));
+                }
+            };
+            result.exchange = Some(ExchangeResult::AccountConnection(status));
+            return Ok((false, result));
+        }
+        Action::Disconnect => {
+            if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+                return Err(CommandError::new(
+                    "live_environment_required",
+                    "`disconnect` is only supported in `testnet` or `mainnet` environments",
+                ));
+            }
+            let status = match backend {
+                LocalBackend::OfflineUnavailable | LocalBackend::OfflinePaperFixture => {
+                    return Err(CommandError::new(
+                        "offline_mode_unsupported",
+                        "`disconnect` is unavailable in `--offline` mode",
+                    ));
+                }
+                LocalBackend::Live {
+                    hot_swap: Some(controller),
+                    ..
+                } => {
+                    controller
+                        .disconnect(
+                            supervisor,
+                            command_permits,
+                            daemon_info,
+                            reports,
+                            stop_accepting,
+                        )
+                        .await?
+                }
+                _ => {
+                    return Err(CommandError::new(
+                        "live_environment_required",
+                        "`disconnect` is only supported in `testnet` or `mainnet` environments",
+                    ));
+                }
+            };
+            result.exchange = Some(ExchangeResult::AccountConnection(status));
+            return Ok((false, result));
+        }
+        _ => {}
+    }
 
     // 1. Replay control commands
     if let Action::Replay { command } = &result.command.action {
@@ -320,6 +1224,14 @@ async fn dispatch_request(
         result.exchange = Some(ExchangeResult::ReplayStatus(status));
         return Ok((false, result));
     }
+
+    // 2. Fail-closed stale-mode prompt guard before dispatching live-mutating commands.
+    check_stale_execute_mode(
+        expected_execute_mode,
+        environment,
+        backend,
+        &result.command.action,
+    )?;
 
     // 3. Strategy lifecycle, hot params, custom commands, and handover controls
     if let Action::Strategy { command } = &result.command.action {
@@ -410,27 +1322,59 @@ async fn dispatch_request(
                 );
             Ok((simulated, res))
         }
-        LocalBackend::Live {
-            ctx,
-            execute_enabled,
-        } => {
-            if environment != Environment::Paper && !*execute_enabled {
-                // Read-only live market data mode (no `--execute`)
-                let simulated = environment != Environment::Mainnet;
-                let res =
-                    dispatch_readonly_live(ctx, result, environment, explicit_or_session).await?;
-                return Ok((simulated, res));
+        LocalBackend::Live { state, .. } => {
+            let slot = match &*state.borrow() {
+                LiveSlotState::Ready(slot) => (**slot).clone(),
+                LiveSlotState::Transitioning => {
+                    return Err(CommandError::new(
+                        "transition_in_progress",
+                        "Live connection transition is in progress; retry shortly",
+                    ));
+                }
+                LiveSlotState::Unavailable(reason) => {
+                    return Err(CommandError::new(
+                        "live_node_unavailable",
+                        format!(
+                            "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
+                        ),
+                    ));
+                }
+            };
+            if environment != Environment::Paper && !slot.execute_enabled {
+                // Read-only live market data mode (prior to `connect` or after `disconnect`)
+                if expected_execute_mode == Some(true)
+                    && matches!(environment, Environment::Testnet | Environment::Mainnet)
+                    && !is_mode_guard_exempt_action(&result.command.action)
+                {
+                    return Err(mode_changed_to_readonly_error());
+                }
+                return dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
+                    .await;
+            }
+            if expected_execute_mode == Some(false)
+                && matches!(environment, Environment::Testnet | Environment::Mainnet)
+                && slot.execute_enabled
+                && !is_mode_guard_exempt_action(&result.command.action)
+            {
+                return Err(mode_changed_to_live_error());
             }
             if requires_explicit_instrument(&result.command) && explicit_or_session.is_none() {
                 return Err(instrument_required());
             }
-            let res = ctx
+            let res = slot
+                .ctx
                 .execute_manual_command(&result.command, explicit_or_session)
                 .await?;
             let simulated = environment == Environment::Paper;
             Ok((simulated, res))
         }
         LocalBackend::OfflinePaperFixture | LocalBackend::OfflineUnavailable => {
+            if expected_execute_mode == Some(true)
+                && matches!(environment, Environment::Testnet | Environment::Mainnet)
+                && !is_mode_guard_exempt_action(&result.command.action)
+            {
+                return Err(mode_changed_to_readonly_error());
+            }
             let res = dispatch_offline(result, environment, explicit_or_session)?;
             Ok((true, res))
         }
@@ -442,12 +1386,13 @@ async fn dispatch_readonly_live(
     result: CommandResult,
     environment: Environment,
     instrument_query: Option<&str>,
-) -> Result<CommandResult, CommandError> {
+) -> Result<(bool, CommandResult), CommandError> {
     match &result.command.action {
         Action::Use { .. } => {
-            return ctx
+            let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
-                .await;
+                .await?;
+            return Ok((false, res));
         }
         Action::Query { target, .. }
             if matches!(target.as_str(), "instrument" | "instruments" | "quote") =>
@@ -455,22 +1400,76 @@ async fn dispatch_readonly_live(
             if target != "instruments" && instrument_query.is_none() {
                 return Err(instrument_required());
             }
-            return ctx
+            let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
-                .await;
+                .await?;
+            return Ok((false, res));
         }
-        _ => {}
+        Action::Query { .. } => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "query account or execution state",
+            ));
+        }
+        Action::Halt | Action::Resume => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "manage account trading risk",
+            ));
+        }
+        Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. } => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "change margin settings",
+            ));
+        }
+        Action::Cancel { .. }
+        | Action::CancelAll
+        | Action::CancelTwap { .. }
+        | Action::ResolveTwap { .. }
+        | Action::Amend { .. }
+        | Action::Protect { .. }
+        | Action::Close { .. }
+        | Action::CloseAll
+        | Action::Nuke { .. } => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "manage live orders or positions",
+            ));
+        }
+        Action::Limit { .. } | Action::Market { .. } => {
+            let plain = result.command.condition.is_none()
+                && !result.command.reduce_only
+                && !result.command.edge;
+            if !plain {
+                return Err(crate::command::unconfigured_account(
+                    environment,
+                    "submit live orders",
+                ));
+            }
+            let inst = match instrument_query {
+                Some(q) => ctx.resolve_instrument(q)?,
+                None => return Err(instrument_required()),
+            };
+            let quote = ctx.query_quote(&inst).await.ok();
+            let evaluated = crate::command::evaluate_compiled(result, environment, &inst, quote)?;
+            if evaluated.limit.is_some() || evaluated.market_estimate.is_some() {
+                // Always mark read-only order previews as `simulated = true` (including mainnet)
+                // so the CLI renders `ok (simulated)` rather than `velo: ok`.
+                return Ok((true, evaluated));
+            }
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "submit live orders",
+            ));
+        }
+        _ => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "submit live orders",
+            ));
+        }
     }
-
-    let inst = match instrument_query {
-        Some(q) => ctx.resolve_instrument(q)?,
-        None if requires_explicit_instrument(&result.command) => {
-            return Err(instrument_required());
-        }
-        None => InstrumentAny::CryptoPerpetual(crate::command::instrument()?),
-    };
-    let quote = ctx.query_quote(&inst).await.ok();
-    crate::command::evaluate_compiled(result, environment, &inst, quote)
 }
 
 fn dispatch_offline(

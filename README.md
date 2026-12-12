@@ -25,14 +25,14 @@ cargo run --locked -p velo-runner -- run --help
 
 - **先连后启、单环境单例**：首次执行 `velo`（默认 `--environment paper`）、`velo --environment replay`、`velo --environment testnet` 或 `velo --environment mainnet` 时，`velo` 优先连接同环境运行中的 `velod`；仅在未运行时于后台自动拉起一个 detached 单例 `velod`（等待应用层 `DaemonInfo` 就绪，上限 25s）。
 - **多客户端并发共享**：随时再开第 2..N 个 `velo` 窗口，均直接附着到同一个单例 `velod`（最多 32 并发连接），共享风控限额、`halt` 状态、运行中的 TS 策略与 `replay` 作业，同时各自保留独立的 `use <symbol>` 选品；关闭任意 `velo` 窗口均不影响后台 `velod` 与其他窗口。
-- **实盘安全红线**：`testnet` 与 `mainnet` 自动拉起**严格只开启公开只读行情模式，绝不隐式启用 `--execute`**；实盘下单必须显式执行 `velo start --environment <testnet|mainnet> --execute [...]`。本地 `replay` 无交易所连接与资金风险，无需 `--execute` 即可直接启动。
+- **实盘安全红线**：`testnet` 与 `mainnet` 启动与自动拉起**默认严格处于公开只读行情模式（`ro`）**；实盘下单必须显式执行 DSL 命令 `connect`（或单次命令 `velo --environment <testnet|mainnet> connect`）原地热切换为 `LIVE` 执行模式，完成后可随时 `disconnect` 切回只读并释放 Intent DB 锁。本地 `replay` 与 `paper` 为本地模拟执行，无需 `connect`。
 
 ```powershell
 # 直接进入 Paper 交互会话（若后台无 paper velod，自动以在线公开行情 + 本地 SimulatedExchange 拉起）
 .\target\debug\velo.exe
 
-# 显式控制后台单例守护进程（支持透传 velod 全部启动参数，如 --offline / --execute / --book-feed / 风控限额）
-.\target\debug\velo.exe start --offline
+# 显式控制后台单例守护进程（支持透传 --offline / --book-feed / 风控与 WS 在途预设；TTY 下 `velo start` 默认自动进入 REPL，传 `-d`/`--detach` 仅后台启动）
+.\target\debug\velo.exe start --offline -d
 .\target\debug\velo.exe status
 .\target\debug\velo.exe stop
 
@@ -41,7 +41,7 @@ cargo run --locked -p velo-runner -- run --help
 .\target\debug\velo.exe stop --environment testnet
 ```
 
-> **云端 / systemd / 进程监督器直接托管 `velod`**：`velod` 保持零新增用户 CLI 参数，仍可直接独立启动与托管（例如 `velod --environment testnet --execute` 或搭配 `--shutdown-on-stdin-eof` 供 systemd / Tauri 监督）。若本机或容器内已有外置 `velod` 监听同一端点，`velo` 会直接附着共享而不会重复拉起。
+> **云端 / systemd / 进程监督器直接托管 `velod`**：`velod` 仍可直接独立启动与托管（例如 `velod --environment testnet` 或搭配 `--shutdown-on-stdin-eof` 供 systemd / Tauri 监督，启动后以只读模式运行并通过 `velo --environment testnet connect` / `disconnect` 启停实盘执行）。若本机或容器内已有外置 `velod` 监听同一端点，`velo` 会直接附着共享而不会重复拉起。
 
 CLI 启动后在 `velo>` 提示符等待输入。用 `query instruments` 查看可用品种。下单时可用 `for <symbol>` 指定本次交易的品种。用 `use <symbol>` 可为会话设置默认品种。离线模拟（`velo start --offline`）可交易 `BTC` 永续。
 
@@ -115,12 +115,12 @@ CLI 与 `velod` 使用控制面 IPC v7.0（8 字节定长帧头 + 最大 64 KiB 
 
 完整可选参数见 `velo backtest run --help`（包括 `--indicators <dir>` 自定义指标目录、`--balance <usdc>`、`--latency-ms <ms>`、`--symbol <sym>`、`--max-order-notional <decimal>`、`--max-market-exposure <decimal>`、`--json`）。
 
-### 2. 倍速交互 L2 回放（`velo --environment replay`，免 `--execute`）
+### 2. 倍速交互 L2 回放（`velo --environment replay`）
 
-交互回放由单例 `velod --environment replay`（`apps/velod/src/replay_manager.rs`）托管，策略继续运行在隔离 `velo-runner` 子进程（`strategy_wire` v1）中以保持与实盘 100% 一致的运行形态。本地 `replay` 无交易所连接与资金风险，**无需 `--execute`**，直接运行 `velo --environment replay` 即可自动拉起并连接：
+交互回放由单例 `velod --environment replay`（`apps/velod/src/replay_manager.rs`）托管，策略继续运行在隔离 `velo-runner` 子进程（`strategy_wire` v1）中以保持与实盘 100% 一致的运行形态。本地 `replay` 无交易所连接与资金风险，直接运行 `velo --environment replay` 即可自动拉起并连接：
 
 ```powershell
-# 自动拉起并连接 replay 单例 velod（无需 --execute）
+# 自动拉起并连接 replay 单例 velod
 .\target\debug\velo.exe --environment replay
 ```
 
@@ -313,11 +313,11 @@ export default VeloStrategy({
 
 ### 策略交易
 
-策略交易使用实例绑定的品种和 `velod` 当前账户。测试网和主网以 `--execute` 启动服务后可提交交易。以公开行情模式启动时，策略仍可运行、接收行情并查询当前环境可用的数据。Paper 的交易请求始终走模拟执行路径，回执中的 `simulated` 为 `true`。
+策略交易使用实例绑定的品种和 `velod` 当前账户。测试网和主网通过 `connect` 激活实盘执行后可提交交易。以公开行情只读模式运行时，策略仍可运行、接收行情并查询当前环境可用的数据。Paper 的交易请求始终走模拟执行路径，回执中的 `simulated` 为 `true`。
 
 `ctx.trade` 的方法全部返回 `Promise`。在同步的 `on_start`、行情、订单和仓位回调中可以发出交易请求，并用 `.then()` 和 `.catch()` 处理回执。停止时先处理该实例已发送请求的回执，再调用同步的 `on_stop`。`on_stop` 支持用 `ctx.trade.cancel({ order_id })` 撤销实例绑定品种的一笔指定委托，停止流程会等待撤单结果。
 
-`order_preview` 在 `on_start` 中提交一次 Stop Limit 买单。示例数量为 `0.001`，触发价为 `51000`，触发后的买入限价为 `51100`，三个参数均可在源码中修改。Paper 记录模拟委托回执。测试网和主网以 `--execute` 启动时，由交易所等待触发并处理限价单，策略日志记录提交回执中的状态和订单 ID。[示例源码](examples/strategies/order_preview.ts)
+`order_preview` 在 `on_start` 中提交一次 Stop Limit 买单。示例数量为 `0.001`，触发价为 `51000`，触发后的买入限价为 `51100`，三个参数均可在源码中修改。Paper 记录模拟委托回执。测试网和主网通过 `connect` 激活实盘执行后，由交易所等待触发并处理限价单，策略日志记录提交回执中的状态和订单 ID。[示例源码](examples/strategies/order_preview.ts)
 
 ```text
 strat start order_preview for btc
@@ -342,7 +342,7 @@ Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分
 
 ### 订单和仓位回调
 
-在实盘（`testnet` / `mainnet` `--execute`）、在线 `paper` 以及 `backtest` / `replay` 模式下，策略实例均通过同一 `VeloStrategyBridge` 接收 Nautilus 原生执行回调：同步的 `on_order_event` 接收订单事件，同步的 `on_position_event` 接收仓位事件。所有事件都按运行 ID（`StrategyId`）和绑定品种路由，在对应回调里按 `event.type` 区分。
+在实盘（`testnet` / `mainnet` `connect` 激活后）、在线 `paper` 以及 `backtest` / `replay` 模式下，策略实例均通过同一 `VeloStrategyBridge` 接收 Nautilus 原生执行回调：同步的 `on_order_event` 接收订单事件，同步的 `on_position_event` 接收仓位事件。所有事件都按运行 ID（`StrategyId`）和绑定品种路由，在对应回调里按 `event.type` 区分。
 
 | `event.type` | 触发条件 |
 | --- | --- |
@@ -360,7 +360,7 @@ Hyperliquid 执行连接断开或正在对账时，CLI 和 TS 的新委托会分
 
 ## Hyperliquid 测试网行情模拟
 
-直接运行 `velo --environment testnet` 即可自动以公开只读模式拉起并连接单例测试网 `velod`（绝不隐式开启 `--execute`；也可继续在云端/systemd 直接运行 `velod --environment testnet`）。NautilusTrader 0.69.0 适配器通过测试网公开 HTTP API 加载可用市场及其规格，通过 WebSocket 持续订阅 BTC 永续的最优买卖报价，其他市场在需要报价时读取公共盘口。公开行情无需账户。[NautilusTrader 适配器](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [Hyperliquid WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
+直接运行 `velo --environment testnet`（或 `velo start --environment testnet`）即可自动以公开只读模式拉起并连接单例测试网 `velod`（也可继续在云端/systemd 直接运行 `velod --environment testnet`）。NautilusTrader 0.69.0 适配器通过测试网公开 HTTP API 加载可用市场及其规格，通过 WebSocket 持续订阅 BTC 永续的最优买卖报价，其他市场在需要报价时读取公共盘口。公开行情无需账户。[NautilusTrader 适配器](https://nautilustrader.io/docs/latest/integrations/hyperliquid/) · [Hyperliquid WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
 
 ```powershell
 .\target\debug\velo.exe --environment testnet
@@ -404,10 +404,14 @@ HYPERLIQUID_TESTNET_PK=<测试网 API 钱包私钥>
 HYPERLIQUID_ACCOUNT_ADDRESS=<交易账户的公开地址>
 ```
 
-从仓库根目录通过 `velo start` 显式开启测试网执行模式（或直接运行 `velod --environment testnet --execute` 供云端/systemd 托管）。`velod` 每次启动测试网下单模式时读取当前目录的 `.env`，已设置的同名进程环境变量优先。若同环境已有只读模式的 `velod` 在运行，`velo start` 会拒绝覆盖并提示先运行 `velo stop --environment testnet`。
+从仓库根目录启动测试网单例 `velod`（默认只读模式），再在交互会话中执行 `connect`（或单次命令 `velo --environment testnet connect`）原地热切换开启测试网执行模式（云端/systemd 也可直接托管 `velod --environment testnet` 后由 CLI 发出 `connect`/`disconnect`）。`connect` 激活实盘下单时读取当前目录的 `.env`，已设置的同名进程环境变量优先；需关闭执行并释放 Intent DB 锁时可随时运行 `disconnect` 切回只读。
 
 ```powershell
-.\target\debug\velo.exe start --environment testnet --execute
+# 启动或附着测试网守护进程并进入交互 REPL（默认只读 `velo[testnet:ro]>`），随后在会话中执行 `connect`
+.\target\debug\velo.exe start --environment testnet
+# 或仅后台启动并单次命令激活：
+.\target\debug\velo.exe start --environment testnet -d
+.\target\debug\velo.exe --environment testnet connect
 # 随后打开一个或多个 CLI 窗口自动共享附着：
 .\target\debug\velo.exe --environment testnet
 ```
@@ -482,16 +486,20 @@ Invoke-RestMethod -Method Post -Uri 'https://api.hyperliquid-testnet.xyz/info' -
 测试网执行模式可为当前账户配置单次委托名义金额上限和单品种总敞口上限。两个参数接受正十进制数，以每个品种的报价币种计算。例如 BTC 永续按 USDC 计价。
 
 ```powershell
-.\target\debug\velo.exe start --environment testnet --execute --max-order-notional 250 --max-market-exposure 1000
+# 启动时预设风控限额（首次 `connect` 生效），或直接在 `connect` 时行内覆盖：
+.\target\debug\velo.exe start --environment testnet -d --max-order-notional 250 --max-market-exposure 1000
+.\target\debug\velo.exe --environment testnet connect
+# 或直接在已运行的只读守护进程上行内指定：
+.\target\debug\velo.exe --environment testnet connect max-notional 250 max-exposure 1000
 ```
 
-限额保存在当前账户的本地 SQLite 日志中。新账户默认未设置限额，每次启动可独立更新任一限额，省略的限额沿用保存值。使用 `--clear-risk-limits` 可以清除两个金额限额。品种总敞口计入现有仓位、场所挂单的未成交开仓部分、尚未在场所快照确认的本地开仓委托和本次委托。配置品种限额后，场所数据不可用时拒绝新增敞口。
+限额保存在当前账户的本地 SQLite 日志中。新账户默认未设置限额，每次 `connect` 可独立更新任一限额，省略的限额沿用保存值。使用 `connect clear-risk-limits`（或启动预设 `--clear-risk-limits`）可以清除两个金额限额。品种总敞口计入现有仓位、场所挂单的未成交开仓部分、尚未在场所快照确认的本地开仓委托和本次委托。配置品种限额后，场所数据不可用时拒绝新增敞口。
 
 在 CLI 输入 `query risk` 查看两个限额以及账户是否暂停。`halt` 暂停该账户通过 Velo 发起的新开仓，所有连接到同一服务的 CLI 共用暂停状态。此前已获准提交的委托仍可发往交易所，暂停期间仍可查询、撤单、`close` 和提交 `reduce` 委托。`resume` 恢复开仓许可，未确认委托继续计入敞口。这三条命令选品前即可使用，暂停状态随同一日志跨服务重启保存。[敞口计算与故障验收](doc/implementation/06-recovery-halt.md#测试网风控切片)
 
 ## Hyperliquid 主网
 
-直接运行 `velo --environment mainnet` 自动以公开只读模式拉起并连接主网单例 `velod`（绝不隐式开启 `--execute`）。`use BTC` 后可用 `query quote` 查询报价，`query instruments` 可在选品前使用。
+直接运行 `velo --environment mainnet` 自动以公开只读模式拉起并连接主网单例 `velod`（提示符显示 `velo[mainnet:ro]>`）。`use BTC` 后可用 `query quote` 查询报价，`query instruments` 可在选品前使用。
 
 ```powershell
 .\target\debug\velo.exe --environment mainnet
@@ -505,12 +513,13 @@ HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS=<主网交易账户地址>
 ```
 
 ```powershell
-# 显式开启主网实盘执行（云端/systemd 也可直接托管 `velod --environment mainnet --execute`）
-.\target\debug\velo.exe start --environment mainnet --execute
+# 启动只读主网守护进程并通过 `connect` 显式激活实盘执行（云端/systemd 也可直接托管 `velod --environment mainnet`）
+.\target\debug\velo.exe start --environment mainnet -d
+.\target\debug\velo.exe --environment mainnet connect
 .\target\debug\velo.exe --environment mainnet
 ```
 
-启动时会在主网核对钱包授权。等 `velo start` 确认后台 `velod` 就绪后，所有 `velo --environment mainnet` 窗口均可共享附着并运行 `query balance`、`query positions`、`query orders` 等账户查询。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 使用 `velo>` 或 `velo[品种]>`，成功回复显示 `ok`。主网订单、风控限额与暂停状态统一存入 `<velo_data_dir>/state/velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点、Intent DB 和日志。`--max-order-notional`、`--max-market-exposure`、`halt` 和 `resume` 同样适用。
+`connect` 激活时会在主网核对钱包授权并打开 Intent DB。确认就绪后，所有 `velo --environment mainnet` 窗口均可共享附着并运行 `query balance`、`query positions`、`query orders` 等账户查询，完成后可随时运行 `disconnect` 切回只读模式。委托可通过 `for <symbol>` 指定单次交易品种，或使用 `use <symbol>` 设置的会话默认品种。主网 CLI 交互提示符按守护进程权威执行模式显示 `velo[mainnet:ro]>` / `velo[mainnet:LIVE]>`（选中品种时如 `velo[mainnet:LIVE BTC]>`），成功回复显示 `ok`。主网订单、风控限额与暂停状态统一存入 `<velo_data_dir>/state/velo-mainnet.sqlite3`。主网与测试网各用独立的凭据文件、IPC 端点、Intent DB 和日志。`max-notional` / `--max-order-notional`、`max-exposure` / `--max-market-exposure`、`halt` 和 `resume` 同样适用。
 
 主网和测试网的每个 `velod` 执行通道默认最多有 24 个 WS 交易 POST 等待回执，可在启动时用 `--ws-action-inflight <1–100>`（或环境变量 `VELO_WS_ACTION_INFLIGHT`）调整；在 20ms 及以上实盘网络 RTT 的高频并发场景中，可按 `目标吞吐 × RTT` 调高至如 `64` 槽（不超过场所 100 在途上限）以避免窗口成为瓶颈。本地风控提交速率上限默认为 `100/00:00:01`（按**订单腿数**统一计数：单笔、`close`、`close all` 逐仓平仓、原生 `twap` 均计 1 腿，批量 `SubmitOrderList` 按实际腿数 N 腿计入，避免批下单或特殊入口绕过提交速率限额），改单速率默认同样为 `100/00:00:01`，可通过 `--max-order-submit-rate`（`VELO_MAX_ORDER_SUBMIT_RATE`）与 `--max-order-modify-rate`（`VELO_MAX_ORDER_MODIFY_RATE`）按 `<limit>/<HH:MM:SS>` 格式调整；若高频批量策略需要更高稳态订单腿吞吐（例如 10 笔/批 × 33 批/秒 ≈ 333 腿/秒），请同步调高 `--max-order-submit-rate`（如 `400/00:00:01`）。CLI 和所有策略实例共享窗口。一个批量下单（如 TS 策略 `ctx.trade.batch({ orders })` 经 `SubmitOrderList` 打包为单条 WS `order` 动作）、改单或撤单的 WS POST 仅占 1 个名额并消耗 1 枚场所 2,000 msg/min 消息令牌，原生 TWAP、追踪止损及保证金操作的 WS POST 也计入。场所的 100 笔路由上限与消息限速继续独立生效。每个线上 TS 实例最多缓冲 128 个待处理交易，等待 `after` 的交易在依赖成功后才可申请 WS 名额。执行通道待发队列满或等待超时会明确返回未发送。断线时旧连接的待发请求会被拒绝，已发但回执不明的订单按原标识对账。
 

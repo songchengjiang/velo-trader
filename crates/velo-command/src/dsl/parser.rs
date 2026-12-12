@@ -46,11 +46,12 @@ impl<'a> Parser<'a> {
         }
         let mut action = if let Some(side) = order_side(token) {
             self.market(side)?
-        } else if let Some(kind) = BUILTIN_ACTIONS
-            .iter()
-            .copied()
-            .find(|kind| token.is(kind.as_str()))
-        {
+        } else if let Some(kind) = BUILTIN_ACTIONS.iter().copied().find(|kind| {
+            token.is(kind.as_str())
+                || (matches!(kind, ActionKind::Connect | ActionKind::Disconnect)
+                    && token.kind == Kind::Word
+                    && token.text.eq_ignore_ascii_case(kind.as_str()))
+        }) {
             self.action(kind)?
         } else if token.kind == Kind::Word && validate_custom_command_name(token.text).is_ok() {
             let (args, _) = self.key_value_args(false)?;
@@ -208,6 +209,11 @@ impl<'a> Parser<'a> {
                 self.expect_end()?;
                 Action::Resume
             }
+            ActionKind::Connect => self.connect()?,
+            ActionKind::Disconnect => {
+                self.expect_end()?;
+                Action::Disconnect
+            }
             ActionKind::Amend => self.amend()?,
             ActionKind::Protect => {
                 let amount = self
@@ -352,6 +358,135 @@ impl<'a> Parser<'a> {
                     force_close_all,
                 }
             }
+        })
+    }
+
+    fn connect(&mut self) -> Result<Action, DslError> {
+        let mut max_order_notional: Option<Decimal> = None;
+        let mut max_market_exposure: Option<Decimal> = None;
+        let mut clear_risk_limits = false;
+        let mut clear_offset: Option<usize> = None;
+        let mut ws_action_inflight: Option<u16> = None;
+
+        while let Some(token) = self.peek() {
+            if token.kind != Kind::Word {
+                return Err(unexpected(token));
+            }
+            if token.is("max-notional") {
+                if max_order_notional.is_some() {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'max-notional'",
+                    ));
+                }
+                let opt_start = token.start;
+                self.advance();
+                let val_tok = self.next("a positive decimal amount for max-notional")?;
+                let amount = matches!(val_tok.kind, Kind::Number(Unit::Scalar | Unit::QuoteAmount))
+                    .then(|| crate::protocol::parse_risk_decimal(val_tok.text))
+                    .flatten()
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            val_tok.start,
+                            "Expected a positive decimal amount for max-notional",
+                        )
+                    })?;
+                if clear_risk_limits {
+                    return Err(DslError::new(
+                        "conflicting_options",
+                        opt_start,
+                        "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                    ));
+                }
+                max_order_notional = Some(amount);
+            } else if token.is("max-exposure") {
+                if max_market_exposure.is_some() {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'max-exposure'",
+                    ));
+                }
+                let opt_start = token.start;
+                self.advance();
+                let val_tok = self.next("a positive decimal amount for max-exposure")?;
+                let amount = matches!(val_tok.kind, Kind::Number(Unit::Scalar | Unit::QuoteAmount))
+                    .then(|| crate::protocol::parse_risk_decimal(val_tok.text))
+                    .flatten()
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            val_tok.start,
+                            "Expected a positive decimal amount for max-exposure",
+                        )
+                    })?;
+                if clear_risk_limits {
+                    return Err(DslError::new(
+                        "conflicting_options",
+                        opt_start,
+                        "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                    ));
+                }
+                max_market_exposure = Some(amount);
+            } else if token.is("clear-risk-limits") {
+                if clear_risk_limits {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'clear-risk-limits'",
+                    ));
+                }
+                if max_order_notional.is_some() || max_market_exposure.is_some() {
+                    return Err(DslError::new(
+                        "conflicting_options",
+                        token.start,
+                        "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                    ));
+                }
+                clear_offset = Some(token.start);
+                self.advance();
+                clear_risk_limits = true;
+            } else if token.is("ws-inflight") {
+                if ws_action_inflight.is_some() {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'ws-inflight'",
+                    ));
+                }
+                self.advance();
+                let val_tok = self.next("an integer in 1..=100 for ws-inflight")?;
+                let inflight = (val_tok.kind == Kind::Number(Unit::Scalar))
+                    .then(|| val_tok.text.parse::<u16>().ok())
+                    .flatten()
+                    .filter(|value| (1..=100).contains(value))
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            val_tok.start,
+                            "Expected an integer in 1..=100 for ws-inflight",
+                        )
+                    })?;
+                ws_action_inflight = Some(inflight);
+            } else {
+                return Err(unexpected(token));
+            }
+        }
+        if clear_risk_limits && (max_order_notional.is_some() || max_market_exposure.is_some()) {
+            return Err(DslError::new(
+                "conflicting_options",
+                clear_offset.unwrap_or(0),
+                "clear-risk-limits cannot be combined with max-notional or max-exposure",
+            ));
+        }
+
+        Ok(Action::Connect {
+            max_order_notional,
+            max_market_exposure,
+            clear_risk_limits,
+            ws_action_inflight,
         })
     }
 

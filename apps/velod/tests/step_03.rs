@@ -762,7 +762,11 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                     write_frame(&mut stream, &reply).await.unwrap();
                     served_daemon_info = true;
                 }
-                IpcRequest::Command(cmd_req) => {
+                IpcRequest::Command(cmd_req)
+                | IpcRequest::GuardedCommand(velo_command::protocol::GuardedCommandRequest {
+                    guarded_command: cmd_req,
+                    ..
+                }) => {
                     assert_eq!(cmd_req.expression, "query status");
                     let compiled = velo_command::dsl::compile("query status").unwrap();
                     let status_exchange = ExchangeResult::RecoveryStatus(RecoveryStatus {
@@ -914,7 +918,6 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
     let allowed_flags = [
         "--environment",
         "--offline",
-        "--execute",
         "--ws-action-inflight",
         "--max-order-submit-rate",
         "--max-order-modify-rate",
@@ -926,6 +929,10 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
         "--help",
         "--version",
     ];
+    assert!(
+        !velod_help_text.contains("--execute"),
+        "velod --help must NOT expose removed --execute flag:\n{velod_help_text}"
+    );
     for token in velod_help_text.split_whitespace() {
         if token.starts_with("--") {
             let flag = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');

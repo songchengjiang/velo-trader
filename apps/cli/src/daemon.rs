@@ -20,8 +20,8 @@ use velo_command::{
     },
     ipc::{Endpoint, FrameError, connect, endpoint_in_use, read_frame, write_frame},
     protocol::{
-        CommandError, ControlRequest, DaemonInfo, Environment, IpcRequest, Reply,
-        parse_risk_decimal, validate_order_rate_limit,
+        CommandError, ControlRequest, DaemonExecutionMode, DaemonInfo, Environment, IpcRequest,
+        Reply, parse_risk_decimal, validate_order_rate_limit,
     },
 };
 
@@ -71,23 +71,23 @@ impl std::str::FromStr for BookFeedArg {
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
 #[command(
     name = "velo start",
-    about = "Start a detached singleton velod daemon for an environment"
+    about = "Start or attach to a singleton velod daemon (and enter the interactive REPL on a TTY)"
 )]
 pub struct StartArgs {
     /// Select the isolated environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     pub environment: Environment,
 
+    /// Start or attach to the background daemon and exit immediately without entering the REPL.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+
     /// Disable public market data and exchange execution.
     #[arg(long)]
     pub offline: bool,
 
-    /// Enable exchange execution in testnet/mainnet (accepted as a no-op in replay).
-    #[arg(long, conflicts_with = "offline")]
-    pub execute: bool,
-
-    /// Shared in-flight WebSocket action POSTs for live or testnet execution (1..=100).
-    #[arg(long, requires = "execute", value_parser = clap::value_parser!(u16).range(1..=100))]
+    /// Preset in-flight WebSocket action POSTs for live or testnet execution (1..=100), applied on `connect`.
+    #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=100))]
     pub ws_action_inflight: Option<u16>,
 
     /// Maximum order submission rate as `<limit>/<HH:MM:SS>`.
@@ -102,17 +102,65 @@ pub struct StartArgs {
     #[arg(long, default_value = "l2Book")]
     pub book_feed: BookFeedArg,
 
-    /// Limit opening orders in the market's quote currency (persisted for live accounts).
-    #[arg(long, requires = "execute")]
+    /// Preset opening order notional limit in the market's quote currency, applied on `connect`.
+    #[arg(long, conflicts_with = "offline")]
     pub max_order_notional: Option<String>,
 
-    /// Limit gross opening exposure per market (persisted for live accounts).
-    #[arg(long, requires = "execute")]
+    /// Preset gross opening exposure limit per market, applied on `connect`.
+    #[arg(long, conflicts_with = "offline")]
     pub max_market_exposure: Option<String>,
 
-    /// Clear the stored notional limits for the configured account.
-    #[arg(long, requires = "execute", conflicts_with_all = ["max_order_notional", "max_market_exposure"])]
+    /// Clear the stored notional limits for the configured account when `connect` activates live trading.
+    #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure"])]
     pub clear_risk_limits: bool,
+}
+
+/// Returns true if raw CLI arguments contain the removed `--execute` flag before `--`.
+pub fn has_removed_execute_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--execute" || arg.starts_with("--execute=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Clear migration error shown when the removed `--execute` flag is passed.
+pub fn removed_execute_message(environment: Option<Environment>) -> String {
+    let connect_hint = match environment {
+        Some(env @ (Environment::Testnet | Environment::Mainnet)) => {
+            format!("`connect` (or `velo --environment {env} connect`)")
+        }
+        _ => "`connect` (or `velo --environment <env> connect`)".to_owned(),
+    };
+    format!(
+        "`--execute` has been removed. `testnet` and `mainnet` always start read-only by default; enable live trading with {connect_hint}."
+    )
+}
+
+pub fn infer_environment_from_args<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> Option<Environment> {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--environment=") {
+            if let Ok(env) = value.parse::<Environment>() {
+                return Some(env);
+            }
+        } else if arg == "--environment"
+            && let Some(value) = iter.next()
+            && let Ok(env) = value.parse::<Environment>()
+        {
+            return Some(env);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]
@@ -248,6 +296,15 @@ pub fn parse_control_command(
             Err(ControlParseOutcome::DisplayedHelp)
         }
         Err(err) => {
+            if first == "start" && has_removed_execute_flag(argv.iter().skip(1).map(String::as_str))
+            {
+                let env = infer_environment_from_args(argv.iter().skip(1).map(String::as_str))
+                    .or(top_environment);
+                return Err(ControlParseOutcome::Error(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    removed_execute_message(env),
+                )));
+            }
             let _ = err.print();
             Err(ControlParseOutcome::ClapError)
         }
@@ -270,12 +327,11 @@ pub const fn supports_auto_start(environment: Environment) -> bool {
 }
 
 /// Builds the read-only auto-start launch spec for an environment.
-/// NEVER implicitly enables `--execute`.
 pub fn auto_start_spec(environment: Environment) -> StartArgs {
     StartArgs {
         environment,
+        detach: true,
         offline: false,
-        execute: false,
         ws_action_inflight: None,
         max_order_submit_rate: None,
         max_order_modify_rate: None,
@@ -294,9 +350,6 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     ];
     if spec.offline {
         args.push("--offline".to_owned());
-    }
-    if spec.execute {
-        args.push("--execute".to_owned());
     }
     if spec.book_feed != BookFeedArg::Snapshot {
         args.push("--book-feed".to_owned());
@@ -368,20 +421,14 @@ pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
 }
 
 /// Checks whether an already-running daemon matches the requested `velo start` configuration
-/// on `execute_enabled`, `offline`, `book_feed`, and any explicitly provided risk, rate,
-/// or in-flight flags.
+/// on `offline`, `book_feed`, and any explicitly provided risk, rate, or in-flight flags.
+/// Reuses an existing `velod` whether it is currently read-only or already `LIVE`.
 pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -> io::Result<()> {
     validate_start_args(requested)?;
 
     let requested_feed = requested.book_feed.as_str();
     let mut conflicts: Vec<String> = Vec::new();
 
-    if existing.execute_enabled != requested.execute {
-        conflicts.push(format!(
-            "--execute (running={}, requested={})",
-            existing.execute_enabled, requested.execute
-        ));
-    }
     if existing.offline != requested.offline {
         conflicts.push(format!(
             "--offline (running={}, requested={})",
@@ -478,12 +525,49 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
     Ok(())
 }
 
-/// Executes `velo start`, `velo stop`, or `velo status`.
+/// Executes `velo stop` or `velo status` (and detached `velo start`).
 pub async fn run_control(command: ControlCommand) -> Result<ExitCode, Box<dyn Error>> {
     match command {
-        ControlCommand::Start(args) => run_start(args).await,
+        ControlCommand::Start(args) => {
+            let _ = run_start(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         ControlCommand::Stop(args) => run_stop(args).await,
         ControlCommand::Status(args) => run_status(args).await,
+    }
+}
+
+fn daemon_mode_label(info: &DaemonInfo) -> &'static str {
+    match info.execution_mode() {
+        DaemonExecutionMode::Live => "LIVE",
+        DaemonExecutionMode::ReadOnly => "read-only",
+        DaemonExecutionMode::Simulated => "simulated",
+    }
+}
+
+fn write_start_status(
+    stdout: &mut impl Write,
+    info: &DaemonInfo,
+    freshly_started: bool,
+) -> io::Result<()> {
+    let mode = daemon_mode_label(info);
+    let prefix = if freshly_started {
+        format!("velo: started velod ({})", info.environment)
+    } else {
+        format!("velo: velod ({}) is already running", info.environment)
+    };
+    if let Some(path) = &info.log_path {
+        writeln!(
+            stdout,
+            "{prefix} (pid={}, mode={mode}, offline={}, book_feed={}, log={path})",
+            info.pid, info.offline, info.book_feed,
+        )
+    } else {
+        writeln!(
+            stdout,
+            "{prefix} (pid={}, mode={mode}, offline={}, book_feed={})",
+            info.pid, info.offline, info.book_feed,
+        )
     }
 }
 
@@ -503,24 +587,16 @@ fn finalize_start_outcome(
     Ok(false)
 }
 
-async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
+pub async fn run_start(args: StartArgs) -> Result<DaemonInfo, Box<dyn Error>> {
     validate_start_args(&args)?;
     let endpoint = Endpoint::for_environment(args.environment)?;
     match probe_or_wait_for_existing(&endpoint, args.environment, PROBE_ATTEMPT_TIMEOUT).await? {
         DaemonProbe::Ready(existing) => {
             check_start_compatibility(&existing, &args)?;
             let mut stdout = io::stdout().lock();
-            writeln!(
-                stdout,
-                "velo: velod ({}) is already running (pid={}, execute={}, offline={}, book_feed={})",
-                existing.environment,
-                existing.pid,
-                existing.execute_enabled,
-                existing.offline,
-                existing.book_feed,
-            )?;
+            write_start_status(&mut stdout, &existing, false)?;
             stdout.flush()?;
-            return Ok(ExitCode::SUCCESS);
+            return Ok(existing);
         }
         DaemonProbe::LegacyReady => {
             return Err(io::Error::new(
@@ -559,27 +635,24 @@ async fn run_start(args: StartArgs) -> Result<ExitCode, Box<dyn Error>> {
     let freshly_started = finalize_start_outcome(&info, &args, spawned_pid)?;
 
     let mut stdout = io::stdout().lock();
-    if !freshly_started {
-        writeln!(
-            stdout,
-            "velo: velod ({}) is already running (pid={}, execute={}, offline={}, book_feed={})",
-            info.environment, info.pid, info.execute_enabled, info.offline, info.book_feed,
-        )?;
-    } else if let Some(path) = &info.log_path {
-        writeln!(
-            stdout,
-            "velo: started velod ({}) (pid={}, execute={}, offline={}, book_feed={}, log={})",
-            info.environment, info.pid, info.execute_enabled, info.offline, info.book_feed, path,
-        )?;
-    } else {
-        writeln!(
-            stdout,
-            "velo: started velod ({}) (pid={}, execute={}, offline={}, book_feed={})",
-            info.environment, info.pid, info.execute_enabled, info.offline, info.book_feed,
-        )?;
-    }
+    write_start_status(&mut stdout, &info, freshly_started)?;
     stdout.flush()?;
-    Ok(ExitCode::SUCCESS)
+    Ok(info)
+}
+
+/// Probes an already-running daemon's [`DaemonProbe`] status without spawning a new daemon.
+pub async fn probe_daemon_status(environment: Environment) -> Option<DaemonProbe> {
+    let endpoint = Endpoint::for_environment(environment).ok()?;
+    query_daemon_info(&endpoint, CONTROL_TIMEOUT).await.ok()
+}
+
+/// Probes an already-running daemon's [`DaemonInfo`] without spawning a new daemon.
+#[allow(dead_code)]
+pub async fn probe_daemon_info(environment: Environment) -> Option<DaemonInfo> {
+    match probe_daemon_status(environment).await? {
+        DaemonProbe::Ready(info) => Some(info),
+        DaemonProbe::LegacyReady | DaemonProbe::NotRunning => None,
+    }
 }
 
 async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
@@ -648,16 +721,16 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
 /// Ensures an application-ready `velod` is serving `environment` before sending a normal DSL
 /// command: probes/waits for an already-bound daemon via `DaemonInfo` (falling back cleanly for
 /// older daemons that do not implement `DaemonInfo`), or auto-spawns a detached read-only `velod`
-/// if none is running.
-pub async fn ensure_ready_for_command(environment: Environment) -> Result<(), io::Error> {
+/// if none is running, returning the observed [`DaemonProbe`] so callers can inspect live mode.
+pub async fn ensure_ready_for_command(environment: Environment) -> Result<DaemonProbe, io::Error> {
     let endpoint = Endpoint::for_environment(environment)?;
     match probe_or_wait_for_existing(&endpoint, environment, PROBE_ATTEMPT_TIMEOUT).await? {
-        DaemonProbe::Ready(_) | DaemonProbe::LegacyReady => return Ok(()),
+        probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady) => return Ok(probe),
         DaemonProbe::NotRunning => {}
     }
     let spec = auto_start_spec(environment);
-    let _ = spawn_or_converge(&endpoint, &spec).await?;
-    Ok(())
+    let (probe, _) = spawn_or_converge(&endpoint, &spec).await?;
+    Ok(probe)
 }
 
 /// Serializes the final endpoint check + log rotation + detached spawn behind a cross-process
@@ -1782,7 +1855,7 @@ mod tests {
         ] {
             assert!(supports_auto_start(env));
             let spec = auto_start_spec(env);
-            assert!(!spec.execute);
+            assert!(spec.detach);
             assert!(!spec.offline);
             let args = build_velod_args(&spec);
             assert_eq!(args, vec!["--environment", env.as_str()]);
@@ -1791,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn start_args_passthrough_all_velod_flags() {
+    fn start_args_passthrough_all_preset_velod_flags_and_detach_and_reject_execute() {
         let cmd = parse_control_command(
             None,
             false,
@@ -1799,7 +1872,7 @@ mod tests {
                 "start",
                 "--environment",
                 "testnet",
-                "--execute",
+                "-d",
                 "--ws-action-inflight",
                 "64",
                 "--max-order-submit-rate",
@@ -1820,12 +1893,12 @@ mod tests {
         let ControlCommand::Start(args) = cmd else {
             panic!("expected start command");
         };
+        assert!(args.detach);
         assert_eq!(
             build_velod_args(&args),
             vec![
                 "--environment",
                 "testnet",
-                "--execute",
                 "--book-feed",
                 "l2",
                 "--ws-action-inflight",
@@ -1839,6 +1912,39 @@ mod tests {
                 "--max-market-exposure",
                 "20000",
             ]
+        );
+
+        // `--execute` is rejected with a clear migration hint and never shown in `--help`.
+        for argv in [
+            vec!["start", "--execute"],
+            vec!["start", "--environment", "testnet", "--execute"],
+            vec!["start", "--environment=mainnet", "--execute=true"],
+        ] {
+            let outcome = parse_control_command(
+                None,
+                false,
+                &argv.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            );
+            match outcome {
+                Err(ControlParseOutcome::Error(err)) => {
+                    let msg = err.to_string();
+                    assert!(msg.contains("--execute"), "{msg}");
+                    assert!(msg.contains("connect"), "{msg}");
+                }
+                other => panic!("expected migration error for --execute, got {other:?}"),
+            }
+        }
+
+        // `--execute` does NOT appear in `velo start --help`.
+        use clap::CommandFactory;
+        let help = StartArgs::command().render_help().to_string();
+        assert!(
+            !help.contains("--execute"),
+            "unexpected --execute in help:\n{help}"
+        );
+        assert!(
+            help.contains("--detach"),
+            "expected --detach in help:\n{help}"
         );
     }
 
@@ -2005,8 +2111,8 @@ mod tests {
             db_health: None,
         };
 
-        let mut base = auto_start_spec(Environment::Testnet);
-        base.execute = true;
+        let base = auto_start_spec(Environment::Testnet);
+        // Attaching without explicit risk/ws flags succeeds even when the running daemon is LIVE.
         assert!(check_start_compatibility(&running, &base).is_ok());
 
         // Exact rust_decimal::Decimal equality matches `1_000 == 1000 == 1000.00` while rejecting
@@ -2080,7 +2186,6 @@ mod tests {
             vec![
                 "--environment",
                 "testnet",
-                "--execute",
                 "--max-order-submit-rate",
                 "100/00:01:00",
                 "--max-order-modify-rate",
@@ -2132,7 +2237,6 @@ mod tests {
             vec![
                 "--environment",
                 "testnet",
-                "--execute",
                 "--max-order-submit-rate",
                 "100/00:00:01",
                 "--max-order-modify-rate",
@@ -2200,20 +2304,20 @@ mod tests {
         normalized_match.ws_action_inflight = Some(24);
         assert!(check_start_compatibility(&running, &normalized_match).is_ok());
 
-        // Core mismatches.
-        let mut want_readonly = base.clone();
-        want_readonly.execute = false;
+        // Core mismatches (`execute_enabled` no longer causes a mismatch so `velo start` reuses
+        // both read-only and LIVE daemons seamlessly).
+        let mut running_readonly = running.clone();
+        running_readonly.execute_enabled = false;
+        assert!(check_start_compatibility(&running_readonly, &base).is_ok());
+
+        let mut want_offline = base.clone();
+        want_offline.offline = true;
         assert!(
-            check_start_compatibility(&running, &want_readonly)
+            check_start_compatibility(&running, &want_offline)
                 .unwrap_err()
                 .to_string()
                 .contains("velo stop --environment testnet")
         );
-
-        let mut want_offline = base.clone();
-        want_offline.execute = false;
-        want_offline.offline = true;
-        assert!(check_start_compatibility(&running, &want_offline).is_err());
 
         let mut want_compact = base.clone();
         want_compact.book_feed = BookFeedArg::Compact;
@@ -2343,7 +2447,7 @@ mod tests {
         assert!(check_start_compatibility(&info, &compatible).is_ok());
 
         let mut incompatible = auto_start_spec(Environment::Testnet);
-        incompatible.execute = true;
+        incompatible.book_feed = BookFeedArg::Compact;
         let err = check_start_compatibility(&info, &incompatible).unwrap_err();
         assert!(err.to_string().contains("velo stop --environment testnet"));
 
@@ -2447,7 +2551,6 @@ mod tests {
             db_health: None,
         };
         let mut clear_args = auto_start_spec(Environment::Testnet);
-        clear_args.execute = true;
         clear_args.clear_risk_limits = true;
 
         // Cold start: our own freshly spawned child (matching PID) succeeds cleanly.
@@ -3241,5 +3344,64 @@ mod tests {
         let listener = velo_command::ipc::LocalListener::bind(&endpoint).unwrap();
         assert!(endpoint_in_use(&endpoint).await.unwrap());
         drop(listener);
+    }
+
+    #[test]
+    fn start_status_distinguishes_simulated_paper_replay_from_live_and_readonly() {
+        let base = DaemonInfo {
+            pid: 42,
+            environment: Environment::Paper,
+            execute_enabled: false,
+            offline: true,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: None,
+            db_health: None,
+        };
+        let mut paper_out = Vec::new();
+        write_start_status(&mut paper_out, &base, true).unwrap();
+        let paper_str = String::from_utf8(paper_out).unwrap();
+        assert!(paper_str.contains("mode=simulated"), "{paper_str}");
+        assert!(!paper_str.contains("mode=LIVE"), "{paper_str}");
+
+        let replay = DaemonInfo {
+            environment: Environment::Replay,
+            ..base.clone()
+        };
+        let mut replay_out = Vec::new();
+        write_start_status(&mut replay_out, &replay, true).unwrap();
+        let replay_str = String::from_utf8(replay_out).unwrap();
+        assert!(replay_str.contains("mode=simulated"), "{replay_str}");
+        assert!(!replay_str.contains("mode=LIVE"), "{replay_str}");
+
+        let testnet_ro = DaemonInfo {
+            environment: Environment::Testnet,
+            execute_enabled: false,
+            offline: false,
+            ws_action_inflight: Some(24),
+            ..base.clone()
+        };
+        let mut ro_out = Vec::new();
+        write_start_status(&mut ro_out, &testnet_ro, true).unwrap();
+        assert!(
+            String::from_utf8(ro_out)
+                .unwrap()
+                .contains("mode=read-only")
+        );
+
+        let mainnet_live = DaemonInfo {
+            environment: Environment::Mainnet,
+            execute_enabled: true,
+            offline: false,
+            ws_action_inflight: Some(24),
+            ..base
+        };
+        let mut live_out = Vec::new();
+        write_start_status(&mut live_out, &mainnet_live, false).unwrap();
+        assert!(String::from_utf8(live_out).unwrap().contains("mode=LIVE"));
     }
 }

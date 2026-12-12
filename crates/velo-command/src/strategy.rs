@@ -410,6 +410,8 @@ pub const RESERVED_STRATEGY_COMMANDS: &[&str] = &[
     "nuke",
     "halt",
     "resume",
+    "connect",
+    "disconnect",
     "query",
     "strat",
     "replay",

@@ -87,12 +87,14 @@ use velod::{
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
         BufferedStrategyCommand, VeloStrategyBridge,
     },
-    live_host::LiveNodeContext,
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
     paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type},
 };
 
-use crate::replay_manager::ReplayJobManager;
+use crate::{
+    local::{LiveBackendSlot, LiveSlotState, SharedLiveState},
+    replay_manager::ReplayJobManager,
+};
 
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
@@ -111,8 +113,7 @@ pub enum SupervisorBackend {
     /// Live (`testnet`/`mainnet`) or online/simulated `paper` hosted on Nautilus `LiveNode`.
     Live {
         environment: Environment,
-        ctx: LiveNodeContext,
-        execute_enabled: bool,
+        state: SharedLiveState,
     },
     /// Historical `--environment replay` hosted on Nautilus `BacktestEngine`.
     Backtest {
@@ -134,6 +135,25 @@ impl SupervisorBackend {
         }
     }
 
+    fn live_slot(&self) -> Result<LiveBackendSlot, CommandError> {
+        match self {
+            Self::Live { state, .. } => match &*state.borrow() {
+                LiveSlotState::Ready(slot) => Ok((**slot).clone()),
+                LiveSlotState::Transitioning => Err(error(
+                    "transition_in_progress",
+                    "Live connection transition is in progress; retry shortly",
+                )),
+                LiveSlotState::Unavailable(reason) => Err(error(
+                    "live_node_unavailable",
+                    format!(
+                        "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
+                    ),
+                )),
+            },
+            _ => Err(error("internal", "Expected live supervisor backend")),
+        }
+    }
+
     fn pending_trade_limit(&self) -> usize {
         match self.environment() {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
@@ -147,11 +167,12 @@ impl SupervisorBackend {
 
     fn trades_enabled(&self) -> bool {
         match self {
-            Self::Live {
-                environment,
-                execute_enabled,
-                ..
-            } => *environment == Environment::Paper || *execute_enabled,
+            Self::Live { environment, state } => match &*state.borrow() {
+                LiveSlotState::Ready(slot) => {
+                    *environment == Environment::Paper || slot.execute_enabled
+                }
+                LiveSlotState::Transitioning | LiveSlotState::Unavailable(_) => false,
+            },
             Self::Backtest { .. } | Self::OfflinePaperFixture => true,
             Self::OfflineUnavailable(_) => false,
         }
@@ -401,6 +422,59 @@ impl VeloStrategySupervisor {
             backend,
             runs: Rc::new(Mutex::new(RunRegistry::default())),
         }
+    }
+
+    /// Returns `true` if any strategy run is non-terminal (`Starting`, `Running`, `Paused`,
+    /// stopping/cleaning up) or if a strategy handover is in progress.
+    pub async fn has_active_runs(&self) -> bool {
+        let runs = self.runs.lock().await;
+        if !runs.active_handovers.is_empty() || !runs.pending_replay_starts.is_empty() {
+            return true;
+        }
+        runs.entries.iter().any(|run| {
+            let state = run.status.borrow().state;
+            is_active(state) || run.supervisor.as_ref().is_some_and(|h| !h.is_finished())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_run_for_hot_swap(&self, run_id: &str, state: StrategyState) {
+        let (status_tx, status_rx) = watch::channel(StrategyStatus {
+            name: "test_strat".into(),
+            instrument_id: None,
+            candle_interval: None,
+            run_id: run_id.to_owned(),
+            version: "v1".into(),
+            state,
+            quotes_processed: 0,
+            trades_processed: 0,
+            book_updates_processed: 0,
+            bars_processed: 0,
+            last_error: None,
+            recent_logs: Vec::new(),
+            params: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            param_version: 1,
+            commands: Vec::new(),
+            run_epoch: 1,
+        });
+        // Keep sender alive in a leaked/parked task only if active; dropping immediately still keeps
+        // latest value in `status_rx.borrow()`.
+        drop(status_tx);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let mut runs = self.runs.lock().await;
+        runs.last_started += 1;
+        let started = runs.last_started;
+        runs.entries.push_back(ManagedRun {
+            started,
+            candle_interval: None,
+            workdir: None,
+            epoch_gate: Arc::new(AtomicU64::new(1)),
+            status: status_rx,
+            commands: cmd_tx,
+            shutdown: None,
+            supervisor: None,
+        });
     }
 
     pub async fn shutdown(&self) {
@@ -1057,13 +1131,15 @@ impl VeloStrategySupervisor {
         // unresolved orders, abort immediately, keep source paused/frozen, kill the unused staged
         // target child, and NEVER proceed to stop source or start target.
         let cancel_res = match &self.backend {
-            SupervisorBackend::Live { ctx, .. } => {
-                ctx.cancel_strategy_orders_for_handover(
-                    from_strategy_id,
-                    Some(from_instrument_id),
-                    cancel_deadline,
-                )
-                .await
+            SupervisorBackend::Live { .. } => {
+                let slot = self.backend.live_slot()?;
+                slot.ctx
+                    .cancel_strategy_orders_for_handover(
+                        from_strategy_id,
+                        Some(from_instrument_id),
+                        cancel_deadline,
+                    )
+                    .await
             }
             SupervisorBackend::Backtest { jobs, .. } => {
                 match timeout_at(
@@ -1444,7 +1520,9 @@ impl VeloStrategySupervisor {
                     ))
                 }
             }
-            SupervisorBackend::Live { ctx, .. } => ctx.resolve_instrument(selector),
+            SupervisorBackend::Live { .. } => {
+                self.backend.live_slot()?.ctx.resolve_instrument(selector)
+            }
             SupervisorBackend::Backtest { jobs, .. } => jobs.resolve_instrument(selector),
         }
     }
@@ -2374,7 +2452,15 @@ async fn supervise_async(
             };
 
             let (stream, exec_stream) = match &backend {
-                SupervisorBackend::Live { ctx, .. } => {
+                SupervisorBackend::Live { .. } => {
+                    let slot = match backend.live_slot() {
+                        Ok(slot) => slot,
+                        Err(e) => {
+                            let _ = host.terminate().await;
+                            return Err(io::Error::other(e.message));
+                        }
+                    };
+                    let ctx = slot.ctx;
                     let (market_tx, market_rx) = mpsc::channel(256);
                     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
                     let subs = BridgeSubscriptions {
@@ -2750,8 +2836,8 @@ async fn supervise_async(
 }
 
 fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: StrategyId) {
-    if attached && let SupervisorBackend::Live { ctx, .. } = backend {
-        let _ = ctx.remove_strategy(&strategy_id);
+    if attached && let Ok(slot) = backend.live_slot() {
+        let _ = slot.ctx.remove_strategy(&strategy_id);
     }
 }
 
@@ -4816,8 +4902,10 @@ async fn execute_strategy_query(
     };
 
     let result = match backend {
-        SupervisorBackend::Live { ctx, .. } => {
-            ctx.execute_manual_command(&compiled, instrument.as_deref())
+        SupervisorBackend::Live { .. } => {
+            let slot = backend.live_slot()?;
+            slot.ctx
+                .execute_manual_command(&compiled, instrument.as_deref())
                 .await?
         }
         SupervisorBackend::Backtest { jobs, .. } => {
@@ -4962,15 +5050,13 @@ async fn execute_strategy_trade(
     check_run_epoch(intent_epoch, epoch_gate)?;
     if let StrategyTrade::Batch { orders } = trade {
         let (simulated, batch) = match backend {
-            SupervisorBackend::Live {
-                environment,
-                ctx,
-                execute_enabled,
-            } => {
-                if *environment != Environment::Paper && !*execute_enabled {
+            SupervisorBackend::Live { environment, .. } => {
+                let slot = backend.live_slot()?;
+                if *environment != Environment::Paper && !slot.execute_enabled {
                     return Err(crate::command::unconfigured_account(*environment, "trade"));
                 }
-                let batch = ctx
+                let batch = slot
+                    .ctx
                     .execute_strategy_batch(strategy_id, &orders, bound)
                     .await?;
                 (*environment == Environment::Paper, batch)
@@ -5079,15 +5165,13 @@ async fn execute_strategy_trade(
             )?;
             (true, evaluated)
         }
-        SupervisorBackend::Live {
-            environment,
-            ctx,
-            execute_enabled,
-        } => {
-            if *environment != Environment::Paper && !*execute_enabled {
+        SupervisorBackend::Live { environment, .. } => {
+            let slot = backend.live_slot()?;
+            if *environment != Environment::Paper && !slot.execute_enabled {
                 return Err(crate::command::unconfigured_account(*environment, "trade"));
             }
-            let res = ctx
+            let res = slot
+                .ctx
                 .execute_strategy_command(strategy_id, &compiled_result.command, bound)
                 .await?;
             (*environment == Environment::Paper, res)
@@ -6434,8 +6518,7 @@ export default VeloStrategy({ on_quote() {} });
 
                 let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
                     environment: Environment::Paper,
-                    ctx: ctx.clone(),
-                    execute_enabled: true,
+                    state: crate::local::new_shared_live_state(ctx.clone(), true, Some(24)),
                 });
                 let epoch_gate = Arc::new(AtomicU64::new(1));
                 let initial = StrategyStatus {
@@ -6608,8 +6691,7 @@ export default VeloStrategy({
 
                 let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
                     environment: Environment::Paper,
-                    ctx: ctx.clone(),
-                    execute_enabled: true,
+                    state: crate::local::new_shared_live_state(ctx.clone(), true, Some(24)),
                 });
                 let epoch_gate = Arc::new(AtomicU64::new(1));
                 let initial = StrategyStatus {

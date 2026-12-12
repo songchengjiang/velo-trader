@@ -1,4 +1,7 @@
-use super::{ActionKind, lex::first_token};
+use super::{
+    ActionKind,
+    lex::{Kind, first_token},
+};
 
 /// Interactive help for the built-in DSL commands.
 pub struct CommandHelp {
@@ -11,7 +14,12 @@ pub struct CommandHelp {
 /// Finds the help entry for the leading command, even if its arguments are incomplete.
 pub fn help_for_expression(input: &str) -> Option<&'static CommandHelp> {
     let token = first_token(input).ok().flatten()?;
-    COMMAND_HELP.iter().find(|item| token.is(item.name))
+    COMMAND_HELP.iter().find(|item| {
+        token.is(item.name)
+            || (matches!(item.name, "connect" | "disconnect")
+                && token.kind == Kind::Word
+                && token.text.eq_ignore_ascii_case(item.name))
+    })
 }
 
 pub const COMMAND_HELP: &[CommandHelp] = &[
@@ -195,6 +203,23 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
         examples: &["resume"],
     },
     CommandHelp {
+        name: ActionKind::Connect.as_str(),
+        syntax: "connect [max-notional <amount>] [max-exposure <amount>] [clear-risk-limits] [ws-inflight <1..=100>]",
+        description: "Enable live Hyperliquid execution on the active testnet or mainnet daemon, opening the intent database and reconciling account state. Inline options override startup presets.",
+        examples: &[
+            "connect",
+            "connect max-notional 1000 max-exposure 5000",
+            "connect ws-inflight 64",
+            "connect clear-risk-limits",
+        ],
+    },
+    CommandHelp {
+        name: ActionKind::Disconnect.as_str(),
+        syntax: "disconnect",
+        description: "Disable live Hyperliquid execution and return the active testnet or mainnet daemon to read-only market-data mode, flushing and unlocking the intent database.",
+        examples: &["disconnect"],
+    },
+    CommandHelp {
         name: ActionKind::Amend.as_str(),
         syntax: "amend <venue-order-id|0x-cloid> [at <price>] [size <quantity>] [for <symbol>]",
         description: "Change the price, remaining base-asset quantity, or both for an open Hyperliquid limit order.",
@@ -310,7 +335,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
 ];
 
 pub const COMMAND_HELP_NOTES: &[&str] = &[
-    "Use velod --environment testnet or --environment mainnet. Add --execute and configure the matching Hyperliquid account for trading and account queries.",
+    "Use velo start --environment testnet or --environment mainnet (read-only by default). Run connect (after configuring the matching Hyperliquid account) to enable live trading and account queries, and disconnect to return to read-only mode.",
     "Quote queries use public Hyperliquid data in the selected network. Sliced orders and advanced expressions are available in simulation.",
     "Add for <symbol> to place or manage an order in a market without changing the session selection. Use use <symbol> or --instrument <symbol> to set the session market.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",

@@ -1,4 +1,8 @@
-use std::{fs::File, path::Path, sync::mpsc};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
 
 use arrow_array::{
     Int64Array, RecordBatch,
@@ -143,10 +147,10 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             let jobs =
                 Arc::new(ReplayJobManager::new(registry, reports.clone(), None, None).unwrap());
             let backend = LocalBackend::Historical(jobs.clone());
-            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
+            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
                 environment,
                 jobs: jobs.clone(),
-            });
+            }));
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let input_command = |path: &Path| {
                 format!(
@@ -154,13 +158,43 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                     path.display()
                 )
             };
+            let dispatch_permits = Semaphore::new(MAX_CONNECTIONS);
+            let dispatch_info = RefCell::new(DaemonInfo {
+                pid: std::process::id(),
+                environment,
+                execute_enabled: false,
+                offline: false,
+                book_feed: "l2Book".into(),
+                log_path: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+                ws_action_inflight: None,
+                db_health: None,
+            });
+            let (_dispatch_accepting, dispatch_stop_rx) = watch::channel(());
             let dispatch = |expression: String| {
-                dispatch_request(
-                    replay_request(expression),
-                    environment,
-                    &backend,
-                    &supervisor,
-                )
+                let mut stop_rx = dispatch_stop_rx.clone();
+                let reports_ref = &reports;
+                let backend_ref = &backend;
+                let supervisor_ref = &supervisor;
+                let permits_ref = &dispatch_permits;
+                let info_ref = &dispatch_info;
+                async move {
+                    dispatch_request(
+                        replay_request(expression),
+                        None,
+                        environment,
+                        backend_ref,
+                        supervisor_ref,
+                        permits_ref,
+                        info_ref,
+                        reports_ref,
+                        &mut stop_rx,
+                    )
+                    .await
+                }
             };
             let (at_stop, entered_stop) = oneshot::channel();
             let (complete_stop, finish_signal) = mpsc::channel();
@@ -213,7 +247,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             let mut listener = LocalListener::bind(&endpoint).unwrap();
             let (_accepting, stop_accepting) = watch::channel(());
             let (ipc_shutdown_tx, _ipc_shutdown_rx) = watch::channel(false);
-            let test_info = DaemonInfo {
+            let test_info = RefCell::new(DaemonInfo {
                 pid: std::process::id(),
                 environment,
                 execute_enabled: true,
@@ -226,7 +260,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
                 db_health: None,
-            };
+            });
             let command_permits = Semaphore::new(MAX_CONNECTIONS);
             let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
             let mut stop_client = stop_client.unwrap();
@@ -376,7 +410,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
             let expected_info = DaemonInfo {
                 pid: std::process::id(),
                 environment,
-                execute_enabled: true,
+                execute_enabled: false,
                 offline: false,
                 book_feed: "l2Book".into(),
                 log_path: Some("velod-replay.log".into()),
@@ -531,7 +565,7 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
         Some("100/00:00:01"),
     )
     .unwrap();
-    let base = DaemonInfo {
+    let base = RefCell::new(DaemonInfo {
         pid: 123,
         environment: Environment::Paper,
         execute_enabled: false,
@@ -545,15 +579,3080 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
         max_order_modify_rate: Some("100/00:00:01".into()),
         ws_action_inflight: None,
         db_health: None,
-    };
+    });
     let effective = effective_daemon_info(
         &base,
         &LocalBackend::Live {
-            ctx: host.ctx.clone(),
-            execute_enabled: true,
+            state: new_shared_live_state(host.ctx.clone(), true, Some(24)),
+            hot_swap: None,
         },
+    );
+    assert!(!effective.execute_enabled);
+    assert_eq!(effective.ws_action_inflight, None);
+    assert_eq!(
+        effective.execution_mode(),
+        velo_command::protocol::DaemonExecutionMode::Simulated
     );
     assert_eq!(effective.max_order_notional, Some(Decimal::from(2500)));
     assert_eq!(effective.max_market_exposure, Some(Decimal::from(10_000)));
     assert_eq!(effective.db_health, None);
+}
+
+// =========================================================================
+// Dedicated LocalSet Hot-Swap Test Suite (PR UX-1)
+// =========================================================================
+
+mod hot_swap_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use nautilus_model::identifiers::{AccountId, TraderId};
+    use velo_command::{
+        protocol::{DEFAULT_ORDER_RATE_LIMIT, ExchangeResult},
+        strategy::StrategyState,
+    };
+    use velo_venues::{
+        BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
+    };
+    use velod::{
+        intent_db::VeloIntentDatabase,
+        live_host::{LiveNodeHost, LiveNodeHostConfig},
+    };
+
+    use super::*;
+
+    static NEXT_HOT_SWAP_NS: AtomicUsize = AtomicUsize::new(0);
+
+    fn next_ns(prefix: &str) -> String {
+        format!(
+            "ux1-{prefix}-{}-{}",
+            std::process::id(),
+            NEXT_HOT_SWAP_NS.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn test_credentials() -> VenueCredentials {
+        VenueCredentials {
+            api_key: None,
+            api_secret: format!("0x{}", "1".repeat(64)),
+            account_address: Some("0x0000000000000000000000000000000000000001".to_owned()),
+            vault_address: None,
+        }
+    }
+
+    struct TestFactoryControls {
+        creds_available: AtomicBool,
+        db_guard_fail: AtomicBool,
+        fail_exec_startup: AtomicBool,
+        early_exit_exec: AtomicBool,
+        fail_ro_build: AtomicBool,
+        exec_build_count: AtomicUsize,
+        ro_build_count: AtomicUsize,
+        startup_timeout_ms: std::sync::atomic::AtomicU64,
+    }
+
+    impl Default for TestFactoryControls {
+        fn default() -> Self {
+            Self {
+                creds_available: AtomicBool::new(true),
+                db_guard_fail: AtomicBool::new(false),
+                fail_exec_startup: AtomicBool::new(false),
+                early_exit_exec: AtomicBool::new(false),
+                fail_ro_build: AtomicBool::new(false),
+                exec_build_count: AtomicUsize::new(0),
+                ro_build_count: AtomicUsize::new(0),
+                startup_timeout_ms: std::sync::atomic::AtomicU64::new(5_000),
+            }
+        }
+    }
+
+    struct TestLiveHostFactory {
+        registry: Arc<VenueRegistry>,
+        db_path: PathBuf,
+        controls: Arc<TestFactoryControls>,
+    }
+
+    impl LiveHostFactory for TestLiveHostFactory {
+        fn load_credentials(
+            &self,
+            environment: Environment,
+        ) -> Result<VenueCredentials, CommandError> {
+            if !self.controls.creds_available.load(Ordering::Acquire) {
+                let code = match environment {
+                    Environment::Mainnet => "mainnet_execution_init_failed",
+                    _ => "testnet_execution_init_failed",
+                };
+                return Err(CommandError::new(
+                    code,
+                    "Set HYPERLIQUID_TESTNET_PK before connecting",
+                ));
+            }
+            Ok(test_credentials())
+        }
+
+        fn open_intent_db(
+            &self,
+            _environment: Environment,
+        ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+            if self.controls.db_guard_fail.load(Ordering::Acquire) {
+                return Err(CommandError::new(
+                    "legacy_intent_db_migration_required",
+                    "found legacy testnet intent database",
+                ));
+            }
+            let venue = self.registry.default_venue();
+            let account_id = AccountId::from(format!("{venue}-001").as_str());
+            let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+            Ok(Some(db))
+        }
+
+        fn build_host(&self, req: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError> {
+            let venue = self.registry.default_venue();
+            let trader_id = TraderId::from(match req.environment {
+                Environment::Mainnet => "TRADER-MAINNET",
+                _ => "TRADER-TESTNET",
+            });
+            let account_id = AccountId::from(format!("{venue}-001").as_str());
+
+            if req.connect_execution {
+                self.controls
+                    .exec_build_count
+                    .fetch_add(1, Ordering::AcqRel);
+                if self.controls.early_exit_exec.load(Ordering::Acquire) {
+                    return LiveNodeHost::build_early_exit_live_for_test(
+                        &self.registry,
+                        trader_id,
+                        venue,
+                        account_id,
+                        true,
+                        None,
+                        req.preopened_intent_db,
+                        req.max_order_notional,
+                        req.max_market_exposure,
+                        req.clear_risk_limits,
+                        req.defer_risk_limit_commit,
+                        Some(&req.max_order_submit_rate),
+                        Some(&req.max_order_modify_rate),
+                        "injected early auth failure".to_owned(),
+                    )
+                    .map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    });
+                }
+                if self.controls.fail_exec_startup.load(Ordering::Acquire) {
+                    // Build a real execution host backed by SQLite + DbFileLock pointing at an
+                    // unreachable loopback port so `wait_until_ready` stalls/times out or aborts on
+                    // shutdown, exercising real rollback & DbFileLock release.
+                    let venue_env = match req.environment {
+                        Environment::Mainnet => VenueEnvironment::Mainnet,
+                        _ => VenueEnvironment::Testnet,
+                    };
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: venue_env,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some("http://127.0.0.1:1".to_owned()),
+                            base_url_ws: Some("ws://127.0.0.1:1".to_owned()),
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    return LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    });
+                }
+            } else {
+                self.controls.ro_build_count.fetch_add(1, Ordering::AcqRel);
+                if self.controls.fail_ro_build.load(Ordering::Acquire) {
+                    return Err(CommandError::new(
+                        "readonly_build_failed",
+                        "simulated read-only rebuild failure",
+                    ));
+                }
+            }
+
+            LiveNodeHost::build_offline_live_for_test(
+                &self.registry,
+                trader_id,
+                venue,
+                account_id,
+                req.connect_execution,
+                None,
+                req.preopened_intent_db,
+                req.max_order_notional,
+                req.max_market_exposure,
+                req.clear_risk_limits,
+                req.defer_risk_limit_commit,
+                Some(&req.max_order_submit_rate),
+                Some(&req.max_order_modify_rate),
+            )
+            .map_err(|e| CommandError::new("testnet_execution_init_failed", e.to_string()))
+        }
+
+        fn startup_timeout(&self) -> Duration {
+            Duration::from_millis(self.controls.startup_timeout_ms.load(Ordering::Acquire))
+        }
+    }
+
+    async fn send_ipc_cmd_with_mode(
+        endpoint: &Endpoint,
+        expr: &str,
+        expected_execute_mode: Option<bool>,
+    ) -> Reply {
+        use velo_command::protocol::GuardedCommandRequest;
+
+        let mut client = connect(endpoint).await.unwrap();
+        let req = Request {
+            expression: expr.to_owned(),
+            instrument: None,
+            workdir: None,
+        };
+        let wire = match expected_execute_mode {
+            Some(expected) => IpcRequest::GuardedCommand(GuardedCommandRequest {
+                guarded_command: req,
+                expected_execute_mode: expected,
+            }),
+            None => IpcRequest::Command(req),
+        };
+        write_frame(&mut client, &wire).await.unwrap();
+        timeout(Duration::from_secs(10), read_frame::<_, Reply>(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn send_ipc_cmd(endpoint: &Endpoint, expr: &str) -> Reply {
+        send_ipc_cmd_with_mode(endpoint, expr, None).await
+    }
+
+    async fn query_info(endpoint: &Endpoint) -> DaemonInfo {
+        let mut client = connect(endpoint).await.unwrap();
+        write_frame(
+            &mut client,
+            &IpcRequest::Control(ControlRequest::DaemonInfo),
+        )
+        .await
+        .unwrap();
+        let reply = timeout(Duration::from_secs(5), read_frame::<_, Reply>(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Reply::DaemonInfo { info } = reply else {
+            panic!("expected DaemonInfo, got {reply:?}");
+        };
+        info
+    }
+
+    async fn send_shutdown(endpoint: &Endpoint) {
+        let mut client = connect(endpoint).await.unwrap();
+        write_frame(&mut client, &IpcRequest::Control(ControlRequest::Shutdown))
+            .await
+            .unwrap();
+        let reply = timeout(Duration::from_secs(5), read_frame::<_, Reply>(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, Reply::ShutdownAck), "{reply:?}");
+    }
+
+    fn default_presets() -> LiveConnectionPresets {
+        LiveConnectionPresets {
+            ws_action_inflight: 24,
+            max_order_notional: Some(Decimal::from(1000)),
+            max_market_exposure: Some(Decimal::from(5000)),
+            clear_risk_limits: false,
+            max_order_submit_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+            max_order_modify_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+            book_feed: BookFeedMode::Snapshot,
+        }
+    }
+
+    fn initial_daemon_info(env: Environment, presets: &LiveConnectionPresets) -> DaemonInfo {
+        DaemonInfo {
+            pid: std::process::id(),
+            environment: env,
+            execute_enabled: false,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: presets.max_order_notional,
+            max_market_exposure: presets.max_market_exposure,
+            max_order_submit_rate: Some(presets.max_order_submit_rate.clone()),
+            max_order_modify_rate: Some(presets.max_order_modify_rate.clone()),
+            ws_action_inflight: Some(presets.ws_action_inflight),
+            db_health: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hot_swap_rejects_paper_replay_and_offline_environments() {
+        LocalSet::new()
+            .run_until(async {
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let permits = Semaphore::new(MAX_CONNECTIONS);
+                let (_acc, mut stop_rx) = watch::channel(());
+
+                for (env, backend, expected_code) in [
+                    (
+                        Environment::Paper,
+                        LocalBackend::OfflinePaperFixture,
+                        "live_environment_required",
+                    ),
+                    (
+                        Environment::Replay,
+                        LocalBackend::OfflinePaperFixture,
+                        "live_environment_required",
+                    ),
+                    (
+                        Environment::Testnet,
+                        LocalBackend::OfflineUnavailable,
+                        "offline_mode_unsupported",
+                    ),
+                    (
+                        Environment::Mainnet,
+                        LocalBackend::OfflineUnavailable,
+                        "offline_mode_unsupported",
+                    ),
+                ] {
+                    let info = RefCell::new(DaemonInfo {
+                        pid: std::process::id(),
+                        environment: env,
+                        execute_enabled: false,
+                        offline: true,
+                        book_feed: "l2Book".into(),
+                        log_path: None,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        max_order_submit_rate: None,
+                        max_order_modify_rate: None,
+                        ws_action_inflight: None,
+                        db_health: None,
+                    });
+                    let supervisor = Rc::new(VeloStrategySupervisor::new(
+                        SupervisorBackend::OfflineUnavailable(env),
+                    ));
+                    for expr in ["connect", "disconnect"] {
+                        let err = dispatch_request(
+                            replay_request(expr),
+                            None,
+                            env,
+                            &backend,
+                            &supervisor,
+                            &permits,
+                            &info,
+                            &reports,
+                            &mut stop_rx,
+                        )
+                        .await
+                        .unwrap_err();
+                        assert_eq!(err.code, expected_code, "{env} {expr}: {err}");
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[test]
+    fn hot_swap_ro_connect_disconnect_reconnect_cycle_and_db_lock_lifecycle() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            // Start in default read-only mode (no DB opened/locked).
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+            assert!(
+                !db_path.exists(),
+                "read-only startup must not create intent DB"
+            );
+
+            let initial_cache_ptr = Rc::as_ptr(&initial_ctx.cache) as usize;
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("cycle")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Verify initial read-only DaemonInfo & idempotent disconnect.
+            let info0 = query_info(&endpoint).await;
+            assert!(!info0.execute_enabled);
+            assert!(info0.db_health.is_none());
+            let disc_noop = send_ipc_cmd(&endpoint, "disconnect").await;
+            let Reply::CommandResult { result, .. } = disc_noop else {
+                panic!("expected idempotent disconnect ok, got {disc_noop:?}");
+            };
+            let Some(ExchangeResult::AccountConnection(st)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(!st.connected && st.already_in_state);
+
+            // 2. Missing credentials & legacy DB guard fail BEFORE touching read-only host.
+            controls.creds_available.store(false, Ordering::Release);
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected missing credentials error");
+            };
+            assert_eq!(error.code, "testnet_execution_init_failed");
+            assert!(!db_path.exists());
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("read-only host must stay Ready on pre-validation failure");
+                };
+                assert_eq!(Rc::as_ptr(&slot.ctx.cache) as usize, initial_cache_ptr);
+            }
+            controls.creds_available.store(true, Ordering::Release);
+
+            controls.db_guard_fail.store(true, Ordering::Release);
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected legacy DB guard error");
+            };
+            assert_eq!(error.code, "legacy_intent_db_migration_required");
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("read-only host must stay Ready on DB guard failure");
+                };
+                assert_eq!(Rc::as_ptr(&slot.ctx.cache) as usize, initial_cache_ptr);
+            }
+            controls.db_guard_fail.store(false, Ordering::Release);
+
+            // 3. Connect with inline override (`max-notional 1500 ws-inflight 64`, keeping
+            //    startup preset `max-market-exposure 5000`).
+            let connect_reply =
+                send_ipc_cmd(&endpoint, "CONNECT max-notional 1500 ws-inflight 64").await;
+            let Reply::CommandResult { result, .. } = connect_reply else {
+                panic!("expected connect ok, got {connect_reply:?}");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected && !conn.already_in_state);
+            assert_eq!(conn.max_order_notional, Some(Decimal::from(1500)));
+            assert_eq!(conn.max_market_exposure, Some(Decimal::from(5000)));
+            assert_eq!(conn.ws_action_inflight, Some(64));
+            let db1 = conn.db.expect("connected must report DbHealthSummary");
+            assert_eq!(db1.owner_epoch, 1);
+
+            // Verify DaemonInfo updated AND real SQLite DbFileLock is held while connected!
+            let info1 = query_info(&endpoint).await;
+            assert!(info1.execute_enabled);
+            assert_eq!(info1.ws_action_inflight, Some(64));
+            assert_eq!(info1.max_order_notional, Some(Decimal::from(1500)));
+            assert_eq!(info1.max_market_exposure, Some(Decimal::from(5000)));
+            assert_eq!(info1.db_health.as_ref().unwrap().owner_epoch, 1);
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+            assert!(
+                VeloIntentDatabase::open(&db_path, venue_acct).is_err(),
+                "DbFileLock must be held while connected"
+            );
+
+            // 4. Idempotent connect returns already_in_state=true without rebuilding;
+            //    conflicting override returns already_connected.
+            let live_cache_ptr = match &*shared_state.borrow() {
+                LiveSlotState::Ready(slot) => Rc::as_ptr(&slot.ctx.cache) as usize,
+                LiveSlotState::Transitioning | LiveSlotState::Unavailable(_) => {
+                    panic!("expected Ready")
+                }
+            };
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected idempotent connect");
+            };
+            let Some(ExchangeResult::AccountConnection(idem)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(idem.connected && idem.already_in_state);
+            let after_idem_ptr = match &*shared_state.borrow() {
+                LiveSlotState::Ready(slot) => Rc::as_ptr(&slot.ctx.cache) as usize,
+                LiveSlotState::Transitioning | LiveSlotState::Unavailable(_) => {
+                    panic!("expected Ready")
+                }
+            };
+            assert_eq!(after_idem_ptr, live_cache_ptr);
+
+            let Reply::CommandError { error } =
+                send_ipc_cmd(&endpoint, "connect max-notional 9999").await
+            else {
+                panic!("expected already_connected conflict");
+            };
+            assert_eq!(error.code, "already_connected");
+
+            // 5. Disconnect disposes live host, unlocks DbFileLock, and restores read-only mode.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "DISCONNECT").await
+            else {
+                panic!("expected disconnect ok");
+            };
+            let Some(ExchangeResult::AccountConnection(disc)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(!disc.connected && !disc.already_in_state);
+            assert!(disc.db.is_none());
+
+            let info2 = query_info(&endpoint).await;
+            assert!(!info2.execute_enabled);
+            assert!(info2.db_health.is_none());
+
+            // Verify DbFileLock is 100% released immediately after disconnect!
+            {
+                let check_db = VeloIntentDatabase::open(&db_path, venue_acct)
+                    .expect("DbFileLock must be released immediately after disconnect");
+                assert_eq!(check_db.health_snapshot().owner_epoch, 1);
+            }
+
+            // Read-only market data queries continue working on the same IPC endpoint.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("expected query instruments to work in restored read-only mode");
+            };
+
+            // 6. Reconnect on the SAME LocalSet & PID succeeds cleanly without MessageBus panic!
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected second connect ok");
+            };
+            let Some(ExchangeResult::AccountConnection(reconn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(reconn.connected && !reconn.already_in_state);
+            let reconn_db = reconn
+                .db
+                .as_ref()
+                .expect("reconnected must report db health");
+            assert_eq!(reconn_db.owner_epoch, 1);
+            assert!(reconn_db.integrity_ok && reconn_db.writable);
+            assert!(
+                VeloIntentDatabase::open(&db_path, venue_acct).is_err(),
+                "DbFileLock must be held again after reconnect"
+            );
+
+            // 7. Graceful IPC Shutdown exits cleanly and releases DbFileLock.
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+
+            VeloIntentDatabase::open(&db_path, venue_acct)
+                .expect("DbFileLock must be released after daemon shutdown");
+        }));
+    }
+
+    #[test]
+    fn hot_swap_rejects_when_active_strategy_exists() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (initial_ctx, mut initial_hosted) = initial_host.spawn_hosted(None);
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                None,
+            ));
+            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
+                environment: Environment::Testnet,
+                state: Rc::clone(&shared_state),
+            }));
+            let backend = LocalBackend::Live {
+                state: Rc::clone(&shared_state),
+                hot_swap: Some(Rc::clone(&hot_swap)),
+            };
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let permits = Semaphore::new(MAX_CONNECTIONS);
+            let info = RefCell::new(initial_daemon_info(Environment::Testnet, &presets));
+            let (_acc, mut stop_rx) = watch::channel(());
+
+            for active_state in [
+                StrategyState::Starting,
+                StrategyState::Running,
+                StrategyState::Paused,
+            ] {
+                supervisor
+                    .insert_test_run_for_hot_swap("run-active", active_state)
+                    .await;
+                let _permit = permits.try_acquire().unwrap();
+                let err = dispatch_request(
+                    replay_request("connect"),
+                    None,
+                    Environment::Testnet,
+                    &backend,
+                    &supervisor,
+                    &permits,
+                    &info,
+                    &reports,
+                    &mut stop_rx,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.code, "active_strategies_present",
+                    "expected active_strategies_present for {active_state:?}"
+                );
+                assert_eq!(controls.exec_build_count.load(Ordering::Acquire), 0);
+            }
+
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_failed_connect_rolls_back_to_working_readonly_and_concurrent_connect_never_deadlocks()
+     {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-rollback.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            controls.fail_exec_startup.store(true, Ordering::Release);
+            controls.startup_timeout_ms.store(300, Ordering::Release);
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint = Arc::new(
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("rollback")).unwrap(),
+            );
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Issue two concurrent `connect` requests: one enters transition (which times out
+            // after 300ms and rolls back to read-only), while the second must immediately get
+            // `transition_in_progress` without deadlocking!
+            let ep1 = Arc::clone(&endpoint);
+            let ep2 = Arc::clone(&endpoint);
+            let ep_info = Arc::clone(&endpoint);
+            let c1 = tokio::task::spawn_local(async move { send_ipc_cmd(&ep1, "connect").await });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let c2 = tokio::task::spawn_local(async move { send_ipc_cmd(&ep2, "connect").await });
+
+            // DaemonInfo remains responsive during the in-flight transition.
+            let mid_info = query_info(&ep_info).await;
+            assert!(!mid_info.execute_enabled);
+
+            let r2 = c2.await.unwrap();
+            let Reply::CommandError { error: e2 } = r2 else {
+                panic!("expected transition_in_progress for concurrent connect, got {r2:?}");
+            };
+            assert_eq!(e2.code, "transition_in_progress");
+
+            let r1 = c1.await.unwrap();
+            let Reply::CommandError { error: e1 } = r1 else {
+                panic!("expected failed connect error, got {r1:?}");
+            };
+            assert_eq!(e1.code, "testnet_execution_init_failed");
+
+            // After rollback: DaemonInfo is read-only, DbFileLock is unlocked, and read-only
+            // queries work cleanly!
+            let after_info = query_info(&endpoint).await;
+            assert!(!after_info.execute_enabled);
+            assert!(after_info.db_health.is_none());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+            {
+                let _db = VeloIntentDatabase::open(&db_path, venue_acct)
+                    .expect("DbFileLock must be unlocked after failed connect rollback");
+            }
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("expected query instruments to succeed after rollback to read-only");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_shutdown_during_inflight_transition_exits_cleanly_without_hang() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-shutdown.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            controls.fail_exec_startup.store(true, Ordering::Release);
+            // Long 15s startup timeout to prove Shutdown interrupts it immediately (< 3s).
+            controls.startup_timeout_ms.store(15_000, Ordering::Release);
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint = Arc::new(
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("shutdown")).unwrap(),
+            );
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            let ep_conn = Arc::clone(&endpoint);
+            let connect_task =
+                tokio::task::spawn_local(async move { send_ipc_cmd(&ep_conn, "connect").await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let shutdown_started = tokio::time::Instant::now();
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(4), server)
+                .await
+                .expect("server must exit promptly on Shutdown during connect transition")
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            assert!(
+                shutdown_started.elapsed() < Duration::from_secs(4),
+                "Shutdown must not wait for the 15s connect startup timeout"
+            );
+            let _ = connect_task.await;
+
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+            VeloIntentDatabase::open(&db_path, venue_acct)
+                .expect("DbFileLock must be unlocked after shutdown during transition");
+        }));
+    }
+
+    #[test]
+    fn hot_swap_early_node_exit_during_connect_rolls_back_without_killing_daemon() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-early-exit.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            controls.early_exit_exec.store(true, Ordering::Release);
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("early-exit")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Replacement LiveNode builds, spawns via `spawn_hosted`, and then exits early with
+            // an error inside `LiveNode::run_with_mode`. Because `unexpected_exit` is unarmed
+            // during startup, `velod` must stay alive and roll back to working read-only mode.
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected connect error when replacement LiveNode exits early");
+            };
+            assert_eq!(error.code, "testnet_execution_init_failed");
+            assert!(
+                error.message.contains("Failed to connect data clients"),
+                "expected early LiveNode connection failure message, got: {}",
+                error.message
+            );
+            assert!(
+                !server.is_finished(),
+                "velod IPC server must remain alive after early replacement LiveNode exit"
+            );
+
+            // Rollback restored read-only mode, released DbFileLock, and queries still work.
+            let info = query_info(&endpoint).await;
+            assert!(!info.execute_enabled);
+            assert!(info.db_health.is_none());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+            {
+                let _db = VeloIntentDatabase::open(&db_path, venue_acct)
+                    .expect("DbFileLock must be unlocked after early-exit rollback");
+            }
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("expected query instruments to succeed on same IPC listener after rollback");
+            };
+
+            // Subsequent connect succeeds cleanly on the same daemon once startup error clears.
+            controls.early_exit_exec.store(false, Ordering::Release);
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected subsequent connect to succeed after rollback");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected && !conn.already_in_state);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_unavailable_state_on_double_failure_and_clean_recovery() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-unavailable.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+            let backend = LocalBackend::Live {
+                state: Rc::clone(&shared_state),
+                hot_swap: Some(Rc::clone(&hot_swap)),
+            };
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("unavailable")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = backend.clone();
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Double failure: connect fails AND read-only rollback fails -> Unavailable.
+            controls.early_exit_exec.store(true, Ordering::Release);
+            controls.fail_ro_build.store(true, Ordering::Release);
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected double-failure connect error");
+            };
+            assert_eq!(error.code, "testnet_execution_init_failed");
+            assert!(
+                error.message.contains("read-only rollback also failed"),
+                "{}",
+                error.message
+            );
+            assert!(
+                !backend.is_transitioning(),
+                "Unavailable state must not report is_transitioning() == true"
+            );
+            assert!(matches!(
+                &*shared_state.borrow(),
+                LiveSlotState::Unavailable(_)
+            ));
+
+            // Regular commands must receive `live_node_unavailable` (NOT `transition_in_progress`).
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("expected live_node_unavailable while degraded");
+            };
+            assert_eq!(error.code, "live_node_unavailable");
+            let info = query_info(&endpoint).await;
+            assert!(!info.execute_enabled);
+            assert!(info.db_health.is_none());
+
+            // Recover from Unavailable back to read-only via `disconnect`.
+            controls.fail_ro_build.store(false, Ordering::Release);
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "disconnect").await
+            else {
+                panic!("expected disconnect to recover from Unavailable");
+            };
+            let Some(ExchangeResult::AccountConnection(disc)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(!disc.connected && !disc.already_in_state);
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("expected query instruments to work after recovery");
+            };
+
+            // 2. Connect cleanly, then fail read-only rebuild on `disconnect` -> Unavailable ->
+            //    recover directly to LIVE via `connect`.
+            controls.early_exit_exec.store(false, Ordering::Release);
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected connect ok");
+            };
+            controls.fail_ro_build.store(true, Ordering::Release);
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "disconnect").await else {
+                panic!("expected disconnect rebuild failure");
+            };
+            assert_eq!(error.code, "readonly_build_failed");
+            assert!(!backend.is_transitioning());
+            assert!(matches!(
+                &*shared_state.borrow(),
+                LiveSlotState::Unavailable(_)
+            ));
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("expected live_node_unavailable after disconnect rebuild failure");
+            };
+            assert_eq!(error.code, "live_node_unavailable");
+
+            // DbFileLock was released when live host was disposed prior to failed read-only build.
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+            {
+                let _db = VeloIntentDatabase::open(&db_path, venue_acct)
+                    .expect("DbFileLock must be unlocked after failed disconnect rebuild");
+            }
+
+            // Direct recovery from Unavailable via `connect`.
+            controls.fail_ro_build.store(false, Ordering::Release);
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected connect to recover directly from Unavailable");
+            };
+            let Some(ExchangeResult::AccountConnection(reconn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(reconn.connected && !reconn.already_in_state);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_risk_presets_apply_once_and_do_not_overwrite_later_db_changes() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-presets-once.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = LiveConnectionPresets {
+                ws_action_inflight: 24,
+                max_order_notional: Some(Decimal::from(5000)),
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                max_order_submit_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+                max_order_modify_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+                book_feed: BookFeedMode::Snapshot,
+            };
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("presets-once")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. First plain `connect` applies startup preset `max-order-notional = 5000`.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected first connect ok");
+            };
+            let Some(ExchangeResult::AccountConnection(conn1)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn1.connected);
+            assert_eq!(conn1.max_order_notional, Some(Decimal::from(5000)));
+            assert_eq!(conn1.max_market_exposure, None);
+
+            // 2. Disconnect -> `connect clear-risk-limits` clears persisted DB limits to `None`.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await else {
+                panic!("expected disconnect ok");
+            };
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, "connect clear-risk-limits").await
+            else {
+                panic!("expected connect clear-risk-limits ok");
+            };
+            let Some(ExchangeResult::AccountConnection(conn2)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn2.connected);
+            assert_eq!(conn2.max_order_notional, None);
+            assert_eq!(conn2.max_market_exposure, None);
+
+            // 3. Disconnect -> plain `connect` MUST preserve cleared DB limits (`None`),
+            //    and MUST NOT re-apply the consumed startup preset `5000`!
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await else {
+                panic!("expected second disconnect ok");
+            };
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected third plain connect ok");
+            };
+            let Some(ExchangeResult::AccountConnection(conn3)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn3.connected);
+            assert_eq!(
+                conn3.max_order_notional, None,
+                "plain reconnect must not overwrite cleared SQLite risk limits with consumed startup preset"
+            );
+            assert_eq!(conn3.max_market_exposure, None);
+
+            let info = query_info(&endpoint).await;
+            assert!(info.execute_enabled);
+            assert_eq!(info.max_order_notional, None);
+            assert_eq!(info.max_market_exposure, None);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_stale_ro_prompt_blocks_live_order_and_mutating_commands_until_refreshed() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-stale-ro.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = LiveConnectionPresets {
+                max_market_exposure: None,
+                ..default_presets()
+            };
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("stale-ro")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Client B activates LIVE execution on the shared daemon.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected connect ok");
+            };
+
+            // Wait for fixture quote ticks so a live order would succeed if not guarded.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            // Client A still had a stale `:ro` prompt (`expected_execute_mode = Some(false)`):
+            // live order & mutating commands MUST be refused fail-closed with ZERO live dispatch!
+            for mutating in ["limit buy 0.001 at 49000 for BTC", "halt"] {
+                let Reply::CommandError { error } =
+                    send_ipc_cmd_with_mode(&endpoint, mutating, Some(false)).await
+                else {
+                    panic!("expected mode_changed_to_live for stale :ro command {mutating:?}");
+                };
+                assert_eq!(error.code, "mode_changed_to_live");
+                assert!(
+                    error.message.contains("Daemon mode changed to LIVE"),
+                    "{}",
+                    error.message
+                );
+            }
+
+            // Confirm ZERO orders were created and risk gate was NOT paused.
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("expected Ready");
+                };
+                assert!(
+                    slot.ctx
+                        .cache
+                        .borrow()
+                        .orders(None, None, None, None, None)
+                        .is_empty(),
+                    "stale :ro prompt must never dispatch live orders"
+                );
+                assert!(!slot.ctx.risk_gate.status().paused);
+            }
+
+            // Read-only queries remain allowed even with `expected_execute_mode = Some(false)`.
+            let Reply::CommandResult { .. } =
+                send_ipc_cmd_with_mode(&endpoint, "query instruments", Some(false)).await
+            else {
+                panic!("read-only query must remain allowed under stale :ro prompt");
+            };
+
+            // Once Client A refreshes its prompt to `:LIVE` (`Some(true)`), live execution works.
+            let live_reply =
+                send_ipc_cmd_with_mode(&endpoint, "limit buy 0.001 at 49000 for BTC", Some(true))
+                    .await;
+            let Reply::CommandResult { .. } = live_reply else {
+                panic!("expected live order to succeed once prompt is refreshed to LIVE, got {live_reply:?}");
+            };
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("expected Ready");
+                };
+                assert_eq!(
+                    slot.ctx
+                        .cache
+                        .borrow()
+                        .orders(None, None, None, None, None)
+                        .len(),
+                    1
+                );
+            }
+
+            // Non-interactive one-shot callers (`expected_execute_mode = None`) stay unaffected.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "halt").await else {
+                panic!("one-shot halt must succeed with expected_execute_mode = None");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_failed_connect_clear_risk_limits_preserves_sqlite_caps_for_subsequent_connect() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-staged-risk.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+
+            // Pre-populate SQLite with existing risk limits: 5000 / 20000.
+            {
+                let seed_db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                seed_db
+                    .configure_risk_limits(Some(Decimal::from(5000)), Some(Decimal::from(20_000)))
+                    .unwrap();
+            }
+
+            let controls = Arc::new(TestFactoryControls::default());
+            controls.early_exit_exec.store(true, Ordering::Release);
+            let presets = LiveConnectionPresets {
+                ws_action_inflight: 24,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                max_order_submit_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+                max_order_modify_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
+                book_feed: BookFeedMode::Snapshot,
+            };
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("staged-risk")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Failing `connect clear-risk-limits` must NOT clear persisted SQLite limits!
+            let Reply::CommandError { error } =
+                send_ipc_cmd(&endpoint, "connect clear-risk-limits").await
+            else {
+                panic!("expected connect clear-risk-limits to fail during startup");
+            };
+            assert_eq!(error.code, "testnet_execution_init_failed");
+            {
+                let check_db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let saved = check_db.load_risk_settings().unwrap();
+                assert_eq!(
+                    saved.max_order_notional,
+                    Some(Decimal::from(5000)),
+                    "failed connect clear-risk-limits must preserve pre-existing max_order_notional"
+                );
+                assert_eq!(
+                    saved.max_market_exposure,
+                    Some(Decimal::from(20_000)),
+                    "failed connect clear-risk-limits must preserve pre-existing max_market_exposure"
+                );
+            }
+
+            // 2. Failing `connect max-notional 99999 max-exposure 99999` also leaves SQLite untouched!
+            let Reply::CommandError { error } = send_ipc_cmd(
+                &endpoint,
+                "connect max-notional 99999 max-exposure 99999",
+            )
+            .await
+            else {
+                panic!("expected connect with risk overrides to fail during startup");
+            };
+            assert_eq!(error.code, "testnet_execution_init_failed");
+            {
+                let check_db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let saved = check_db.load_risk_settings().unwrap();
+                assert_eq!(saved.max_order_notional, Some(Decimal::from(5000)));
+                assert_eq!(saved.max_market_exposure, Some(Decimal::from(20_000)));
+            }
+
+            // 3. Subsequent plain `connect` succeeds AND enforces the original 5000 / 20000 caps!
+            controls.early_exit_exec.store(false, Ordering::Release);
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected plain connect to succeed");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+            assert_eq!(conn.max_order_notional, Some(Decimal::from(5000)));
+            assert_eq!(conn.max_market_exposure, Some(Decimal::from(20_000)));
+
+            let info = query_info(&endpoint).await;
+            assert!(info.execute_enabled);
+            assert_eq!(info.max_order_notional, Some(Decimal::from(5000)));
+            assert_eq!(info.max_market_exposure, Some(Decimal::from(20_000)));
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_busy_locked_and_corrupt_db_fail_closed_without_stopping_readonly_host() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-preflight.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let initial_cache_ptr = Rc::as_ptr(&initial_ctx.cache) as usize;
+            let initial_ro_builds = controls.ro_build_count.load(Ordering::Acquire);
+            assert_eq!(initial_ro_builds, 1);
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("db-preflight")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // (a) Busy/locked DB (external handle holds `<db>.velo.lock`):
+            //     `connect` fails closed with `db_locked` while healthy RO host stays untouched!
+            {
+                let _external_holder = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
+                    panic!("expected db_locked error when DB is held externally");
+                };
+                assert_eq!(error.code, "db_locked", "unexpected error: {error}");
+                assert_eq!(
+                    controls.exec_build_count.load(Ordering::Acquire),
+                    0,
+                    "live host build must not run when DB preflight lock fails"
+                );
+                assert_eq!(
+                    controls.ro_build_count.load(Ordering::Acquire),
+                    initial_ro_builds,
+                    "healthy read-only host must not be torn down or rebuilt on db_locked"
+                );
+                {
+                    let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                        panic!("healthy read-only host must stay Ready on db_locked");
+                    };
+                    assert!(!slot.execute_enabled);
+                    assert_eq!(Rc::as_ptr(&slot.ctx.cache) as usize, initial_cache_ptr);
+                }
+                let Reply::CommandResult { .. } =
+                    send_ipc_cmd(&endpoint, "query instruments").await
+                else {
+                    panic!("read-only market data queries must remain uninterrupted on db_locked");
+                };
+            }
+
+            // (b) Corrupt DB file:
+            //     `connect` fails closed with `db_integrity_check_failed` while healthy RO host
+            //     stays 100% running with zero teardown!
+            std::fs::write(&db_path, b"corrupt-sqlite-header-not-a-valid-database").unwrap();
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected db_integrity_check_failed on corrupt DB");
+            };
+            assert_eq!(
+                error.code, "db_integrity_check_failed",
+                "unexpected error: {error}"
+            );
+            assert_eq!(controls.exec_build_count.load(Ordering::Acquire), 0);
+            assert_eq!(
+                controls.ro_build_count.load(Ordering::Acquire),
+                initial_ro_builds,
+                "healthy read-only host must not be torn down or rebuilt on corrupt DB"
+            );
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("healthy read-only host must stay Ready on corrupt DB");
+                };
+                assert!(!slot.execute_enabled);
+                assert_eq!(Rc::as_ptr(&slot.ctx.cache) as usize, initial_cache_ptr);
+            }
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("read-only market data queries must remain uninterrupted on corrupt DB");
+            };
+
+            // Once corrupt DB file is replaced/removed, `connect` succeeds cleanly!
+            std::fs::remove_file(&db_path).unwrap();
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected connect to succeed once DB is clean");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+            assert_eq!(controls.exec_build_count.load(Ordering::Acquire), 1);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_readonly_and_post_disconnect_reject_live_mutations_and_mark_previews_simulated() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for env in [Environment::Mainnet, Environment::Testnet] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local = LocalSet::new();
+            rt.block_on(local.run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let db_path = dir.path().join(format!("velo-{env}-ro-reject.sqlite3"));
+                let registry = Arc::new(VenueRegistry::with_defaults());
+                let controls = Arc::new(TestFactoryControls::default());
+                let presets = LiveConnectionPresets {
+                    max_market_exposure: None,
+                    ..default_presets()
+                };
+                let factory = Box::new(TestLiveHostFactory {
+                    registry: Arc::clone(&registry),
+                    db_path: db_path.clone(),
+                    controls: Arc::clone(&controls),
+                });
+
+                let initial_host = factory
+                    .build_host(LiveHostBuildRequest {
+                        environment: env,
+                        connect_execution: false,
+                        credentials: None,
+                        preopened_intent_db: None,
+                        ws_action_inflight: presets.ws_action_inflight,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        clear_risk_limits: false,
+                        defer_risk_limit_commit: false,
+                        max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                        max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                        book_feed: presets.book_feed,
+                    })
+                    .unwrap();
+                let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (initial_ctx, mut initial_hosted) =
+                    initial_host.spawn_hosted(Some(exit_tx.clone()));
+                initial_hosted
+                    .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                initial_hosted.arm_unexpected_exit();
+
+                let shared_state =
+                    new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+                let hot_swap = Rc::new(LiveHotSwapController::new(
+                    env,
+                    presets.clone(),
+                    factory,
+                    Rc::clone(&shared_state),
+                    initial_hosted,
+                    Some(exit_tx),
+                ));
+
+                let endpoint = Endpoint::with_namespace(env, &next_ns("ro-reject")).unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(env, &presets);
+
+                let server = tokio::task::spawn_local({
+                    let backend = LocalBackend::Live {
+                        state: Rc::clone(&shared_state),
+                        hot_swap: Some(Rc::clone(&hot_swap)),
+                    };
+                    async move {
+                        run_with_node_exit(
+                            &mut listener,
+                            env,
+                            std::future::pending(),
+                            backend,
+                            reports,
+                            daemon_info,
+                            Some(exit_rx),
+                        )
+                        .await
+                    }
+                });
+
+                let expected_unconfigured = match env {
+                    Environment::Mainnet => "mainnet_account_not_configured",
+                    _ => "testnet_account_not_configured",
+                };
+
+                // 1. Connect, then another client disconnects back to read-only.
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                    panic!("{env}: expected connect ok");
+                };
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await
+                else {
+                    panic!("{env}: expected disconnect ok");
+                };
+                // Allow fixture quotes to populate cache so market previews can compute on testnet.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+
+                // 2. Stale `:LIVE` client (`expected_execute_mode = Some(true)`) submitting `halt`
+                //    or even a previewable `limit` MUST be rejected with `mode_changed_to_readonly`.
+                for expr in ["halt", "limit buy 0.01 at 50000 for BTC"] {
+                    let Reply::CommandError { error } =
+                        send_ipc_cmd_with_mode(&endpoint, expr, Some(true)).await
+                    else {
+                        panic!(
+                            "{env}: expected mode_changed_to_readonly for stale LIVE `{expr}` after disconnect"
+                        );
+                    };
+                    assert_eq!(error.code, "mode_changed_to_readonly", "{env} {expr}");
+                }
+
+                // 3. Unqualified (`None`) or RO (`Some(false)`) live account / risk / order /
+                //    emergency / algo mutations and non-public queries MUST fail closed (never ok).
+                for expr in [
+                    "halt",
+                    "resume",
+                    "cancel all",
+                    "nuke",
+                    "query risk",
+                    "query pending",
+                    "query status",
+                    "close all",
+                    "stop sell 0.01 at 49000 for BTC",
+                    "limit buy 10% at 50000 for BTC",
+                    "limit buy 0.01 at 50000 reduce for BTC",
+                ] {
+                    let reply = send_ipc_cmd(&endpoint, expr).await;
+                    let Reply::CommandError { error } = reply else {
+                        panic!("{env}: read-only `{expr}` must fail closed, got {reply:?}");
+                    };
+                    assert_eq!(error.code, expected_unconfigured, "{env} `{expr}`: {error}");
+                }
+
+                // 4. Plain `limit` preview succeeds with `simulated = true` on BOTH mainnet & testnet!
+                let limit_reply =
+                    send_ipc_cmd_with_mode(&endpoint, "limit buy 0.01 at 50000 for BTC", Some(false))
+                        .await;
+                let Reply::CommandResult { simulated, result } = limit_reply else {
+                    panic!("{env}: expected read-only limit preview, got {limit_reply:?}");
+                };
+                assert!(
+                    simulated,
+                    "{env}: read-only limit preview must always return simulated=true"
+                );
+                assert!(
+                    result.limit.is_some(),
+                    "{env}: read-only limit preview must include LimitResult"
+                );
+
+                // 5. Plain `market` preview succeeds with `simulated = true` on testnet, and fails
+                //    closed with `mainnet_account_not_configured` on mainnet (no silent empty ok).
+                let market_reply = send_ipc_cmd(&endpoint, "buy 0.01 for BTC").await;
+                if env == Environment::Testnet {
+                    let Reply::CommandResult { simulated, result } = market_reply else {
+                        panic!("testnet: expected read-only market preview, got {market_reply:?}");
+                    };
+                    assert!(simulated, "testnet market preview must return simulated=true");
+                    assert!(
+                        result.market_estimate.is_some(),
+                        "testnet market preview must include MarketEstimate"
+                    );
+                } else {
+                    let Reply::CommandError { error } = market_reply else {
+                        panic!("mainnet: read-only market must fail closed, got {market_reply:?}");
+                    };
+                    assert_eq!(error.code, "mainnet_account_not_configured");
+                }
+
+                // 6. Reconnect cleanly and verify prior rejected `halt` did NOT pause the account!
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                    panic!("{env}: expected reconnect ok");
+                };
+                {
+                    let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                        panic!("{env}: expected Ready");
+                    };
+                    assert!(
+                        !slot.ctx.risk_gate.status().paused,
+                        "{env}: rejected read-only halt must leave reconnected account unpaused"
+                    );
+                }
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+            }));
+        }
+    }
+
+    #[test]
+    fn offline_live_daemon_rejects_stale_live_guarded_commands_and_preserves_ro_and_unguarded_previews()
+     {
+        for env in [Environment::Mainnet, Environment::Testnet] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local = LocalSet::new();
+            rt.block_on(local.run_until(async {
+                let endpoint = Endpoint::with_namespace(env, &next_ns("offline-guard")).unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(env, &default_presets());
+
+                let server = tokio::task::spawn_local(async move {
+                    run(
+                        &mut listener,
+                        env,
+                        std::future::pending(),
+                        LocalBackend::OfflineUnavailable,
+                        reports,
+                        daemon_info,
+                    )
+                    .await
+                });
+
+                // 1. Stale `:LIVE` guarded commands (`expected_execute_mode = Some(true)`)
+                //    MUST fail closed with `mode_changed_to_readonly` (never fall through to
+                //    offline evaluation returning `CommandResult { simulated: true }`).
+                for expr in [
+                    "halt",
+                    "resume",
+                    "cancel all",
+                    "nuke",
+                    "limit buy 0.01 at 50000 for BTC",
+                    "strat start fake for BTC",
+                ] {
+                    let reply = send_ipc_cmd_with_mode(&endpoint, expr, Some(true)).await;
+                    let Reply::CommandError { error } = reply else {
+                        panic!(
+                            "{env}: offline daemon must reject stale LIVE `{expr}` with mode_changed_to_readonly, got {reply:?}"
+                        );
+                    };
+                    assert_eq!(
+                        error.code, "mode_changed_to_readonly",
+                        "{env}: unexpected error for stale LIVE `{expr}`: {error}"
+                    );
+                }
+
+                // 2. Exempt read-only query still works cleanly even with expected_execute_mode=true.
+                let query_reply =
+                    send_ipc_cmd_with_mode(&endpoint, "query instruments", Some(true)).await;
+                let Reply::CommandResult { .. } = query_reply else {
+                    panic!("{env}: expected query instruments to succeed, got {query_reply:?}");
+                };
+
+                // 3. Guarded read-only (`expected_execute_mode = Some(false)`) preserves
+                //    intentional offline preview behavior.
+                let ro_preview = send_ipc_cmd_with_mode(
+                    &endpoint,
+                    "limit buy 0.01 at 50000 for BTC",
+                    Some(false),
+                )
+                .await;
+                let Reply::CommandResult { simulated, result } = ro_preview else {
+                    panic!(
+                        "{env}: expected guarded RO offline limit preview to succeed, got {ro_preview:?}"
+                    );
+                };
+                assert!(simulated, "{env}: offline limit preview must be simulated");
+                assert!(
+                    result.limit.is_some(),
+                    "{env}: offline limit preview must include LimitResult"
+                );
+
+                // 4. Unguarded (`IpcRequest::Command`, `expected_execute_mode = None`) preserves
+                //    intentional offline preview behavior.
+                let unguarded_preview =
+                    send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await;
+                let Reply::CommandResult { simulated, result } = unguarded_preview else {
+                    panic!(
+                        "{env}: expected unguarded offline limit preview to succeed, got {unguarded_preview:?}"
+                    );
+                };
+                assert!(simulated, "{env}: offline limit preview must be simulated");
+                assert!(
+                    result.limit.is_some(),
+                    "{env}: offline limit preview must include LimitResult"
+                );
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }));
+        }
+    }
+
+    #[test]
+    fn hot_swap_connect_recovers_nuke_latch_registers_participant_and_disconnect_blocks_while_nuke_in_progress()
+     {
+        use velo_command::protocol::{NukeReport, NukeScope, NukeTaskState};
+        use velod::intent_db::PersistedNukeTask;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-nuke-hotswap.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+
+            // Pre-seed SQLite with a HaltedForManualReview nuke task + latched pause BEFORE `connect`.
+            {
+                let db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                db.set_risk_paused(true).unwrap();
+                let seeded_report = NukeReport {
+                    task_id: "nuke-seeded-hotswap-1".into(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::HaltedForManualReview,
+                    force_close_all: false,
+                    latched: true,
+                    owner_epoch: db.owner_epoch(),
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_100,
+                    verified_at_ms: None,
+                    scope: NukeScope::All,
+                    instrument_scope: None,
+                    attributed_instruments: vec![],
+                    attributed_positions: std::collections::BTreeMap::new(),
+                    frozen_participants: vec![],
+                    canceled_orders: vec![],
+                    reconciled_fills: vec![],
+                    close_attempts: vec![],
+                    external_orders_untouched: vec![],
+                    residual_positions: vec![],
+                    pending_intents: vec![],
+                    failure_reasons: vec!["Pre-existing manual review latch".into()],
+                };
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: seeded_report.task_id.clone(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::HaltedForManualReview,
+                    force_close_all: false,
+                    created_at_ms: seeded_report.created_at_ms,
+                    updated_at_ms: seeded_report.updated_at_ms,
+                    report_json: Some(serde_json::to_string(&seeded_report).unwrap()),
+                })
+                .unwrap();
+            }
+
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = LiveConnectionPresets {
+                max_market_exposure: None,
+                ..default_presets()
+            };
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            // Read-only startup MUST NOT open intent_db or recover persisted nuke state.
+            assert!(initial_ctx.intent_db().is_none());
+            assert!(initial_ctx.latest_nuke_report().is_none());
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("nuke-hotswap")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Connect live execution: `recover_nuke_task_on_startup` restores the latched
+            //    `HaltedForManualReview` task and keeps the account paused!
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected connect ok");
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let recovered = {
+                    let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                        panic!("expected Ready after connect");
+                    };
+                    slot.ctx
+                        .latest_nuke_report()
+                        .is_some_and(|r| r.task_id == "nuke-seeded-hotswap-1")
+                        && slot.ctx.risk_gate.status().paused
+                };
+                if recovered {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected recover_nuke_task_on_startup to restore seeded nuke report on connect"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("expected query status ok after connect");
+            };
+            let Some(ExchangeResult::RecoveryStatus(status)) = result.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            let nuke_summary = status
+                .nuke_task
+                .expect("expected recovered nuke_task summary after connect");
+            assert_eq!(nuke_summary.state, NukeTaskState::HaltedForManualReview);
+            assert!(nuke_summary.latched);
+
+            // 2. While an emergency nuke is in progress, `disconnect` MUST fail closed with
+            //    `nuke_in_progress` and leave the live host running with zero teardown.
+            let ro_builds_before = controls.ro_build_count.load(Ordering::Acquire);
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("expected Ready");
+                };
+                slot.ctx.risk_gate.set_nuke_in_progress(true);
+            }
+            let disc_err = send_ipc_cmd(&endpoint, "disconnect").await;
+            let Reply::CommandError { error } = disc_err else {
+                panic!("expected nuke_in_progress error on disconnect, got {disc_err:?}");
+            };
+            assert_eq!(error.code, "nuke_in_progress", "{error}");
+            assert_eq!(
+                controls.ro_build_count.load(Ordering::Acquire),
+                ro_builds_before,
+                "live host must not be torn down while nuke is in progress"
+            );
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("live host must stay Ready after rejected disconnect");
+                };
+                assert!(slot.execute_enabled);
+                slot.ctx.risk_gate.set_nuke_in_progress(false);
+            }
+
+            // 3. `VeloStrategySupervisor` must stay registered as an `EmergencyStopParticipant`
+            //    on the post-`connect` LiveNodeContext so `nuke --all` freezes it.
+            let nuke_reply = send_ipc_cmd(&endpoint, "nuke --all").await;
+            let Reply::CommandResult { result, .. } = nuke_reply else {
+                panic!("expected nuke --all ok on connected live host, got {nuke_reply:?}");
+            };
+            let Some(ExchangeResult::Nuke(report)) = result.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert!(
+                report
+                    .frozen_participants
+                    .iter()
+                    .any(|p| p.participant == "strategy_supervisor"),
+                "expected strategy_supervisor participant to stay registered across connect hot-swap: {:?}",
+                report.frozen_participants
+            );
+
+            // 4. Once nuke is no longer in progress, `disconnect` succeeds cleanly back to RO.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await else {
+                panic!("expected disconnect ok after nuke completed");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_connect_rejects_corrupt_nuke_task_state_without_tearing_down_readonly_host() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-corrupt-nuke-state.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+
+            // Seed a structurally valid SQLite DB (`quick_check = ok`, `paused = 0`) whose latest
+            // `nuke_tasks` row carries an unreadable/invalid state string.
+            {
+                let db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                db.set_risk_paused(false).unwrap();
+            }
+            {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json) \
+                     VALUES ('nuke-bad-state-1', ?1, 'corrupt_state', 0, 1000, 2000, NULL)",
+                    rusqlite::params![venue_acct.to_string()],
+                )
+                .unwrap();
+            }
+
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = default_presets();
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+            let initial_cache_ptr = Rc::as_ptr(&initial_ctx.cache) as usize;
+            let initial_ro_builds = controls.ro_build_count.load(Ordering::Acquire);
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint = Endpoint::with_namespace(
+                Environment::Testnet,
+                &next_ns("corrupt-nuke-state"),
+            )
+            .unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // `connect` MUST fail closed BEFORE tearing down the healthy read-only host!
+            let reply = send_ipc_cmd(&endpoint, "connect").await;
+            let Reply::CommandError { error } = reply else {
+                panic!("expected connect to fail closed on corrupt nuke_tasks.state, got {reply:?}");
+            };
+            assert_eq!(error.code, "testnet_execution_init_failed", "{error}");
+            assert_eq!(
+                controls.exec_build_count.load(Ordering::Acquire),
+                0,
+                "live host must not be built when persisted nuke state is unreadable"
+            );
+            assert_eq!(
+                controls.ro_build_count.load(Ordering::Acquire),
+                initial_ro_builds,
+                "healthy read-only host must not be torn down on corrupt nuke_tasks.state"
+            );
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("healthy read-only host must stay Ready");
+                };
+                assert!(!slot.execute_enabled);
+                assert_eq!(Rc::as_ptr(&slot.ctx.cache) as usize, initial_cache_ptr);
+            }
+            let info = query_info(&endpoint).await;
+            assert!(!info.execute_enabled);
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
+            else {
+                panic!("read-only queries must remain uninterrupted");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+
+            // Direct `build_offline_live_for_test` with `defer_risk_limit_commit = true`
+            // (which calls `RiskAdmissionGate::with_database_staged_limits`) MUST ALSO fail closed!
+            let direct_res = LiveNodeHost::build_offline_live_for_test(
+                &registry,
+                TraderId::from("TRADER-CORRUPT-DIRECT"),
+                registry.default_venue(),
+                venue_acct,
+                true,
+                Some(&db_path),
+                None,
+                None,
+                None,
+                false,
+                true,
+                None,
+                None,
+            );
+            assert!(
+                direct_res.is_err(),
+                "direct build with defer_risk_limit_commit=true must reject corrupt nuke_tasks.state"
+            );
+        }));
+    }
+
+    #[test]
+    fn hot_swap_connect_initializes_emergency_latch_from_nuke_tasks_when_paused_is_false() {
+        use velo_command::protocol::{NukeReport, NukeScope, NukeTaskState};
+        use velod::intent_db::PersistedNukeTask;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+
+            // Part A: `HaltedForManualReview` with persisted `paused = false` + pre-existing
+            //         risk limits (`5000`/`20000`) + `connect clear-risk-limits` MUST initialize
+            //         the pause latch, block opening orders, and keep `paused = true` even after
+            //         clearing operator risk limits!
+            let halted_db_path = dir.path().join("velo-testnet-halted-paused-false.sqlite3");
+            {
+                let db = VeloIntentDatabase::open(&halted_db_path, venue_acct).unwrap();
+                db.configure_risk_limits(Some(Decimal::from(5_000)), Some(Decimal::from(20_000)))
+                    .unwrap();
+                db.set_risk_paused(false).unwrap();
+                let seeded_report = NukeReport {
+                    task_id: "nuke-halted-paused-false-1".into(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::HaltedForManualReview,
+                    force_close_all: false,
+                    latched: true,
+                    owner_epoch: db.owner_epoch(),
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_100,
+                    verified_at_ms: None,
+                    scope: NukeScope::All,
+                    instrument_scope: None,
+                    attributed_instruments: vec![],
+                    attributed_positions: std::collections::BTreeMap::new(),
+                    frozen_participants: vec![],
+                    canceled_orders: vec![],
+                    reconciled_fills: vec![],
+                    close_attempts: vec![],
+                    external_orders_untouched: vec![],
+                    residual_positions: vec![],
+                    pending_intents: vec![],
+                    failure_reasons: vec!["Manual review latch with paused=false".into()],
+                };
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: seeded_report.task_id.clone(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::HaltedForManualReview,
+                    force_close_all: false,
+                    created_at_ms: seeded_report.created_at_ms,
+                    updated_at_ms: seeded_report.updated_at_ms,
+                    report_json: Some(serde_json::to_string(&seeded_report).unwrap()),
+                })
+                .unwrap();
+            }
+
+            {
+                let controls = Arc::new(TestFactoryControls::default());
+                let presets = LiveConnectionPresets {
+                    max_market_exposure: None,
+                    ..default_presets()
+                };
+                let factory = Box::new(TestLiveHostFactory {
+                    registry: Arc::clone(&registry),
+                    db_path: halted_db_path.clone(),
+                    controls: Arc::clone(&controls),
+                });
+
+                let initial_host = factory
+                    .build_host(LiveHostBuildRequest {
+                        environment: Environment::Testnet,
+                        connect_execution: false,
+                        credentials: None,
+                        preopened_intent_db: None,
+                        ws_action_inflight: presets.ws_action_inflight,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        clear_risk_limits: false,
+                        defer_risk_limit_commit: false,
+                        max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                        max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                        book_feed: presets.book_feed,
+                    })
+                    .unwrap();
+                let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (initial_ctx, mut initial_hosted) =
+                    initial_host.spawn_hosted(Some(exit_tx.clone()));
+                initial_hosted
+                    .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                initial_hosted.arm_unexpected_exit();
+
+                let shared_state =
+                    new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+                let hot_swap = Rc::new(LiveHotSwapController::new(
+                    Environment::Testnet,
+                    presets.clone(),
+                    factory,
+                    Rc::clone(&shared_state),
+                    initial_hosted,
+                    Some(exit_tx),
+                ));
+                let endpoint = Endpoint::with_namespace(
+                    Environment::Testnet,
+                    &next_ns("halted-paused-false"),
+                )
+                .unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+                let server = tokio::task::spawn_local({
+                    let backend = LocalBackend::Live {
+                        state: Rc::clone(&shared_state),
+                        hot_swap: Some(Rc::clone(&hot_swap)),
+                    };
+                    async move {
+                        run_with_node_exit(
+                            &mut listener,
+                            Environment::Testnet,
+                            std::future::pending(),
+                            backend,
+                            reports,
+                            daemon_info,
+                            Some(exit_rx),
+                        )
+                        .await
+                    }
+                });
+
+                let Reply::CommandResult { result, .. } =
+                    send_ipc_cmd(&endpoint, "connect clear-risk-limits").await
+                else {
+                    panic!("expected connect clear-risk-limits ok");
+                };
+                let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                    panic!("expected AccountConnection");
+                };
+                assert!(conn.connected);
+                assert_eq!(conn.max_order_notional, None);
+                assert_eq!(conn.max_market_exposure, None);
+
+                // Immediately after connect, opening orders MUST be rejected with `trading_paused`!
+                let open_reply =
+                    send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await;
+                let Reply::CommandError { error } = open_reply else {
+                    panic!("opening order must be rejected while latched, got {open_reply:?}");
+                };
+                assert_eq!(error.code, "risk_paused", "{error}");
+
+                let Reply::CommandResult { result, .. } =
+                    send_ipc_cmd(&endpoint, "query status").await
+                else {
+                    panic!("expected query status ok");
+                };
+                let Some(ExchangeResult::RecoveryStatus(status)) = result.exchange else {
+                    panic!("expected RecoveryStatus");
+                };
+                let summary = status.nuke_task.expect("expected recovered nuke_task");
+                assert_eq!(summary.state, NukeTaskState::HaltedForManualReview);
+                assert!(summary.latched);
+
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await
+                else {
+                    panic!("expected disconnect ok");
+                };
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+            }
+
+            // Confirm SQLite persisted `paused = true` and cleared limits after disconnect.
+            {
+                let db = VeloIntentDatabase::open(&halted_db_path, venue_acct).unwrap();
+                let settings = db.load_risk_settings().unwrap();
+                assert!(settings.paused);
+                assert_eq!(settings.max_order_notional, None);
+                assert_eq!(settings.max_market_exposure, None);
+            }
+
+            // Part B: In-progress `Canceling` nuke task with persisted `paused = false`:
+            //         (1) Birth-time `build_offline_live_for_test` (`defer_risk_limit_commit = true`)
+            //             initializes BOTH `paused = true` AND `is_nuke_in_progress() == true`
+            //             before the node even spawns;
+            //         (2) Hot-swap `connect clear-risk-limits` automatically enforces the pause
+            //             latch and rejects opening orders (`trading_paused`).
+            let canceling_db_path = dir.path().join("velo-testnet-canceling-paused-false.sqlite3");
+            {
+                let db = VeloIntentDatabase::open(&canceling_db_path, venue_acct).unwrap();
+                db.set_risk_paused(false).unwrap();
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: "nuke-canceling-paused-false-1".into(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::Canceling,
+                    force_close_all: false,
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_200,
+                    report_json: None,
+                })
+                .unwrap();
+            }
+            {
+                let mut host = LiveNodeHost::build_offline_live_for_test(
+                    &registry,
+                    TraderId::from("TRADER-CANCELING-BIRTH"),
+                    registry.default_venue(),
+                    venue_acct,
+                    true,
+                    Some(&canceling_db_path),
+                    None,
+                    None,
+                    None,
+                    true,
+                    true,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    host.ctx.risk_gate.status().paused,
+                    "Canceling nuke task must latch paused=true from birth"
+                );
+                assert!(
+                    host.ctx.is_nuke_in_progress(),
+                    "Canceling nuke task must set is_nuke_in_progress=true from birth"
+                );
+                host.node.dispose();
+                drop(host);
+            }
+
+            // Reset `paused = false` to verify hot-swap `connect clear-risk-limits` end-to-end.
+            {
+                let db = VeloIntentDatabase::open(&canceling_db_path, venue_acct).unwrap();
+                db.set_risk_paused(false).unwrap();
+            }
+            {
+                let controls = Arc::new(TestFactoryControls::default());
+                let presets = LiveConnectionPresets {
+                    max_market_exposure: None,
+                    ..default_presets()
+                };
+                let factory = Box::new(TestLiveHostFactory {
+                    registry: Arc::clone(&registry),
+                    db_path: canceling_db_path.clone(),
+                    controls: Arc::clone(&controls),
+                });
+
+                let initial_host = factory
+                    .build_host(LiveHostBuildRequest {
+                        environment: Environment::Testnet,
+                        connect_execution: false,
+                        credentials: None,
+                        preopened_intent_db: None,
+                        ws_action_inflight: presets.ws_action_inflight,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        clear_risk_limits: false,
+                        defer_risk_limit_commit: false,
+                        max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                        max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                        book_feed: presets.book_feed,
+                    })
+                    .unwrap();
+                let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (initial_ctx, mut initial_hosted) =
+                    initial_host.spawn_hosted(Some(exit_tx.clone()));
+                initial_hosted
+                    .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                initial_hosted.arm_unexpected_exit();
+
+                let shared_state =
+                    new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+                let hot_swap = Rc::new(LiveHotSwapController::new(
+                    Environment::Testnet,
+                    presets.clone(),
+                    factory,
+                    Rc::clone(&shared_state),
+                    initial_hosted,
+                    Some(exit_tx),
+                ));
+                let endpoint = Endpoint::with_namespace(
+                    Environment::Testnet,
+                    &next_ns("canceling-paused-false"),
+                )
+                .unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+                let server = tokio::task::spawn_local({
+                    let backend = LocalBackend::Live {
+                        state: Rc::clone(&shared_state),
+                        hot_swap: Some(Rc::clone(&hot_swap)),
+                    };
+                    async move {
+                        run_with_node_exit(
+                            &mut listener,
+                            Environment::Testnet,
+                            std::future::pending(),
+                            backend,
+                            reports,
+                            daemon_info,
+                            Some(exit_rx),
+                        )
+                        .await
+                    }
+                });
+
+                let Reply::CommandResult { .. } =
+                    send_ipc_cmd(&endpoint, "connect clear-risk-limits").await
+                else {
+                    panic!("expected connect clear-risk-limits ok");
+                };
+
+                // Opening order MUST be rejected with `trading_paused`!
+                let open_reply =
+                    send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await;
+                let Reply::CommandError { error } = open_reply else {
+                    panic!("opening order must be rejected on Canceling latch, got {open_reply:?}");
+                };
+                assert_eq!(error.code, "risk_paused", "{error}");
+
+                // Startup crash-recovery transitions the reportless Canceling task fail-closed
+                // into HaltedForManualReview while staying latched.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    let Some(ExchangeResult::RecoveryStatus(status)) = result.exchange else {
+                        panic!("expected RecoveryStatus");
+                    };
+                    if let Some(summary) = status.nuke_task
+                        && summary.state == NukeTaskState::HaltedForManualReview
+                        && summary.latched
+                    {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for Canceling task to settle into latched HaltedForManualReview"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+            }
+        }));
+    }
 }

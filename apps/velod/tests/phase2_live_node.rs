@@ -183,7 +183,9 @@ impl MockVenueState {
     }
 }
 
-async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_http_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -222,10 +224,7 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                 let end = header_end.unwrap_or(0);
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
-                let req_type = req_json
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
 
                 let resp_json = match req_type {
                     "allPerpMetas" => {
@@ -377,57 +376,57 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                                 })
                             }
                         } else {
-                        let szi = state.position_szi.lock().unwrap().clone();
-                        let delay_gate = state
-                            .delay_next_clearinghouse_response
-                            .lock()
-                            .unwrap()
-                            .take();
-                        if let Some((started_tx, release_rx)) = delay_gate {
-                            let _ = started_tx.send(());
-                            let _ = release_rx.await;
-                        }
-                        let pos_val = Decimal::from_str_exact(&szi)
-                            .map(|d| (d.abs() * Decimal::from(50_000)).normalize().to_string())
-                            .unwrap_or_else(|_| "5000.0".to_owned());
-                        let asset_positions = if szi != "0.0" && szi != "0" {
-                            json!([{
-                                "type": "oneWay",
-                                "position": {
-                                    "coin": "BTC",
-                                    "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
-                                    "entryPx": "50000.0",
-                                    "leverage": { "type": "cross", "value": state.leverage.load(Ordering::Relaxed) },
-                                    "liquidationPx": "25000.0",
-                                    "marginUsed": "500.0",
-                                    "maxLeverage": 50,
-                                    "positionValue": pos_val,
-                                    "returnOnEquity": "0.0",
-                                    "szi": szi,
-                                    "unrealizedPnl": "0.0"
-                                }
-                            }])
-                        } else {
-                            json!([])
-                        };
-                        json!({
-                            "assetPositions": asset_positions,
-                            "crossMaintenanceMarginUsed": "0.0",
-                            "crossMarginSummary": {
-                                "accountValue": "100000.0",
-                                "totalMarginUsed": "0.0",
-                                "totalNtlPos": "0.0",
-                                "totalRawUsd": "100000.0"
-                            },
-                            "marginSummary": {
-                                "accountValue": "100000.0",
-                                "totalMarginUsed": "0.0",
-                                "totalNtlPos": "0.0",
-                                "totalRawUsd": "100000.0"
-                            },
-                            "time": 1_700_000_000_000u64,
-                            "withdrawable": "100000.0"
-                        })
+                            let szi = state.position_szi.lock().unwrap().clone();
+                            let delay_gate = state
+                                .delay_next_clearinghouse_response
+                                .lock()
+                                .unwrap()
+                                .take();
+                            if let Some((started_tx, release_rx)) = delay_gate {
+                                let _ = started_tx.send(());
+                                let _ = release_rx.await;
+                            }
+                            let pos_val = Decimal::from_str_exact(&szi)
+                                .map(|d| (d.abs() * Decimal::from(50_000)).normalize().to_string())
+                                .unwrap_or_else(|_| "5000.0".to_owned());
+                            let asset_positions = if szi != "0.0" && szi != "0" {
+                                json!([{
+                                    "type": "oneWay",
+                                    "position": {
+                                        "coin": "BTC",
+                                        "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                        "entryPx": "50000.0",
+                                        "leverage": { "type": "cross", "value": state.leverage.load(Ordering::Relaxed) },
+                                        "liquidationPx": "25000.0",
+                                        "marginUsed": "500.0",
+                                        "maxLeverage": 50,
+                                        "positionValue": pos_val,
+                                        "returnOnEquity": "0.0",
+                                        "szi": szi,
+                                        "unrealizedPnl": "0.0"
+                                    }
+                                }])
+                            } else {
+                                json!([])
+                            };
+                            json!({
+                                "assetPositions": asset_positions,
+                                "crossMaintenanceMarginUsed": "0.0",
+                                "crossMarginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "marginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "time": 1_700_000_000_000u64,
+                                "withdrawable": "100000.0"
+                            })
                         }
                     }
                     "frontendOpenOrders" | "openOrders" => {
@@ -497,45 +496,50 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                                 .unwrap_or("0x0000000000000000000000000000000000000001");
                             let mut rows = state.hip3_twap_history.lock().unwrap().clone();
                             for row in &mut rows {
-                                if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut)
+                                if let Some(st) =
+                                    row.get_mut("state").and_then(Value::as_object_mut)
                                 {
                                     st.insert("user".to_owned(), json!(req_user));
                                 }
                             }
                             Value::Array(rows)
                         } else {
-                        if let Some((new_szi, new_rows)) =
-                            state.on_first_twap_history_advance.lock().unwrap().take()
-                        {
-                            *state.position_szi.lock().unwrap() = new_szi;
-                            *state.twap_history.lock().unwrap() = new_rows;
-                        }
-                        let should_fail = state
-                            .fail_twap_history_times
-                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                                if v > 0 { Some(v - 1) } else { None }
-                            })
-                            .is_ok();
-                        if should_fail {
-                            json!({ "error": "simulated twapHistory outage" })
-                        } else {
-                            let req_user = req_json
-                                .get("user")
-                                .and_then(Value::as_str)
-                                .unwrap_or("0x0000000000000000000000000000000000000001");
-                            let mut rows = state.twap_history.lock().unwrap().clone();
-                            for row in &mut rows {
-                                if let Some(st) = row.get_mut("state").and_then(Value::as_object_mut)
-                                {
-                                    st.insert("user".to_owned(), json!(req_user));
-                                }
+                            if let Some((new_szi, new_rows)) =
+                                state.on_first_twap_history_advance.lock().unwrap().take()
+                            {
+                                *state.position_szi.lock().unwrap() = new_szi;
+                                *state.twap_history.lock().unwrap() = new_rows;
                             }
-                            Value::Array(rows)
-                        }
+                            let should_fail = state
+                                .fail_twap_history_times
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                    if v > 0 { Some(v - 1) } else { None }
+                                })
+                                .is_ok();
+                            if should_fail {
+                                json!({ "error": "simulated twapHistory outage" })
+                            } else {
+                                let req_user = req_json
+                                    .get("user")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x0000000000000000000000000000000000000001");
+                                let mut rows = state.twap_history.lock().unwrap().clone();
+                                for row in &mut rows {
+                                    if let Some(st) =
+                                        row.get_mut("state").and_then(Value::as_object_mut)
+                                    {
+                                        st.insert("user".to_owned(), json!(req_user));
+                                    }
+                                }
+                                Value::Array(rows)
+                            }
                         }
                     }
                     "l2Book" => {
-                        let coin = req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                        let coin = req_json
+                            .get("coin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("BTC");
                         let (bid, ask) = if coin == "ETH" {
                             ("2999.0", "3001.0")
                         } else if coin == "xyz:TSLA" {
@@ -553,7 +557,10 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                         })
                     }
                     "activeAssetData" => {
-                        let coin = req_json.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                        let coin = req_json
+                            .get("coin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("BTC");
                         let mark_px = if coin == "ETH" {
                             "3000.0"
                         } else if coin == "xyz:TSLA" {
@@ -590,7 +597,9 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
     (addr, handle)
 }
 
-async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_ws_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -717,7 +726,8 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             let min_intents = state
                                                 .verify_sqlite_min_intents_on_order
                                                 .load(Ordering::SeqCst);
-                                            if min_intents > 0 && o.pointer("/t/trigger").is_none() {
+                                            if min_intents > 0 && o.pointer("/t/trigger").is_none()
+                                            {
                                                 let total_intents: i64 = conn
                                                     .query_row(
                                                         "SELECT COUNT(*) FROM order_intents WHERE client_order_id LIKE 'VELO-%'",
@@ -732,12 +742,15 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                                 }
                                             }
                                         }
-                                        let side_str =
-                                            if o.get("b").and_then(Value::as_bool).unwrap_or(true) {
-                                                "B"
-                                            } else {
-                                                "A"
-                                            };
+                                        let side_str = if o
+                                            .get("b")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true)
+                                        {
+                                            "B"
+                                        } else {
+                                            "A"
+                                        };
                                         let limit_px = o
                                             .get("p")
                                             .and_then(Value::as_str)
@@ -757,8 +770,9 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             .unwrap_or("0.1")
                                             .to_owned();
                                         let is_trigger = o.pointer("/t/trigger").is_some();
-                                        let is_ioc = o.pointer("/t/limit/tif").and_then(Value::as_str)
-                                            == Some("Ioc");
+                                        let is_ioc =
+                                            o.pointer("/t/limit/tif").and_then(Value::as_str)
+                                                == Some("Ioc");
                                         let partial_ioc_sz = if is_ioc {
                                             state.partial_fill_ioc_qty.lock().unwrap().take()
                                         } else {
@@ -768,7 +782,12 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             let rem_sz = Decimal::from_str_exact(&sz)
                                                 .ok()
                                                 .zip(Decimal::from_str_exact(&partial_sz).ok())
-                                                .map(|(a, b)| (a - b).max(Decimal::ZERO).normalize().to_string())
+                                                .map(|(a, b)| {
+                                                    (a - b)
+                                                        .max(Decimal::ZERO)
+                                                        .normalize()
+                                                        .to_string()
+                                                })
                                                 .unwrap_or_else(|| "0.5".to_owned());
                                             let mut filled = json!({
                                                 "totalSz": partial_sz,
@@ -998,7 +1017,9 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                     })
                                 }
                                 "updateLeverage" => {
-                                    if let Some(lev) = action.get("leverage").and_then(Value::as_u64) {
+                                    if let Some(lev) =
+                                        action.get("leverage").and_then(Value::as_u64)
+                                    {
                                         state.leverage.store(lev, Ordering::Relaxed);
                                     }
                                     json!({
@@ -1018,7 +1039,8 @@ async fn spawn_mock_ws_server(state: Arc<MockVenueState>) -> (SocketAddr, tokio:
                                             }
                                         })
                                     } else {
-                                        let twap_id = state.next_oid.fetch_add(1, Ordering::Relaxed);
+                                        let twap_id =
+                                            state.next_oid.fetch_add(1, Ordering::Relaxed);
                                         json!({
                                             "status": "ok",
                                             "response": {
@@ -1150,9 +1172,11 @@ fn make_live_config(
             vault_address: None,
         }),
         intent_db_path: Some(db_path),
+        preopened_intent_db: None,
         max_order_notional,
         max_market_exposure,
         clear_risk_limits: false,
+        defer_risk_limit_commit: false,
         max_order_submit_rate: None,
         max_order_modify_rate: None,
     }
@@ -1164,11 +1188,7 @@ async fn wait_until_running(ctx: &velod::live_host::LiveNodeContext) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Wait for recovery_gate to open after watcher syncs risk settings
-        while ctx
-            .recovery_gate
-            .as_ref()
-            .is_some_and(|g| !g.state().ready)
-        {
+        while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2275,14 +2295,20 @@ fn persistence_fence_blocks_venue_submission_on_sqlite_write_failure() {
                 .execute_manual_command(&reduce_cmd, Some("BTC"))
                 .await
                 .expect("reduce-only order must succeed after transient SQLite recovery");
-            assert!(matches!(reduce_res.exchange, Some(ExchangeResult::Order(_))));
+            assert!(matches!(
+                reduce_res.exchange,
+                Some(ExchangeResult::Order(_))
+            ));
 
             let normal_cmd = parse_command("limit buy 0.02 at 48600").unwrap();
             let normal_res = ctx
                 .execute_manual_command(&normal_cmd, Some("BTC"))
                 .await
                 .expect("normal order must succeed after transient SQLite recovery");
-            assert!(matches!(normal_res.exchange, Some(ExchangeResult::Order(_))));
+            assert!(matches!(
+                normal_res.exchange,
+                Some(ExchangeResult::Order(_))
+            ));
 
             assert_eq!(
                 state_check.actions().len(),
@@ -2400,8 +2426,14 @@ fn batch_order_list_sends_single_ws_action_with_persistence_and_partial_rejectio
             assert_eq!(batch.unknown, 0);
 
             // Verify exact per-leg statuses and error reporting
-            assert!(matches!(batch.orders[0].outcome, OrderBatchOutcome::Accepted(_)));
-            assert!(matches!(batch.orders[1].outcome, OrderBatchOutcome::Accepted(_)));
+            assert!(matches!(
+                batch.orders[0].outcome,
+                OrderBatchOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                batch.orders[1].outcome,
+                OrderBatchOutcome::Accepted(_)
+            ));
             match &batch.orders[2].outcome {
                 OrderBatchOutcome::Rejected(err) => {
                     assert_eq!(err.code, "order_rejected");
@@ -2409,8 +2441,14 @@ fn batch_order_list_sends_single_ws_action_with_persistence_and_partial_rejectio
                 }
                 other => panic!("expected leg 2 Rejected, got {other:?}"),
             }
-            assert!(matches!(batch.orders[3].outcome, OrderBatchOutcome::Accepted(_)));
-            assert!(matches!(batch.orders[4].outcome, OrderBatchOutcome::Accepted(_)));
+            assert!(matches!(
+                batch.orders[3].outcome,
+                OrderBatchOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                batch.orders[4].outcome,
+                OrderBatchOutcome::Accepted(_)
+            ));
 
             // 1. Verify Hyperliquid received ALL 5 orders in ONE single WS `order` action!
             let order_actions: Vec<Value> = state_check
@@ -2749,7 +2787,11 @@ fn mixed_single_and_batch_submissions_share_per_leg_submit_rate_limit() {
                 .await
                 .expect_err("6th leg in 1s window must be denied");
             assert_eq!(err_single.code, "order_denied");
-            assert!(err_single.message.contains("Order submit rate limit exceeded"));
+            assert!(
+                err_single
+                    .message
+                    .contains("Order submit rate limit exceeded")
+            );
 
             let batch2 = vec![
                 StrategyBatchOrder::Limit {
@@ -4026,7 +4068,9 @@ fn twap_parallel_regular_order_fill_never_shrinks_twap_reservation_until_authori
 
             // 4. Refresh `query twap` so `twapHistory` (`executedSz: 0.2`, `activated`) is observed.
             let q_twap = parse_command("query twap").unwrap();
-            ctx.execute_manual_command(&q_twap, Some("BTC")).await.unwrap();
+            ctx.execute_manual_command(&q_twap, Some("BTC"))
+                .await
+                .unwrap();
 
             // 5. CRITICAL CHECK (P1-3): An extra 0.2 BTC ($10k) opening order MUST BE REJECTED!
             //    The regular order's 0.2 BTC position growth MUST NOT be misattributed to the TWAP!
@@ -4098,7 +4142,9 @@ fn twap_parallel_regular_order_fill_never_shrinks_twap_reservation_until_authori
             let post_term_open = parse_command("limit buy 0.15 at 50000").unwrap();
             ctx.execute_manual_command(&post_term_open, Some("BTC"))
                 .await
-                .expect("after terminal TWAP + authoritative position sync, valid opening must succeed");
+                .expect(
+                    "after terminal TWAP + authoritative position sync, valid opening must succeed",
+                );
 
             Ok(())
         })
@@ -4523,14 +4569,26 @@ fn batch_ioc_partial_fill_canceled_remainder_is_not_reported_filled_and_blocks_a
                 .await
                 .expect("partial IOC batch must return OrderBatchResult");
 
-            assert_eq!(batch.filled, 0, "partial IOC leg must NOT count as filled: {batch:?}");
-            assert_eq!(batch.canceled, 1, "partial IOC leg must count as canceled: {batch:?}");
+            assert_eq!(
+                batch.filled, 0,
+                "partial IOC leg must NOT count as filled: {batch:?}"
+            );
+            assert_eq!(
+                batch.canceled, 1,
+                "partial IOC leg must count as canceled: {batch:?}"
+            );
             assert_eq!(batch.accepted, 0, "{batch:?}");
             match &batch.orders[0].outcome {
                 OrderBatchOutcome::Canceled(rep) => {
-                    assert_eq!(rep.order_status, nautilus_model::enums::OrderStatus::Canceled);
+                    assert_eq!(
+                        rep.order_status,
+                        nautilus_model::enums::OrderStatus::Canceled
+                    );
                     assert_eq!(rep.filled_qty.as_decimal(), Decimal::from(2));
-                    assert_eq!(rep.quantity.as_decimal(), Decimal::from_str_exact("2.5").unwrap());
+                    assert_eq!(
+                        rep.quantity.as_decimal(),
+                        Decimal::from_str_exact("2.5").unwrap()
+                    );
                 }
                 other => panic!("expected OrderBatchOutcome::Canceled, got: {other:?}"),
             }
@@ -5338,7 +5396,8 @@ fn batch_buy_market_and_trigger_market_signed_prices_never_exceed_risk_budget() 
 }
 
 #[test]
-fn run_hosted_cancellation_during_startup_twap_reconciliation_aborts_watcher_and_keeps_recovery_gate_closed() {
+fn run_hosted_cancellation_during_startup_twap_reconciliation_aborts_watcher_and_keeps_recovery_gate_closed()
+ {
     run_isolated_local_test(|| async {
         let dir = TempDir::new().unwrap();
         let state = MockVenueState::new();

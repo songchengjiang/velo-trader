@@ -133,7 +133,11 @@ async fn accept_mock_command(
                 };
                 write_frame(&mut stream, &reply).await.unwrap();
             }
-            IpcRequest::Command(request) => return (stream, request),
+            IpcRequest::Command(request)
+            | IpcRequest::GuardedCommand(velo_command::protocol::GuardedCommandRequest {
+                guarded_command: request,
+                ..
+            }) => return (stream, request),
             IpcRequest::Control(other) => panic!("unexpected control request in mock: {other:?}"),
         }
     }
@@ -2370,17 +2374,12 @@ impl RunningService {
         if let Some(path) = indicator_dir {
             command.env("VELO_INDICATOR_DIR", path);
         }
+        if environment != Environment::Replay {
+            command.arg("--offline");
+        }
         let mut child = command
             .env("VELO_IPC_NAMESPACE", &namespace)
-            .args([
-                if environment == Environment::Replay {
-                    "--execute"
-                } else {
-                    "--offline"
-                },
-                "--environment",
-                environment.as_str(),
-            ])
+            .args(["--environment", environment.as_str()])
             .arg("--shutdown-on-stdin-eof")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

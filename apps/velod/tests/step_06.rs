@@ -978,9 +978,11 @@ where
                 ..VenueLiveOptions::default()
             },
             intent_db_path: Some(db_path),
+            preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: None,
             clear_risk_limits: false,
+            defer_risk_limit_commit: false,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
         };
@@ -1421,7 +1423,7 @@ impl VelodChild {
         ws_addr: SocketAddr,
     ) -> Self {
         let mut child = Command::new(velod_bin())
-            .args(["--environment", "testnet", "--execute"])
+            .args(["--environment", "testnet"])
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1436,20 +1438,67 @@ impl VelodChild {
             .expect("spawn velod subprocess");
 
         let stdout = child.stdout.take().expect("velod stdout");
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (ro_tx, ro_rx) = std::sync::mpsc::channel();
+        let (exec_tx, exec_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
+            let mut ro_notified = false;
+            let mut exec_notified = false;
             for line in reader.lines().map_while(Result::ok) {
-                if line.contains("testnet_execution_ready") {
-                    let _ = tx.send(Ok(()));
+                if !ro_notified && line.contains("\"process_ready\"") {
+                    ro_notified = true;
+                    let _ = ro_tx.send(Ok(()));
+                }
+                if !exec_notified && line.contains("testnet_execution_ready") {
+                    exec_notified = true;
+                    let _ = exec_tx.send(Ok(()));
                 }
             }
-            let _ = tx.send(Err(
-                "velod stdout closed before testnet_execution_ready".to_owned()
-            ));
+            if !ro_notified {
+                let _ = ro_tx.send(Err("velod stdout closed before process_ready".to_owned()));
+            }
+            if !exec_notified {
+                let _ = exec_tx.send(Err(
+                    "velod stdout closed before testnet_execution_ready".to_owned()
+                ));
+            }
         });
 
-        match rx.recv_timeout(Duration::from_secs(20)) {
+        match ro_rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(())) => {}
+            other => {
+                let _ = child.kill();
+                let out = child.wait_with_output().ok();
+                let stderr = out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                    .unwrap_or_default();
+                panic!(
+                    "velod subprocess did not become read-only ready ({other:?}); stderr:\n{stderr}"
+                );
+            }
+        }
+
+        let connect_out = run_velo_cli(
+            data_dir,
+            namespace,
+            &["--environment", "testnet", "connect"],
+        );
+        if !connect_out.status.success() {
+            let _ = child.kill();
+            let out = child.wait_with_output().ok();
+            let stderr = out
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                .unwrap_or_default();
+            panic!(
+                "velo --environment testnet connect failed: stdout={} stderr={} velod_stderr:\n{stderr}",
+                String::from_utf8_lossy(&connect_out.stdout),
+                String::from_utf8_lossy(&connect_out.stderr),
+            );
+        }
+
+        match exec_rx.recv_timeout(Duration::from_secs(20)) {
             Ok(Ok(())) => Self { child },
             other => {
                 let _ = child.kill();
@@ -1458,7 +1507,9 @@ impl VelodChild {
                     .as_ref()
                     .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
                     .unwrap_or_default();
-                panic!("velod subprocess did not become ready ({other:?}); stderr:\n{stderr}");
+                panic!(
+                    "velod subprocess did not emit testnet_execution_ready ({other:?}); stderr:\n{stderr}"
+                );
             }
         }
     }

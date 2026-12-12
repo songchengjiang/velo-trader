@@ -128,20 +128,28 @@ async fn refresh(
     let displayed_command = expression.replace(char::is_control, " ");
     loop {
         clock.tick().await;
-        let (simulated, result) =
-            match send_command(environment, expression, instrument, workdir, timeout).await? {
-                Reply::CommandResult { simulated, result } => (simulated, result),
-                Reply::CommandError { error } => {
-                    return Err(terminal_command_error(environment, error).into());
-                }
-                Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "velod returned an unexpected control reply",
-                    )
-                    .into());
-                }
-            };
+        let (simulated, result) = match send_command(
+            environment,
+            expression,
+            instrument,
+            workdir,
+            None,
+            timeout,
+        )
+        .await?
+        {
+            Reply::CommandResult { simulated, result } => (simulated, result),
+            Reply::CommandError { error } => {
+                return Err(terminal_command_error(environment, error).into());
+            }
+            Reply::DaemonInfo { .. } | Reply::ShutdownAck => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "velod returned an unexpected control reply",
+                )
+                .into());
+            }
+        };
         if !matches!(
             result.exchange.as_ref(),
             Some(ExchangeResult::StrategyRuns(_))

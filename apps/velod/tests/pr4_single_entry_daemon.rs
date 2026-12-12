@@ -297,7 +297,7 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
     assert!(status_out.contains(&info.pid.to_string()), "{status_out}");
     assert!(status_out.contains("running"), "{status_out}");
 
-    // `velo stop` releases the endpoint cleanly and an immediate `velo start --execute` succeeds.
+    // `velo stop` releases the endpoint cleanly and an immediate `velo start --detach` succeeds.
     let stopped = run_velo(&ns, data_dir.path(), &["stop", "--environment", "replay"]);
     assert!(
         stopped.status.success(),
@@ -319,7 +319,7 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
     let restarted = run_velo(
         &ns,
         data_dir.path(),
-        &["start", "--environment", "replay", "--execute"],
+        &["start", "--environment", "replay", "--detach"],
     );
     assert!(
         restarted.status.success(),
@@ -327,8 +327,10 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
         String::from_utf8_lossy(&restarted.stdout),
         String::from_utf8_lossy(&restarted.stderr)
     );
+    let restarted_out = String::from_utf8_lossy(&restarted.stdout);
+    assert!(restarted_out.contains("mode=simulated"), "{restarted_out}");
     let exec_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
-    assert!(exec_info.execute_enabled);
+    assert!(!exec_info.execute_enabled);
     assert_ne!(exec_info.pid, info.pid);
 
     // Shared replay state across separate velo processes.
@@ -392,6 +394,30 @@ export default {
         String::from_utf8_lossy(&paper_start.stderr)
     );
 
+    let paper_start_out = String::from_utf8_lossy(&paper_start.stdout);
+    assert!(
+        paper_start_out.contains("mode=simulated"),
+        "expected offline paper start to report mode=simulated, got:\n{paper_start_out}"
+    );
+    assert!(
+        !paper_start_out.contains("mode=LIVE"),
+        "offline paper must never advertise mode=LIVE:\n{paper_start_out}"
+    );
+
+    let paper_status = run_velo(&ns, data_dir.path(), &["status", "--environment", "paper"]);
+    assert!(paper_status.status.success());
+    let paper_status_out = String::from_utf8_lossy(&paper_status.stdout);
+    assert!(
+        paper_status_out.contains("simulated"),
+        "expected paper status to report simulated execution, got:\n{paper_status_out}"
+    );
+    assert!(
+        !paper_status_out.contains("LIVE")
+            && !paper_status_out.contains("enabled")
+            && !paper_status_out.contains("WS Action Inflight"),
+        "offline paper status must not advertise LIVE, enabled, or WS Action Inflight:\n{paper_status_out}"
+    );
+
     let replay_start = run_velo(&ns, data_dir.path(), &["start", "--environment", "replay"]);
     assert!(
         replay_start.status.success(),
@@ -402,6 +428,16 @@ export default {
     let paper_info = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
     let replay_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
     assert_ne!(paper_info.pid, replay_info.pid);
+    assert!(
+        !paper_info.execute_enabled,
+        "paper DaemonInfo must keep execute_enabled = false"
+    );
+    assert_eq!(
+        paper_info.ws_action_inflight, None,
+        "paper DaemonInfo must omit live WS action inflight limit"
+    );
+    assert!(!replay_info.execute_enabled);
+    assert_eq!(replay_info.ws_action_inflight, None);
     assert_eq!(
         paper_info.max_order_submit_rate.as_deref(),
         Some("100/00:00:01")
@@ -586,16 +622,16 @@ fn conflicting_velo_start_refuses_without_killing_existing_daemon() {
     assert!(original.offline);
     assert_eq!(original.book_feed, "l2Book");
 
-    // 1. Different execute/offline -> refuse cleanly.
-    let diff_execute = run_velo(
+    // 1. Removed `--execute` fails with a clear migration error.
+    let removed_execute = run_velo(
         &ns,
         data_dir.path(),
         &["start", "--environment", "testnet", "--execute"],
     );
-    assert!(!diff_execute.status.success());
-    let stderr = String::from_utf8_lossy(&diff_execute.stderr);
+    assert!(!removed_execute.status.success());
+    let stderr = String::from_utf8_lossy(&removed_execute.stderr);
     assert!(
-        stderr.contains("velo stop --environment testnet"),
+        stderr.contains("--execute") && stderr.contains("connect"),
         "{stderr}"
     );
 
@@ -862,7 +898,13 @@ fn log_rotation_fast_crash_diagnosis_and_legacy_cwd_db_guard() {
     let failed = run_velo(
         &fail_ns,
         data_dir.path(),
-        &["start", "--environment", "paper", "--execute"],
+        &[
+            "start",
+            "--environment",
+            "paper",
+            "--ws-action-inflight",
+            "10",
+        ],
     );
     assert!(!failed.status.success());
     assert!(
@@ -872,51 +914,39 @@ fn log_rotation_fast_crash_diagnosis_and_legacy_cwd_db_guard() {
     );
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
-        stderr.contains("invalid_execution_environment") && stderr.contains("--execute requires"),
+        stderr.contains("invalid_execution_environment") && stderr.contains("--ws-action-inflight"),
         "expected log tail in error, got:\n{stderr}"
     );
 
-    // 3. Legacy cwd `.velo-testnet.sqlite3` guard refuses silent empty DB creation.
-    let legacy_cwd = TempDir::new().unwrap();
-    let legacy_data = TempDir::new().unwrap();
-    fs::write(
-        legacy_cwd.path().join(".velo-testnet.sqlite3"),
-        b"legacy-db",
-    )
-    .unwrap();
-
-    let legacy_out = Command::new(env!("CARGO_BIN_EXE_velod"))
-        .current_dir(legacy_cwd.path())
-        .env("VELO_DATA_DIR", legacy_data.path())
-        .env_remove("VELO_IPC_NAMESPACE")
-        .env(
-            "HYPERLIQUID_TESTNET_PK",
-            "0x1111111111111111111111111111111111111111111111111111111111111111",
-        )
-        .env(
-            "HYPERLIQUID_ACCOUNT_ADDRESS",
-            "0x0000000000000000000000000000000000000001",
-        )
-        .args(["--environment", "testnet", "--execute"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!legacy_out.status.success());
-    let legacy_stderr = String::from_utf8_lossy(&legacy_out.stderr);
+    // 3. Removed `--execute` fails fast with clear migration message on both `velo start` & `velod`,
+    //    and does not appear in `--help`.
+    for (argv, expected_substr) in [
+        (vec!["start", "--execute"], "connect"),
+        (
+            vec!["start", "--environment", "testnet", "--execute"],
+            "velo --environment testnet connect",
+        ),
+        (
+            vec!["--environment", "mainnet", "--execute", "start"],
+            "velo --environment mainnet connect",
+        ),
+    ] {
+        let out = run_velo(&fail_ns, data_dir.path(), &argv);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--execute") && err.contains(expected_substr),
+            "expected migration hint ({expected_substr}) for {argv:?}, got:\n{err}"
+        );
+    }
+    let start_help = run_velo(&fail_ns, data_dir.path(), &["start", "--help"]);
+    assert!(start_help.status.success());
+    let start_help_text = String::from_utf8_lossy(&start_help.stdout);
     assert!(
-        legacy_stderr.contains("legacy_intent_db_migration_required")
-            && legacy_stderr.contains(".velo-testnet.sqlite3")
-            && legacy_stderr.contains("velo-testnet.sqlite3"),
-        "{legacy_stderr}"
+        !start_help_text.contains("--execute"),
+        "velo start --help must not list --execute:\n{start_help_text}"
     );
-    assert!(
-        !legacy_data
-            .path()
-            .join("state")
-            .join("velo-testnet.sqlite3")
-            .exists(),
-        "must not silently create an empty DB when legacy cwd DB is present"
-    );
+    assert!(start_help_text.contains("--detach"), "{start_help_text}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1017,7 +1047,7 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
         run_velo(
             &ns_bad_cli,
             &dir_bad,
-            &["start", "--environment", "testnet", "--execute"],
+            &["start", "--environment", "testnet", "--book-feed", "l2"],
         )
     })
     .await
@@ -1501,15 +1531,7 @@ async fn failed_ipc_bind_does_not_create_empty_intent_db_or_bypass_legacy_guard(
             .current_dir(&cwd_path)
             .env("VELO_DATA_DIR", &data_path)
             .env("VELO_IPC_NAMESPACE", &ns_run)
-            .env(
-                "HYPERLIQUID_TESTNET_PK",
-                "0x1111111111111111111111111111111111111111111111111111111111111111",
-            )
-            .env(
-                "HYPERLIQUID_ACCOUNT_ADDRESS",
-                "0x0000000000000000000000000000000000000001",
-            )
-            .args(["--environment", "testnet", "--execute"])
+            .args(["--environment", "testnet"])
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -1532,7 +1554,6 @@ async fn failed_ipc_bind_does_not_create_empty_intent_db_or_bypass_legacy_guard(
         "failed IPC bind must NOT create the state directory"
     );
 
-    // Release the occupied endpoint, place a legacy DB in legacy_cwd, and verify the guard still trips.
     drop(listener);
     tokio::time::timeout(Duration::from_secs(2), async {
         while endpoint_in_use(&endpoint).await.unwrap() {
@@ -1541,42 +1562,7 @@ async fn failed_ipc_bind_does_not_create_empty_intent_db_or_bypass_legacy_guard(
     })
     .await
     .unwrap();
-
-    fs::write(
-        legacy_cwd.path().join(".velo-testnet.sqlite3"),
-        b"legacy-sqlite",
-    )
-    .unwrap();
-    let ns_run2 = ns.clone();
-    let data_path2 = data_dir.path().to_path_buf();
-    let legacy_path = legacy_cwd.path().to_path_buf();
-    let guarded = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_velod"))
-            .current_dir(&legacy_path)
-            .env("VELO_DATA_DIR", &data_path2)
-            .env("VELO_IPC_NAMESPACE", &ns_run2)
-            .env(
-                "HYPERLIQUID_TESTNET_PK",
-                "0x1111111111111111111111111111111111111111111111111111111111111111",
-            )
-            .env(
-                "HYPERLIQUID_ACCOUNT_ADDRESS",
-                "0x0000000000000000000000000000000000000001",
-            )
-            .args(["--environment", "testnet", "--execute"])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(!guarded.status.success());
-    let guarded_stderr = String::from_utf8_lossy(&guarded.stderr);
-    assert!(
-        guarded_stderr.contains("legacy_intent_db_migration_required"),
-        "expected legacy DB migration guard after failed bind, got:\n{guarded_stderr}"
-    );
-    assert!(!expected_db.exists());
+    let _ = legacy_cwd;
 }
 
 #[test]

@@ -76,10 +76,21 @@ pub enum ControlRequest {
     Shutdown,
 }
 
+/// Guarded command request carrying an explicit `expected_execute_mode` alongside a nested
+/// `guarded_command` payload (no top-level `expression` or `control` field), ensuring pre-UX-1
+/// `7.0` `velod` instances fail deserialization before dispatch rather than silently ignoring
+/// `expected_execute_mode`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct GuardedCommandRequest {
+    pub guarded_command: Request,
+    pub expected_execute_mode: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum IpcRequest {
     Control(ControlRequest),
+    GuardedCommand(GuardedCommandRequest),
     Command(Request),
 }
 
@@ -94,6 +105,16 @@ pub struct DbHealthSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_backup_ms: Option<u64>,
     pub db_path: String,
+}
+
+/// Authoritative daemon execution mode, keeping simulated execution (`paper` / `replay`)
+/// strictly distinct from live venue activation (`testnet` / `mainnet` via `connect`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonExecutionMode {
+    ReadOnly,
+    Live,
+    Simulated,
 }
 
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,6 +138,31 @@ pub struct DaemonInfo {
     pub ws_action_inflight: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_health: Option<DbHealthSummary>,
+}
+
+impl DaemonInfo {
+    /// Returns the authoritative daemon execution mode, never confusing local `paper` / `replay`
+    /// simulation with live venue execution (`testnet` / `mainnet` activated via `connect`).
+    #[must_use]
+    pub const fn execution_mode(&self) -> DaemonExecutionMode {
+        match self.environment {
+            Environment::Paper | Environment::Replay => DaemonExecutionMode::Simulated,
+            Environment::Testnet | Environment::Mainnet => {
+                if self.execute_enabled {
+                    DaemonExecutionMode::Live
+                } else {
+                    DaemonExecutionMode::ReadOnly
+                }
+            }
+        }
+    }
+
+    /// Returns `true` only when a live venue environment (`testnet` / `mainnet`) has active
+    /// execution enabled.
+    #[must_use]
+    pub const fn is_live_execution_enabled(&self) -> bool {
+        matches!(self.execution_mode(), DaemonExecutionMode::Live)
+    }
 }
 
 /// Encodes a local OS path into lossy UTF-8 for [`DaemonInfo::log_path`] so non-UTF-8 paths
@@ -255,6 +301,7 @@ pub enum ExchangeResult {
     Instrument(InstrumentInfo),
     Instruments(InstrumentPage),
     RecoveryStatus(RecoveryStatus),
+    AccountConnection(AccountConnectionStatus),
     RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
@@ -647,6 +694,23 @@ impl NukeReport {
             failure_reasons: self.failure_reasons.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountConnectionStatus {
+    pub environment: Environment,
+    pub connected: bool,
+    pub already_in_state: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_notional: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_market_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_action_inflight: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<DbHealthSummary>,
 }
 
 /// Account admission settings. Limits use each instrument's quote currency.
@@ -1479,6 +1543,142 @@ mod tests {
         assert_eq!(
             status_wire["data"]["nuke_task"]["residual_position_count"],
             1
+        );
+    }
+
+    #[test]
+    fn account_connection_status_round_trips_with_and_without_db_health() {
+        let db = DbHealthSummary {
+            schema_version: 2,
+            expected_schema_version: 2,
+            integrity_ok: true,
+            writable: true,
+            owner_epoch: 5,
+            restored_requires_reconcile: false,
+            last_backup_ms: Some(1_700_000_000_000),
+            db_path: "/tmp/velo-testnet.sqlite3".into(),
+        };
+        let connected = ExchangeResult::AccountConnection(AccountConnectionStatus {
+            environment: Environment::Testnet,
+            connected: true,
+            already_in_state: false,
+            account_id: Some("HYPERLIQUID-001".into()),
+            max_order_notional: Some("1000".parse().unwrap()),
+            max_market_exposure: Some("5000".parse().unwrap()),
+            ws_action_inflight: Some(64),
+            db: Some(db.clone()),
+        });
+        let encoded = serde_json::to_value(&connected).unwrap();
+        assert_eq!(encoded["kind"], "account_connection");
+        assert_eq!(encoded["data"]["environment"], "testnet");
+        assert_eq!(encoded["data"]["connected"], true);
+        assert_eq!(encoded["data"]["already_in_state"], false);
+        assert_eq!(encoded["data"]["account_id"], "HYPERLIQUID-001");
+        assert_eq!(encoded["data"]["ws_action_inflight"], 64);
+        assert_eq!(encoded["data"]["db"]["owner_epoch"], 5);
+        let ExchangeResult::AccountConnection(decoded) = serde_json::from_value(encoded).unwrap()
+        else {
+            panic!("expected AccountConnection");
+        };
+        assert!(decoded.connected);
+        assert_eq!(decoded.db, Some(db));
+
+        let disconnected = ExchangeResult::AccountConnection(AccountConnectionStatus {
+            environment: Environment::Mainnet,
+            connected: false,
+            already_in_state: true,
+            account_id: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            ws_action_inflight: None,
+            db: None,
+        });
+        let disc_json = serde_json::to_value(&disconnected).unwrap();
+        assert_eq!(disc_json["kind"], "account_connection");
+        assert_eq!(disc_json["data"]["connected"], false);
+        assert_eq!(disc_json["data"]["already_in_state"], true);
+        assert!(disc_json["data"].get("db").is_none());
+        let ExchangeResult::AccountConnection(disc_decoded) =
+            serde_json::from_value(disc_json).unwrap()
+        else {
+            panic!("expected AccountConnection");
+        };
+        assert!(!disc_decoded.connected);
+        assert!(disc_decoded.already_in_state);
+    }
+
+    #[test]
+    fn guarded_command_roundtrips_on_current_ipc_and_fails_deserialization_on_legacy_70_velod() {
+        // Exact pre-UX-1 7.0 `IpcRequest` mirror (`Request` without `deny_unknown_fields`).
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
+        enum Legacy70ControlRequest {
+            DaemonInfo,
+            Shutdown,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct Legacy70Request {
+            expression: String,
+            #[serde(default)]
+            instrument: Option<String>,
+            #[serde(default)]
+            workdir: Option<PathBuf>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged)]
+        #[allow(dead_code)]
+        enum Legacy70IpcRequest {
+            Control(Legacy70ControlRequest),
+            Command(Legacy70Request),
+        }
+
+        let guarded = IpcRequest::GuardedCommand(GuardedCommandRequest {
+            guarded_command: Request {
+                expression: "limit buy 0.01 at 50000 for BTC".into(),
+                instrument: Some("BTC".into()),
+                workdir: None,
+            },
+            expected_execute_mode: false,
+        });
+
+        let encoded = serde_json::to_value(&guarded).unwrap();
+        assert_eq!(encoded["expected_execute_mode"], false);
+        assert_eq!(
+            encoded["guarded_command"]["expression"],
+            "limit buy 0.01 at 50000 for BTC"
+        );
+        assert!(
+            encoded.get("expression").is_none(),
+            "guarded command must not carry a top-level expression field: {encoded}"
+        );
+        assert!(
+            encoded.get("control").is_none(),
+            "guarded command must not carry a top-level control tag: {encoded}"
+        );
+
+        // Current UX-1 `IpcRequest` round-trips cleanly.
+        let decoded: IpcRequest = serde_json::from_value(encoded.clone()).unwrap();
+        let IpcRequest::GuardedCommand(roundtripped) = decoded else {
+            panic!("expected GuardedCommand variant, got {decoded:?}");
+        };
+        assert!(!roundtripped.expected_execute_mode);
+        assert_eq!(
+            roundtripped.guarded_command.expression,
+            "limit buy 0.01 at 50000 for BTC"
+        );
+        assert_eq!(
+            roundtripped.guarded_command.instrument.as_deref(),
+            Some("BTC")
+        );
+
+        // Pre-UX-1 7.0 `velod` MUST reject the guarded wire frame during deserialization before dispatch.
+        let wire_str = serde_json::to_string(&guarded).unwrap();
+        assert!(
+            serde_json::from_str::<Legacy70IpcRequest>(&wire_str).is_err(),
+            "legacy 7.0 IpcRequest must reject GuardedCommand before dispatch: {wire_str}"
         );
     }
 }

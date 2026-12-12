@@ -321,7 +321,7 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], None, &[]);
     let configure = |path: &Path| {
         format!(
             "replay input \"{}\" from 1000 to 1001 speed 1000",
@@ -465,7 +465,7 @@ export default {
     let parquet = dir.path().join("l2.parquet");
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
 
-    let daemon = E2eDaemon::spawn(environment, &["--execute"], Some(dir.path()), &[]);
+    let daemon = E2eDaemon::spawn(environment, &[], Some(dir.path()), &[]);
     let input = |from, to| {
         format!(
             "{verb} input \"{}\" from {from} to {to}{suffix}",
@@ -793,7 +793,7 @@ fn e2e_replay_can_pause_and_stop_with_extremely_slow_speed() {
     let dir = tempfile::tempdir().unwrap();
     let parquet = dir.path().join("slow.parquet");
     write_l2_parquet(&parquet, &[(1001, "50000.0", "50001.0")]);
-    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], None, &[]);
     daemon.cli(&format!(
         "replay input \"{}\" from 1000 to 1002 speed 0.0000000000000000000000000001",
         parquet.display()
@@ -823,7 +823,7 @@ fn e2e_replay_speed_pause_resume_and_interactive_manual_order() {
         ],
     );
 
-    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], None, &[]);
     daemon.cli("replay account balance 10000");
     daemon.cli(&format!(
         "replay input \"{}\" from {} to {} speed 1",
@@ -891,12 +891,27 @@ fn e2e_replay_can_cancel_using_the_venue_id_from_query_orders() {
             (5000, "50000.0", "50001.0"),
         ],
     );
-    let daemon = E2eDaemon::spawn(Environment::Replay, &["--execute"], None, &[]);
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], None, &[]);
     daemon.cli(&format!(
         "replay input \"{}\" from 1000 to 5001 speed 1",
         parquet.display()
     ));
     daemon.cli("replay start");
+    let frame_deadline = Instant::now() + WAIT;
+    loop {
+        let (_, st_ev) = daemon.cli("replay status");
+        if st_ev["result"]["exchange"]["data"]["frames"]
+            .as_u64()
+            .is_some_and(|f| f >= 1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < frame_deadline,
+            "replay did not advance to Frame 0: {st_ev}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
     daemon.cli("limit buy 0.01 at 49000 tif gtc for btc");
 
     let deadline = Instant::now() + WAIT;
@@ -1877,7 +1892,7 @@ export default VeloStrategy({
     );
 
     // 3b. Replay mode
-    let rp = E2eDaemon::spawn(Environment::Replay, &["--execute"], Some(&strat_dir), &[]);
+    let rp = E2eDaemon::spawn(Environment::Replay, &[], Some(&strat_dir), &[]);
     rp.cli("replay account balance 10000");
     rp.cli(&format!(
         "replay input \"{}\" from {} to {} speed 10",
@@ -2081,7 +2096,7 @@ export default VeloStrategy({
         " speed 10",
     )] {
         // Case A: post-only rejection in SimulatedExchange
-        let d_po = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        let d_po = E2eDaemon::spawn(env, &[], Some(&strat_dir), &[]);
         d_po.cli(&format!("{prefix} account balance 10000"));
         d_po.cli(&format!(
             "{prefix} input \"{}\" from {} to {}{extra_input}",
@@ -2124,12 +2139,7 @@ export default VeloStrategy({
         d_po.stop();
 
         // Case B: RiskAdmissionGate denial (`--max-order-notional 5`)
-        let d_risk = E2eDaemon::spawn(
-            env,
-            &["--execute", "--max-order-notional", "5"],
-            Some(&strat_dir),
-            &[],
-        );
+        let d_risk = E2eDaemon::spawn(env, &["--max-order-notional", "5"], Some(&strat_dir), &[]);
         d_risk.cli(&format!("{prefix} account balance 10000"));
         d_risk.cli(&format!(
             "{prefix} input \"{}\" from {} to {}{extra_input}",
@@ -2297,7 +2307,7 @@ export default VeloStrategy({
         "replay_finished",
         " speed 10",
     )] {
-        let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        let d = E2eDaemon::spawn(env, &[], Some(&strat_dir), &[]);
         d.cli(&format!("{prefix} account balance 10000"));
         d.cli(&format!(
             "{prefix} input \"{}\" from {} to {}{extra_input}",
@@ -2395,7 +2405,7 @@ export default VeloStrategy({
         ],
     );
 
-    let rp = E2eDaemon::spawn(Environment::Replay, &["--execute"], Some(&strat_dir), &[]);
+    let rp = E2eDaemon::spawn(Environment::Replay, &[], Some(&strat_dir), &[]);
     rp.cli("replay account balance 10000");
     rp.cli(&format!(
         "replay input \"{}\" from {} to {} speed 1",
@@ -2614,7 +2624,7 @@ export default VeloStrategy({
     // 2. Consecutive Replay runs on the SAME daemon with tight `--max-market-exposure 2.5`:
     let bt = E2eDaemon::spawn(
         Environment::Replay,
-        &["--execute", "--max-market-exposure", "2.5"],
+        &["--max-market-exposure", "2.5"],
         Some(&strat_dir),
         &[],
     );
@@ -2811,7 +2821,7 @@ export default VeloStrategy({
         "replay_finished",
         " speed 100",
     )] {
-        let d = E2eDaemon::spawn(env, &["--execute"], Some(&strat_dir), &[]);
+        let d = E2eDaemon::spawn(env, &[], Some(&strat_dir), &[]);
         d.cli(&format!("{prefix} account balance 100000"));
         d.cli(&format!(
             "{prefix} input \"{}\" from {} to {}{extra_input}",

@@ -1598,7 +1598,11 @@ async fn paper_cli_shorthand_waits_past_5s_without_premature_timeout() {
                         .await
                         .unwrap();
                 }
-                IpcRequest::Command(cmd_req) => {
+                IpcRequest::Command(cmd_req)
+                | IpcRequest::GuardedCommand(velo_command::protocol::GuardedCommandRequest {
+                    guarded_command: cmd_req,
+                    ..
+                }) => {
                     assert_eq!(cmd_req.expression, "slow_custom_cmd tag=ok");
                     // Sleep 5.5s (> 5s PAPER_COMMAND_TIMEOUT, < 20s EXCHANGE_COMMAND_TIMEOUT).
                     tokio::time::sleep(Duration::from_millis(5500)).await;
