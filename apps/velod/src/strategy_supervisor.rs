@@ -2891,6 +2891,11 @@ fn build_strategy_host_command(
         .env(STRATEGY_SOURCE_ENV, source_path)
         .env(STRATEGY_PENDING_TRADES_ENV, pending_trade_limit.to_string())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(indicators) = indicators_path {
         command.env(STRATEGY_INDICATORS_ENV, indicators);
     }

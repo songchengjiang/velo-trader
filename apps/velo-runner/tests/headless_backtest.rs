@@ -2152,7 +2152,7 @@ mod windows_ctrl_c_passthrough {
 
     use super::{cli_bin, runner_bin};
 
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CTRL_C_EVENT: u32 = 0;
     const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
 
@@ -2282,7 +2282,7 @@ export default VeloStrategy({{
                 .env("VELO_CTRLC_STDOUT", &stdout_file)
                 .env("VELO_CTRLC_STDERR", &stderr_file)
                 .env("VELO_CTRLC_EXIT", &exit_file)
-                .creation_flags(CREATE_NEW_CONSOLE)
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -2343,7 +2343,7 @@ export default VeloStrategy({{
         let exit_file = PathBuf::from(env::var_os("VELO_CTRLC_EXIT").unwrap());
 
         // Clear any inherited `SetConsoleCtrlHandler(None, 1)` ignore attribute (which Windows
-        // inherits even across `CREATE_NEW_CONSOLE`) before installing our non-inherited custom
+        // inherits even across `CREATE_NO_WINDOW`) before installing our non-inherited custom
         // handler and spawning descendants.
         let cleared = unsafe { SetConsoleCtrlHandler(None, 0) };
         assert_ne!(
