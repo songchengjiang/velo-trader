@@ -5067,7 +5067,11 @@ fn query_load_active_smart_order_parents(
                 total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
                 owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
          FROM smart_order_parents
-         WHERE account_id = ?1 AND status IN ('active', 'paused', 'canceling')
+         WHERE account_id = ?1
+           AND (
+             status IN ('active', 'paused', 'canceling')
+             OR (status = 'halted' AND state_json LIKE '%\"active_child_id\":\"%')
+           )
          ORDER BY created_at_ms ASC, parent_id ASC",
     )?;
     let rows = stmt.query_map(params![account_id.as_str()], map_smart_order_parent_row)?;
@@ -6879,5 +6883,31 @@ mod tests {
         assert_eq!(all[0].parent_id, "ALGO-TEST-2");
         assert_eq!(all[1].parent_id, "ALGO-TEST-1");
         assert_eq!(all[1].seed, u64::MAX - 42);
+
+        // 4. Halted rows with a non-null `active_child_id` MUST be returned by
+        //    `load_active_smart_order_parents` for startup cancel/reconcile, while halted rows
+        //    with `"active_child_id":null` are skipped.
+        let halted_with_child = PersistedSmartOrderParent {
+            parent_id: "ALGO-TEST-HALTED-OPEN".into(),
+            status: "halted".into(),
+            state_json: r#"{"parent_id":"ALGO-TEST-HALTED-OPEN","active_child_id":"VELO-ALGO-1"}"#
+                .into(),
+            created_at_ms: 1_700_000_005_000,
+            updated_at_ms: 1_700_000_030_000,
+            ..active_row.clone()
+        };
+        let halted_clean = PersistedSmartOrderParent {
+            parent_id: "ALGO-TEST-HALTED-CLEAN".into(),
+            status: "halted".into(),
+            state_json: r#"{"parent_id":"ALGO-TEST-HALTED-CLEAN","active_child_id":null}"#.into(),
+            created_at_ms: 1_700_000_006_000,
+            updated_at_ms: 1_700_000_031_000,
+            ..active_row.clone()
+        };
+        v3_db.upsert_smart_order_parent(&halted_with_child).unwrap();
+        v3_db.upsert_smart_order_parent(&halted_clean).unwrap();
+
+        let recoverable = v3_db.load_active_smart_order_parents().unwrap();
+        assert_eq!(recoverable, vec![active_row, halted_with_child]);
     }
 }

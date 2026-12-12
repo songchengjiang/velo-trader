@@ -917,6 +917,9 @@ impl SmartOrderParent {
                     self.finish_canceling();
                     return Vec::new();
                 }
+                if self.status.is_terminal() {
+                    return Vec::new();
+                }
                 self.status = SmartOrderStatus::Failed;
                 self.last_error = Some(reason);
                 self.clear_pending_schedule_on_terminal();
@@ -926,6 +929,9 @@ impl SmartOrderParent {
                 self.clear_active_child();
                 if self.status == SmartOrderStatus::Canceling {
                     self.finish_canceling();
+                    return Vec::new();
+                }
+                if self.status.is_terminal() {
                     return Vec::new();
                 }
                 self.status = SmartOrderStatus::Failed;

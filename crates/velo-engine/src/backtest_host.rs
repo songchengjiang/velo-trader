@@ -13,7 +13,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -1708,6 +1708,7 @@ struct ReplayChildTrack {
 struct ReplaySmartOrders {
     parents: BTreeMap<String, SmartOrderParent>,
     children: HashMap<ClientOrderId, ReplayChildTrack>,
+    reserved_parent_ids: HashSet<String>,
     next_seq: u64,
     cleanup_gate: RiskAdmissionGate,
 }
@@ -1724,8 +1725,19 @@ impl ReplaySmartOrders {
         Self {
             parents: BTreeMap::new(),
             children: HashMap::new(),
+            reserved_parent_ids: HashSet::new(),
             next_seq: 1,
             cleanup_gate,
+        }
+    }
+
+    fn record_reserved_parent(&mut self, parent_id: String) {
+        self.reserved_parent_ids.insert(parent_id);
+    }
+
+    fn release_reserved_parent(&mut self, risk_gate: &RiskAdmissionGate, parent_id: &str) {
+        if self.reserved_parent_ids.remove(parent_id) {
+            risk_gate.release_parent_algo(parent_id);
         }
     }
 
@@ -1738,8 +1750,8 @@ impl ReplaySmartOrders {
                 track.allocated_notional,
             );
         }
-        for parent_id in self.parents.keys() {
-            risk_gate.release_parent_algo(parent_id);
+        for parent_id in self.reserved_parent_ids.drain() {
+            risk_gate.release_parent_algo(&parent_id);
         }
     }
 
@@ -1769,10 +1781,14 @@ impl ReplaySmartOrders {
     }
 
     fn resume_paused(&mut self, now_ms: u64, risk_gate: &RiskAdmissionGate) {
+        let mut to_release = Vec::new();
         for parent in self.parents.values_mut() {
             if parent.resume(now_ms) && parent.status.is_terminal() && !parent.reduce_only {
-                risk_gate.release_parent_algo(&parent.parent_id);
+                to_release.push(parent.parent_id.clone());
             }
+        }
+        for parent_id in to_release {
+            self.release_reserved_parent(risk_gate, &parent_id);
         }
     }
 
@@ -1935,15 +1951,15 @@ impl ReplaySmartOrders {
                 risk_gate.settle_parent_child(&parent_id, &cid, track.filled_notional, unfilled);
             }
 
-            let actions = if let Some(parent) = self.parents.get_mut(&parent_id) {
+            let (actions, release_parent) = if let Some(parent) = self.parents.get_mut(&parent_id) {
                 let actions = parent.on_child_event(child_event, now_ms, market_quote);
-                if parent.status.is_terminal() && !parent.reduce_only {
-                    risk_gate.release_parent_algo(&parent_id);
-                }
-                actions
+                (actions, parent.status.is_terminal() && !parent.reduce_only)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
+            if release_parent {
+                self.release_reserved_parent(risk_gate, &parent_id);
+            }
             if self.execute_actions(
                 engine, instrument, risk_gate, &parent_id, actions, quote_tick, now_ms,
             ) {
@@ -1975,15 +1991,15 @@ impl ReplaySmartOrders {
             .collect();
         let mut acted = false;
         for parent_id in ids {
-            let actions = if let Some(parent) = self.parents.get_mut(&parent_id) {
+            let (actions, release_parent) = if let Some(parent) = self.parents.get_mut(&parent_id) {
                 let actions = parent.on_tick(now_ms, market_quote);
-                if parent.status.is_terminal() && !parent.reduce_only {
-                    risk_gate.release_parent_algo(&parent_id);
-                }
-                actions
+                (actions, parent.status.is_terminal() && !parent.reduce_only)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
+            if release_parent {
+                self.release_reserved_parent(risk_gate, &parent_id);
+            }
             if self.execute_actions(
                 engine, instrument, risk_gate, &parent_id, actions, quote_tick, now_ms,
             ) {
@@ -2037,18 +2053,22 @@ impl ReplaySmartOrders {
                     let (order, params, notional) = match built {
                         Ok(v) => v,
                         Err(err) => {
-                            if let Some(parent) = self.parents.get_mut(parent_id) {
-                                let _ = parent.on_child_event(
-                                    ChildOrderEvent::Denied {
-                                        client_order_id: client_order_id.clone(),
-                                        reason: err.message,
-                                    },
-                                    now_ms,
-                                    quote_tick.and_then(quote_tick_to_market_quote),
-                                );
-                                if parent.status.is_terminal() && !parent.reduce_only {
-                                    risk_gate.release_parent_algo(parent_id);
-                                }
+                            let release_parent =
+                                if let Some(parent) = self.parents.get_mut(parent_id) {
+                                    let _ = parent.on_child_event(
+                                        ChildOrderEvent::Denied {
+                                            client_order_id: client_order_id.clone(),
+                                            reason: err.message,
+                                        },
+                                        now_ms,
+                                        quote_tick.and_then(quote_tick_to_market_quote),
+                                    );
+                                    parent.status.is_terminal() && !parent.reduce_only
+                                } else {
+                                    false
+                                };
+                            if release_parent {
+                                self.release_reserved_parent(risk_gate, parent_id);
                             }
                             continue;
                         }
@@ -2061,7 +2081,7 @@ impl ReplaySmartOrders {
                         risk_gate.allocate_child_from_parent(parent_id, cid, notional, &cache)
                     };
                     if let Err(err) = alloc_res {
-                        if let Some(parent) = self.parents.get_mut(parent_id) {
+                        let release_parent = if let Some(parent) = self.parents.get_mut(parent_id) {
                             let _ = parent.on_child_event(
                                 ChildOrderEvent::Denied {
                                     client_order_id: client_order_id.clone(),
@@ -2070,9 +2090,12 @@ impl ReplaySmartOrders {
                                 now_ms,
                                 quote_tick.and_then(quote_tick_to_market_quote),
                             );
-                            if parent.status.is_terminal() && !parent.reduce_only {
-                                risk_gate.release_parent_algo(parent_id);
-                            }
+                            parent.status.is_terminal() && !parent.reduce_only
+                        } else {
+                            false
+                        };
+                        if release_parent {
+                            self.release_reserved_parent(risk_gate, parent_id);
                         }
                         continue;
                     }
@@ -2114,7 +2137,7 @@ impl ReplaySmartOrders {
                                 track.allocated_notional,
                             );
                         }
-                        if let Some(parent) = self.parents.get_mut(parent_id) {
+                        let release_parent = if let Some(parent) = self.parents.get_mut(parent_id) {
                             let _ = parent.on_child_event(
                                 ChildOrderEvent::Denied {
                                     client_order_id: client_order_id.clone(),
@@ -2123,9 +2146,12 @@ impl ReplaySmartOrders {
                                 now_ms,
                                 quote_tick.and_then(quote_tick_to_market_quote),
                             );
-                            if parent.status.is_terminal() && !parent.reduce_only {
-                                risk_gate.release_parent_algo(parent_id);
-                            }
+                            parent.status.is_terminal() && !parent.reduce_only
+                        } else {
+                            false
+                        };
+                        if release_parent {
+                            self.release_reserved_parent(risk_gate, parent_id);
                         }
                     } else {
                         acted = true;
@@ -2155,25 +2181,29 @@ impl ReplaySmartOrders {
                                 unfilled,
                             );
                         }
-                        if let Some(parent) = self.parents.get_mut(parent_id) {
-                            let follow = parent.on_child_event(
-                                ChildOrderEvent::Canceled {
-                                    client_order_id,
-                                    cum_filled_qty: order.filled_qty().as_decimal(),
-                                    reason: None,
-                                },
-                                now_ms,
-                                quote_tick.and_then(quote_tick_to_market_quote),
-                            );
-                            if parent.status.is_terminal() && !parent.reduce_only {
-                                risk_gate.release_parent_algo(parent_id);
-                            }
-                            if !follow.is_empty() {
-                                acted |= self.execute_actions(
-                                    engine, instrument, risk_gate, parent_id, follow, quote_tick,
+                        let (follow, release_parent) =
+                            if let Some(parent) = self.parents.get_mut(parent_id) {
+                                let follow = parent.on_child_event(
+                                    ChildOrderEvent::Canceled {
+                                        client_order_id,
+                                        cum_filled_qty: order.filled_qty().as_decimal(),
+                                        reason: None,
+                                    },
                                     now_ms,
+                                    quote_tick.and_then(quote_tick_to_market_quote),
                                 );
-                            }
+                                (follow, parent.status.is_terminal() && !parent.reduce_only)
+                            } else {
+                                (Vec::new(), false)
+                            };
+                        if release_parent {
+                            self.release_reserved_parent(risk_gate, parent_id);
+                        }
+                        if !follow.is_empty() {
+                            acted |= self.execute_actions(
+                                engine, instrument, risk_gate, parent_id, follow, quote_tick,
+                                now_ms,
+                            );
                         }
                         continue;
                     }
@@ -2267,7 +2297,7 @@ fn execute_backtest_manual_command(
                 .borrow()
                 .quote(&instrument.id())
                 .copied();
-            let actions = {
+            let (actions, release_parent) = {
                 let parent = replay_smart_orders
                     .parents
                     .get_mut(parent_id)
@@ -2278,11 +2308,11 @@ fn execute_backtest_manual_command(
                         )
                     })?;
                 let actions = parent.request_cancel(now_ms);
-                if parent.status.is_terminal() && !parent.reduce_only {
-                    risk_gate.release_parent_algo(parent_id);
-                }
-                actions
+                (actions, parent.status.is_terminal() && !parent.reduce_only)
             };
+            if release_parent {
+                replay_smart_orders.release_reserved_parent(risk_gate, parent_id);
+            }
             if replay_smart_orders.execute_actions(
                 engine, instrument, risk_gate, parent_id, actions, quote_tick, now_ms,
             ) && ran_any_chunk
@@ -2369,6 +2399,7 @@ fn execute_backtest_manual_command(
                     &cache,
                     ref_px,
                 )?;
+                replay_smart_orders.record_reserved_parent(parent_id.clone());
             }
             replay_smart_orders
                 .parents
@@ -2771,5 +2802,91 @@ mod return_stats_tests {
         path_b.record_equity(2000, Decimal::from(200));
         let stats_b = path_b.finalize(Some(Decimal::from(200)));
         assert_eq!(stats_b.peak_drawdown_pct, Some(Decimal::from(25)));
+    }
+
+    #[test]
+    fn replay_smart_orders_drop_after_release_all_never_releases_new_jobs_reused_parent_id() {
+        let risk_gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(1_000)));
+        let cache = nautilus_common::cache::Cache::default();
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cid1 = ClientOrderId::from("VELO-ALGO-R1-S0-A0");
+        let cid2 = ClientOrderId::from("VELO-ALGO-R1-S0-A0-JOB2");
+
+        // Job 1 reserves ALGO-R1 ($400), allocates a child, then runs exit cleanup BEFORE Drop.
+        let mut job1 = ReplaySmartOrders::new(risk_gate.clone());
+        let parent_id = job1.next_parent_id();
+        assert_eq!(parent_id, "ALGO-R1");
+        risk_gate
+            .reserve_parent_algo(
+                &parent_id,
+                btc_id,
+                Decimal::from(400),
+                &cache,
+                Some(Decimal::from(50_000)),
+            )
+            .unwrap();
+        job1.record_reserved_parent(parent_id.clone());
+        risk_gate
+            .allocate_child_from_parent(&parent_id, cid1, Decimal::from(400), &cache)
+            .unwrap();
+        job1.children.insert(
+            cid1,
+            ReplayChildTrack {
+                parent_id: parent_id.clone(),
+                allocated_notional: Decimal::from(400),
+                filled_notional: Decimal::ZERO,
+            },
+        );
+        // Simulate terminal exit cleanup before `engine.dispose()` / `Drop`.
+        job1.release_all_reservations(&risk_gate);
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::ZERO
+        );
+
+        // Job 2 immediately starts on the same shared RiskAdmissionGate and reuses `ALGO-R1`!
+        let mut job2 = ReplaySmartOrders::new(risk_gate.clone());
+        let job2_parent_id = job2.next_parent_id();
+        assert_eq!(job2_parent_id, "ALGO-R1");
+        risk_gate
+            .reserve_parent_algo(
+                &job2_parent_id,
+                btc_id,
+                Decimal::from(500),
+                &cache,
+                Some(Decimal::from(50_000)),
+            )
+            .unwrap();
+        job2.record_reserved_parent(job2_parent_id.clone());
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::from(500)
+        );
+
+        // Now Job 1 drops! Its Drop MUST be a no-op and MUST NOT release Job 2's `ALGO-R1`.
+        drop(job1);
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::from(500),
+            "old job Drop must NEVER release a new job's reused parent reservation"
+        );
+        risk_gate
+            .allocate_child_from_parent(&job2_parent_id, cid2, Decimal::from(200), &cache)
+            .expect("Job 2's ALGO-R1 reservation must remain active for child allocations");
+        job2.children.insert(
+            cid2,
+            ReplayChildTrack {
+                parent_id: job2_parent_id,
+                allocated_notional: Decimal::from(200),
+                filled_notional: Decimal::ZERO,
+            },
+        );
+
+        // Dropping Job 2 cleanly releases Job 2's reservation.
+        drop(job2);
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::ZERO
+        );
     }
 }

@@ -251,14 +251,12 @@ impl SmartOrderManager {
     }
 
     /// Returns `true` if any non-terminal smart-order parent (`Active`, `Paused`, or `Canceling`)
-    /// is currently managed. Used by UX-1 `disconnect` fail-closed guards.
+    /// is currently managed, or any terminal parent still has a pending SQLite persistence retry.
+    /// Used by UX-1 `disconnect` fail-closed guards.
     #[must_use]
     pub fn has_active_parents(&self) -> bool {
-        self.state
-            .borrow()
-            .parents
-            .values()
-            .any(|p| p.status.is_active())
+        let st = self.state.borrow();
+        st.parents.values().any(|p| p.status.is_active()) || !st.last_persist_errors.is_empty()
     }
 
     fn current_ctx(&self) -> Result<LiveNodeContext, CommandError> {
@@ -668,25 +666,23 @@ impl SmartOrderManager {
         let mut terminal_insts = Vec::new();
         {
             let mut st = self.state.borrow_mut();
-            for parent in st.parents.values_mut() {
+            let ManagerState {
+                parents,
+                last_persist_errors,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
                 if parent.resume(now_ms) {
-                    if let Some(db) = &ctx.intent_db
-                        && let Ok(row) = parent_to_persisted(parent)
-                    {
-                        let _ = db.upsert_smart_order_parent(&row);
-                    }
+                    self.finalize_parent_after_transition(&ctx, parent, last_persist_errors);
                     if parent.status == SmartOrderStatus::Active {
                         if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
                             resumed_insts.push(inst_id);
                         }
                         resumed_ids.push(parent.parent_id.clone());
-                    } else if parent.status.is_terminal() {
-                        if !parent.reduce_only {
-                            ctx.risk_gate.release_parent_algo(&parent.parent_id);
-                        }
-                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
-                            terminal_insts.push(inst_id);
-                        }
+                    } else if parent.status.is_terminal()
+                        && let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>()
+                    {
+                        terminal_insts.push(inst_id);
                     }
                 }
             }
@@ -790,6 +786,127 @@ impl SmartOrderManager {
                     continue;
                 }
             };
+
+            // 0. Reconcile persisted `Halted` parents that still have an in-flight child order
+            //    (e.g. crash between persisting `Halted` and dispatching `CancelChild`).
+            //    Handled BEFORE opening-guard checks because a `Halted` parent never submits new
+            //    orders — it only reconciles/cancels its leftover active child.
+            if parent.status == SmartOrderStatus::Halted {
+                let Some(active_cid_str) = parent.active_child_id.clone() else {
+                    continue;
+                };
+                let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() else {
+                    parent.reconcile_recovered_child_event(
+                        ChildOrderEvent::Canceled {
+                            client_order_id: active_cid_str,
+                            cum_filled_qty: parent.active_child_filled_qty,
+                            reason: None,
+                        },
+                        now_ms,
+                    );
+                    let mut st = self.state.borrow_mut();
+                    self.finalize_parent_after_transition(
+                        &ctx,
+                        &parent,
+                        &mut st.last_persist_errors,
+                    );
+                    st.parents.insert(parent.parent_id.clone(), parent);
+                    continue;
+                };
+                let active_cid = ClientOrderId::from(active_cid_str.as_str());
+                let cache_order = {
+                    let cache = ctx.cache.borrow();
+                    cache
+                        .order(&active_cid)
+                        .map(|o| (o.status(), o.is_closed(), o.filled_qty().as_decimal()))
+                };
+                match cache_order {
+                    Some((status, true, filled_qty)) => {
+                        let ev = match status {
+                            OrderStatus::Filled => ChildOrderEvent::Filled {
+                                client_order_id: active_cid_str,
+                                cum_filled_qty: filled_qty,
+                                is_closed: true,
+                            },
+                            OrderStatus::Expired => ChildOrderEvent::Expired {
+                                client_order_id: active_cid_str,
+                                cum_filled_qty: filled_qty,
+                            },
+                            OrderStatus::Rejected => ChildOrderEvent::Rejected {
+                                client_order_id: active_cid_str,
+                                cum_filled_qty: filled_qty,
+                                reason: "Rejected prior to restart".into(),
+                            },
+                            OrderStatus::Denied => ChildOrderEvent::Denied {
+                                client_order_id: active_cid_str,
+                                reason: "Denied prior to restart".into(),
+                            },
+                            _ => ChildOrderEvent::Canceled {
+                                client_order_id: active_cid_str,
+                                cum_filled_qty: filled_qty,
+                                reason: None,
+                            },
+                        };
+                        parent.reconcile_recovered_child_event(ev, now_ms);
+                        let mut st = self.state.borrow_mut();
+                        self.finalize_parent_after_transition(
+                            &ctx,
+                            &parent,
+                            &mut st.last_persist_errors,
+                        );
+                        st.parents.insert(parent.parent_id.clone(), parent);
+                    }
+                    Some((_, false, filled_qty)) => {
+                        parent.awaiting_cancel_confirm = false;
+                        if filled_qty > parent.active_child_filled_qty {
+                            parent.reconcile_recovered_child_event(
+                                ChildOrderEvent::Filled {
+                                    client_order_id: active_cid_str.clone(),
+                                    cum_filled_qty: filled_qty,
+                                    is_closed: false,
+                                },
+                                now_ms,
+                            );
+                        }
+                        parent.awaiting_cancel_confirm = true;
+                        let parent_id = parent.parent_id.clone();
+                        self.persist_parent_best_effort(&ctx, &parent);
+                        {
+                            let mut st = self.state.borrow_mut();
+                            st.children.insert(
+                                active_cid,
+                                ChildTrack {
+                                    parent_id: parent_id.clone(),
+                                    allocated_notional: Decimal::ZERO,
+                                    filled_notional: Decimal::ZERO,
+                                },
+                            );
+                            st.parents.insert(parent_id.clone(), parent);
+                        }
+                        cancels_to_redrive.push((parent_id, inst_id, active_cid_str));
+                    }
+                    None => {
+                        let mut st = self.state.borrow_mut();
+                        if !pending_intent_cids.contains(&active_cid) {
+                            parent.reconcile_recovered_child_event(
+                                ChildOrderEvent::Canceled {
+                                    client_order_id: active_cid_str,
+                                    cum_filled_qty: parent.active_child_filled_qty,
+                                    reason: None,
+                                },
+                                now_ms,
+                            );
+                            self.finalize_parent_after_transition(
+                                &ctx,
+                                &parent,
+                                &mut st.last_persist_errors,
+                            );
+                        }
+                        st.parents.insert(parent.parent_id.clone(), parent);
+                    }
+                }
+                continue;
+            }
 
             // 1. Fail-closed epoch / pause / restore / nuke latch check.
             if parent.owner_epoch != current_owner_epoch {
@@ -1078,6 +1195,91 @@ impl SmartOrderManager {
         Ok(())
     }
 
+    /// Persists `parent` after a state transition.
+    ///
+    /// Terminal transitions always use strict SQLite persistence BEFORE releasing parent risk
+    /// budget: on failure, the error is recorded in `last_persist_errors`, the parent budget is
+    /// held fail-closed, and the background driver is woken to retry until SQLite recovers.
+    fn finalize_parent_after_transition(
+        &self,
+        ctx: &LiveNodeContext,
+        parent: &SmartOrderParent,
+        last_persist_errors: &mut HashMap<String, String>,
+    ) -> bool {
+        if parent.status.is_terminal() {
+            match self.persist_parent_strict(ctx, parent) {
+                Ok(()) => {
+                    last_persist_errors.remove(&parent.parent_id);
+                    if !parent.reduce_only {
+                        ctx.risk_gate.release_parent_algo(&parent.parent_id);
+                    }
+                    true
+                }
+                Err(err) => {
+                    last_persist_errors.insert(parent.parent_id.clone(), err.message);
+                    self.wake_driver.notify_one();
+                    false
+                }
+            }
+        } else {
+            self.persist_parent_best_effort(ctx, parent);
+            false
+        }
+    }
+
+    fn retry_pending_terminal_persists(&self) {
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        let pending_ids: Vec<String> = self
+            .state
+            .borrow()
+            .last_persist_errors
+            .keys()
+            .cloned()
+            .collect();
+        if pending_ids.is_empty() {
+            return;
+        }
+        let mut any_recovered = false;
+        let mut unpin_insts = Vec::new();
+        for parent_id in pending_ids {
+            let candidate = {
+                let st = self.state.borrow();
+                st.parents
+                    .get(&parent_id)
+                    .filter(|p| p.status.is_terminal())
+                    .cloned()
+            };
+            let Some(parent) = candidate else {
+                self.state
+                    .borrow_mut()
+                    .last_persist_errors
+                    .remove(&parent_id);
+                continue;
+            };
+            if self.persist_parent_strict(&ctx, &parent).is_ok() {
+                self.state
+                    .borrow_mut()
+                    .last_persist_errors
+                    .remove(&parent_id);
+                if !parent.reduce_only {
+                    ctx.risk_gate.release_parent_algo(&parent_id);
+                }
+                if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                    unpin_insts.push(inst_id);
+                }
+                any_recovered = true;
+            }
+        }
+        for inst_id in unpin_insts {
+            self.maybe_unpin_unused_quotes(inst_id);
+        }
+        if any_recovered {
+            self.state_notify.notify_waiters();
+        }
+    }
+
     fn persist_parent_strict(
         &self,
         ctx: &LiveNodeContext,
@@ -1284,33 +1486,19 @@ impl SmartOrderManager {
                 })
                 .and_then(quote_tick_to_market_quote);
 
-            let (actions, terminal, persist_err) =
-                if let Some(parent) = st.parents.get_mut(&parent_id) {
-                    let actions = parent.on_child_event(child_event, now_ms, latest_quote);
-                    let terminal = parent.status.is_terminal();
-                    let persist_err = if terminal {
-                        match self.persist_parent_strict(&ctx, parent) {
-                            Ok(()) => {
-                                if !parent.reduce_only {
-                                    ctx.risk_gate.release_parent_algo(&parent_id);
-                                }
-                                None
-                            }
-                            Err(err) => Some(err.message),
-                        }
-                    } else {
-                        self.persist_parent_best_effort(&ctx, parent);
-                        None
-                    };
-                    (actions, terminal, persist_err)
-                } else {
-                    (Vec::new(), false, None)
-                };
-            if let Some(err_msg) = persist_err {
-                st.last_persist_errors.insert(parent_id.clone(), err_msg);
-            } else if terminal {
-                st.last_persist_errors.remove(&parent_id);
-            }
+            let ManagerState {
+                parents,
+                last_persist_errors,
+                ..
+            } = &mut *st;
+            let (actions, terminal) = if let Some(parent) = parents.get_mut(&parent_id) {
+                let actions = parent.on_child_event(child_event, now_ms, latest_quote);
+                let terminal = parent.status.is_terminal();
+                self.finalize_parent_after_transition(&ctx, parent, last_persist_errors);
+                (actions, terminal)
+            } else {
+                (Vec::new(), false)
+            };
             (actions, inst_id, terminal)
         };
 
@@ -1327,6 +1515,7 @@ impl SmartOrderManager {
     }
 
     fn tick_all_active(&self) {
+        self.retry_pending_terminal_persists();
         let now_ms = self.now_ms();
         let active_ids: Vec<String> = self
             .state
@@ -1360,17 +1549,19 @@ impl SmartOrderManager {
                 })
                 .and_then(quote_tick_to_market_quote);
 
-            let Some(parent) = st.parents.get_mut(parent_id) else {
+            let ManagerState {
+                parents,
+                last_persist_errors,
+                ..
+            } = &mut *st;
+            let Some(parent) = parents.get_mut(parent_id) else {
                 return;
             };
             let prev_status = parent.status;
             let actions = parent.on_tick(now_ms, quote);
             let terminal = parent.status.is_terminal();
             if parent.status != prev_status || !actions.is_empty() {
-                if terminal && !parent.reduce_only {
-                    ctx.risk_gate.release_parent_algo(parent_id);
-                }
-                self.persist_parent_best_effort(&ctx, parent);
+                self.finalize_parent_after_transition(&ctx, parent, last_persist_errors);
             }
             (actions, inst_id, terminal && !prev_status.is_terminal())
         };
@@ -1557,6 +1748,31 @@ impl SmartOrderManager {
                     };
                     if order.is_closed() {
                         let filled = order.filled_qty().as_decimal();
+                        let ev = match order.status() {
+                            OrderStatus::Filled => ChildOrderEvent::Filled {
+                                client_order_id,
+                                cum_filled_qty: filled,
+                                is_closed: true,
+                            },
+                            OrderStatus::Expired => ChildOrderEvent::Expired {
+                                client_order_id,
+                                cum_filled_qty: filled,
+                            },
+                            OrderStatus::Rejected => ChildOrderEvent::Rejected {
+                                client_order_id,
+                                cum_filled_qty: filled,
+                                reason: "Rejected before cancel dispatch".into(),
+                            },
+                            OrderStatus::Denied => ChildOrderEvent::Denied {
+                                client_order_id,
+                                reason: "Denied before cancel dispatch".into(),
+                            },
+                            _ => ChildOrderEvent::Canceled {
+                                client_order_id,
+                                cum_filled_qty: filled,
+                                reason: None,
+                            },
+                        };
                         let track = self.state.borrow_mut().children.remove(&cid);
                         if let Some(track) = track {
                             let unfilled = (track.allocated_notional - track.filled_notional)
@@ -1568,31 +1784,35 @@ impl SmartOrderManager {
                                 unfilled,
                             );
                         }
-                        let follow = {
+                        let (follow, became_terminal) = {
                             let mut st = self.state.borrow_mut();
                             let market_quote = quote_tick.and_then(quote_tick_to_market_quote);
-                            if let Some(parent) = st.parents.get_mut(parent_id) {
-                                let follow = parent.on_child_event(
-                                    ChildOrderEvent::Canceled {
-                                        client_order_id,
-                                        cum_filled_qty: filled,
-                                        reason: None,
-                                    },
-                                    now_ms,
-                                    market_quote,
+                            let ManagerState {
+                                parents,
+                                last_persist_errors,
+                                ..
+                            } = &mut *st;
+                            if let Some(parent) = parents.get_mut(parent_id) {
+                                let follow = parent.on_child_event(ev, now_ms, market_quote);
+                                let terminal = parent.status.is_terminal();
+                                self.finalize_parent_after_transition(
+                                    ctx,
+                                    parent,
+                                    last_persist_errors,
                                 );
-                                if parent.status.is_terminal() && !parent.reduce_only {
-                                    ctx.risk_gate.release_parent_algo(parent_id);
-                                }
-                                self.persist_parent_best_effort(ctx, parent);
-                                follow
+                                (follow, terminal)
                             } else {
-                                Vec::new()
+                                (Vec::new(), false)
                             }
                         };
                         if !follow.is_empty() {
                             self.execute_actions(ctx, parent_id, inst_id, follow, now_ms);
                         }
+                        if became_terminal {
+                            self.maybe_unpin_unused_quotes(inst_id);
+                        }
+                        self.wake_driver.notify_one();
+                        self.state_notify.notify_waiters();
                         continue;
                     }
                     let cancel_res = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
@@ -1626,20 +1846,34 @@ impl SmartOrderManager {
         reason: String,
         now_ms: u64,
     ) {
-        let mut st = self.state.borrow_mut();
-        if let Some(parent) = st.parents.get_mut(parent_id) {
-            let _ = parent.on_child_event(
-                ChildOrderEvent::Denied {
-                    client_order_id,
-                    reason,
-                },
-                now_ms,
-                None,
-            );
-            if parent.status.is_terminal() && !parent.reduce_only {
-                ctx.risk_gate.release_parent_algo(parent_id);
+        let terminal_inst = {
+            let mut st = self.state.borrow_mut();
+            let ManagerState {
+                parents,
+                last_persist_errors,
+                ..
+            } = &mut *st;
+            if let Some(parent) = parents.get_mut(parent_id) {
+                let _ = parent.on_child_event(
+                    ChildOrderEvent::Denied {
+                        client_order_id,
+                        reason,
+                    },
+                    now_ms,
+                    None,
+                );
+                self.finalize_parent_after_transition(ctx, parent, last_persist_errors);
+                if parent.status.is_terminal() {
+                    parent.instrument_id.parse::<InstrumentId>().ok()
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            self.persist_parent_best_effort(ctx, parent);
+        };
+        if let Some(inst_id) = terminal_inst {
+            self.maybe_unpin_unused_quotes(inst_id);
         }
         self.state_notify.notify_waiters();
     }
@@ -1656,10 +1890,16 @@ impl SmartOrderManager {
                 });
             }
         }
-        earliest_ms.map(|target| {
+        let scheduled = earliest_ms.map(|target| {
             let delta = target.saturating_sub(now_ms).min(ACTIVE_POLL_INTERVAL_MS);
             Duration::from_millis(delta.max(1))
-        })
+        });
+        if !st.last_persist_errors.is_empty() {
+            let retry = Duration::from_millis(ACTIVE_POLL_INTERVAL_MS);
+            Some(scheduled.map_or(retry, |dur| dur.min(retry)))
+        } else {
+            scheduled
+        }
     }
 }
 
