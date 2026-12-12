@@ -2208,12 +2208,10 @@ impl<'a> NukeManager<'a> {
         }
         let ext = self.ctx.extension(None)?;
         let instruments = self.scoped_venue_instruments(None);
-        match timeout(
-            MULTI_DEX_SWEEP_TIMEOUT,
-            ext.query_all_position_snapshots(&instruments),
-        )
-        .await
-        {
+        let sweep_budget = MULTI_DEX_SWEEP_TIMEOUT.max(
+            crate::live_host::position_snapshot_timeout_for_instruments(&instruments),
+        );
+        match timeout(sweep_budget, ext.query_all_position_snapshots(&instruments)).await {
             Ok(Ok(snap)) => Some(Ok(snap)),
             Ok(Err(err)) => Some(Err(format!(
                 "Authoritative venue position snapshot failed: {err}"

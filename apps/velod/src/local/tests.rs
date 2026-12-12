@@ -1020,6 +1020,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1274,6 +1275,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (initial_ctx, mut initial_hosted) = initial_host.spawn_hosted(None);
@@ -1381,6 +1383,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1521,6 +1524,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1633,6 +1637,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1770,6 +1775,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1960,6 +1966,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2110,6 +2117,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2297,6 +2305,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2450,6 +2459,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2626,6 +2636,7 @@ mod hot_swap_tests {
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
                         max_order_modify_rate: presets.max_order_modify_rate.clone(),
                         book_feed: presets.book_feed,
+                        startup_deadline: None,
                     })
                     .unwrap();
                 let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2971,6 +2982,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3177,6 +3189,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3382,6 +3395,7 @@ mod hot_swap_tests {
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
                         max_order_modify_rate: presets.max_order_modify_rate.clone(),
                         book_feed: presets.book_feed,
+                        startup_deadline: None,
                     })
                     .unwrap();
                 let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3567,6 +3581,7 @@ mod hot_swap_tests {
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
                         max_order_modify_rate: presets.max_order_modify_rate.clone(),
                         book_feed: presets.book_feed,
+                        startup_deadline: None,
                     })
                     .unwrap();
                 let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3706,6 +3721,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3846,8 +3862,12 @@ mod hot_swap_tests {
         }));
     }
 
-    #[test]
-    fn hot_swap_slow_venue_reconcile_connects_degraded_and_auto_recovers_to_ready() {
+    fn run_slow_reconcile_hot_swap_scenario(
+        ns_prefix: &str,
+        baseline_meta_delay: Duration,
+        initial_grace: Duration,
+        startup_timeout: Duration,
+    ) {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{Value, json};
         use tokio::{
@@ -3858,6 +3878,9 @@ mod hot_swap_tests {
         use tokio_tungstenite::tungstenite::Message;
         use velo_command::protocol::RecoveryState;
 
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3865,9 +3888,11 @@ mod hot_swap_tests {
         let local = LocalSet::new();
         rt.block_on(local.run_until(async {
             let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("slow_reconcile_hotswap.sqlite3");
+            let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
 
             struct SlowMockVenue {
+                baseline_meta_delay: Duration,
+                meta_delayed_once: AtomicBool,
                 twap_seen: AtomicBool,
                 snapshot_released: AtomicBool,
                 snapshot_entered: Notify,
@@ -3878,6 +3903,8 @@ mod hot_swap_tests {
 
             let (ws_tx, _) = broadcast::channel(32);
             let venue_state = Arc::new(SlowMockVenue {
+                baseline_meta_delay,
+                meta_delayed_once: AtomicBool::new(false),
                 twap_seen: AtomicBool::new(false),
                 snapshot_released: AtomicBool::new(false),
                 snapshot_entered: Notify::new(),
@@ -3929,14 +3956,21 @@ mod hot_swap_tests {
                             serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
                         let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
                         let resp = match req_type {
-                            "allPerpMetas" => json!([{
-                                "universe": [{
-                                    "name": "BTC",
-                                    "szDecimals": 4,
-                                    "maxLeverage": 50,
-                                    "onlyIsolated": false
-                                }]
-                            }]),
+                            "allPerpMetas" => {
+                                if !state.baseline_meta_delay.is_zero()
+                                    && !state.meta_delayed_once.swap(true, Ordering::SeqCst)
+                                {
+                                    tokio::time::sleep(state.baseline_meta_delay).await;
+                                }
+                                json!([{
+                                    "universe": [{
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }]
+                                }])
+                            }
                             "perpDexs" => json!([null]),
                             "meta" => json!({
                                 "universe": [{
@@ -4179,6 +4213,8 @@ mod hot_swap_tests {
                 db_path: PathBuf,
                 http_url: String,
                 ws_url: String,
+                initial_grace: Duration,
+                startup_timeout: Duration,
             }
 
             impl LiveHostFactory for SlowMockFactory {
@@ -4253,14 +4289,13 @@ mod hot_swap_tests {
                     let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
                         CommandError::new("testnet_execution_init_failed", e.to_string())
                     })?;
-                    // Production grace is 4s (< 20s startup_timeout); use 250ms here so the slow
-                    // venue snapshot deterministically exceeds the inline grace window!
-                    host.set_initial_reconcile_grace(Duration::from_millis(250));
+                    host.set_initial_reconcile_grace(self.initial_grace);
+                    host.set_startup_deadline(req.startup_deadline);
                     Ok(host)
                 }
 
                 fn startup_timeout(&self) -> Duration {
-                    Duration::from_secs(6)
+                    self.startup_timeout
                 }
             }
 
@@ -4271,6 +4306,8 @@ mod hot_swap_tests {
                 db_path: db_path.clone(),
                 http_url: format!("http://{http_addr}/info"),
                 ws_url: format!("ws://{ws_addr}/ws"),
+                initial_grace,
+                startup_timeout,
             });
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
             let ro_host = factory
@@ -4287,6 +4324,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
@@ -4306,7 +4344,7 @@ mod hot_swap_tests {
                 Some(exit_tx),
             ));
 
-            let ns = next_ns("slow-reconcile");
+            let ns = next_ns(ns_prefix);
             let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
             let reporter = Reporter::start().unwrap();
@@ -4430,5 +4468,30 @@ mod hot_swap_tests {
             http_task.abort();
             ws_task.abort();
         }));
+    }
+
+    #[test]
+    fn hot_swap_slow_venue_reconcile_connects_degraded_and_auto_recovers_to_ready() {
+        run_slow_reconcile_hot_swap_scenario(
+            "slow-reconcile",
+            Duration::ZERO,
+            Duration::from_millis(250),
+            Duration::from_secs(6),
+        );
+    }
+
+    #[test]
+    fn hot_swap_near_deadline_baseline_startup_still_connects_degraded_and_recovers() {
+        // Baseline startup consumes 2.2s of a 3.0s `startup_timeout()` (leaving only ~0.8s, which
+        // is strictly smaller than the 4.0s configured `initial_reconcile_grace` and inside the 1s
+        // signaling headroom). Deadline coordination MUST clamp effective grace to 0, publish
+        // degraded `WaitingForReconciliation` before the 3.0s deadline expires (no rollback!), and
+        // auto-recover to `Ready` once the slow snapshot completes.
+        run_slow_reconcile_hot_swap_scenario(
+            "near-deadline",
+            Duration::from_millis(2_200),
+            Duration::from_secs(4),
+            Duration::from_secs(3),
+        );
     }
 }

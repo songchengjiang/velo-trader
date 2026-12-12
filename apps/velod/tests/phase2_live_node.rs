@@ -130,6 +130,7 @@ struct MockVenueState {
     all_dexs_ws_count: AtomicU64,
     reject_all_dexs_ws: AtomicBool,
     on_twap_history_open_extra_hip3: Mutex<Option<(String, String)>>,
+    post_twap_clearinghouse_delay_ms: AtomicU64,
 }
 
 impl MockVenueState {
@@ -178,6 +179,7 @@ impl MockVenueState {
             all_dexs_ws_count: AtomicU64::new(0),
             reject_all_dexs_ws: AtomicBool::new(false),
             on_twap_history_open_extra_hip3: Mutex::new(None),
+            post_twap_clearinghouse_delay_ms: AtomicU64::new(0),
         })
     }
 
@@ -364,6 +366,14 @@ async fn spawn_mock_http_server(
                         state
                             .clearinghouse_http_count
                             .fetch_add(1, Ordering::SeqCst);
+                        let post_twap_delay = state
+                            .post_twap_clearinghouse_delay_ms
+                            .load(Ordering::SeqCst);
+                        if post_twap_delay > 0
+                            && state.twap_history_http_count.load(Ordering::SeqCst) > 0
+                        {
+                            tokio::time::sleep(Duration::from_millis(post_twap_delay)).await;
+                        }
                         let req_dex = req_json.get("dex").and_then(Value::as_str);
                         let extra_active = state.active_extra_hip3_dex.lock().unwrap().clone();
                         if let Some((active_dex, active_szi)) = extra_active
@@ -6500,4 +6510,105 @@ fn late_hip3_position_on_previously_idle_dex_is_observed_in_reconcile_and_nuke_o
             ws_task.abort();
         });
     }
+}
+
+#[test]
+fn high_fanout_http_fallback_exceeding_20s_completes_to_ready_with_wave_scaled_budget() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("high_fanout_wave_budget.sqlite3");
+
+        let state = MockVenueState::new();
+        // 64 HIP-3 DEXes + 1 default = 65 clearinghouses -> 5 HTTP waves at concurrency 16.
+        // WS `allDexsClearinghouseState` is rejected so reconciliation falls back to sweeping
+        // ALL 65 clearinghouses over HTTP. Each individual REST request takes 4.4s (< 6s per-DEX
+        // timeout), so 5 waves take ~22s total — STRICTLY exceeding the old fixed 20s ceiling
+        // while staying well inside the wave-scaled budget (`4 + 5*6 + 5 = 39s`)!
+        state.extra_hip3_dex_count.store(64, Ordering::SeqCst);
+        state.reject_all_dexs_ws.store(true, Ordering::SeqCst);
+        state
+            .post_twap_clearinghouse_delay_ms
+            .store(4_400, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.0".to_owned();
+        *state.on_twap_history_open_extra_hip3.lock().unwrap() =
+            Some(("hip63".to_owned(), "40.0".to_owned()));
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(5_000)),
+        );
+        let mut host = LiveNodeHost::build(&registry, cfg).unwrap();
+        host.set_initial_reconcile_grace(Duration::from_millis(250));
+        let state_check = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Enters degraded `WaitingForReconciliation` cleanly after 250ms grace.
+            timeout(Duration::from_secs(3), async {
+                while !ctx.recovery_gate.as_ref().is_some_and(|g| g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open in degraded mode");
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::WaitingForReconciliation
+            );
+
+            // Wait for the full 5-wave (~22s > 20s) HTTP fallback sweep to finish on the FIRST
+            // reconciliation attempt (single `twapHistory` query, zero 20s timeout retries!) and
+            // promote status cleanly to `Ready`!
+            let started = std::time::Instant::now();
+            timeout(Duration::from_secs(38), async {
+                while ctx.recovery_status().state != velo_command::protocol::RecoveryState::Ready {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect(
+                "65-DEX >20s HTTP fallback sweep must complete to Ready under wave-scaled budget",
+            );
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed >= Duration::from_secs(20),
+                "regression must genuinely exceed the old 20s ceiling, elapsed={elapsed:?}"
+            );
+            assert_eq!(
+                state_check.twap_history_http_count.load(Ordering::SeqCst),
+                1,
+                "sweep must complete on the first attempt without timing out and retrying at 20s"
+            );
+            assert!(
+                state_check.clearinghouse_http_count.load(Ordering::SeqCst) >= 65,
+                "must sweep all 65 clearinghouses authoritatively, saw {}",
+                state_check.clearinghouse_http_count.load(Ordering::SeqCst)
+            );
+            assert_eq!(ctx.recovery_status().last_error, None);
+
+            // Verify the position discovered on the final wave (`hip63:ASSET`, $4,000) is enforced!
+            let over_cmd = parse_command("limit buy 20 at 100").unwrap();
+            let err = ctx
+                .execute_manual_command(&over_cmd, Some("hip63:ASSET"))
+                .await
+                .expect_err("over-limit opening on 65th DEX must be rejected");
+            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
 }

@@ -109,6 +109,10 @@ pub struct LiveHostBuildRequest {
     pub max_order_submit_rate: String,
     pub max_order_modify_rate: String,
     pub book_feed: BookFeedMode,
+    /// Optional absolute deadline matching `LiveHotSwapController::connect`'s `startup_timeout()`
+    /// so `spawn_ready_watcher` bounds its inline initial reconciliation grace strictly inside the
+    /// remaining connect budget.
+    pub startup_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -200,6 +204,7 @@ impl LiveHotSwapController {
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
             max_order_modify_rate: self.presets.max_order_modify_rate.clone(),
             book_feed: self.presets.book_feed,
+            startup_deadline: None,
         }
     }
 
@@ -220,6 +225,7 @@ impl LiveHotSwapController {
         stop_accepting: &mut watch::Receiver<()>,
     ) -> Result<(LiveNodeContext, HostedLiveNode), StartHostFailure> {
         let is_live_exec = req.connect_execution;
+        let startup_deadline = req.startup_deadline;
         let host = self
             .factory
             .build_host(req)
@@ -227,6 +233,9 @@ impl LiveHotSwapController {
         let (ctx, mut hosted) = host.spawn_hosted(self.unexpected_exit_tx.clone());
         register_supervisor_emergency_participant(&ctx, supervisor);
         smart_orders.attach_context(&ctx);
+        let wait_budget = startup_deadline
+            .map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or_else(|| self.factory.startup_timeout());
         let wait_res = tokio::select! {
             biased;
             () = wait_stop_accepting(stop_accepting) => {
@@ -235,7 +244,7 @@ impl LiveHotSwapController {
                 let _ = hosted.stop_and_dispose().await;
                 return Err(StartHostFailure::Shutdown);
             }
-            res = hosted.wait_until_ready(&ctx, self.factory.startup_timeout()) => res,
+            res = hosted.wait_until_ready(&ctx, wait_budget) => res,
         };
         match wait_res {
             Ok(()) => {
@@ -435,6 +444,7 @@ impl LiveHotSwapController {
         }
 
         // 8. Build & start execution LiveNodeHost (with fail-closed rollback to read-only on error).
+        let startup_deadline = tokio::time::Instant::now() + self.factory.startup_timeout();
         let build_req = LiveHostBuildRequest {
             environment: self.environment,
             connect_execution: true,
@@ -448,6 +458,7 @@ impl LiveHotSwapController {
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
             max_order_modify_rate: self.presets.max_order_modify_rate.clone(),
             book_feed: self.presets.book_feed,
+            startup_deadline: Some(startup_deadline),
         };
         let init_code = self.execution_init_error_code();
         match self
