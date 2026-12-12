@@ -1142,10 +1142,13 @@ mod platform_cancel {
                         .map_err(|err| format!("Failed reaping cancelled velo-runner: {err}"));
                     return (status, true);
                 }
-                if let Ok(state) = wake_pair.0.lock()
-                    && !state.both_done()
-                {
-                    let _ = wake_pair.1.wait_timeout(state, Duration::from_millis(25));
+                if let Ok(state) = wake_pair.0.lock() {
+                    if !state.both_done() {
+                        let _ = wake_pair.1.wait_timeout(state, Duration::from_millis(25));
+                    } else {
+                        drop(state);
+                        thread::sleep(Duration::from_millis(25));
+                    }
                 }
             }
         }
@@ -1158,9 +1161,11 @@ mod platform_cancel {
         io,
         mem::{self, MaybeUninit},
         os::unix::process::CommandExt,
-        process::{Child, Command},
+        process::{Child, Command, ExitStatus},
         ptr,
-        sync::atomic::Ordering,
+        sync::{Condvar, Mutex, atomic::Ordering},
+        thread,
+        time::{Duration, Instant},
     };
 
     use super::OPT_CANCELLED;
@@ -1234,8 +1239,34 @@ mod platform_cancel {
             }
             let child = cmd.spawn()?;
             let pgid = libc::pid_t::try_from(child.id())
-                .map_err(|_| io::Error::other(format!("invalid child pid {}", child.id())))?;
+                .ok()
+                .filter(|&pid| pid > 0)
+                .ok_or_else(|| io::Error::other(format!("invalid child pid {}", child.id())))?;
             Ok(Self { child, pgid })
+        }
+
+        fn leader_exited_without_reap(&self) -> io::Result<bool> {
+            // SAFETY: `siginfo_t` is a C POD struct; POSIX requires zeroing `info` before
+            // `waitid(..., WNOHANG)` so a still-running child leaves `si_signo == 0`.
+            let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+            // SAFETY: `P_PID` + `WEXITED | WNOHANG | WNOWAIT` polls exit status of our unreaped
+            // child WITHOUT reaping it, keeping `self.pgid` pinned so the OS cannot recycle it.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pgid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(info.si_signo == libc::SIGCHLD);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(false);
+            }
+            Err(err)
         }
 
         pub fn terminate_tree(&mut self) {
@@ -1252,26 +1283,66 @@ mod platform_cancel {
 
         pub fn wait_pipes_or_cancel(
             &mut self,
-            wake_pair: &(std::sync::Mutex<super::PipeDoneState>, std::sync::Condvar),
-        ) -> (Result<Option<std::process::ExitStatus>, String>, bool) {
-            // Never call `child.try_wait()` before pipes finish draining: keeping the process-group
-            // leader unreaped guarantees the kernel cannot recycle `self.pgid` if we need to signal
-            // `kill(-self.pgid, SIGKILL)` on cancellation.
+            wake_pair: &(Mutex<super::PipeDoneState>, Condvar),
+        ) -> (Result<Option<ExitStatus>, String>, bool) {
+            // Poll leader exit via `waitid(..., WNOWAIT)` WITHOUT reaping so `self.pgid` remains
+            // pinned until we will never call `kill(-self.pgid, SIGKILL)` again. Handles BOTH:
+            // - Ordering A (runner exits while descendant holds stdout/stderr open past grace),
+            // - Ordering B (pipes close to EOF while runner is still running and Ctrl+C arrives).
             loop {
-                let both_done = wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
-                if both_done {
-                    return (Ok(None), false);
-                }
                 if OPT_CANCELLED.load(Ordering::Acquire) {
                     self.terminate_tree();
                     return (Ok(None), true);
                 }
-                if let Ok(state) = wake_pair.0.lock()
-                    && !state.both_done()
-                {
-                    let _ = wake_pair
-                        .1
-                        .wait_timeout(state, std::time::Duration::from_millis(25));
+
+                match self.leader_exited_without_reap() {
+                    Ok(true) => {
+                        let deadline = Instant::now() + PIPE_EOF_GRACE_AFTER_EXIT;
+                        loop {
+                            let both_done =
+                                wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
+                            if both_done {
+                                return (Ok(None), false);
+                            }
+                            if OPT_CANCELLED.load(Ordering::Acquire) {
+                                self.terminate_tree();
+                                return (Ok(None), true);
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                // Leader is still an unreaped zombie; zero PGID reuse possible.
+                                self.terminate_tree();
+                                return (Ok(None), false);
+                            }
+                            let remaining = deadline.saturating_duration_since(now);
+                            if let Ok(state) = wake_pair.0.lock()
+                                && !state.both_done()
+                            {
+                                let _ = wake_pair
+                                    .1
+                                    .wait_timeout(state, remaining.min(Duration::from_millis(25)));
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.terminate_tree();
+                        let _ = self.child.wait();
+                        return (
+                            Err(format!("Failed polling velo-runner exit status: {err}")),
+                            false,
+                        );
+                    }
+                }
+
+                if let Ok(state) = wake_pair.0.lock() {
+                    if !state.both_done() {
+                        let _ = wake_pair.1.wait_timeout(state, Duration::from_millis(25));
+                    } else {
+                        // Pipes closed before leader exited: stay responsive to `OPT_CANCELLED`.
+                        drop(state);
+                        thread::sleep(Duration::from_millis(25));
+                    }
                 }
             }
         }
@@ -1282,8 +1353,10 @@ mod platform_cancel {
 mod platform_cancel {
     use std::{
         io,
-        process::{Child, Command},
-        sync::atomic::Ordering,
+        process::{Child, Command, ExitStatus},
+        sync::{Condvar, Mutex, atomic::Ordering},
+        thread,
+        time::{Duration, Instant},
     };
 
     use super::OPT_CANCELLED;
@@ -1322,23 +1395,60 @@ mod platform_cancel {
 
         pub fn wait_pipes_or_cancel(
             &mut self,
-            wake_pair: &(std::sync::Mutex<super::PipeDoneState>, std::sync::Condvar),
-        ) -> (Result<Option<std::process::ExitStatus>, String>, bool) {
+            wake_pair: &(Mutex<super::PipeDoneState>, Condvar),
+        ) -> (Result<Option<ExitStatus>, String>, bool) {
             loop {
-                let both_done = wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
-                if both_done {
-                    return (Ok(None), false);
+                match self.child.try_wait() {
+                    Ok(Some(st)) => {
+                        let deadline = Instant::now() + PIPE_EOF_GRACE_AFTER_EXIT;
+                        loop {
+                            let both_done =
+                                wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
+                            if both_done {
+                                return (Ok(Some(st)), false);
+                            }
+                            if OPT_CANCELLED.load(Ordering::Acquire) {
+                                self.terminate_tree();
+                                return (Ok(Some(st)), true);
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                self.terminate_tree();
+                                return (Ok(Some(st)), false);
+                            }
+                            let remaining = deadline.saturating_duration_since(now);
+                            if let Ok(state) = wake_pair.0.lock()
+                                && !state.both_done()
+                            {
+                                let _ = wake_pair
+                                    .1
+                                    .wait_timeout(state, remaining.min(Duration::from_millis(25)));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.terminate_tree();
+                        let _ = self.child.wait();
+                        return (Err(format!("Failed waiting for velo-runner: {err}")), false);
+                    }
                 }
                 if OPT_CANCELLED.load(Ordering::Acquire) {
                     self.terminate_tree();
-                    return (Ok(None), true);
+                    let status = self
+                        .child
+                        .wait()
+                        .map(Some)
+                        .map_err(|err| format!("Failed reaping cancelled velo-runner: {err}"));
+                    return (status, true);
                 }
-                if let Ok(state) = wake_pair.0.lock()
-                    && !state.both_done()
-                {
-                    let _ = wake_pair
-                        .1
-                        .wait_timeout(state, std::time::Duration::from_millis(25));
+                if let Ok(state) = wake_pair.0.lock() {
+                    if !state.both_done() {
+                        let _ = wake_pair.1.wait_timeout(state, Duration::from_millis(25));
+                    } else {
+                        drop(state);
+                        thread::sleep(Duration::from_millis(25));
+                    }
                 }
             }
         }

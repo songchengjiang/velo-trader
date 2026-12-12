@@ -1413,4 +1413,214 @@ mod unix_sigint_descendant_pipe {
         };
         assert_eq!(status.code(), Some(130));
     }
+
+    #[test]
+    fn exiting_wrapper_with_descendant_holding_pipes_cleans_up_without_hanging() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("descendant_pid.txt");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        let payload_file = temp.path().join("valid_runner_output.json");
+        let valid_json = serde_json::json!({
+            "status": "completed",
+            "summary": {
+                "start_time_ms": T0,
+                "end_time_ms": T0 + 10_000,
+                "frames": 10,
+                "initial_balance": "100.00000000 USDC",
+                "final_balance": "110.00000000 USDC",
+                "final_equity": "110.00000000 USDC",
+                "realized_pnl": "10",
+                "unrealized_pnl": "0",
+                "total_fees": "0",
+                "fill_count": 1,
+                "max_drawdown": "5",
+                "pending_unsubmitted_commands": 0
+            },
+            "strategies": [],
+            "return_stats": {
+                "bucket_ms": 1000,
+                "sample_count": 10,
+                "mean_return": 0.01,
+                "std_dev": 0.005,
+                "annualization_periods_per_year": 31536000.0,
+                "sharpe": 5.0,
+                "sharpe_unavailable_reason": null,
+                "peak_drawdown_pct": "5"
+            }
+        });
+        fs::write(&payload_file, serde_json::to_string(&valid_json).unwrap()).unwrap();
+
+        // Ordering A (normal completion, NO SIGINT): wrapper spawns a background descendant
+        // keeping stderr open for 60s, prints valid JSON to stdout, and exits immediately.
+        let wrapper = temp.path().join("exiting_wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n(trap '' INT; sleep 60) >/dev/null &\ndesc=$!\necho \"$desc\" > \"{}\"\ncat \"{}\"\nexit 0\n",
+                pid_file.display(),
+                payload_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let started = Instant::now();
+        let out = Command::new(velo_bin())
+            .env("VELO_RUNNER", &wrapper)
+            .args([
+                "backtest",
+                "opt",
+                "--parquet",
+                fixture_parquet().to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 10_000).to_string(),
+                "--strategy",
+                strat_file.to_str().unwrap(),
+                "--param",
+                "bias=1",
+                "--jobs",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "velo backtest opt hung waiting on descendant holding pipes after wrapper exit"
+        );
+        assert!(
+            out.status.success(),
+            "expected completed opt run: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["completed_trials"], 1);
+
+        let desc_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < kill_deadline {
+            // SAFETY: Signal 0 only probes process existence.
+            if unsafe { libc::kill(desc_pid, 0) } != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(desc_pid, 0) },
+            0,
+            "descendant pid {desc_pid} survived post-exit grace cleanup"
+        );
+    }
+
+    #[test]
+    fn sigint_interrupts_live_runner_after_pipes_close_early() {
+        let temp = tempfile::tempdir().unwrap();
+        let ready_file = temp.path().join("ready");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        // Ordering B (pipes close to EOF first, live runner keeps running, then SIGINT):
+        // wrapper closes stdout and stderr immediately, ignores SIGINT, atomically publishes its
+        // PID to `ready_file`, and continues sleeping 60s so only SIGKILL on `-pgid` terminates it.
+        let ready_tmp = temp.path().join("ready.tmp");
+        let wrapper = temp.path().join("early_eof_runner.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ntrap '' INT\nexec 1>&- 2>&-\necho \"$$\" > \"{}\" && mv \"{}\" \"{}\"\nsleep 60\n",
+                ready_tmp.display(),
+                ready_tmp.display(),
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let mut child = Command::new(velo_bin())
+            .env("VELO_RUNNER", &wrapper)
+            .args([
+                "backtest",
+                "opt",
+                "--parquet",
+                fixture_parquet().to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 10_000).to_string(),
+                "--strategy",
+                strat_file.to_str().unwrap(),
+                "--param",
+                "bias=1,2",
+                "--jobs",
+                "1",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_file.is_file() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for early-EOF runner ready file"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let runner_pid: libc::pid_t = fs::read_to_string(&ready_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Allow pipe reader threads to observe EOF while runner stays alive.
+        thread::sleep(Duration::from_millis(100));
+
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+        }
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("velo backtest opt blocked in child.wait() after early pipe EOF + SIGINT");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.code(), Some(130));
+
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < kill_deadline {
+            // SAFETY: Signal 0 only probes process existence.
+            if unsafe { libc::kill(runner_pid, 0) } != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(runner_pid, 0) },
+            0,
+            "live early-EOF runner pid {runner_pid} survived SIGINT cancellation"
+        );
+    }
 }
