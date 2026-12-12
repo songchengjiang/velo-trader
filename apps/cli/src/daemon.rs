@@ -308,11 +308,11 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     }
     if let Some(rate) = &spec.max_order_submit_rate {
         args.push("--max-order-submit-rate".to_owned());
-        args.push(rate.clone());
+        args.push(validate_order_rate_limit(rate).unwrap_or_else(|_| rate.clone()));
     }
     if let Some(rate) = &spec.max_order_modify_rate {
         args.push("--max-order-modify-rate".to_owned());
-        args.push(rate.clone());
+        args.push(validate_order_rate_limit(rate).unwrap_or_else(|_| rate.clone()));
     }
     if let Some(notional) = &spec.max_order_notional {
         args.push("--max-order-notional".to_owned());
@@ -426,22 +426,26 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
     if let Some(req_submit) = &requested.max_order_submit_rate
         && let Some(run_submit) = existing.max_order_submit_rate.as_deref()
     {
-        let req_trimmed = req_submit.trim();
-        let run_trimmed = run_submit.trim();
-        if run_trimmed != req_trimmed {
+        let req_canonical =
+            validate_order_rate_limit(req_submit).unwrap_or_else(|_| req_submit.trim().to_owned());
+        let run_canonical =
+            validate_order_rate_limit(run_submit).unwrap_or_else(|_| run_submit.trim().to_owned());
+        if run_canonical != req_canonical {
             conflicts.push(format!(
-                "--max-order-submit-rate (running={run_trimmed}, requested={req_trimmed})"
+                "--max-order-submit-rate (running={run_canonical}, requested={req_canonical})"
             ));
         }
     }
     if let Some(req_modify) = &requested.max_order_modify_rate
         && let Some(run_modify) = existing.max_order_modify_rate.as_deref()
     {
-        let req_trimmed = req_modify.trim();
-        let run_trimmed = run_modify.trim();
-        if run_trimmed != req_trimmed {
+        let req_canonical =
+            validate_order_rate_limit(req_modify).unwrap_or_else(|_| req_modify.trim().to_owned());
+        let run_canonical =
+            validate_order_rate_limit(run_modify).unwrap_or_else(|_| run_modify.trim().to_owned());
+        if run_canonical != req_canonical {
             conflicts.push(format!(
-                "--max-order-modify-rate (running={run_trimmed}, requested={req_trimmed})"
+                "--max-order-modify-rate (running={run_canonical}, requested={req_canonical})"
             ));
         }
     }
@@ -2058,8 +2062,8 @@ mod tests {
         assert!(check_start_compatibility(&running_replay, &repeat_replay).is_ok());
 
         let running_60s = DaemonInfo {
-            max_order_submit_rate: Some("100/00:00:60".into()),
-            max_order_modify_rate: Some("100/00:60:00".into()),
+            max_order_submit_rate: Some("100/00:01:00".into()),
+            max_order_modify_rate: Some("100/01:00:00".into()),
             ..running.clone()
         };
         let mut match_60s = base.clone();
@@ -2067,6 +2071,92 @@ mod tests {
         match_60s.max_order_modify_rate = Some("100/00:60:00".into());
         assert!(validate_start_args(&match_60s).is_ok());
         assert!(check_start_compatibility(&running_60s, &match_60s).is_ok());
+        assert_eq!(
+            build_velod_args(&match_60s),
+            vec![
+                "--environment",
+                "testnet",
+                "--execute",
+                "--max-order-submit-rate",
+                "100/00:01:00",
+                "--max-order-modify-rate",
+                "100/01:00:00",
+            ]
+        );
+
+        let running_noncanonical_60s = DaemonInfo {
+            max_order_submit_rate: Some("100/00:00:60".into()),
+            max_order_modify_rate: Some("100/00:60:00".into()),
+            ..running.clone()
+        };
+        let mut match_canonical = base.clone();
+        match_canonical.max_order_submit_rate = Some("100/00:01:00".into());
+        match_canonical.max_order_modify_rate = Some("100/01:00:00".into());
+        assert!(check_start_compatibility(&running_noncanonical_60s, &match_canonical).is_ok());
+
+        let mut mismatch_60s = base.clone();
+        mismatch_60s.max_order_submit_rate = Some("200/00:00:60".into());
+        let mismatch_err = check_start_compatibility(&running_60s, &mismatch_60s)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch_err.contains("running=100/00:01:00, requested=200/00:01:00"),
+            "{mismatch_err}"
+        );
+
+        // Legacy daemons reporting signed-positive rate limits (`100/+00:00:01`,
+        // `+100/+00:+00:+60`) must remain compatible with canonical CLI flags and vice versa.
+        let running_legacy_signed = DaemonInfo {
+            max_order_submit_rate: Some("100/+00:00:01".into()),
+            max_order_modify_rate: Some("+100/+00:+00:+60".into()),
+            ..running.clone()
+        };
+        let mut attach_canonical_to_signed = base.clone();
+        attach_canonical_to_signed.max_order_submit_rate = Some("100/00:00:01".into());
+        attach_canonical_to_signed.max_order_modify_rate = Some("100/00:01:00".into());
+        assert!(
+            check_start_compatibility(&running_legacy_signed, &attach_canonical_to_signed).is_ok()
+        );
+
+        let mut start_signed = base.clone();
+        start_signed.max_order_submit_rate = Some("100/+00:00:01".into());
+        start_signed.max_order_modify_rate = Some("+100/+00:+00:+60".into());
+        assert!(validate_start_args(&start_signed).is_ok());
+        assert!(check_start_compatibility(&running_legacy_signed, &start_signed).is_ok());
+        assert_eq!(
+            build_velod_args(&start_signed),
+            vec![
+                "--environment",
+                "testnet",
+                "--execute",
+                "--max-order-submit-rate",
+                "100/00:00:01",
+                "--max-order-modify-rate",
+                "100/00:01:00",
+            ]
+        );
+
+        let mut conflict_signed = base.clone();
+        conflict_signed.max_order_submit_rate = Some("200/+00:00:01".into());
+        let conflict_signed_err =
+            check_start_compatibility(&running_legacy_signed, &conflict_signed)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            conflict_signed_err.contains("running=100/00:00:01, requested=200/00:00:01"),
+            "{conflict_signed_err}"
+        );
+
+        let mut conflict_signed_modify = base.clone();
+        conflict_signed_modify.max_order_modify_rate = Some("+200/+00:+00:+60".into());
+        let conflict_signed_modify_err =
+            check_start_compatibility(&running_legacy_signed, &conflict_signed_modify)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            conflict_signed_modify_err.contains("running=100/00:01:00, requested=200/00:01:00"),
+            "{conflict_signed_modify_err}"
+        );
 
         let mut bogus_submit = auto_start_spec(Environment::Replay);
         bogus_submit.max_order_submit_rate = Some("bogus".into());

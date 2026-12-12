@@ -122,9 +122,23 @@ pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
         .filter(|amount| *amount > Decimal::ZERO)
 }
 
-/// Validates a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) with a positive limit
-/// and positive total interval duration (matching `velod::live_host::validate_order_rate_limit`).
-pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
+fn parse_ascii_uint<T: FromStr>(part: &str) -> Option<T> {
+    let digits = part.strip_prefix('+').unwrap_or(part);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse::<T>().ok())
+        .flatten()
+}
+
+/// Parses a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) into
+/// `(limit, window, canonical_spec)` with a positive limit, unsigned ASCII-digit components
+/// (preserving Rust/Nautilus acceptance of a single optional leading `+`), positive total
+/// interval duration, and nanosecond-range overflow checking matching Nautilus
+/// `LiveRiskEngineConfig`.
+///
+/// Non-canonical minute/second rollovers and leading `+` prefixes (such as `100/00:00:60`,
+/// `100/00:60:00`, `100/+00:00:01`, and `+100/+00:+00:+60`) are accepted and canonicalized to
+/// `<limit>/<HH:MM:SS>` (e.g. `100/00:01:00`, `100/01:00:00`, and `100/00:00:01`).
+pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration, String), String> {
     let trimmed = input.trim();
     let invalid = || {
         format!(
@@ -132,22 +146,21 @@ pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
         )
     };
     let (limit_str, interval) = trimmed.split_once('/').ok_or_else(invalid)?;
-    let limit = limit_str.parse::<usize>().map_err(|_| invalid())?;
-    if limit == 0 {
-        return Err(invalid());
-    }
+    let limit = parse_ascii_uint::<usize>(limit_str)
+        .filter(|&v| v > 0)
+        .ok_or_else(invalid)?;
     let mut parts = interval.split(':');
     let hours = parts
         .next()
-        .and_then(|p| p.parse::<u64>().ok())
+        .and_then(parse_ascii_uint::<u64>)
         .ok_or_else(invalid)?;
     let minutes = parts
         .next()
-        .and_then(|p| p.parse::<u64>().ok())
+        .and_then(parse_ascii_uint::<u64>)
         .ok_or_else(invalid)?;
     let seconds = parts
         .next()
-        .and_then(|p| p.parse::<u64>().ok())
+        .and_then(parse_ascii_uint::<u64>)
         .ok_or_else(invalid)?;
     if parts.next().is_some() {
         return Err(invalid());
@@ -156,10 +169,19 @@ pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
         .checked_mul(3_600)
         .and_then(|h| minutes.checked_mul(60).and_then(|m| h.checked_add(m)))
         .and_then(|hm| hm.checked_add(seconds))
-        .filter(|&total| total > 0)
+        .filter(|&total| total > 0 && total.checked_mul(1_000_000_000).is_some())
         .ok_or_else(invalid)?;
-    let _ = interval_secs;
-    Ok(trimmed.to_owned())
+    let norm_hours = interval_secs / 3_600;
+    let norm_minutes = (interval_secs % 3_600) / 60;
+    let norm_seconds = interval_secs % 60;
+    let canonical = format!("{limit}/{norm_hours:02}:{norm_minutes:02}:{norm_seconds:02}");
+    Ok((limit, Duration::from_secs(interval_secs), canonical))
+}
+
+/// Validates and canonicalizes a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) with a
+/// positive limit and positive, nanosecond-representable total interval duration.
+pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
+    parse_order_rate_limit(input).map(|(_, _, canonical)| canonical)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -854,23 +876,98 @@ mod tests {
             "400/00:01:30"
         );
         assert_eq!(
+            parse_order_rate_limit("100/00:00:60").unwrap(),
+            (100, Duration::from_secs(60), "100/00:01:00".to_owned())
+        );
+        assert_eq!(
             validate_order_rate_limit("100/00:00:60").unwrap(),
-            "100/00:00:60"
+            "100/00:01:00"
+        );
+        assert_eq!(
+            parse_order_rate_limit("100/00:60:00").unwrap(),
+            (100, Duration::from_secs(3_600), "100/01:00:00".to_owned())
         );
         assert_eq!(
             validate_order_rate_limit("100/00:60:00").unwrap(),
-            "100/00:60:00"
+            "100/01:00:00"
+        );
+        assert_eq!(
+            validate_order_rate_limit("100/00:01:00").unwrap(),
+            "100/00:01:00"
+        );
+        assert_eq!(
+            validate_order_rate_limit("00100/0:59:60").unwrap(),
+            "100/01:00:00"
+        );
+        assert_eq!(
+            parse_order_rate_limit("50/100:00:00").unwrap(),
+            (50, Duration::from_secs(360_000), "50/100:00:00".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("+100/00:00:01").unwrap(),
+            (100, Duration::from_secs(1), "100/00:00:01".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("100/+00:00:01").unwrap(),
+            (100, Duration::from_secs(1), "100/00:00:01".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("+100/+00:+00:+01").unwrap(),
+            (100, Duration::from_secs(1), "100/00:00:01".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("+100/+00:+00:+60").unwrap(),
+            (100, Duration::from_secs(60), "100/00:01:00".to_owned())
+        );
+        assert_eq!(
+            validate_order_rate_limit("100/+00:+60:+00").unwrap(),
+            "100/01:00:00"
+        );
+        // Exact Nautilus DurationNanos::MAX boundary (u64::MAX / 1_000_000_000 = 18_446_744_073s).
+        assert_eq!(
+            parse_order_rate_limit("100/5124095:34:33").unwrap(),
+            (
+                100,
+                Duration::from_secs(18_446_744_073),
+                "100/5124095:34:33".to_owned()
+            )
         );
         for bad in [
             "bogus",
             "0/00:00:01",
+            "+0/00:00:01",
             "100/00:00:00",
+            "100/+00:+00:+00",
             "100/00:01",
             "100/00:00:01:00",
+            "-1/00:00:01",
+            "100/-00:00:01",
+            "100/00:-1:00",
+            "++100/00:00:01",
+            "100/++00:00:01",
+            "+-100/00:00:01",
+            "-+100/00:00:01",
+            "+/00:00:01",
+            "100/+:00:01",
+            "100/00:+:01",
+            "100/00:00:+",
+            "100/+ 00:00:01",
+            "100/00:00:01a",
+            "100 /00:00:01",
+            "100/ 00:00:01",
+            "100/00: 01:00",
+            "1_00/00:00:01",
+            "100/5124095:34:34",
+            "100/18446744073709551615:00:00",
+            "18446744073709551616/00:00:01",
         ] {
             assert!(
                 validate_order_rate_limit(bad).is_err(),
                 "expected err for {bad:?}"
+            );
+            assert!(
+                parse_order_rate_limit(bad).is_err(),
+                "expected parse err for {bad:?}"
             );
         }
     }
