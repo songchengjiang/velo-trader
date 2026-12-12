@@ -107,6 +107,12 @@ struct MockVenueState {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    delay_next_twap_history_response: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     on_first_twap_history_advance: Mutex<Option<(String, Vec<Value>)>>,
     fail_next_twap_order_ambiguous: AtomicBool,
     partial_fill_ioc_qty: Mutex<Option<String>>,
@@ -145,6 +151,7 @@ impl MockVenueState {
             twap_history_http_count: AtomicU64::new(0),
             fail_twap_history_times: AtomicU64::new(0),
             delay_next_clearinghouse_response: Mutex::new(None),
+            delay_next_twap_history_response: Mutex::new(None),
             on_first_twap_history_advance: Mutex::new(None),
             fail_next_twap_order_ambiguous: AtomicBool::new(false),
             partial_fill_ioc_qty: Mutex::new(None),
@@ -459,6 +466,15 @@ async fn spawn_mock_http_server(state: Arc<MockVenueState>) -> (SocketAddr, toki
                     }
                     "twapHistory" => {
                         state.twap_history_http_count.fetch_add(1, Ordering::SeqCst);
+                        let delay_pair = state
+                            .delay_next_twap_history_response
+                            .lock()
+                            .unwrap()
+                            .take();
+                        if let Some((started_tx, release_rx)) = delay_pair {
+                            let _ = started_tx.send(());
+                            let _ = release_rx.await;
+                        }
                         let req_dex = req_json.get("dex").and_then(Value::as_str);
                         if req_dex == Some("xyz") {
                             if let Some((new_szi, new_rows, fail_ch_times)) = state
@@ -5314,6 +5330,132 @@ fn batch_buy_market_and_trigger_market_signed_prices_never_exceed_risk_budget() 
         })
         .await
         .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn run_hosted_cancellation_during_startup_twap_reconciliation_aborts_watcher_and_keeps_recovery_gate_closed() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        // Sub-case 1: External cancellation of `run_hosted` while startup TWAP reconciliation is in flight.
+        {
+            let db_path = dir.path().join("cancel-during-twap-reconcile.sqlite3");
+            let (twap_started_tx, twap_started_rx) = tokio::sync::oneshot::channel();
+            let (twap_release_tx, twap_release_rx) = tokio::sync::oneshot::channel();
+            *state.delay_next_twap_history_response.lock().unwrap() =
+                Some((twap_started_tx, twap_release_rx));
+
+            let cfg = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(50_000)),
+            );
+            let host = LiveNodeHost::build(&registry, cfg).unwrap();
+            let weak_cache = std::rc::Rc::downgrade(&host.ctx.cache);
+            let recovery_gate = host.ctx.recovery_gate.clone().unwrap();
+            assert!(!recovery_gate.state().ready);
+
+            {
+                let hosted = host.run_hosted(|_ctx| async move {
+                    std::future::pending::<anyhow::Result<()>>().await
+                });
+                tokio::pin!(hosted);
+                tokio::select! {
+                    biased;
+                    res = &mut hosted => {
+                        panic!("run_hosted unexpectedly finished before twapHistory arrived: {res:?}");
+                    }
+                    res = timeout(Duration::from_secs(10), twap_started_rx) => {
+                        res.expect("timed out waiting for startup twapHistory request")
+                            .expect("twapHistory started sender dropped");
+                    }
+                }
+            }
+
+            // Release the held HTTP response and yield so any unaborted watcher would complete.
+            let _ = twap_release_tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            assert!(
+                weak_cache.upgrade().is_none(),
+                "Cache and VeloIntentDatabase must be released after cancelling run_hosted during reconciliation"
+            );
+            assert!(
+                !recovery_gate.state().ready,
+                "aborted startup watcher must NOT open recovery_gate after cancellation"
+            );
+            let conn = rusqlite::Connection::open(&db_path).expect("open SQLite DB after cancel");
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("PRAGMA integrity_check");
+            assert_eq!(integrity, "ok");
+            drop(conn);
+            std::fs::remove_file(&db_path).expect("remove closed SQLite DB file");
+        }
+
+        // Sub-case 2: Host exits while startup TWAP reconciliation is in flight -> `watcher.finish()`
+        // cancels reconciliation promptly without waiting for the blocked HTTP response or opening the gate.
+        {
+            let db_path = dir.path().join("host-exit-during-twap-reconcile.sqlite3");
+            let (twap_started_tx, twap_started_rx) = tokio::sync::oneshot::channel();
+            let (twap_release_tx, twap_release_rx) = tokio::sync::oneshot::channel();
+            *state.delay_next_twap_history_response.lock().unwrap() =
+                Some((twap_started_tx, twap_release_rx));
+
+            let cfg = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path.clone(),
+                None,
+                Some(Decimal::from(50_000)),
+            );
+            let host = LiveNodeHost::build(&registry, cfg).unwrap();
+            let weak_cache = std::rc::Rc::downgrade(&host.ctx.cache);
+            let recovery_gate = host.ctx.recovery_gate.clone().unwrap();
+            assert!(!recovery_gate.state().ready);
+
+            timeout(
+                Duration::from_secs(10),
+                host.run_hosted(|_ctx| async move {
+                    twap_started_rx
+                        .await
+                        .expect("twapHistory request must start during reconciliation");
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("run_hosted must not block on held twapHistory when host exits")
+            .expect("run_hosted should shut down cleanly");
+
+            let _ = twap_release_tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            assert!(
+                weak_cache.upgrade().is_none(),
+                "Cache and VeloIntentDatabase must be released after host exit during reconciliation"
+            );
+            assert!(
+                !recovery_gate.state().ready,
+                "cancelled startup watcher must NOT open recovery_gate"
+            );
+            let conn = rusqlite::Connection::open(&db_path).expect("open SQLite DB after exit");
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("PRAGMA integrity_check");
+            assert_eq!(integrity, "ok");
+            drop(conn);
+            std::fs::remove_file(&db_path).expect("remove closed SQLite DB file");
+        }
 
         http_task.abort();
         ws_task.abort();

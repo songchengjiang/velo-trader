@@ -541,7 +541,7 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     let effective = effective_daemon_info(
         &base,
         &LocalBackend::Live {
-            ctx: host.ctx,
+            ctx: host.ctx.clone(),
             execute_enabled: true,
         },
     );

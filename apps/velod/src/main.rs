@@ -520,6 +520,7 @@ fn run(args: Args) -> Result<(), RunError> {
         }
     }));
 
+    drop(local_set);
     drop(listener);
     drop(service);
     drop(runtime);
