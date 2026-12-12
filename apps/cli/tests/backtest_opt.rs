@@ -727,6 +727,108 @@ export default VeloStrategy({
     }
 }
 
+#[test]
+fn incompatible_legacy_runner_missing_peak_drawdown_pct_fails_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let strat = temp.path().join("dummy.ts");
+    fs::write(&strat, "export default {};\n").unwrap();
+    let payload_file = temp.path().join("legacy_runner_output.json");
+    let legacy_json = serde_json::json!({
+        "status": "completed",
+        "summary": {
+            "start_time_ms": T0,
+            "end_time_ms": T0 + 10_000,
+            "frames": 10,
+            "initial_balance": "100.00000000 USDC",
+            "final_balance": "200.00000000 USDC",
+            "final_equity": "200.00000000 USDC",
+            "realized_pnl": "100",
+            "unrealized_pnl": "0",
+            "total_fees": "0",
+            "fill_count": 2,
+            "max_drawdown": "40",
+            "pending_unsubmitted_commands": 0
+        },
+        "strategies": [],
+        "return_stats": {
+            "bucket_ms": 1000,
+            "sample_count": 10,
+            "mean_return": 0.05,
+            "std_dev": 0.02,
+            "annualization_periods_per_year": 31536000.0,
+            "sharpe": 10.0,
+            "sharpe_unavailable_reason": null
+        }
+    });
+    fs::write(&payload_file, serde_json::to_string(&legacy_json).unwrap()).unwrap();
+
+    #[cfg(windows)]
+    let wrapper = {
+        let p = temp.path().join("legacy_runner.cmd");
+        fs::write(
+            &p,
+            format!("@echo off\r\ntype \"{}\"\r\n", payload_file.display()),
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let wrapper = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp.path().join("legacy_runner.sh");
+        fs::write(
+            &p,
+            format!("#!/bin/sh\ncat \"{}\"\n", payload_file.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    let out = Command::new(velo_bin())
+        .env("VELO_RUNNER", &wrapper)
+        .args([
+            "backtest",
+            "opt",
+            "--parquet",
+            fixture_parquet().to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 10_000).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--param",
+            "bias=1",
+            "--metric",
+            "calmar",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "legacy runner missing peak_drawdown_pct must fail with exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["completed_trials"], 0);
+    assert_eq!(report["failed_trials"], 1);
+    let trial = &report["trials"][0];
+    assert_eq!(trial["status"], "failed");
+    assert!(
+        trial["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("missing peak_drawdown_pct")),
+        "expected incompatible runner diagnostic: {trial}"
+    );
+}
+
 #[cfg(windows)]
 mod windows_ctrl_c_descendant_pipe {
     use std::{
@@ -850,8 +952,183 @@ mod windows_ctrl_c_descendant_pipe {
     }
 
     #[test]
+    fn ctrl_c_works_under_inherited_ctrl_c_ignore_flag() {
+        let current_exe = env::current_exe().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let ready_file = temp.path().join("ready");
+        let pid_file = temp.path().join("descendant_pid.txt");
+        let exit_file = temp.path().join("exit_code.txt");
+        let stdout_file = temp.path().join("stdout.log");
+        let stderr_file = temp.path().join("stderr.log");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        let wrapper_cmd = temp.path().join("fake_runner_wrapper.cmd");
+        let cmd_body = format!(
+            "@echo off\r\n\"{}\" --exact windows_ctrl_c_descendant_pipe::descendant_holder --ignored --nocapture\r\n",
+            current_exe.display()
+        );
+        fs::write(&wrapper_cmd, cmd_body).unwrap();
+
+        let driver = Command::new(&current_exe)
+            .args([
+                "--exact",
+                "windows_ctrl_c_descendant_pipe::console_driver",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("VELO_OPT_TEST_INHERIT_IGNORE", "1")
+            .env("VELO_OPT_TEST_WRAPPER", &wrapper_cmd)
+            .env("VELO_OPT_TEST_PARQUET", fixture_parquet())
+            .env("VELO_OPT_TEST_STRAT", &strat_file)
+            .env("VELO_OPT_TEST_READY_FILE", &ready_file)
+            .env("VELO_OPT_TEST_PID_FILE", &pid_file)
+            .env("VELO_OPT_TEST_EXIT_FILE", &exit_file)
+            .env("VELO_OPT_TEST_STDOUT_FILE", &stdout_file)
+            .env("VELO_OPT_TEST_STDERR_FILE", &stderr_file)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert!(
+            driver.status.success(),
+            "inherited-ignore console driver failed: status={:?}\nstdout={}\nstderr={}",
+            driver.status,
+            String::from_utf8_lossy(&driver.stdout),
+            String::from_utf8_lossy(&driver.stderr)
+        );
+
+        let recorded_code: i32 = fs::read_to_string(&exit_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            recorded_code,
+            130,
+            "velo backtest opt must clear inherited Ctrl+C ignore and exit 130: stderr={}",
+            fs::read_to_string(&stderr_file).unwrap_or_default()
+        );
+
+        let descendant_pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !is_pid_alive(descendant_pid),
+            "descendant pid {descendant_pid} survived inherited-ignore Ctrl+C termination"
+        );
+    }
+
+    #[test]
+    fn exiting_wrapper_with_descendant_holding_pipes_cleans_up_without_hanging() {
+        let current_exe = env::current_exe().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let ready_file = temp.path().join("ready");
+        let pid_file = temp.path().join("descendant_pid.txt");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        let payload_file = temp.path().join("valid_runner_output.json");
+        let valid_json = serde_json::json!({
+            "status": "completed",
+            "summary": {
+                "start_time_ms": T0,
+                "end_time_ms": T0 + 10_000,
+                "frames": 10,
+                "initial_balance": "100.00000000 USDC",
+                "final_balance": "110.00000000 USDC",
+                "final_equity": "110.00000000 USDC",
+                "realized_pnl": "10",
+                "unrealized_pnl": "0",
+                "total_fees": "0",
+                "fill_count": 1,
+                "max_drawdown": "5",
+                "pending_unsubmitted_commands": 0
+            },
+            "strategies": [],
+            "return_stats": {
+                "bucket_ms": 1000,
+                "sample_count": 10,
+                "mean_return": 0.01,
+                "std_dev": 0.005,
+                "annualization_periods_per_year": 31536000.0,
+                "sharpe": 5.0,
+                "sharpe_unavailable_reason": null,
+                "peak_drawdown_pct": "5"
+            }
+        });
+        fs::write(&payload_file, serde_json::to_string(&valid_json).unwrap()).unwrap();
+
+        // Wrapper launches a background descendant inheriting stderr (holding the pipe open
+        // for 60s while ignoring Ctrl+C), waits until the descendant records its PID, prints
+        // valid JSON to stdout, and exits immediately before stderr pipe EOF.
+        let wrapper_cmd = temp.path().join("exiting_wrapper.cmd");
+        let cmd_body = format!(
+            "@echo off\r\nstart /b \"\" \"{}\" --exact windows_ctrl_c_descendant_pipe::descendant_holder --ignored --nocapture 1>nul\r\n:waitready\r\nif not exist \"{}\" (\r\n  ping -n 1 127.0.0.1 >nul\r\n  goto waitready\r\n)\r\ntype \"{}\"\r\nexit /b 0\r\n",
+            current_exe.display(),
+            ready_file.display(),
+            payload_file.display()
+        );
+        fs::write(&wrapper_cmd, cmd_body).unwrap();
+
+        let started = Instant::now();
+        let out = Command::new(velo_bin())
+            .env("VELO_RUNNER", &wrapper_cmd)
+            .env("VELO_OPT_TEST_READY_FILE", &ready_file)
+            .env("VELO_OPT_TEST_PID_FILE", &pid_file)
+            .args([
+                "backtest",
+                "opt",
+                "--parquet",
+                fixture_parquet().to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 10_000).to_string(),
+                "--strategy",
+                strat_file.to_str().unwrap(),
+                "--param",
+                "bias=1",
+                "--jobs",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "velo backtest opt hung waiting on descendant holding pipes after wrapper exit"
+        );
+        assert!(
+            out.status.success(),
+            "expected completed opt run: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["completed_trials"], 1);
+
+        let descendant_pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !is_pid_alive(descendant_pid),
+            "descendant pid {descendant_pid} survived wrapper-exit Job Object cleanup"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn console_driver() {
+        let inherit_ignore = env::var_os("VELO_OPT_TEST_INHERIT_IGNORE").is_some();
         let wrapper = PathBuf::from(env::var_os("VELO_OPT_TEST_WRAPPER").unwrap());
         let parquet = PathBuf::from(env::var_os("VELO_OPT_TEST_PARQUET").unwrap());
         let strat = PathBuf::from(env::var_os("VELO_OPT_TEST_STRAT").unwrap());
@@ -861,19 +1138,30 @@ mod windows_ctrl_c_descendant_pipe {
         let stdout_file = PathBuf::from(env::var_os("VELO_OPT_TEST_STDOUT_FILE").unwrap());
         let stderr_file = PathBuf::from(env::var_os("VELO_OPT_TEST_STDERR_FILE").unwrap());
 
-        // Clear any inherited Ctrl+C ignore attribute before installing non-inherited handler.
-        assert_ne!(
-            unsafe { SetConsoleCtrlHandler(None, 0) },
-            0,
-            "SetConsoleCtrlHandler(None, 0) failed: {}",
-            io::Error::last_os_error()
-        );
-        assert_ne!(
-            unsafe { SetConsoleCtrlHandler(Some(driver_ignore_ctrl_c), 1) },
-            0,
-            "SetConsoleCtrlHandler failed: {}",
-            io::Error::last_os_error()
-        );
+        if inherit_ignore {
+            // Explicitly enable process-level Ctrl+C ignore so `velo backtest opt` inherits it
+            // and must clear `SetConsoleCtrlHandler(None, 0)` itself.
+            assert_ne!(
+                unsafe { SetConsoleCtrlHandler(None, 1) },
+                0,
+                "SetConsoleCtrlHandler(None, 1) failed: {}",
+                io::Error::last_os_error()
+            );
+        } else {
+            // Clear any inherited Ctrl+C ignore attribute before installing non-inherited handler.
+            assert_ne!(
+                unsafe { SetConsoleCtrlHandler(None, 0) },
+                0,
+                "SetConsoleCtrlHandler(None, 0) failed: {}",
+                io::Error::last_os_error()
+            );
+            assert_ne!(
+                unsafe { SetConsoleCtrlHandler(Some(driver_ignore_ctrl_c), 1) },
+                0,
+                "SetConsoleCtrlHandler failed: {}",
+                io::Error::last_os_error()
+            );
+        }
 
         let mut child = Command::new(velo_bin())
             .env("VELO_RUNNER", &wrapper)
@@ -1039,6 +1327,87 @@ mod unix_sigint_descendant_pipe {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("velo backtest opt hung after SIGINT with descendant holding pipes open");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.code(), Some(130));
+    }
+
+    #[test]
+    fn sigint_terminates_exited_leader_with_descendant_holding_pipes_without_pgid_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let ready_file = temp.path().join("ready");
+        let pid_file = temp.path().join("descendant_pid.txt");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        // Wrapper spawns a descendant that ignores SIGINT and holds stdout/stderr open,
+        // then exits immediately BEFORE pipe EOF so the leader becomes an unreaped zombie.
+        let wrapper = temp.path().join("exiting_leader_wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n(trap '' INT; sleep 60) &\ndesc=$!\necho \"$desc\" > \"{}\"\necho ready > \"{}\"\nexit 0\n",
+                pid_file.display(),
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let mut child = Command::new(velo_bin())
+            .env("VELO_RUNNER", &wrapper)
+            .args([
+                "backtest",
+                "opt",
+                "--parquet",
+                fixture_parquet().to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 10_000).to_string(),
+                "--strategy",
+                strat_file.to_str().unwrap(),
+                "--param",
+                "bias=1,2",
+                "--jobs",
+                "1",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_file.is_file() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for ready"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Allow leader shell to exit into zombie state while descendant holds pipes open.
+        thread::sleep(Duration::from_millis(100));
+
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+        }
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "velo backtest opt hung after SIGINT with exited leader and live descendant"
+                );
             }
             thread::sleep(Duration::from_millis(25));
         };

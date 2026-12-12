@@ -19,7 +19,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     },
     thread,
-    time::Duration,
 };
 
 use clap::{Args, Parser, ValueEnum, error::ErrorKind};
@@ -36,7 +35,6 @@ const SHARPE_BASIS: &str = "24x7_365d_fixed_bucket_returns_zero_filled_gaps";
 const SHARPE_GAP_HANDLING: &str = "carry_forward_zero_return_buckets";
 const CALMAR_BASIS: &str = "linearized_365d_annualized_return_over_peak_relative_drawdown_pct";
 const CANCEL_EXIT_CODE: i32 = 130;
-const PIPE_EOF_GRACE_AFTER_EXIT: Duration = Duration::from_millis(250);
 
 static OPT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -359,6 +357,70 @@ pub fn resolve_windows(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+impl U256 {
+    const ZERO: Self = Self { hi: 0, lo: 0 };
+
+    fn add(self, rhs: Self) -> Self {
+        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
+        let hi = self.hi + rhs.hi + u128::from(carry);
+        Self { hi, lo }
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        let (lo, borrow) = self.lo.overflowing_sub(rhs.lo);
+        let hi = self.hi - rhs.hi - u128::from(borrow);
+        Self { hi, lo }
+    }
+
+    /// Exact 128x128 -> 256-bit unsigned multiplication.
+    fn mul_u128(a: u128, b: u128) -> Self {
+        let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+        let a_hi = a >> 64;
+        let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+        let b_hi = b >> 64;
+
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+
+        let mid_sum = (p0 >> 64) + (p1 & 0xFFFF_FFFF_FFFF_FFFF) + (p2 & 0xFFFF_FFFF_FFFF_FFFF);
+        let lo = (p0 & 0xFFFF_FFFF_FFFF_FFFF) | (mid_sum << 64);
+        let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid_sum >> 64);
+        Self { hi, lo }
+    }
+}
+
+/// Exact `(negative, |d| * 10^28)` in 256-bit unsigned magnitude (never overflows since
+/// `Decimal::MAX * 10^28 < 2^190 < 2^256`).
+fn decimal_scaled_28(d: Decimal) -> (bool, U256) {
+    let m = d.mantissa();
+    let neg = m < 0;
+    let mag = m.unsigned_abs();
+    let factor = 10_u128.pow(28 - d.scale());
+    (neg, U256::mul_u128(mag, factor))
+}
+
+/// Exact `(end - start) < step` comparison for `start <= end` and `step > 0` without overflow.
+fn exact_span_lt_step(start: Decimal, end: Decimal, step: Decimal) -> bool {
+    let (s_neg, s_mag) = decimal_scaled_28(start);
+    let (e_neg, e_mag) = decimal_scaled_28(end);
+    let (_, step_mag) = decimal_scaled_28(step);
+    let span = match (s_neg, e_neg) {
+        (false, false) => e_mag.sub(s_mag),
+        (true, false) => s_mag.add(e_mag),
+        (true, true) => s_mag.sub(e_mag),
+        (false, true) => U256::ZERO,
+    };
+    span < step_mag
+}
+
 fn scale_to_i128(d: Decimal, target_scale: u32) -> Option<i128> {
     let diff = target_scale.checked_sub(d.scale())?;
     let factor = 10_i128.checked_pow(diff)?;
@@ -392,6 +454,13 @@ fn expand_decimal_range(
     let start = norm_decimal(start);
     let end = norm_decimal(end);
     let step = norm_decimal(step);
+
+    // Representable one-point grids (start == end or (end - start) < step) never require
+    // stepping, so return `[start]` immediately without failing on common-scale conversion.
+    if start == end || exact_span_lt_step(start, end, step) {
+        return Ok(vec![start.to_string()]);
+    }
+
     let common_scale = start.scale().max(end.scale()).max(step.scale());
 
     let start_i = scale_to_i128(start, common_scale).ok_or_else(|| {
@@ -604,7 +673,13 @@ fn metrics_from_runner(
     return_stats: Option<&RunnerReturnStats>,
     fallback_balance: Decimal,
     window: TimeWindow,
-) -> WindowMetrics {
+) -> Result<WindowMetrics, String> {
+    let peak_drawdown_pct = return_stats
+        .and_then(|r| r.peak_drawdown_pct)
+        .ok_or_else(|| {
+            "velo-runner output is missing peak_drawdown_pct; ensure velo-runner matches this velo binary"
+                .to_owned()
+        })?;
     let initial_balance = summary
         .initial_balance
         .map(|m| m.as_decimal())
@@ -620,13 +695,7 @@ fn metrics_from_runner(
     };
     let fees = norm_decimal(summary.total_fees);
     let max_drawdown = norm_decimal(summary.max_drawdown);
-    let max_drawdown_pct = match return_stats.and_then(|r| r.peak_drawdown_pct) {
-        Some(pct) => norm_decimal(pct.max(Decimal::ZERO)),
-        None if initial_balance > Decimal::ZERO => {
-            norm_decimal((max_drawdown / initial_balance) * Decimal::from(100))
-        }
-        None => Decimal::ZERO,
-    };
+    let max_drawdown_pct = norm_decimal(peak_drawdown_pct.max(Decimal::ZERO));
     let duration_ms = window.to_ms.saturating_sub(window.from_ms);
     let annualized_return_pct = if duration_ms > 0 {
         return_pct
@@ -652,7 +721,7 @@ fn metrics_from_runner(
     } else {
         return_stats.and_then(|r| r.sharpe_unavailable_reason.clone())
     };
-    WindowMetrics {
+    Ok(WindowMetrics {
         net_pnl,
         return_pct,
         annualized_return_pct,
@@ -665,7 +734,7 @@ fn metrics_from_runner(
         sharpe,
         sharpe_unavailable_reason,
         calmar,
-    }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -816,6 +885,8 @@ mod platform_cancel {
 
     use super::OPT_CANCELLED;
 
+    const PIPE_EOF_GRACE_AFTER_EXIT: Duration = Duration::from_millis(250);
+
     unsafe extern "system" fn handle_ctrl_c(ctrl_type: u32) -> BOOL {
         if ctrl_type == CTRL_C_EVENT {
             OPT_CANCELLED.store(true, Ordering::SeqCst);
@@ -832,6 +903,11 @@ mod platform_cancel {
     impl CancelGuard {
         pub fn install() -> io::Result<Self> {
             OPT_CANCELLED.store(false, Ordering::SeqCst);
+            // Clear any inherited `SetConsoleCtrlHandler(None, 1)` Ctrl+C suppression before
+            // installing our handler so console Ctrl+C is still delivered when launched under
+            // an inherited ignore flag.
+            // SAFETY: `(None, 0)` clears the process-level Ctrl+C ignore attribute.
+            let _ = unsafe { SetConsoleCtrlHandler(None, 0) };
             // SAFETY: `handle_ctrl_c` matches `PHANDLER_ROUTINE` and only performs an atomic store.
             let installed = unsafe { SetConsoleCtrlHandler(Some(handle_ctrl_c), 1) } != 0;
             Ok(Self { installed })
@@ -1013,6 +1089,66 @@ mod platform_cancel {
             self.job.terminate_and_wait(Duration::from_secs(5));
             let _ = self.child.kill();
         }
+
+        pub fn wait_pipes_or_cancel(
+            &mut self,
+            wake_pair: &(std::sync::Mutex<super::PipeDoneState>, std::sync::Condvar),
+        ) -> (Result<Option<std::process::ExitStatus>, String>, bool) {
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(st)) => {
+                        // Normal child exit on Windows: wait briefly for stdout/stderr EOF.
+                        // Because our Win32 Job Object is a kernel handle (never a recycled PID),
+                        // terminating it if a stray descendant holds pipes open is race-free.
+                        let deadline = Instant::now() + PIPE_EOF_GRACE_AFTER_EXIT;
+                        loop {
+                            let both_done =
+                                wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
+                            if both_done {
+                                return (Ok(Some(st)), false);
+                            }
+                            if OPT_CANCELLED.load(Ordering::Acquire) {
+                                self.terminate_tree();
+                                return (Ok(Some(st)), true);
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                self.terminate_tree();
+                                return (Ok(Some(st)), false);
+                            }
+                            let remaining = deadline.saturating_duration_since(now);
+                            if let Ok(state) = wake_pair.0.lock()
+                                && !state.both_done()
+                            {
+                                let _ = wake_pair
+                                    .1
+                                    .wait_timeout(state, remaining.min(Duration::from_millis(25)));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.terminate_tree();
+                        let _ = self.child.wait();
+                        return (Err(format!("Failed waiting for velo-runner: {err}")), false);
+                    }
+                }
+                if OPT_CANCELLED.load(Ordering::Acquire) {
+                    self.terminate_tree();
+                    let status = self
+                        .child
+                        .wait()
+                        .map(Some)
+                        .map_err(|err| format!("Failed reaping cancelled velo-runner: {err}"));
+                    return (status, true);
+                }
+                if let Ok(state) = wake_pair.0.lock()
+                    && !state.both_done()
+                {
+                    let _ = wake_pair.1.wait_timeout(state, Duration::from_millis(25));
+                }
+            }
+        }
     }
 }
 
@@ -1028,6 +1164,8 @@ mod platform_cancel {
     };
 
     use super::OPT_CANCELLED;
+
+    const PIPE_EOF_GRACE_AFTER_EXIT: Duration = Duration::from_millis(250);
 
     extern "C" fn handle_sigint(_: libc::c_int) {
         OPT_CANCELLED.store(true, Ordering::SeqCst);
@@ -1102,13 +1240,39 @@ mod platform_cancel {
 
         pub fn terminate_tree(&mut self) {
             if self.pgid > 0 {
-                // SAFETY: Negative PID targets the dedicated process group created by `setpgid(0, 0)`.
+                // SAFETY: Leader has not been reaped yet, so `self.pgid` cannot be recycled by the OS.
                 let rc = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
                 if rc != 0 {
                     let _ = self.child.kill();
                 }
             } else {
                 let _ = self.child.kill();
+            }
+        }
+
+        pub fn wait_pipes_or_cancel(
+            &mut self,
+            wake_pair: &(std::sync::Mutex<super::PipeDoneState>, std::sync::Condvar),
+        ) -> (Result<Option<std::process::ExitStatus>, String>, bool) {
+            // Never call `child.try_wait()` before pipes finish draining: keeping the process-group
+            // leader unreaped guarantees the kernel cannot recycle `self.pgid` if we need to signal
+            // `kill(-self.pgid, SIGKILL)` on cancellation.
+            loop {
+                let both_done = wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
+                if both_done {
+                    return (Ok(None), false);
+                }
+                if OPT_CANCELLED.load(Ordering::Acquire) {
+                    self.terminate_tree();
+                    return (Ok(None), true);
+                }
+                if let Ok(state) = wake_pair.0.lock()
+                    && !state.both_done()
+                {
+                    let _ = wake_pair
+                        .1
+                        .wait_timeout(state, std::time::Duration::from_millis(25));
+                }
             }
         }
     }
@@ -1123,6 +1287,8 @@ mod platform_cancel {
     };
 
     use super::OPT_CANCELLED;
+
+    const PIPE_EOF_GRACE_AFTER_EXIT: Duration = Duration::from_millis(250);
 
     pub struct CancelGuard;
 
@@ -1152,6 +1318,29 @@ mod platform_cancel {
 
         pub fn terminate_tree(&mut self) {
             let _ = self.child.kill();
+        }
+
+        pub fn wait_pipes_or_cancel(
+            &mut self,
+            wake_pair: &(std::sync::Mutex<super::PipeDoneState>, std::sync::Condvar),
+        ) -> (Result<Option<std::process::ExitStatus>, String>, bool) {
+            loop {
+                let both_done = wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
+                if both_done {
+                    return (Ok(None), false);
+                }
+                if OPT_CANCELLED.load(Ordering::Acquire) {
+                    self.terminate_tree();
+                    return (Ok(None), true);
+                }
+                if let Ok(state) = wake_pair.0.lock()
+                    && !state.both_done()
+                {
+                    let _ = wake_pair
+                        .1
+                        .wait_timeout(state, std::time::Duration::from_millis(25));
+                }
+            }
         }
     }
 }
@@ -1262,68 +1451,19 @@ fn spawn_and_collect_window(
             buf
         });
 
-        let mut cancelled = false;
-        let wait_status = loop {
-            match contained.child.try_wait() {
-                Ok(Some(st)) => {
-                    // Normal child exit: wait briefly for stdout/stderr EOF. If a stray
-                    // descendant inherited the pipes and holds them open (or Ctrl+C arrived),
-                    // terminate the entire process tree BEFORE joining reader threads.
-                    let deadline = std::time::Instant::now() + PIPE_EOF_GRACE_AFTER_EXIT;
-                    loop {
-                        let both_done = wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
-                        if both_done {
-                            break;
-                        }
-                        if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
-                            cancelled = true;
-                            contained.terminate_tree();
-                            break;
-                        }
-                        let now = std::time::Instant::now();
-                        if now >= deadline {
-                            contained.terminate_tree();
-                            break;
-                        }
-                        let remaining = deadline.saturating_duration_since(now);
-                        if let Ok(state) = wake_pair.0.lock()
-                            && !state.both_done()
-                        {
-                            let _ = wake_pair
-                                .1
-                                .wait_timeout(state, remaining.min(Duration::from_millis(25)));
-                        }
-                    }
-                    break Ok(st);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    contained.terminate_tree();
-                    let _ = contained.child.wait();
-                    break Err(format!("Failed waiting for velo-runner: {err}"));
-                }
-            }
-            if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
-                cancelled = true;
-                // Terminate the entire process tree and reap the child BEFORE joining pipe
-                // reader threads so descendants holding inherited stdout/stderr pipes cannot hang.
-                contained.terminate_tree();
-                break contained
-                    .child
-                    .wait()
-                    .map_err(|err| format!("Failed reaping cancelled velo-runner: {err}"));
-            }
-            let (lock, cv) = &*wake_pair;
-            if let Ok(state) = lock.lock()
-                && !state.both_done()
-            {
-                let _ = cv.wait_timeout(state, Duration::from_millis(25));
-            }
-        };
+        let (wait_status, cancelled) = contained.wait_pipes_or_cancel(&wake_pair);
 
         let stdout_bytes = out_handle.join().unwrap_or_default();
         let stderr_bytes = err_handle.join().unwrap_or_default();
-        (wait_status, stdout_bytes, stderr_bytes, cancelled)
+        let final_status = match wait_status {
+            Ok(Some(st)) => Ok(st),
+            Ok(None) => contained
+                .child
+                .wait()
+                .map_err(|err| format!("Failed reaping velo-runner: {err}")),
+            Err(err) => Err(err),
+        };
+        (final_status, stdout_bytes, stderr_bytes, cancelled)
     });
 
     if was_cancelled || OPT_CANCELLED.load(AtomicOrdering::Acquire) {
@@ -1339,12 +1479,12 @@ fn spawn_and_collect_window(
             if payload.summary.frames == 0 {
                 return Err("window contained zero market frames".to_owned());
             }
-            Ok(metrics_from_runner(
+            metrics_from_runner(
                 &payload.summary,
                 payload.return_stats.as_ref(),
                 spec.shared.balance,
                 window,
-            ))
+            )
         }
         (_, Ok(payload)) => {
             let fault_msg = payload
@@ -2196,6 +2336,20 @@ mod tests {
         let step2_grid = expand_param_grid(&[format!("p={max_minus_1}..{max_s}:2")], 10).unwrap();
         assert_eq!(step2_grid.len(), 1);
         assert_eq!(step2_grid[0]["p"], max_minus_1);
+
+        // Reviewer Round-2 representable one-point grids:
+        let max_small_step =
+            expand_param_grid(&[format!("p={max_s}..{max_s}:0.0000000001")], 10).unwrap();
+        assert_eq!(max_small_step.len(), 1);
+        assert_eq!(max_small_step[0]["p"], max_s);
+
+        let tiny_span_big_step = expand_param_grid(
+            &["p=0..0.0000000000000000000000000001:100000000000".to_owned()],
+            10,
+        )
+        .unwrap();
+        assert_eq!(tiny_span_big_step.len(), 1);
+        assert_eq!(tiny_span_big_step[0]["p"], "0");
     }
 
     #[test]
@@ -2250,8 +2404,29 @@ mod tests {
             peak_drawdown_pct: Some(Decimal::from(25)),
         };
 
-        let metrics_a = metrics_from_runner(&summary_a, Some(&stats_a), Decimal::from(100), window);
-        let metrics_b = metrics_from_runner(&summary_b, Some(&stats_b), Decimal::from(100), window);
+        let metrics_a =
+            metrics_from_runner(&summary_a, Some(&stats_a), Decimal::from(100), window).unwrap();
+        let metrics_b =
+            metrics_from_runner(&summary_b, Some(&stats_b), Decimal::from(100), window).unwrap();
+
+        // Missing peak_drawdown_pct from an incompatible older runner must error instead of falling back.
+        let mut legacy_stats = stats_a.clone();
+        legacy_stats.peak_drawdown_pct = None;
+        let legacy_err =
+            metrics_from_runner(&summary_a, Some(&legacy_stats), Decimal::from(100), window);
+        assert!(
+            legacy_err
+                .as_ref()
+                .is_err_and(|e| e.contains("missing peak_drawdown_pct")),
+            "expected missing peak_drawdown_pct error, got {legacy_err:?}"
+        );
+        let no_stats_err = metrics_from_runner(&summary_a, None, Decimal::from(100), window);
+        assert!(
+            no_stats_err
+                .as_ref()
+                .is_err_and(|e| e.contains("missing peak_drawdown_pct")),
+            "expected missing peak_drawdown_pct error when return_stats is None, got {no_stats_err:?}"
+        );
 
         assert_eq!(metrics_a.max_drawdown_pct, Decimal::from(20));
         assert_eq!(metrics_b.max_drawdown_pct, Decimal::from(25));
