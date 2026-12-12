@@ -103,6 +103,103 @@ pub fn intent_db_path_in(
         .join(format!("velo-{environment}{suffix}.sqlite3")))
 }
 
+/// Resolves `<velo_data_dir>/backups` respecting `VELO_DATA_DIR`.
+pub fn backups_dir() -> io::Result<PathBuf> {
+    let data_dir = velo_data_dir()?;
+    Ok(backups_dir_in(&data_dir))
+}
+
+/// Deterministic helper resolving `<base>/backups`.
+pub fn backups_dir_in(base: &Path) -> PathBuf {
+    base.join("backups")
+}
+
+/// Ensures `<velo_data_dir>/backups` exists with private permissions (`0o700` on Unix).
+pub fn ensure_backups_dir() -> io::Result<PathBuf> {
+    let data_dir = velo_data_dir()?;
+    ensure_backups_dir_in(&data_dir)
+}
+
+/// Ensures `<base>/backups` exists with private permissions (`0o700` on Unix).
+pub fn ensure_backups_dir_in(base: &Path) -> io::Result<PathBuf> {
+    ensure_private_dir(base)?;
+    let dir = backups_dir_in(base);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Returns the deterministic pre-migration backup filename prefix
+/// `velo-<env>[.<namespace_hash>].pre-v` for retention pruning.
+pub fn pre_migration_backup_prefix(
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<String> {
+    let suffix = namespace_suffix(namespace)?;
+    Ok(pre_migration_backup_prefix_for_stem(&format!(
+        "velo-{environment}{suffix}"
+    )))
+}
+
+/// Returns `<stem>.pre-v` matching pre-migration backups for a given database filename stem.
+pub fn pre_migration_backup_prefix_for_stem(stem: &str) -> String {
+    format!("{stem}.pre-v")
+}
+
+/// Returns the deterministic pre-migration backup filename
+/// `velo-<env>[.<namespace_hash>].pre-v<target_version>-<unix_ms>.sqlite3`.
+pub fn pre_migration_backup_filename(
+    environment: Environment,
+    namespace: Option<&str>,
+    target_version: u32,
+    unix_ms: u64,
+) -> io::Result<String> {
+    let suffix = namespace_suffix(namespace)?;
+    Ok(pre_migration_backup_filename_for_stem(
+        &format!("velo-{environment}{suffix}"),
+        target_version,
+        unix_ms,
+    ))
+}
+
+/// Returns `<stem>.pre-v<target_version>-<unix_ms>.sqlite3`.
+pub fn pre_migration_backup_filename_for_stem(
+    stem: &str,
+    target_version: u32,
+    unix_ms: u64,
+) -> String {
+    format!("{stem}.pre-v{target_version}-{unix_ms}.sqlite3")
+}
+
+/// Returns `<velo_data_dir>/backups/velo-<env>[.<namespace_hash>].pre-v<target_version>-<unix_ms>.sqlite3`.
+pub fn pre_migration_backup_path(
+    environment: Environment,
+    target_version: u32,
+    unix_ms: u64,
+) -> io::Result<PathBuf> {
+    let data_dir = velo_data_dir()?;
+    let namespace = current_ipc_namespace()?;
+    pre_migration_backup_path_in(
+        &data_dir,
+        environment,
+        namespace.as_deref(),
+        target_version,
+        unix_ms,
+    )
+}
+
+/// Deterministic helper returning
+/// `<base>/backups/velo-<env>[.<namespace_hash>].pre-v<target_version>-<unix_ms>.sqlite3`.
+pub fn pre_migration_backup_path_in(
+    base: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+    target_version: u32,
+    unix_ms: u64,
+) -> io::Result<PathBuf> {
+    let filename = pre_migration_backup_filename(environment, namespace, target_version, unix_ms)?;
+    Ok(backups_dir_in(base).join(filename))
+}
+
 /// Returns `<velo_data_dir>/logs/velod-<env>[.<namespace_hash>].log`.
 pub fn daemon_log_path(environment: Environment) -> io::Result<PathBuf> {
     let data_dir = velo_data_dir()?;
@@ -534,6 +631,77 @@ mod tests {
 
         assert!(intent_db_path_in(root, Environment::Testnet, Some("../escape")).is_err());
         assert!(daemon_log_path_in(root, Environment::Paper, Some("bad.ns")).is_err());
+    }
+
+    #[test]
+    fn backup_dir_and_pre_migration_filenames_respect_namespace_hashing_and_permissions() {
+        let root = Path::new("/velo-root");
+        assert_eq!(backups_dir_in(root), root.join("backups"));
+
+        let default_name =
+            pre_migration_backup_filename(Environment::Testnet, None, 2, 1_700_000_000_123)
+                .unwrap();
+        assert_eq!(default_name, "velo-testnet.pre-v2-1700000000123.sqlite3");
+        assert!(
+            default_name
+                .starts_with(&pre_migration_backup_prefix(Environment::Testnet, None).unwrap())
+        );
+
+        let expected_hash = namespace_hash("Alpha").unwrap();
+        let alpha_path = pre_migration_backup_path_in(
+            root,
+            Environment::Mainnet,
+            Some("Alpha"),
+            3,
+            1_700_000_000_999,
+        )
+        .unwrap();
+        let lower_path = pre_migration_backup_path_in(
+            root,
+            Environment::Mainnet,
+            Some("alpha"),
+            3,
+            1_700_000_000_999,
+        )
+        .unwrap();
+        assert_eq!(
+            alpha_path,
+            root.join("backups").join(format!(
+                "velo-mainnet.{expected_hash}.pre-v3-1700000000999.sqlite3"
+            ))
+        );
+        assert_ne!(
+            alpha_path.to_string_lossy().to_ascii_lowercase(),
+            lower_path.to_string_lossy().to_ascii_lowercase()
+        );
+        assert!(
+            alpha_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(
+                    &pre_migration_backup_prefix(Environment::Mainnet, Some("Alpha")).unwrap()
+                )
+        );
+        assert!(
+            pre_migration_backup_filename(Environment::Testnet, Some("../escape"), 2, 1).is_err()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("velo-backups-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let backups = ensure_backups_dir_in(&dir).unwrap();
+        assert_eq!(backups, dir.join("backups"));
+        assert!(backups.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&backups).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

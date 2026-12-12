@@ -1,0 +1,892 @@
+//! Stage 03 integration test suite (`step_03`):
+//! 1. Legacy `v1` -> `v2` transparent auto-migration + automatic pre-migration online backup.
+//! 2. Schema downgrade refusal (fail-closed, zero writes).
+//! 3. Migration checksum tamper refusal (fail-closed, zero writes).
+//! 4. Corrupt DB refusal & simulated failing migration atomic rollback + fail-closed backup abort.
+//! 5. Online `backup_to` under active concurrent writes + failed backup preserves existing valid file.
+//! 6. `restore_from_backup` epoch increment, stale WAL/SHM cleanup, corrupt backup rejection,
+//!    `restored_requires_reconcile` latch, and startup reconcile opening-order gating.
+//! 7. End-to-end health visibility (`DaemonInfo` / `velo status` / `query status`) and CLI hygiene
+//!    (no `velo db` subcommand, zero new `velod` flags).
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use nautilus_common::cache::database::CacheDatabaseAdapter;
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_model::{
+    enums::{OrderSide, TimeInForce},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
+    orders::{LimitOrder, Order, OrderAny},
+    types::{Price, Quantity},
+};
+use rusqlite::{Connection, params};
+use rust_decimal::Decimal;
+use tempfile::TempDir;
+use tokio::time::timeout;
+use velo_command::{
+    data_dir::{backups_dir_in, intent_db_path_in, pre_migration_backup_prefix},
+    ipc::{Endpoint, LocalListener, read_frame, write_frame},
+    protocol::{
+        ControlRequest, DaemonInfo, Environment, ExchangeResult, IpcRequest, RecoveryState,
+        RecoveryStatus, Reply, ServiceStatusReport,
+    },
+};
+use velo_engine::{
+    CURRENT_SCHEMA_VERSION, MIGRATIONS, MigrationStep, VeloIntentDatabase,
+    intent_db::deterministic_cloid_hex,
+    migration_checksum,
+    risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+};
+use velo_venues::{OrderDenial, OrderGate};
+
+static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
+
+fn next_namespace(prefix: &str) -> String {
+    format!(
+        "step03-{prefix}-{}-{}",
+        std::process::id(),
+        NEXT_NS.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn velod_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_velod"))
+}
+
+fn velo_bin() -> PathBuf {
+    let name = format!("velo{}", std::env::consts::EXE_SUFFIX);
+    let executable = std::env::var_os("VELO_TEST_CLI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| velod_bin().with_file_name(name));
+    assert!(
+        executable.is_file(),
+        "build velo-cli before running step_03 tests: expected {}",
+        executable.display()
+    );
+    executable
+}
+
+fn sample_limit_order(cid: &str) -> OrderAny {
+    OrderAny::Limit(LimitOrder::new(
+        TraderId::from("TRADER-STEP03"),
+        StrategyId::from("STRAT-STEP03"),
+        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        ClientOrderId::from(cid),
+        OrderSide::Buy,
+        Quantity::from("0.2500"),
+        Price::from("65000.0"),
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+    ))
+}
+
+fn create_legacy_v1_db(path: &Path, account_id: AccountId) -> OrderAny {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+
+    let order = sample_limit_order("VELO-V1-LEGACY-ORDER-1");
+    let cid = order.client_order_id();
+    let cloid = deterministic_cloid_hex(cid);
+    let order_json = serde_json::to_string(&order).unwrap();
+    conn.execute(
+        "INSERT INTO order_intents (
+            account_id, client_order_id, cloid, instrument_id, side, qty, price,
+            order_type, reduce_only, client_id, order_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            account_id.as_str(),
+            cid.as_str(),
+            cloid,
+            "BTC-USD-PERP.HYPERLIQUID",
+            "BUY",
+            "0.2500",
+            Some("65000.0"),
+            "LIMIT",
+            0i64,
+            Some("HYPERLIQUID"),
+            order_json,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![account_id.as_str(), "2500", "10000", 1i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO native_order_attempts (account_id, instrument_id, intent, venue_order_id, rejection, created_at_ms)
+         VALUES (?1, ?2, ?3, NULL, NULL, ?4)",
+        params![
+            account_id.as_str(),
+            "BTC-USD-PERP.HYPERLIQUID",
+            "twap buy 0.5 10m",
+            1_700_000_000_111i64,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO native_order_attempts (account_id, instrument_id, intent, venue_order_id, rejection, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        params![
+            account_id.as_str(),
+            "BTC-USD-PERP.HYPERLIQUID",
+            "twap sell 0.1 5m",
+            "twap-9001",
+            1_700_000_000_222i64,
+        ],
+    )
+    .unwrap();
+    order
+}
+
+fn sqlite_integrity_ok(path: &Path) -> bool {
+    let conn = Connection::open(path).unwrap();
+    let res: String = conn
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .unwrap();
+    res.eq_ignore_ascii_case("ok")
+}
+
+#[test]
+fn scenario_1_legacy_v1_auto_migrates_to_v2_with_pre_migration_backup() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("v1-upgrade");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // First verify fresh 0-byte DB creation does NOT create a spurious pre-migration backup.
+    let fresh_path = intent_db_path_in(data_dir.path(), Environment::Mainnet, Some(&ns)).unwrap();
+    fs::create_dir_all(fresh_path.parent().unwrap()).unwrap();
+    fs::File::create(&fresh_path).unwrap();
+    assert_eq!(fs::metadata(&fresh_path).unwrap().len(), 0);
+    let fresh_db = VeloIntentDatabase::open(&fresh_path, account_id).unwrap();
+    let fresh_health = fresh_db.health_snapshot();
+    assert_eq!(fresh_health.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(fresh_health.expected_schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(fresh_health.integrity_ok);
+    assert!(fresh_health.writable);
+    assert_eq!(fresh_health.owner_epoch, 1);
+    assert!(!fresh_health.restored_requires_reconcile);
+    assert_eq!(fresh_health.last_backup_ms, None);
+    assert!(
+        !backups_dir_in(data_dir.path()).exists(),
+        "fresh 0-byte DB creation must not create spurious pre-migration backups"
+    );
+    drop(fresh_db);
+
+    // Now create a genuine legacy v1 DB (3 original tables, NO schema_migrations/db_meta/nuke_tasks).
+    let legacy_path = intent_db_path_in(data_dir.path(), Environment::Testnet, Some(&ns)).unwrap();
+    let legacy_order = create_legacy_v1_db(&legacy_path, account_id);
+
+    let upgraded = VeloIntentDatabase::open(&legacy_path, account_id).unwrap();
+    let health = upgraded.health_snapshot();
+    assert_eq!(health.schema_version, 2);
+    assert_eq!(health.expected_schema_version, 2);
+    assert!(health.integrity_ok);
+    assert!(health.writable);
+    assert_eq!(health.owner_epoch, 1);
+    assert!(!health.restored_requires_reconcile);
+    assert!(
+        health.last_backup_ms.is_some(),
+        "pre-migration backup timestamp must be recorded in health_snapshot"
+    );
+
+    // All v1 rows preserved verbatim.
+    let intents = upgraded.list_order_intents().unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].client_order_id, legacy_order.client_order_id());
+    assert_eq!(intents[0].qty, "0.2500");
+
+    let risk = upgraded.load_risk_settings().unwrap();
+    assert!(risk.paused);
+    assert_eq!(risk.max_order_notional, Some(Decimal::from(2500)));
+    assert_eq!(risk.max_market_exposure, Some(Decimal::from(10_000)));
+
+    let pending_native = upgraded.pending_native_attempts().unwrap();
+    assert_eq!(pending_native.len(), 1);
+    assert_eq!(pending_native[0].intent, "twap buy 0.5 10m");
+    let known_native = upgraded.known_native_venue_order_ids().unwrap();
+    assert!(known_native.contains("twap-9001"));
+    drop(upgraded);
+
+    // Verify v2 tables (`schema_migrations`, `db_meta`, `nuke_tasks`) and checksums on disk.
+    let raw = Connection::open(&legacy_path).unwrap();
+    let mig_rows: Vec<(u32, String)> = {
+        let mut stmt = raw
+            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        mig_rows,
+        vec![
+            (1, migration_checksum(MIGRATIONS[0].sql)),
+            (2, migration_checksum(MIGRATIONS[1].sql)),
+        ]
+    );
+    let (epoch, restored, last_ms, last_path): (i64, i64, Option<i64>, Option<String>) = raw
+        .query_row(
+            "SELECT owner_epoch, restored_requires_reconcile, last_backup_ms, last_backup_path
+             FROM db_meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(epoch, 1);
+    assert_eq!(restored, 0);
+    assert!(last_ms.is_some());
+    let backup_path = PathBuf::from(last_path.expect("last_backup_path must be recorded"));
+
+    // Verify nuke_tasks schema exists cleanly for PR T2-2.
+    raw.execute(
+        "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json)
+         VALUES ('nuke-1', 'HYPERLIQUID-001', 'pending', 1, 100, 100, '{}')",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    // Verify pre-migration backup lives under <data_dir>/backups with expected prefix & valid SQLite.
+    let backups_dir = backups_dir_in(data_dir.path());
+    assert_eq!(backup_path.parent(), Some(backups_dir.as_path()));
+    let expected_prefix = pre_migration_backup_prefix(Environment::Testnet, Some(&ns)).unwrap();
+    let fname = backup_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        fname.starts_with(&expected_prefix) && fname.ends_with(".sqlite3"),
+        "unexpected pre-migration backup filename: {fname}"
+    );
+    assert!(sqlite_integrity_ok(&backup_path));
+
+    // Backup contains original v1 rows (before v2 upgrade).
+    let backup_conn = Connection::open(&backup_path).unwrap();
+    let backup_intent_count: i64 = backup_conn
+        .query_row("SELECT COUNT(*) FROM order_intents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(backup_intent_count, 1);
+}
+
+#[test]
+fn scenario_2_downgrade_refusal_fails_closed_with_zero_writes() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("future-v99.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+
+    // Stamp version 99 into schema_migrations and switch to DELETE mode so no sidecars exist.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
+             VALUES (99, 'future-checksum-v99', 1700000000999)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let bytes_before = fs::read(&db_path).unwrap();
+    let err = VeloIntentDatabase::open(&db_path, account_id)
+        .expect_err("opening a v99 DB on a v2 binary must fail closed");
+    assert_eq!(err.code(), "db_schema_version_too_new");
+    let msg = err.to_string();
+    assert!(msg.contains("db_schema_version_too_new"), "{msg}");
+    assert!(msg.contains("99"), "{msg}");
+    assert!(msg.contains('2'), "{msg}");
+
+    let bytes_after = fs::read(&db_path).unwrap();
+    assert_eq!(
+        bytes_before, bytes_after,
+        "downgrade refusal must perform ZERO writes to the database file"
+    );
+}
+
+#[test]
+fn scenario_3_checksum_tamper_refusal_fails_closed_with_zero_writes() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("tampered.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = 'tampered-checksum-deadbeef' WHERE version = 2",
+            [],
+        )
+        .unwrap();
+    }
+
+    let bytes_before = fs::read(&db_path).unwrap();
+    let err = VeloIntentDatabase::open(&db_path, account_id)
+        .expect_err("opening a checksum-tampered DB must fail closed");
+    assert_eq!(err.code(), "db_migration_checksum_mismatch");
+    assert!(err.to_string().contains("db_migration_checksum_mismatch"));
+
+    let bytes_after = fs::read(&db_path).unwrap();
+    assert_eq!(
+        bytes_before, bytes_after,
+        "checksum tamper refusal must perform ZERO writes to the database file"
+    );
+}
+
+#[test]
+fn scenario_4_corrupt_db_refusal_and_failed_migration_atomic_rollback() {
+    let dir = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // 4a. Truncated / corrupt SQLite file fails closed on integrity check with zero writes.
+    let corrupt_path = dir.path().join("corrupt.sqlite3");
+    let garbage = b"SQLite format 3\0CORRUPTED-TRUNCATED-HEADER-BYTES-1234567890";
+    fs::write(&corrupt_path, garbage).unwrap();
+    let err = VeloIntentDatabase::open(&corrupt_path, account_id)
+        .expect_err("corrupt SQLite file must fail integrity check");
+    assert_eq!(err.code(), "db_integrity_check_failed");
+    assert_eq!(fs::read(&corrupt_path).unwrap(), garbage);
+
+    // 4b. Fail-closed pre-migration backup: when backup dir is an unwritable non-directory file,
+    //     migration aborts BEFORE mutating the live v1 DB.
+    let v1_path = dir.path().join("v1-rollback.sqlite3");
+    create_legacy_v1_db(&v1_path, account_id);
+    let bad_backup_dir = dir.path().join("not-a-dir");
+    fs::write(&bad_backup_dir, b"blocking-file").unwrap();
+    let v1_bytes_before = fs::read(&v1_path).unwrap();
+    let backup_err =
+        VeloIntentDatabase::open_with_backup_dir(&v1_path, account_id, &bad_backup_dir)
+            .expect_err("failed pre-migration backup must abort migration");
+    assert_eq!(backup_err.code(), "db_pre_migration_backup_failed");
+    assert_eq!(
+        fs::read(&v1_path).unwrap(),
+        v1_bytes_before,
+        "aborted pre-migration backup must leave live DB untouched"
+    );
+
+    // 4c. Simulated failing v2 migration rolls back atomically leaving v1 DB intact.
+    let ok_backup_dir = dir.path().join("backups");
+    let failing_migrations = [
+        MIGRATIONS[0],
+        MigrationStep {
+            version: 2,
+            name: "v2_simulated_failure",
+            sql: "CREATE TABLE partial_should_rollback (id INTEGER PRIMARY KEY);
+                  INSERT INTO partial_should_rollback (id) VALUES (1);
+                  THIS IS INVALID SQL SYNTAX;",
+        },
+    ];
+    let mig_err = VeloIntentDatabase::open_with_migrations_for_test(
+        &v1_path,
+        account_id,
+        Some(&ok_backup_dir),
+        &failing_migrations,
+    )
+    .expect_err("failing migration step must fail closed");
+    assert_eq!(mig_err.code(), "db_migration_failed");
+
+    // Verify atomic rollback: neither partial table nor schema_migrations exists; v1 data intact.
+    {
+        let raw = Connection::open(&v1_path).unwrap();
+        let partial_exists: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('partial_should_rollback', 'schema_migrations')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            partial_exists, 0,
+            "failed migration must roll back atomically"
+        );
+        let intent_count: i64 = raw
+            .query_row("SELECT COUNT(*) FROM order_intents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(intent_count, 1);
+    }
+
+    // Normal open after rollback upgrades cleanly to v2.
+    let recovered = VeloIntentDatabase::open_with_backup_dir(&v1_path, account_id, &ok_backup_dir)
+        .expect("normal open after rolled-back migration must succeed");
+    assert_eq!(recovered.health_snapshot().schema_version, 2);
+    assert_eq!(recovered.list_order_intents().unwrap().len(), 1);
+}
+
+#[test]
+fn scenario_5_online_backup_under_active_writes_and_failed_backup_preserves_existing() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("active.sqlite3");
+    let backup_path = dir.path().join("backups").join("snapshot.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+    // Commit sentinel orders before starting concurrent writes + online backup.
+    for i in 0..25 {
+        db.add_order(
+            &sample_limit_order(&format!("VELO-PRE-BACKUP-{i:03}")),
+            None,
+        )
+        .unwrap();
+    }
+
+    let writer_db = db.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer = thread::spawn(move || {
+        for i in 0..200 {
+            if writer_stop.load(Ordering::Acquire) {
+                break;
+            }
+            writer_db
+                .add_order(
+                    &sample_limit_order(&format!("VELO-CONCURRENT-{i:04}")),
+                    None,
+                )
+                .unwrap();
+            if i % 10 == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    // Run online backup concurrently while active writes are flowing.
+    let receipt = db.backup_to(&backup_path).unwrap();
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+
+    assert_eq!(receipt.backup_path, backup_path);
+    assert_eq!(receipt.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(receipt.bytes > 0);
+    assert!(sqlite_integrity_ok(&backup_path));
+    assert_eq!(
+        db.health_snapshot().last_backup_ms,
+        Some(receipt.created_at_ms)
+    );
+
+    // Verify all 25 pre-backup sentinel rows are present in the backup snapshot.
+    let snap_db = VeloIntentDatabase::open(&backup_path, account_id).unwrap();
+    let snap_intents = snap_db.list_order_intents().unwrap();
+    assert!(
+        snap_intents.len() >= 25,
+        "expected at least 25 committed intents in snapshot, got {}",
+        snap_intents.len()
+    );
+    for i in 0..25 {
+        let expected_cid = ClientOrderId::from(format!("VELO-PRE-BACKUP-{i:03}").as_str());
+        assert!(
+            snap_intents
+                .iter()
+                .any(|r| r.client_order_id == expected_cid),
+            "missing sentinel intent {expected_cid} in online backup"
+        );
+    }
+    drop(snap_db);
+
+    // Trigger a failing backup targeting the SAME valid `backup_path` and assert the prior valid
+    // backup remains byte-for-byte untouched with zero leftover temp files.
+    let valid_bytes_before = fs::read(&backup_path).unwrap();
+    let fail_err = db
+        .backup_to_with_hook_for_test(&backup_path, |_tmp| {
+            Err("simulated post-copy verification failure".into())
+        })
+        .expect_err("injected backup failure must return error");
+    assert_eq!(fail_err.code(), "db_backup_failed");
+    assert_eq!(
+        fs::read(&backup_path).unwrap(),
+        valid_bytes_before,
+        "failed backup must leave existing valid backup file untouched"
+    );
+    let leftover_tmps: Vec<String> = fs::read_dir(backup_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "failed backup must clean up temp files, found: {leftover_tmps:?}"
+    );
+}
+
+#[test]
+fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
+    let dir = TempDir::new().unwrap();
+    let target_path = dir.path().join("live-target.sqlite3");
+    let backup_path = dir.path().join("good-backup.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // 1. Seed live DB at owner_epoch=1, take online backup, then write post-backup order.
+    let db = VeloIntentDatabase::open(&target_path, account_id).unwrap();
+    assert_eq!(db.owner_epoch(), 1);
+    db.add_order(&sample_limit_order("VELO-BEFORE-BACKUP"), None)
+        .unwrap();
+    db.backup_to(&backup_path).unwrap();
+    db.add_order(&sample_limit_order("VELO-AFTER-BACKUP"), None)
+        .unwrap();
+    db.flush_writes().unwrap();
+    drop(db);
+
+    // Simulate active/stale -wal and -shm sidecars sitting alongside target_path.
+    let wal_path = PathBuf::from(format!("{}-wal", target_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", target_path.display()));
+    fs::write(&wal_path, b"stale-wal-bytes-sentinel").unwrap();
+    fs::write(&shm_path, b"stale-shm-bytes-sentinel").unwrap();
+
+    // 2. Corrupt backup restore must fail closed without damaging target_path or its WAL/SHM.
+    let corrupt_backup = dir.path().join("corrupt-backup.sqlite3");
+    fs::write(&corrupt_backup, b"not-a-valid-sqlite-backup-file").unwrap();
+    let target_bytes_before = fs::read(&target_path).unwrap();
+    let err = VeloIntentDatabase::restore_from_backup(&corrupt_backup, &target_path)
+        .expect_err("corrupt backup restore must fail closed");
+    assert_eq!(err.code(), "db_restore_failed");
+    assert_eq!(fs::read(&target_path).unwrap(), target_bytes_before);
+    assert!(wal_path.exists());
+    assert!(shm_path.exists());
+
+    // 3. Valid restore increments owner_epoch strictly, sets restored_requires_reconcile=1,
+    //    and removes stale -wal / -shm sidecars.
+    let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path).unwrap();
+    assert_eq!(receipt.previous_owner_epoch, 1);
+    assert_eq!(receipt.new_owner_epoch, 2);
+    assert!(receipt.restored_requires_reconcile);
+    assert!(!wal_path.exists(), "stale -wal must be removed on restore");
+    assert!(!shm_path.exists(), "stale -shm must be removed on restore");
+
+    // 4. Reopen restored DB and verify Startup Reconcile Gating on RiskAdmissionGate.
+    let restored_db = VeloIntentDatabase::open(&target_path, account_id).unwrap();
+    assert_eq!(restored_db.owner_epoch(), 2);
+    assert!(restored_db.restored_requires_reconcile());
+    let intents = restored_db.list_order_intents().unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].client_order_id,
+        ClientOrderId::from("VELO-BEFORE-BACKUP")
+    );
+
+    let risk_gate = RiskAdmissionGate::with_database(restored_db.clone()).unwrap();
+    assert_eq!(risk_gate.owner_epoch(), 2);
+    assert!(risk_gate.restored_reconcile_required());
+
+    let opening_gate = OrderGate::new(OrderDenial::RiskPaused);
+    risk_gate.register_opening_gate(opening_gate.clone());
+    assert!(
+        !opening_gate.state().ready,
+        "opening gate must remain closed while restored_requires_reconcile is true"
+    );
+
+    let cache = nautilus_common::cache::Cache::default();
+    let opening_proposal = ProposedRiskOrder {
+        client_order_id: ClientOrderId::from("VELO-OPEN-BLOCKED"),
+        instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        reduce_only: false,
+        notional: Some(Decimal::from(100)),
+    };
+    let blocked_err = risk_gate
+        .admit(&cache, std::slice::from_ref(&opening_proposal))
+        .expect_err("opening orders must be blocked while restored_requires_reconcile is true");
+    assert_eq!(blocked_err.code, "reconciliation_required");
+
+    // `reduce_only` orders remain allowed so operators/strategies can reduce risk.
+    let reduce_proposal = ProposedRiskOrder {
+        client_order_id: ClientOrderId::from("VELO-REDUCE-OK"),
+        instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        reduce_only: true,
+        notional: Some(Decimal::from(100)),
+    };
+    risk_gate
+        .admit(&cache, &[reduce_proposal])
+        .expect("reduce_only orders must stay permitted during post-restore reconciliation");
+
+    // Calling `resume` (`set_paused(false)`) must NOT bypass post-restore reconcile block.
+    risk_gate.set_paused(false, None).unwrap();
+    assert!(!opening_gate.state().ready);
+    assert!(
+        risk_gate
+            .admit(&cache, std::slice::from_ref(&opening_proposal))
+            .is_err()
+    );
+
+    // 5. Completing startup reconciliation clears the flag both in-memory and durably on disk.
+    risk_gate.complete_restored_reconcile().unwrap();
+    assert!(!risk_gate.restored_reconcile_required());
+    assert!(!restored_db.restored_requires_reconcile());
+    assert!(!restored_db.health_snapshot().restored_requires_reconcile);
+    assert!(opening_gate.state().ready);
+    risk_gate
+        .admit(&cache, &[opening_proposal])
+        .expect("opening orders must be admitted after reconciliation clears latch");
+    drop(risk_gate);
+    drop(restored_db);
+
+    // Reopen confirms cleared latch persisted durably, and a second restore bumps epoch 2 -> 3.
+    let reopened = VeloIntentDatabase::open(&target_path, account_id).unwrap();
+    assert_eq!(reopened.owner_epoch(), 2);
+    assert!(!reopened.restored_requires_reconcile());
+    drop(reopened);
+
+    let receipt2 = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path).unwrap();
+    assert_eq!(receipt2.previous_owner_epoch, 2);
+    assert_eq!(receipt2.new_owner_epoch, 3);
+    assert!(receipt2.restored_requires_reconcile);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scenario_7_health_visibility_and_cli_hygiene() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("state").join("velo-testnet.sqlite3");
+    let backup_path = dir.path().join("backups").join("manual.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+    // Seed DB, take backup, restore to get owner_epoch=2 & restored_requires_reconcile=true,
+    // then take a post-restore backup so `last_backup_ms` is populated too.
+    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let _ = db.backup_to(&backup_path).unwrap();
+    drop(db);
+    let _ = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
+    let live_db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let backup_receipt = live_db.backup_to(&backup_path).unwrap();
+    let live_health = live_db.health_snapshot();
+    assert_eq!(live_health.schema_version, 2);
+    assert_eq!(live_health.owner_epoch, 2);
+    assert!(live_health.restored_requires_reconcile);
+    assert_eq!(
+        live_health.last_backup_ms,
+        Some(backup_receipt.created_at_ms)
+    );
+
+    // 7a. `velo status --environment testnet` surfaces DB health via DaemonInfo IPC.
+    let ns = next_namespace("status-health");
+    let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+    let mut listener = LocalListener::bind(&endpoint).unwrap();
+    let served_health = live_health.clone();
+    let server = tokio::spawn(async move {
+        let mut served_daemon_info = false;
+        let mut served_query_status = false;
+        while !served_daemon_info || !served_query_status {
+            let mut stream = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let req: IpcRequest = timeout(Duration::from_secs(5), read_frame(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match req {
+                IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                    let reply = Reply::DaemonInfo {
+                        info: DaemonInfo {
+                            pid: std::process::id(),
+                            environment: Environment::Testnet,
+                            execute_enabled: true,
+                            offline: false,
+                            book_feed: "l2Book".into(),
+                            log_path: None,
+                            max_order_notional: None,
+                            max_market_exposure: None,
+                            max_order_submit_rate: Some("100/00:00:01".into()),
+                            max_order_modify_rate: Some("100/00:00:01".into()),
+                            ws_action_inflight: Some(24),
+                            db_health: Some(served_health.clone()),
+                        },
+                    };
+                    write_frame(&mut stream, &reply).await.unwrap();
+                    served_daemon_info = true;
+                }
+                IpcRequest::Command(cmd_req) => {
+                    assert_eq!(cmd_req.expression, "query status");
+                    let compiled = velo_command::dsl::compile("query status").unwrap();
+                    let reply = Reply::CommandResult {
+                        simulated: false,
+                        result: velo_command::protocol::CommandResult {
+                            command: compiled,
+                            limit: None,
+                            quote: None,
+                            market_estimate: None,
+                            exchange: Some(ExchangeResult::ServiceStatus(ServiceStatusReport {
+                                recovery: RecoveryStatus {
+                                    state: RecoveryState::WaitingForReconciliation,
+                                    pending_count: 0,
+                                    native_unconfirmed_count: 0,
+                                    account_configured: true,
+                                    execution_connected: true,
+                                    last_error: None,
+                                },
+                                db: Some(served_health.clone()),
+                            })),
+                        },
+                    };
+                    write_frame(&mut stream, &reply).await.unwrap();
+                    served_query_status = true;
+                }
+                other => panic!("unexpected IPC request: {other:?}"),
+            }
+        }
+    });
+
+    let data_dir_path = dir.path().to_path_buf();
+    let ns_status = ns.clone();
+    let status_out = tokio::task::spawn_blocking(move || {
+        Command::new(velo_bin())
+            .env("VELO_IPC_NAMESPACE", &ns_status)
+            .env("VELO_DATA_DIR", &data_dir_path)
+            .args(["status", "--environment", "testnet"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        status_out.status.success(),
+        "velo status failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&status_out.stdout),
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_text.contains("v2/v2"), "{status_text}");
+    assert!(status_text.contains("DB Owner Epoch"), "{status_text}");
+    assert!(status_text.contains("DB Integrity"), "{status_text}");
+    assert!(status_text.contains("DB Writable"), "{status_text}");
+    assert!(
+        status_text.contains("DB Restored Reconcile"),
+        "{status_text}"
+    );
+    assert!(
+        status_text.contains(&backup_receipt.created_at_ms.to_string()),
+        "{status_text}"
+    );
+
+    // 7b. `velo --environment testnet query status` renders RecoveryStatus fields + DB health.
+    let data_dir_path = dir.path().to_path_buf();
+    let ns_query = ns.clone();
+    let query_out = tokio::task::spawn_blocking(move || {
+        Command::new(velo_bin())
+            .env("VELO_IPC_NAMESPACE", &ns_query)
+            .env("VELO_DATA_DIR", &data_dir_path)
+            .args(["--environment", "testnet", "query", "status"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        query_out.status.success(),
+        "velo query status failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&query_out.stdout),
+        String::from_utf8_lossy(&query_out.stderr)
+    );
+    let query_text = String::from_utf8_lossy(&query_out.stdout);
+    assert!(
+        query_text.contains("Waiting for reconciliation"),
+        "{query_text}"
+    );
+    assert!(query_text.contains("Account Configured"), "{query_text}");
+    assert!(query_text.contains("Execution Connected"), "{query_text}");
+    assert!(query_text.contains("v2/v2"), "{query_text}");
+    assert!(query_text.contains("DB Owner Epoch"), "{query_text}");
+
+    server.await.unwrap();
+    drop(live_db);
+
+    // 7b-2. In-memory paper LiveNodeHost reports `db_health() == None` and `service_status().db == None`.
+    {
+        let registry = velo_venues::VenueRegistry::with_defaults();
+        let venue = registry.default_venue();
+        let paper_host = velod::live_host::LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-STEP03-PAPER"),
+            venue,
+            nautilus_model::types::Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(paper_host.ctx.db_health(), None);
+        assert_eq!(paper_host.ctx.service_status().db, None);
+        assert_eq!(paper_host.ctx.owner_epoch(), 1);
+    }
+
+    // 7c. CLI hygiene: `velo --help` has NO `db` subcommand; `velod --help` has ZERO new flags.
+    let velo_help = Command::new(velo_bin())
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(velo_help.status.success());
+    let velo_help_text = String::from_utf8_lossy(&velo_help.stdout);
+    assert!(
+        !velo_help_text.contains("velo db"),
+        "velo --help must NOT expose a `velo db` subcommand:\n{velo_help_text}"
+    );
+    assert!(velo_help_text.contains("velo start"), "{velo_help_text}");
+    assert!(velo_help_text.contains("velo stop"), "{velo_help_text}");
+    assert!(velo_help_text.contains("velo status"), "{velo_help_text}");
+
+    let velod_help = Command::new(velod_bin())
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(velod_help.status.success());
+    let velod_help_text = String::from_utf8_lossy(&velod_help.stdout);
+    let allowed_flags = [
+        "--environment",
+        "--offline",
+        "--execute",
+        "--ws-action-inflight",
+        "--max-order-submit-rate",
+        "--max-order-modify-rate",
+        "--book-feed",
+        "--max-order-notional",
+        "--max-market-exposure",
+        "--clear-risk-limits",
+        "--shutdown-on-stdin-eof",
+        "--help",
+        "--version",
+    ];
+    for token in velod_help_text.split_whitespace() {
+        if token.starts_with("--") {
+            let flag = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            assert!(
+                allowed_flags.contains(&flag),
+                "unexpected new CLI flag {flag:?} in velod --help:\n{velod_help_text}"
+            );
+        }
+    }
+}

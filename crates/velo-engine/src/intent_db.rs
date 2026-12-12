@@ -18,15 +18,18 @@
 //!   3. `native_order_attempts`
 
 use std::{
-    fmt,
+    collections::HashSet,
+    ffi::OsStr,
+    fmt::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ahash::AHashMap;
@@ -52,14 +55,310 @@ use nautilus_model::{
     position::Position,
     types::{Currency, Money},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
+};
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 use ustr::Ustr;
+use velo_command::data_dir::{
+    backups_dir_in, ensure_private_dir, ensure_private_file,
+    pre_migration_backup_filename_for_stem, pre_migration_backup_prefix_for_stem,
+};
+pub use velo_command::protocol::DbHealthSummary;
 use velo_venues::{IntentPersistenceFence, IntentPersistenceWriter, derive_cloid_hex};
 
 const MAX_WRITE_BATCH_OPS: usize = 64;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
 const CHECKPOINT_COMMIT_THRESHOLD: u64 = 256;
+/// Number of most recent pre-migration backups retained per database stem.
+pub const PRE_MIGRATION_BACKUP_RETENTION: usize = 10;
+
+/// Current SQLite intent database schema version supported by this binary.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+/// Declarative SQLite schema migration step with a deterministic SHA-256 checksum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationStep {
+    pub version: u32,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+const V1_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS order_intents (
+    account_id TEXT NOT NULL,
+    client_order_id TEXT NOT NULL,
+    cloid TEXT NOT NULL,
+    instrument_id TEXT NOT NULL,
+    side TEXT NOT NULL,
+    qty TEXT NOT NULL,
+    price TEXT,
+    order_type TEXT NOT NULL,
+    reduce_only INTEGER NOT NULL,
+    client_id TEXT,
+    order_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, client_order_id)
+);
+CREATE INDEX IF NOT EXISTS idx_order_intents_account_cloid
+    ON order_intents (account_id, cloid COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS account_risk_settings (
+    account_id TEXT PRIMARY KEY,
+    max_order_notional TEXT,
+    max_market_exposure TEXT,
+    paused INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS native_order_attempts (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    instrument_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    venue_order_id TEXT,
+    rejection TEXT,
+    created_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_native_attempts_pending
+    ON native_order_attempts (account_id, sequence)
+    WHERE venue_order_id IS NULL AND rejection IS NULL;";
+
+const V2_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    checksum TEXT NOT NULL,
+    applied_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS db_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    owner_epoch INTEGER NOT NULL DEFAULT 1,
+    restored_requires_reconcile INTEGER NOT NULL DEFAULT 0,
+    last_backup_ms INTEGER,
+    last_backup_path TEXT
+);
+INSERT OR IGNORE INTO db_meta (id, owner_epoch, restored_requires_reconcile)
+VALUES (1, 1, 0);
+CREATE TABLE IF NOT EXISTS nuke_tasks (
+    task_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    force_close_all INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    report_json TEXT
+);";
+
+/// Ordered schema migrations from `v1` baseline through [`CURRENT_SCHEMA_VERSION`].
+pub const MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        version: 1,
+        name: "v1_baseline_intent_tables",
+        sql: V1_SCHEMA_SQL,
+    },
+    MigrationStep {
+        version: 2,
+        name: "v2_migrations_meta_and_nuke_tasks",
+        sql: V2_SCHEMA_SQL,
+    },
+];
+
+/// Computes the deterministic lowercase 64-hex SHA-256 checksum for a migration SQL script.
+#[must_use]
+pub fn migration_checksum(sql: &str) -> String {
+    let digest = Sha256::digest(sql.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Structured fail-closed error type for [`VeloIntentDatabase`] open, migration, backup, and restore.
+#[derive(Debug)]
+pub enum IntentDbError {
+    IntegrityCheckFailed {
+        path: PathBuf,
+        detail: String,
+    },
+    SchemaVersionTooNew {
+        db_version: u32,
+        binary_version: u32,
+    },
+    MigrationChecksumMismatch {
+        version: u32,
+        expected: String,
+        actual: String,
+    },
+    PreMigrationBackupFailed {
+        source_path: PathBuf,
+        backup_path: Option<PathBuf>,
+        detail: String,
+    },
+    MigrationFailed {
+        version: u32,
+        detail: String,
+    },
+    BackupFailed {
+        dest_path: PathBuf,
+        detail: String,
+    },
+    RestoreFailed {
+        backup_path: PathBuf,
+        target_path: PathBuf,
+        detail: String,
+    },
+    WalRequired {
+        mode: String,
+    },
+    WriterStopped {
+        context: &'static str,
+    },
+    Io {
+        context: String,
+        source: io::Error,
+    },
+    Sqlite {
+        context: String,
+        source: rusqlite::Error,
+    },
+}
+
+impl IntentDbError {
+    /// Returns the stable machine-readable error code for this database failure.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::IntegrityCheckFailed { .. } => "db_integrity_check_failed",
+            Self::SchemaVersionTooNew { .. } => "db_schema_version_too_new",
+            Self::MigrationChecksumMismatch { .. } => "db_migration_checksum_mismatch",
+            Self::PreMigrationBackupFailed { .. } => "db_pre_migration_backup_failed",
+            Self::MigrationFailed { .. } => "db_migration_failed",
+            Self::BackupFailed { .. } => "db_backup_failed",
+            Self::RestoreFailed { .. } => "db_restore_failed",
+            Self::WalRequired { .. } => "db_wal_required",
+            Self::WriterStopped { .. } => "db_writer_stopped",
+            Self::Io { .. } => "db_io_error",
+            Self::Sqlite { .. } => "db_sqlite_error",
+        }
+    }
+}
+
+impl fmt::Display for IntentDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IntegrityCheckFailed { path, detail } => write!(
+                f,
+                "{}: SQLite integrity check failed for '{}': {detail}",
+                self.code(),
+                path.display()
+            ),
+            Self::SchemaVersionTooNew {
+                db_version,
+                binary_version,
+            } => write!(
+                f,
+                "{}: database schema version v{db_version} is newer than binary schema version v{binary_version}; refusing downgrade",
+                self.code()
+            ),
+            Self::MigrationChecksumMismatch {
+                version,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{}: migration v{version} checksum mismatch (expected {expected}, found {actual})",
+                self.code()
+            ),
+            Self::PreMigrationBackupFailed {
+                source_path,
+                backup_path,
+                detail,
+            } => match backup_path {
+                Some(dst) => write!(
+                    f,
+                    "{}: failed to create pre-migration backup of '{}' at '{}': {detail}",
+                    self.code(),
+                    source_path.display(),
+                    dst.display()
+                ),
+                None => write!(
+                    f,
+                    "{}: failed to create pre-migration backup of '{}': {detail}",
+                    self.code(),
+                    source_path.display()
+                ),
+            },
+            Self::MigrationFailed { version, detail } => write!(
+                f,
+                "{}: schema migration to v{version} failed and was rolled back atomically: {detail}",
+                self.code()
+            ),
+            Self::BackupFailed { dest_path, detail } => write!(
+                f,
+                "{}: online SQLite backup to '{}' failed: {detail}",
+                self.code(),
+                dest_path.display()
+            ),
+            Self::RestoreFailed {
+                backup_path,
+                target_path,
+                detail,
+            } => write!(
+                f,
+                "{}: failed to restore '{}' from backup '{}': {detail}",
+                self.code(),
+                target_path.display(),
+                backup_path.display()
+            ),
+            Self::WalRequired { mode } => write!(
+                f,
+                "{}: SQLite WAL mode is required for VeloIntentDatabase, got {mode}",
+                self.code()
+            ),
+            Self::WriterStopped { context } => {
+                write!(
+                    f,
+                    "{}: VeloIntentDatabase writer stopped ({context})",
+                    self.code()
+                )
+            }
+            Self::Io { context, source } => {
+                write!(f, "{}: {context}: {source}", self.code())
+            }
+            Self::Sqlite { context, source } => {
+                write!(f, "{}: {context}: {source}", self.code())
+            }
+        }
+    }
+}
+
+impl std::error::Error for IntentDbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Sqlite { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Receipt returned after an integrity-verified online SQLite backup completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbBackupReceipt {
+    pub backup_path: PathBuf,
+    pub schema_version: u32,
+    pub created_at_ms: u64,
+    pub bytes: u64,
+}
+
+/// Receipt returned after a validated atomic restore into a target SQLite path completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbRestoreReceipt {
+    pub target_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub schema_version: u32,
+    pub previous_owner_epoch: u64,
+    pub new_owner_epoch: u64,
+    pub restored_requires_reconcile: bool,
+}
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted account-level risk limits and pause flag (`account_risk_settings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,6 +440,14 @@ enum DbCommand {
         seq: u64,
         sequence: i64,
         reason: String,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    RecordBackupMeta {
+        ts_ms: u64,
+        backup_path: String,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
+    ClearRestoredReconcile {
         reply: SyncSender<anyhow::Result<()>>,
     },
     // FIFO-ordered reads (automatically flush all prior writes before reading)
@@ -247,6 +554,35 @@ impl Drop for OrderListStageGuard {
     }
 }
 
+struct DbHealthState {
+    schema_version: u32,
+    expected_schema_version: u32,
+    integrity_ok: bool,
+    writable: AtomicBool,
+    owner_epoch: AtomicU64,
+    restored_requires_reconcile: AtomicBool,
+    last_backup_ms: Mutex<Option<u64>>,
+    db_path: String,
+}
+
+impl DbHealthState {
+    fn snapshot(&self) -> DbHealthSummary {
+        DbHealthSummary {
+            schema_version: self.schema_version,
+            expected_schema_version: self.expected_schema_version,
+            integrity_ok: self.integrity_ok,
+            writable: self.writable.load(Ordering::Acquire),
+            owner_epoch: self.owner_epoch.load(Ordering::Acquire),
+            restored_requires_reconcile: self.restored_requires_reconcile.load(Ordering::Acquire),
+            last_backup_ms: *self
+                .last_backup_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            db_path: self.db_path.clone(),
+        }
+    }
+}
+
 struct IntentDbInner {
     path: PathBuf,
     account_id: AccountId,
@@ -255,6 +591,7 @@ struct IntentDbInner {
     fence: IntentPersistenceFence,
     write_count: Arc<AtomicU64>,
     committed_write_count: Arc<AtomicU64>,
+    health: Arc<DbHealthState>,
     checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     checkpoint_thread: Mutex<Option<JoinHandle<()>>>,
@@ -313,139 +650,193 @@ impl fmt::Debug for VeloIntentDatabase {
 impl VeloIntentDatabase {
     /// Opens or creates the SQLite WAL database at `path`, scoped to `account_id`.
     ///
-    /// Disables inline auto-checkpoint (`PRAGMA wal_autocheckpoint = 0`) on the hot write path
-    /// and spawns:
-    /// 1. A dedicated FIFO background SQLite writer thread supporting ordered batched commits.
-    /// 2. A dedicated background WAL checkpointer thread (for file-backed databases) executing
-    ///    periodic `PRAGMA wal_checkpoint(PASSIVE)`.
+    /// Performs strict fail-closed startup guards before mutating disk:
+    /// 1. `PRAGMA integrity_check(1)` on existing databases.
+    /// 2. Schema downgrade refusal (`db_schema_version_too_new`) and checksum tamper refusal
+    ///    (`db_migration_checksum_mismatch`) on read-only handles with zero writes.
+    /// 3. Automatic integrity-verified pre-migration online backup under `<velo_data_dir>/backups`
+    ///    whenever upgrading an existing database (`v1 -> v2`, etc.).
+    /// 4. Atomic `BEGIN IMMEDIATE` schema migration transaction before enabling WAL mode and
+    ///    spawning the dedicated FIFO background writer and `PASSIVE` checkpointer threads.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database cannot be opened, WAL mode cannot be enabled, or
-    /// schema creation fails.
-    pub fn open(path: &Path, account_id: AccountId) -> anyhow::Result<Self> {
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+    /// Returns a structured [`IntentDbError`] if integrity, downgrade, checksum, pre-migration
+    /// backup, migration, or WAL setup fails.
+    pub fn open(path: &Path, account_id: AccountId) -> Result<Self, IntentDbError> {
+        Self::open_internal(path, account_id, None, MIGRATIONS)
+    }
+
+    /// Opens or creates the SQLite WAL database at `path`, directing automatic pre-migration
+    /// backups into `backup_dir` (useful in isolated tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`IntentDbError`] on guard, backup, migration, or SQLite failure.
+    pub fn open_with_backup_dir(
+        path: &Path,
+        account_id: AccountId,
+        backup_dir: &Path,
+    ) -> Result<Self, IntentDbError> {
+        Self::open_internal(path, account_id, Some(backup_dir), MIGRATIONS)
+    }
+
+    /// Opens or creates the SQLite WAL database with a custom migration table so integration
+    /// tests can deterministically verify atomic rollback on a failing migration step.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`IntentDbError`] if validation, backup, or any migration step fails.
+    #[doc(hidden)]
+    pub fn open_with_migrations_for_test(
+        path: &Path,
+        account_id: AccountId,
+        backup_dir: Option<&Path>,
+        migrations: &[MigrationStep],
+    ) -> Result<Self, IntentDbError> {
+        Self::open_internal(path, account_id, backup_dir, migrations)
+    }
+
+    fn open_internal(
+        path: &Path,
+        account_id: AccountId,
+        explicit_backup_dir: Option<&Path>,
+        migrations: &[MigrationStep],
+    ) -> Result<Self, IntentDbError> {
         let is_memory = path.to_string_lossy() == ":memory:";
-        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        let target_version = migrations
+            .iter()
+            .map(|step| step.version)
+            .max()
+            .unwrap_or(CURRENT_SCHEMA_VERSION);
+
+        // 1. Fail-closed read-only inspection on existing non-empty database files BEFORE any
+        //    write-capable open or WAL PRAGMA mutation so downgrade/tamper/corrupt files stay
+        //    byte-for-byte untouched.
+        let detected_version = if is_memory {
+            0
+        } else {
+            inspect_existing_db_readonly(path, migrations, target_version)?
+        };
+
+        // 2. Automatic fail-closed pre-migration online backup for existing databases that need
+        //    schema upgrade (fresh/empty DBs do not produce spurious backups).
+        let pre_migration_backup =
+            if !is_memory && detected_version > 0 && detected_version < target_version {
+                let backup_dir = explicit_backup_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| default_backup_dir_for_db(path));
+                let receipt = create_pre_migration_backup(path, &backup_dir, target_version)?;
+                Some(receipt)
+            } else {
+                None
+            };
+
+        // 3. Open read-write and apply pending migrations atomically in one BEGIN IMMEDIATE tx
+        //    before enabling WAL mode so a rolled-back migration leaves the source file clean.
+        let mut conn = Connection::open(path).map_err(|source| IntentDbError::Sqlite {
+            context: format!("failed to open SQLite database '{}'", path.display()),
+            source,
+        })?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to configure SQLite busy_timeout".into(),
+                source,
+            })?;
+
+        let meta = apply_migrations_and_load_meta(
+            &mut conn,
+            account_id,
+            detected_version,
+            target_version,
+            migrations,
+            pre_migration_backup.as_ref(),
+        )?;
+
+        // 4. Configure WAL mode and zero-hot-path-checkpoint pragmas after migration succeeds.
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to query SQLite journal_mode".into(),
+                source,
+            })?;
         if !mode.eq_ignore_ascii_case("wal") {
-            let updated: String =
-                conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+            let updated: String = conn
+                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+                .map_err(|source| IntentDbError::Sqlite {
+                    context: "failed to enable SQLite WAL mode".into(),
+                    source,
+                })?;
             if !updated.eq_ignore_ascii_case("wal") && !is_memory {
-                anyhow::bail!("SQLite WAL mode is required for VeloIntentDatabase, got {updated}");
+                return Err(IntentDbError::WalRequired { mode: updated });
             }
         }
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to set SQLite synchronous=NORMAL".into(),
+                source,
+            })?;
         // Disable inline auto-checkpoint on the write path so hot order commits never stall
         // with multi-millisecond WAL flush spikes; periodic PASSIVE checkpoints run on a
         // dedicated background thread.
-        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS order_intents (
-                account_id TEXT NOT NULL,
-                client_order_id TEXT NOT NULL,
-                cloid TEXT NOT NULL,
-                instrument_id TEXT NOT NULL,
-                side TEXT NOT NULL,
-                qty TEXT NOT NULL,
-                price TEXT,
-                order_type TEXT NOT NULL,
-                reduce_only INTEGER NOT NULL,
-                client_id TEXT,
-                order_json TEXT NOT NULL,
-                PRIMARY KEY (account_id, client_order_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_order_intents_account_cloid
-                ON order_intents (account_id, cloid COLLATE NOCASE);
-            CREATE TABLE IF NOT EXISTS account_risk_settings (
-                account_id TEXT PRIMARY KEY,
-                max_order_notional TEXT,
-                max_market_exposure TEXT,
-                paused INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS native_order_attempts (
-                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_id TEXT NOT NULL,
-                instrument_id TEXT NOT NULL,
-                intent TEXT NOT NULL,
-                venue_order_id TEXT,
-                rejection TEXT,
-                created_at_ms INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_native_attempts_pending
-                ON native_order_attempts (account_id, sequence)
-                WHERE venue_order_id IS NULL AND rejection IS NULL;",
-        )?;
-        // Backfill `created_at_ms` column on existing SQLite DBs created before it existed.
-        let has_created_at_ms: bool = {
-            let mut stmt = tx.prepare("PRAGMA table_info(native_order_attempts)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
-            for col in cols {
-                if col? == "created_at_ms" {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_created_at_ms {
-            tx.execute(
-                "ALTER TABLE native_order_attempts ADD COLUMN created_at_ms INTEGER",
-                [],
-            )?;
-        }
-        // Transparently backfill any legacy rows whose cloid used an older derivation
-        // so restart reconciliation by cloid stays 100% consistent with the wire adapter.
-        let mut stale_rows: Vec<(String, String)> = Vec::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT client_order_id, cloid FROM order_intents WHERE account_id = ?1",
-            )?;
-            let rows = stmt.query_map(params![account_id.as_str()], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        conn.pragma_update(None, "wal_autocheckpoint", 0)
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to set SQLite wal_autocheckpoint=0".into(),
+                source,
             })?;
-            for row in rows {
-                let (cid, existing_cloid) = row?;
-                let canonical = derive_cloid_hex(ClientOrderId::from(cid.as_str()));
-                if !existing_cloid.eq_ignore_ascii_case(&canonical) {
-                    stale_rows.push((cid, canonical));
-                }
-            }
-        }
-        if !stale_rows.is_empty() {
-            let mut update = tx.prepare(
-                "UPDATE order_intents SET cloid = ?1 WHERE account_id = ?2 AND client_order_id = ?3",
-            )?;
-            for (cid, canonical) in stale_rows {
-                update.execute(params![canonical, account_id.as_str(), cid])?;
-            }
-        }
-        tx.commit()?;
 
         let (fence, fence_writer) = IntentPersistenceFence::new();
         let write_count = Arc::new(AtomicU64::new(0));
         let committed_write_count = Arc::new(AtomicU64::new(0));
+        let health = Arc::new(DbHealthState {
+            schema_version: target_version,
+            expected_schema_version: CURRENT_SCHEMA_VERSION,
+            integrity_ok: true,
+            writable: AtomicBool::new(true),
+            owner_epoch: AtomicU64::new(meta.owner_epoch),
+            restored_requires_reconcile: AtomicBool::new(meta.restored_requires_reconcile),
+            last_backup_ms: Mutex::new(meta.last_backup_ms),
+            db_path: path.to_string_lossy().into_owned(),
+        });
 
         let (checkpoint_notifier, checkpoint_thread) = if is_memory {
             (None, None)
         } else {
-            let ckpt_conn = Connection::open(path)?;
-            ckpt_conn.busy_timeout(Duration::from_secs(5))?;
-            ckpt_conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+            let ckpt_conn = Connection::open(path).map_err(|source| IntentDbError::Sqlite {
+                context: format!(
+                    "failed to open SQLite checkpointer for '{}'",
+                    path.display()
+                ),
+                source,
+            })?;
+            ckpt_conn
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(|source| IntentDbError::Sqlite {
+                    context: "failed to configure checkpointer busy_timeout".into(),
+                    source,
+                })?;
+            ckpt_conn
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .map_err(|source| IntentDbError::Sqlite {
+                    context: "failed to configure checkpointer wal_autocheckpoint".into(),
+                    source,
+                })?;
             let notifier = CheckpointNotifier::new();
             let notifier_for_thread = Arc::clone(&notifier);
             let handle = thread::Builder::new()
                 .name("velod-intent-ckpt".to_owned())
-                .spawn(move || run_checkpoint_loop(ckpt_conn, notifier_for_thread))?;
+                .spawn(move || run_checkpoint_loop(ckpt_conn, notifier_for_thread))
+                .map_err(|source| IntentDbError::Io {
+                    context: "failed to spawn velod-intent-ckpt thread".into(),
+                    source,
+                })?;
             (Some(notifier), Some(handle))
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let committed_for_writer = Arc::clone(&committed_write_count);
         let notifier_for_writer = checkpoint_notifier.clone();
+        let health_for_writer = Arc::clone(&health);
         let writer_handle = thread::Builder::new()
             .name("velod-intent-writer".to_owned())
             .spawn(move || {
@@ -457,7 +848,12 @@ impl VeloIntentDatabase {
                     fence_writer,
                     committed_for_writer,
                     notifier_for_writer,
+                    health_for_writer,
                 );
+            })
+            .map_err(|source| IntentDbError::Io {
+                context: "failed to spawn velod-intent-writer thread".into(),
+                source,
             })?;
 
         Ok(Self {
@@ -469,10 +865,328 @@ impl VeloIntentDatabase {
                 fence,
                 write_count,
                 committed_write_count,
+                health,
                 checkpoint_notifier,
                 writer_thread: Mutex::new(Some(writer_handle)),
                 checkpoint_thread: Mutex::new(checkpoint_thread),
             }),
+        })
+    }
+
+    /// Returns a pure in-memory health snapshot (ZERO disk I/O).
+    #[must_use]
+    pub fn health_snapshot(&self) -> DbHealthSummary {
+        self.inner.health.snapshot()
+    }
+
+    /// Returns the persisted monotonic `owner_epoch` from `db_meta` (pure in-memory read).
+    #[must_use]
+    pub fn owner_epoch(&self) -> u64 {
+        self.inner.health.owner_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this database was restored from backup and startup reconciliation
+    /// has not yet cleared the latch (pure in-memory read).
+    #[must_use]
+    pub fn restored_requires_reconcile(&self) -> bool {
+        self.inner
+            .health
+            .restored_requires_reconcile
+            .load(Ordering::Acquire)
+    }
+
+    /// Clears `db_meta.restored_requires_reconcile = 0` durably via the background writer
+    /// and updates the in-memory health cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntentDbError`] if the writer stopped or the SQLite update failed.
+    pub fn clear_restored_reconcile_flag(&self) -> Result<(), IntentDbError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ClearRestoredReconcile { reply })
+            .map_err(|_| IntentDbError::WriterStopped {
+                context: "clear_restored_reconcile_flag",
+            })?;
+        let res = rx.recv().map_err(|_| IntentDbError::WriterStopped {
+            context: "clear_restored_reconcile_flag",
+        })?;
+        res.map_err(|err| IntentDbError::Sqlite {
+            context: format!("failed to clear restored_requires_reconcile: {err}"),
+            source: rusqlite::Error::InvalidQuery,
+        })?;
+        self.inner
+            .health
+            .restored_requires_reconcile
+            .store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Creates an integrity-verified online SQLite backup snapshot at `dest_path`.
+    ///
+    /// Flushes all previously enqueued FIFO writes first, copies the live database via
+    /// `rusqlite::backup::Backup` into a unique temp file alongside `dest_path`, runs
+    /// `PRAGMA integrity_check(1)` and schema verification on the temp copy, syncs to disk
+    /// with private permissions (`0o600` on Unix), and atomically replaces `dest_path` ONLY
+    /// after verification passes. Any failure removes the temp file and leaves any existing
+    /// valid `dest_path` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntentDbError`] if flushing, copying, verification, or replacement fails.
+    pub fn backup_to(&self, dest_path: &Path) -> Result<DbBackupReceipt, IntentDbError> {
+        self.backup_to_inner(dest_path, None::<fn(&Path) -> Result<(), String>>)
+    }
+
+    /// Test hook allowing integration tests to inject a failure after writing the temporary
+    /// backup file and before atomic replacement to prove existing valid backups stay untouched.
+    #[doc(hidden)]
+    pub fn backup_to_with_hook_for_test<F>(
+        &self,
+        dest_path: &Path,
+        post_copy_hook: F,
+    ) -> Result<DbBackupReceipt, IntentDbError>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
+        self.backup_to_inner(dest_path, Some(post_copy_hook))
+    }
+
+    fn backup_to_inner<F>(
+        &self,
+        dest_path: &Path,
+        post_copy_hook: Option<F>,
+    ) -> Result<DbBackupReceipt, IntentDbError>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
+        if self.inner.path.to_string_lossy() == ":memory:" {
+            return Err(IntentDbError::BackupFailed {
+                dest_path: dest_path.to_path_buf(),
+                detail: "cannot create file backup of an in-memory SQLite database".into(),
+            });
+        }
+        // Flush all pending FIFO writes so the snapshot includes every committed intent.
+        self.flush_writes()
+            .map_err(|err| IntentDbError::BackupFailed {
+                dest_path: dest_path.to_path_buf(),
+                detail: format!("failed to flush pending writes before backup: {err}"),
+            })?;
+
+        let schema_version = self.inner.health.schema_version;
+        let bytes = online_backup_file_to_dest(
+            &self.inner.path,
+            dest_path,
+            Some((schema_version, MIGRATIONS)),
+            post_copy_hook,
+        )
+        .map_err(|detail| IntentDbError::BackupFailed {
+            dest_path: dest_path.to_path_buf(),
+            detail,
+        })?;
+
+        let created_at_ms = current_unix_ms();
+        let backup_path_str = dest_path.to_string_lossy().into_owned();
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .send_cmd(DbCommand::RecordBackupMeta {
+                ts_ms: created_at_ms,
+                backup_path: backup_path_str,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+        *self
+            .inner
+            .health
+            .last_backup_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(created_at_ms);
+
+        Ok(DbBackupReceipt {
+            backup_path: dest_path.to_path_buf(),
+            schema_version,
+            created_at_ms,
+            bytes,
+        })
+    }
+
+    /// Validates `backup_path` read-only, stages a migrated copy with strictly incremented
+    /// `owner_epoch` and `restored_requires_reconcile = 1`, verifies integrity, and atomically
+    /// replaces `target_path` while clearing stale `-wal`/`-shm` sidecars.
+    ///
+    /// If any validation or staging step fails, `target_path` and its `-wal`/`-shm` files are
+    /// left completely untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntentDbError::RestoreFailed`] if `backup_path` is missing, corrupt, newer than
+    /// this binary, checksum-tampered, or cannot be staged/replaced cleanly.
+    pub fn restore_from_backup(
+        backup_path: &Path,
+        target_path: &Path,
+    ) -> Result<DbRestoreReceipt, IntentDbError> {
+        let restore_err = |detail: String| IntentDbError::RestoreFailed {
+            backup_path: backup_path.to_path_buf(),
+            target_path: target_path.to_path_buf(),
+            detail,
+        };
+
+        // 1. Validate backup_path exists and is a regular non-symlink file.
+        let backup_meta = fs::symlink_metadata(backup_path)
+            .map_err(|e| restore_err(format!("cannot inspect backup file: {e}")))?;
+        if backup_meta.file_type().is_symlink() || !backup_meta.is_file() {
+            return Err(restore_err(
+                "backup path must be a regular non-symlink file".into(),
+            ));
+        }
+        if backup_meta.len() == 0 {
+            return Err(restore_err("backup file is empty".into()));
+        }
+
+        // Fail-closed read-only integrity + schema version + checksum validation on backup_path.
+        let backup_version =
+            inspect_existing_db_readonly(backup_path, MIGRATIONS, CURRENT_SCHEMA_VERSION)
+                .map_err(|e| restore_err(e.to_string()))?;
+        if backup_version == 0 {
+            return Err(restore_err(
+                "backup file does not contain Velo intent database tables".into(),
+            ));
+        }
+
+        // Validate target_path is not a symlink or directory.
+        match fs::symlink_metadata(target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(restore_err("refusing to restore over a symlink".into()));
+                }
+                if meta.is_dir() {
+                    return Err(restore_err("refusing to restore over a directory".into()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(restore_err(format!("cannot inspect target path: {e}"))),
+        }
+
+        let target_parent = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_private_dir(target_parent)
+            .map_err(|e| restore_err(format!("cannot prepare target directory: {e}")))?;
+
+        // 2. Best-effort read of existing target's owner_epoch (strictly read-only, dropped
+        //    before any file replacement so Windows file handles are released).
+        let target_existing_epoch = read_owner_epoch_readonly_best_effort(target_path);
+
+        // 3. Stage clean copy of backup_path into a unique temp file in target_parent.
+        let staged_path = unique_temp_path(target_parent, target_path, "restore");
+        let mut guard = TempFileGuard::new(staged_path.clone());
+        ensure_private_file(&staged_path)
+            .map_err(|e| restore_err(format!("cannot create staged restore file: {e}")))?;
+
+        let (previous_owner_epoch, new_owner_epoch) = {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let src_conn = Connection::open_with_flags(backup_path, ro_flags)
+                .map_err(|e| restore_err(format!("cannot open backup read-only: {e}")))?;
+            src_conn
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(|e| restore_err(format!("failed to set backup busy_timeout: {e}")))?;
+
+            let mut staged_conn = Connection::open(&staged_path)
+                .map_err(|e| restore_err(format!("cannot open staged restore DB: {e}")))?;
+            staged_conn
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(|e| restore_err(format!("failed to set staged busy_timeout: {e}")))?;
+
+            {
+                let backup = Backup::new(&src_conn, &mut staged_conn)
+                    .map_err(|e| restore_err(format!("SQLite backup init failed: {e}")))?;
+                backup
+                    .run_to_completion(64, Duration::from_millis(5), None)
+                    .map_err(|e| restore_err(format!("SQLite backup copy failed: {e}")))?;
+            }
+            drop(src_conn);
+
+            // Upgrade staged copy to CURRENT_SCHEMA_VERSION if backup was v1.
+            let tx = staged_conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| restore_err(format!("failed to start staged restore tx: {e}")))?;
+            let now_ms = current_unix_ms() as i64;
+            if backup_version < CURRENT_SCHEMA_VERSION {
+                apply_pending_migrations_in_tx(
+                    &tx,
+                    backup_version,
+                    CURRENT_SCHEMA_VERSION,
+                    MIGRATIONS,
+                    now_ms,
+                )
+                .map_err(|e| restore_err(e.to_string()))?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO db_meta (id, owner_epoch, restored_requires_reconcile)
+                 VALUES (1, 1, 0)",
+                [],
+            )
+            .map_err(|e| restore_err(format!("failed to initialize staged db_meta: {e}")))?;
+            let backup_epoch: u64 = tx
+                .query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map(|v| u64::try_from(v).unwrap_or(1))
+                .map_err(|e| restore_err(format!("failed to read staged owner_epoch: {e}")))?;
+            let prev = target_existing_epoch.max(backup_epoch);
+            let next = prev.saturating_add(1);
+            tx.execute(
+                "UPDATE db_meta SET owner_epoch = ?1, restored_requires_reconcile = 1 WHERE id = 1",
+                params![next as i64],
+            )
+            .map_err(|e| restore_err(format!("failed to update staged db_meta: {e}")))?;
+            tx.commit()
+                .map_err(|e| restore_err(format!("failed to commit staged restore tx: {e}")))?;
+
+            // Keep restored image as a clean single-file DELETE-mode SQLite file before move.
+            let _ = staged_conn.pragma_update(None, "journal_mode", "DELETE");
+            verify_integrity_check(&staged_conn, &staged_path)
+                .map_err(|e| restore_err(e.to_string()))?;
+            (prev, next)
+        };
+
+        // Ensure staged copy is synced and private before replacing target_path.
+        remove_sqlite_sidecars(&staged_path);
+        sync_and_secure_file(&staged_path)
+            .map_err(|e| restore_err(format!("failed to sync staged restore file: {e}")))?;
+
+        // 4. Atomically replace target_path first; if rename fails (e.g. target locked),
+        //    original target_path and its -wal/-shm stay 100% intact.
+        fs::rename(&staged_path, target_path)
+            .map_err(|e| restore_err(format!("atomic replace of target DB failed: {e}")))?;
+        guard.disarm();
+
+        // Remove stale WAL/SHM sidecars so reopening target_path never replays old WAL frames.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar_path(target_path, suffix);
+            match fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(restore_err(format!(
+                        "restored target DB but failed to remove stale sidecar '{}': {e}",
+                        sidecar.display()
+                    )));
+                }
+            }
+        }
+        sync_dir_best_effort(target_parent);
+
+        Ok(DbRestoreReceipt {
+            target_path: target_path.to_path_buf(),
+            backup_path: backup_path.to_path_buf(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            previous_owner_epoch,
+            new_owner_epoch,
+            restored_requires_reconcile: true,
         })
     }
 
@@ -832,6 +1546,723 @@ pub fn deterministic_cloid_hex(client_order_id: ClientOrderId) -> String {
     derive_cloid_hex(client_order_id)
 }
 
+struct DbMetaRow {
+    owner_epoch: u64,
+    restored_requires_reconcile: bool,
+    last_backup_ms: Option<u64>,
+}
+
+struct PreMigrationBackupInfo {
+    path: PathBuf,
+    ts_ms: u64,
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+            remove_sqlite_sidecars(&self.path);
+        }
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn sqlite_sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_sqlite_sidecars(base: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(sqlite_sidecar_path(base, suffix));
+    }
+}
+
+fn unique_temp_path(parent: &Path, target: &Path, tag: &str) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("velo.sqlite3"));
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{name}.{tag}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn default_backup_dir_for_db(db_path: &Path) -> PathBuf {
+    if let Some(parent) = db_path.parent()
+        && parent.file_name() == Some(OsStr::new("state"))
+        && let Some(data_root) = parent.parent()
+    {
+        return backups_dir_in(data_root);
+    }
+    if let Some(override_dir) = std::env::var_os("VELO_DATA_DIR").filter(|v| !v.is_empty()) {
+        return backups_dir_in(&PathBuf::from(override_dir));
+    }
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups")
+}
+
+fn sync_and_secure_file(path: &Path) -> io::Result<()> {
+    ensure_private_file(path)?;
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(file) = fs::File::open(dir) {
+            let _ = file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn verify_integrity_check(conn: &Connection, path: &Path) -> Result<(), IntentDbError> {
+    let result: String = conn
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .map_err(|err| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+    if !result.eq_ignore_ascii_case("ok") {
+        return Err(IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: result,
+        });
+    }
+    Ok(())
+}
+
+fn list_table_names(conn: &Connection, path: &Path) -> Result<HashSet<String>, IntentDbError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map_err(|err| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|err| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+    let mut names = HashSet::new();
+    for row in rows {
+        names.insert(row.map_err(|err| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?);
+    }
+    Ok(names)
+}
+
+fn inspect_existing_db_readonly(
+    path: &Path,
+    migrations: &[MigrationStep],
+    target_version: u32,
+) -> Result<u32, IntentDbError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(IntentDbError::Io {
+                context: format!("failed to inspect database path '{}'", path.display()),
+                source,
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: "refusing to open symlink as SQLite intent database".into(),
+        });
+    }
+    if !meta.is_file() {
+        return Err(IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: "database path is not a regular file".into(),
+        });
+    }
+    if meta.len() == 0 {
+        return Ok(0);
+    }
+
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, ro_flags).map_err(|err| {
+        IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: format!("failed to open SQLite database read-only: {err}"),
+        }
+    })?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+
+    verify_integrity_check(&conn, path)?;
+    let tables = list_table_names(&conn, path)?;
+
+    if tables.contains("schema_migrations") {
+        let mut stmt = conn
+            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
+            .map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                detail: format!("failed to query schema_migrations: {err}"),
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                detail: format!("failed to read schema_migrations: {err}"),
+            })?;
+
+        let mut recorded: Vec<(u32, String)> = Vec::new();
+        for row in rows {
+            let (raw_ver, checksum) = row.map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                detail: format!("corrupt schema_migrations row: {err}"),
+            })?;
+            let version =
+                u32::try_from(raw_ver).map_err(|_| IntentDbError::MigrationChecksumMismatch {
+                    version: 0,
+                    expected: "positive schema version".into(),
+                    actual: raw_ver.to_string(),
+                })?;
+            recorded.push((version, checksum));
+        }
+
+        if recorded.is_empty() {
+            return Err(IntentDbError::MigrationChecksumMismatch {
+                version: 0,
+                expected: "at least one recorded migration row".into(),
+                actual: "<empty schema_migrations>".into(),
+            });
+        }
+
+        let max_version = recorded.iter().map(|(v, _)| *v).max().unwrap_or(0);
+        if max_version > target_version {
+            return Err(IntentDbError::SchemaVersionTooNew {
+                db_version: max_version,
+                binary_version: target_version,
+            });
+        }
+
+        for (version, actual_checksum) in &recorded {
+            let Some(step) = migrations.iter().find(|m| m.version == *version) else {
+                return Err(IntentDbError::MigrationChecksumMismatch {
+                    version: *version,
+                    expected: "<unknown migration version>".into(),
+                    actual: actual_checksum.clone(),
+                });
+            };
+            let expected = migration_checksum(step.sql);
+            if actual_checksum != &expected {
+                return Err(IntentDbError::MigrationChecksumMismatch {
+                    version: *version,
+                    expected,
+                    actual: actual_checksum.clone(),
+                });
+            }
+        }
+        return Ok(max_version);
+    }
+
+    if tables.contains("order_intents")
+        || tables.contains("account_risk_settings")
+        || tables.contains("native_order_attempts")
+    {
+        return Ok(1);
+    }
+
+    if tables.is_empty() {
+        return Ok(0);
+    }
+
+    Err(IntentDbError::IntegrityCheckFailed {
+        path: path.to_path_buf(),
+        detail: "unrecognized SQLite database schema (missing Velo intent tables)".into(),
+    })
+}
+
+fn read_owner_epoch_readonly_best_effort(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return 0;
+    }
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(path, ro_flags) else {
+        return 0;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    conn.query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .ok()
+    .and_then(|v| u64::try_from(v).ok())
+    .unwrap_or(0)
+}
+
+fn online_backup_file_to_dest<F>(
+    src_path: &Path,
+    dest_path: &Path,
+    expected_schema: Option<(u32, &[MigrationStep])>,
+    post_copy_hook: Option<F>,
+) -> Result<u64, String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    match fs::symlink_metadata(dest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite symlink '{}'",
+                    dest_path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "backup destination '{}' is a directory",
+                    dest_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect destination '{}': {e}",
+                dest_path.display()
+            ));
+        }
+    }
+
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent).map_err(|e| {
+        format!(
+            "failed to prepare backup directory '{}': {e}",
+            parent.display()
+        )
+    })?;
+
+    let temp_path = unique_temp_path(parent, dest_path, "backup");
+    let mut guard = TempFileGuard::new(temp_path.clone());
+    ensure_private_file(&temp_path)
+        .map_err(|e| format!("failed to create temporary backup file: {e}"))?;
+
+    {
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let src_conn = Connection::open_with_flags(src_path, ro_flags)
+            .map_err(|e| format!("failed to open source DB read-only: {e}"))?;
+        src_conn
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("failed to configure source DB busy_timeout: {e}"))?;
+
+        let mut dst_conn = Connection::open(&temp_path)
+            .map_err(|e| format!("failed to open temporary backup DB: {e}"))?;
+        dst_conn
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("failed to configure temporary backup busy_timeout: {e}"))?;
+
+        {
+            let backup = Backup::new(&src_conn, &mut dst_conn)
+                .map_err(|e| format!("failed to initialize SQLite online backup: {e}"))?;
+            backup
+                .run_to_completion(64, Duration::from_millis(5), None)
+                .map_err(|e| format!("SQLite online backup transfer failed: {e}"))?;
+        }
+        drop(src_conn);
+
+        verify_integrity_check(&dst_conn, &temp_path).map_err(|e| e.to_string())?;
+        if let Some((expected_ver, migrations)) = expected_schema {
+            let ver = inspect_connection_schema_version(&dst_conn, migrations)?;
+            if ver != expected_ver {
+                return Err(format!(
+                    "backup schema version mismatch: expected v{expected_ver}, got v{ver}"
+                ));
+            }
+        }
+    }
+
+    remove_sqlite_sidecars(&temp_path);
+    sync_and_secure_file(&temp_path)
+        .map_err(|e| format!("failed to sync temporary backup file: {e}"))?;
+
+    if let Some(hook) = post_copy_hook {
+        hook(&temp_path)?;
+    }
+
+    let bytes = fs::metadata(&temp_path)
+        .map_err(|e| format!("failed to stat temporary backup file: {e}"))?
+        .len();
+
+    fs::rename(&temp_path, dest_path)
+        .map_err(|e| format!("failed to atomically install backup file: {e}"))?;
+    guard.disarm();
+    sync_dir_best_effort(parent);
+    Ok(bytes)
+}
+
+fn inspect_connection_schema_version(
+    conn: &Connection,
+    migrations: &[MigrationStep],
+) -> Result<u32, String> {
+    let mut stmt = conn
+        .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
+        .map_err(|e| format!("failed to query schema_migrations in backup: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("failed to read schema_migrations in backup: {e}"))?;
+    let mut max_ver = 0u32;
+    for row in rows {
+        let (raw_ver, actual_checksum) =
+            row.map_err(|e| format!("invalid schema_migrations row in backup: {e}"))?;
+        let ver = u32::try_from(raw_ver)
+            .map_err(|_| format!("invalid schema version {raw_ver} in backup"))?;
+        let step = migrations
+            .iter()
+            .find(|m| m.version == ver)
+            .ok_or_else(|| format!("unknown migration version v{ver} in backup"))?;
+        let expected = migration_checksum(step.sql);
+        if actual_checksum != expected {
+            return Err(format!("backup migration v{ver} checksum mismatch"));
+        }
+        max_ver = max_ver.max(ver);
+    }
+    Ok(max_ver)
+}
+
+fn create_pre_migration_backup(
+    src_path: &Path,
+    backup_dir: &Path,
+    target_version: u32,
+) -> Result<PreMigrationBackupInfo, IntentDbError> {
+    ensure_private_dir(backup_dir).map_err(|err| IntentDbError::PreMigrationBackupFailed {
+        source_path: src_path.to_path_buf(),
+        backup_path: Some(backup_dir.to_path_buf()),
+        detail: format!("failed to prepare backup directory: {err}"),
+    })?;
+
+    let stem = src_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "velo-intent".to_owned());
+
+    let mut ts_ms = current_unix_ms();
+    let dest_path = loop {
+        let candidate = backup_dir.join(pre_migration_backup_filename_for_stem(
+            &stem,
+            target_version,
+            ts_ms,
+        ));
+        if !candidate.exists() {
+            break candidate;
+        }
+        ts_ms = ts_ms.saturating_add(1);
+    };
+
+    online_backup_file_to_dest(
+        src_path,
+        &dest_path,
+        None,
+        None::<fn(&Path) -> Result<(), String>>,
+    )
+    .map_err(|detail| IntentDbError::PreMigrationBackupFailed {
+        source_path: src_path.to_path_buf(),
+        backup_path: Some(dest_path.clone()),
+        detail,
+    })?;
+
+    prune_pre_migration_backups(
+        backup_dir,
+        &stem,
+        &dest_path,
+        PRE_MIGRATION_BACKUP_RETENTION,
+    );
+
+    Ok(PreMigrationBackupInfo {
+        path: dest_path,
+        ts_ms,
+    })
+}
+
+fn prune_pre_migration_backups(
+    backup_dir: &Path,
+    stem: &str,
+    just_created: &Path,
+    max_keep: usize,
+) {
+    let prefix = pre_migration_backup_prefix_for_stem(stem);
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return;
+    };
+    let mut others: Vec<(u64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == just_created {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".sqlite3") {
+            continue;
+        }
+        let ts = parse_pre_migration_backup_ts(&name).unwrap_or(0);
+        others.push((ts, name, path));
+    }
+    // Keep the newest `max_keep - 1` older backups alongside `just_created`.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let keep_old = max_keep.saturating_sub(1);
+    for (_, _, stale_path) in others.into_iter().skip(keep_old) {
+        let _ = fs::remove_file(stale_path);
+    }
+}
+
+fn parse_pre_migration_backup_ts(filename: &str) -> Option<u64> {
+    let without_ext = filename.strip_suffix(".sqlite3")?;
+    let (_, ts_str) = without_ext.rsplit_once('-')?;
+    ts_str.parse::<u64>().ok()
+}
+
+fn apply_pending_migrations_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    detected_version: u32,
+    target_version: u32,
+    migrations: &[MigrationStep],
+    now_ms: i64,
+) -> Result<(), IntentDbError> {
+    let mut ordered: Vec<&MigrationStep> = migrations
+        .iter()
+        .filter(|step| step.version <= target_version)
+        .collect();
+    ordered.sort_by_key(|step| step.version);
+
+    if detected_version == 1 {
+        // Backfill `created_at_ms` column on ancient v1 SQLite DBs created before it existed.
+        let has_created_at_ms: bool = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(native_order_attempts)")
+                .map_err(|e| IntentDbError::MigrationFailed {
+                    version: 1,
+                    detail: e.to_string(),
+                })?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| IntentDbError::MigrationFailed {
+                    version: 1,
+                    detail: e.to_string(),
+                })?;
+            let mut found = false;
+            for col in cols {
+                if col.map_err(|e| IntentDbError::MigrationFailed {
+                    version: 1,
+                    detail: e.to_string(),
+                })? == "created_at_ms"
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_created_at_ms {
+            tx.execute(
+                "ALTER TABLE native_order_attempts ADD COLUMN created_at_ms INTEGER",
+                [],
+            )
+            .map_err(|e| IntentDbError::MigrationFailed {
+                version: 1,
+                detail: e.to_string(),
+            })?;
+        }
+    }
+
+    for step in &ordered {
+        if step.version > detected_version {
+            tx.execute_batch(step.sql)
+                .map_err(|e| IntentDbError::MigrationFailed {
+                    version: step.version,
+                    detail: format!("step '{}' failed: {e}", step.name),
+                })?;
+        }
+    }
+
+    if detected_version < target_version {
+        for step in &ordered {
+            let checksum = migration_checksum(step.sql);
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, checksum, applied_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![i64::from(step.version), checksum, now_ms],
+            )
+            .map_err(|e| IntentDbError::MigrationFailed {
+                version: step.version,
+                detail: format!("failed to record schema_migrations entry: {e}"),
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_migrations_and_load_meta(
+    conn: &mut Connection,
+    account_id: AccountId,
+    detected_version: u32,
+    target_version: u32,
+    migrations: &[MigrationStep],
+    pre_migration_backup: Option<&PreMigrationBackupInfo>,
+) -> Result<DbMetaRow, IntentDbError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|source| IntentDbError::Sqlite {
+            context: "failed to begin migration transaction".into(),
+            source,
+        })?;
+
+    let now_ms = current_unix_ms() as i64;
+    if detected_version < target_version {
+        apply_pending_migrations_in_tx(&tx, detected_version, target_version, migrations, now_ms)?;
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO db_meta (id, owner_epoch, restored_requires_reconcile)
+         VALUES (1, 1, 0)",
+        [],
+    )
+    .map_err(|source| IntentDbError::Sqlite {
+        context: "failed to ensure db_meta singleton row".into(),
+        source,
+    })?;
+
+    if let Some(backup) = pre_migration_backup {
+        let backup_path_str = backup.path.to_string_lossy().into_owned();
+        tx.execute(
+            "UPDATE db_meta SET last_backup_ms = ?1, last_backup_path = ?2 WHERE id = 1",
+            params![backup.ts_ms as i64, backup_path_str],
+        )
+        .map_err(|source| IntentDbError::Sqlite {
+            context: "failed to record pre-migration backup metadata".into(),
+            source,
+        })?;
+    }
+
+    // Transparently backfill any legacy rows whose cloid used an older derivation
+    // so restart reconciliation by cloid stays 100% consistent with the wire adapter.
+    let mut stale_rows: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT client_order_id, cloid FROM order_intents WHERE account_id = ?1")
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to query order_intents for cloid backfill".into(),
+                source,
+            })?;
+        let rows = stmt
+            .query_map(params![account_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to scan order_intents for cloid backfill".into(),
+                source,
+            })?;
+        for row in rows {
+            let (cid, existing_cloid) = row.map_err(|source| IntentDbError::Sqlite {
+                context: "failed to read order_intents row".into(),
+                source,
+            })?;
+            let canonical = derive_cloid_hex(ClientOrderId::from(cid.as_str()));
+            if !existing_cloid.eq_ignore_ascii_case(&canonical) {
+                stale_rows.push((cid, canonical));
+            }
+        }
+    }
+    if !stale_rows.is_empty() {
+        let mut update = tx
+            .prepare(
+                "UPDATE order_intents SET cloid = ?1 WHERE account_id = ?2 AND client_order_id = ?3",
+            )
+            .map_err(|source| IntentDbError::Sqlite {
+                context: "failed to prepare cloid backfill update".into(),
+                source,
+            })?;
+        for (cid, canonical) in stale_rows {
+            update
+                .execute(params![canonical, account_id.as_str(), cid])
+                .map_err(|source| IntentDbError::Sqlite {
+                    context: "failed to execute cloid backfill update".into(),
+                    source,
+                })?;
+        }
+    }
+
+    let meta = tx
+        .query_row(
+            "SELECT owner_epoch, restored_requires_reconcile, last_backup_ms
+             FROM db_meta WHERE id = 1",
+            [],
+            |row| {
+                let owner_epoch: i64 = row.get(0)?;
+                let restored: i64 = row.get(1)?;
+                let last_backup_ms: Option<i64> = row.get(2)?;
+                Ok(DbMetaRow {
+                    owner_epoch: u64::try_from(owner_epoch).unwrap_or(1),
+                    restored_requires_reconcile: restored != 0,
+                    last_backup_ms: last_backup_ms.and_then(|v| u64::try_from(v).ok()),
+                })
+            },
+        )
+        .map_err(|source| IntentDbError::Sqlite {
+            context: "failed to read db_meta row".into(),
+            source,
+        })?;
+
+    tx.commit().map_err(|source| IntentDbError::Sqlite {
+        context: "failed to commit migration transaction".into(),
+        source,
+    })?;
+
+    Ok(meta)
+}
+
 fn run_checkpoint_loop(conn: Connection, notifier: Arc<CheckpointNotifier>) {
     loop {
         let waiters = {
@@ -922,6 +2353,7 @@ fn run_writer_loop(
     fence_writer: IntentPersistenceWriter,
     committed_write_count: Arc<AtomicU64>,
     checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
+    health: Arc<DbHealthState>,
 ) {
     let mut pending: Vec<DbCommand> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
     let mut carry_over: Option<DbCommand> = None;
@@ -977,6 +2409,7 @@ fn run_writer_loop(
                     &fence_writer,
                     &committed_write_count,
                     checkpoint_notifier.as_deref(),
+                    Some(&health),
                 ) {
                     pending_async_error = Some(err);
                 }
@@ -997,6 +2430,7 @@ fn run_writer_loop(
                         &committed_write_count,
                         checkpoint_notifier.as_deref(),
                         &mut pending_async_error,
+                        &health,
                     ),
                 }
             }
@@ -1004,6 +2438,7 @@ fn run_writer_loop(
         pending.clear();
     }
 
+    health.writable.store(false, Ordering::Release);
     if !is_memory {
         run_final_checkpoint(&conn);
     }
@@ -1016,6 +2451,7 @@ fn commit_async_batch(
     fence_writer: &IntentPersistenceWriter,
     committed_write_count: &AtomicU64,
     checkpoint_notifier: Option<&CheckpointNotifier>,
+    health: Option<&DbHealthState>,
 ) -> Option<String> {
     let mut min_seq = u64::MAX;
     let mut max_seq = 0u64;
@@ -1029,6 +2465,9 @@ fn commit_async_batch(
     let result = apply_async_ops_in_tx(conn, account_id, ops);
     match result {
         Ok(count) => {
+            if let Some(h) = health {
+                h.writable.store(true, Ordering::Release);
+            }
             committed_write_count.fetch_add(count, Ordering::AcqRel);
             if max_seq > 0 {
                 fence_writer.mark_committed(max_seq);
@@ -1081,6 +2520,11 @@ fn commit_async_batch(
                 }
                 match apply_async_ops_in_tx(conn, account_id, group) {
                     Ok(count) => {
+                        if any_failed_err.is_none()
+                            && let Some(h) = health
+                        {
+                            h.writable.store(true, Ordering::Release);
+                        }
                         committed_write_count.fetch_add(count, Ordering::AcqRel);
                         fence_writer.mark_committed(grp_max);
                         if let Some(notifier) = checkpoint_notifier
@@ -1094,6 +2538,9 @@ fn commit_async_batch(
                         eprintln!(
                             "velod intent_db: SQLite write failed (seq {grp_min}..={grp_max}): {msg}"
                         );
+                        if let Some(h) = health {
+                            h.writable.store(false, Ordering::Release);
+                        }
                         fence_writer.mark_failed_range(grp_min, grp_max, msg.clone());
                         any_failed_err = Some(msg);
                     }
@@ -1107,6 +2554,9 @@ fn commit_async_batch(
             eprintln!(
                 "velod intent_db: SQLite batch commit failed (seq {min_seq}..={max_seq}): {msg}"
             );
+            if let Some(h) = health {
+                h.writable.store(false, Ordering::Release);
+            }
             if max_seq > 0 {
                 fence_writer.mark_failed_range(min_seq, max_seq, msg.clone());
             }
@@ -1190,6 +2640,7 @@ fn apply_async_ops_in_tx(
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_single_cmd(
     conn: &mut Connection,
     account_id: AccountId,
@@ -1198,6 +2649,7 @@ fn execute_single_cmd(
     committed_write_count: &AtomicU64,
     checkpoint_notifier: Option<&CheckpointNotifier>,
     pending_async_error: &mut Option<String>,
+    health: &DbHealthState,
 ) {
     match cmd {
         DbCommand::FlushAllIntents { seq, reply } => {
@@ -1210,13 +2662,17 @@ fn execute_single_cmd(
                 .map_err(anyhow::Error::from);
             match &res {
                 Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
                     committed_write_count.fetch_add(1, Ordering::AcqRel);
                     fence_writer.mark_committed(seq);
                     if let Some(n) = checkpoint_notifier {
                         n.note_commits(1);
                     }
                 }
-                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
             }
             let _ = reply.send(res);
         }
@@ -1251,13 +2707,17 @@ fn execute_single_cmd(
                 .map_err(anyhow::Error::from);
             match &res {
                 Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
                     committed_write_count.fetch_add(1, Ordering::AcqRel);
                     fence_writer.mark_committed(seq);
                     if let Some(n) = checkpoint_notifier {
                         n.note_commits(1);
                     }
                 }
-                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
             }
             let _ = reply.send(res);
         }
@@ -1281,13 +2741,17 @@ fn execute_single_cmd(
                 .map_err(anyhow::Error::from);
             match &res {
                 Ok(_) => {
+                    health.writable.store(true, Ordering::Release);
                     committed_write_count.fetch_add(1, Ordering::AcqRel);
                     fence_writer.mark_committed(seq);
                     if let Some(n) = checkpoint_notifier {
                         n.note_commits(1);
                     }
                 }
-                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
             }
             let _ = reply.send(res);
         }
@@ -1308,13 +2772,17 @@ fn execute_single_cmd(
                 .map_err(anyhow::Error::from);
             match &res {
                 Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
                     committed_write_count.fetch_add(1, Ordering::AcqRel);
                     fence_writer.mark_committed(seq);
                     if let Some(n) = checkpoint_notifier {
                         n.note_commits(1);
                     }
                 }
-                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
             }
             let _ = reply.send(res);
         }
@@ -1335,13 +2803,59 @@ fn execute_single_cmd(
                 .map_err(anyhow::Error::from);
             match &res {
                 Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
                     committed_write_count.fetch_add(1, Ordering::AcqRel);
                     fence_writer.mark_committed(seq);
                     if let Some(n) = checkpoint_notifier {
                         n.note_commits(1);
                     }
                 }
-                Err(err) => fence_writer.mark_failed(seq, err.to_string()),
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::RecordBackupMeta {
+            ts_ms,
+            backup_path,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "UPDATE db_meta SET last_backup_ms = ?1, last_backup_path = ?2 WHERE id = 1",
+                    params![ts_ms as i64, backup_path],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(_) => health.writable.store(false, Ordering::Release),
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::ClearRestoredReconcile { reply } => {
+            let res = conn
+                .execute(
+                    "UPDATE db_meta SET restored_requires_reconcile = 0 WHERE id = 1",
+                    [],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(_) => health.writable.store(false, Ordering::Release),
             }
             let _ = reply.send(res);
         }
@@ -2334,7 +3848,15 @@ mod tests {
             },
         ];
 
-        let err = commit_async_batch(&mut conn, account_id, &ops, &fence_writer, &committed, None);
+        let err = commit_async_batch(
+            &mut conn,
+            account_id,
+            &ops,
+            &fence_writer,
+            &committed,
+            None,
+            None,
+        );
         assert!(
             err.is_none(),
             "fallback retry where all ops succeeded must not report an error to flush_writes, got: {err:?}"
@@ -2404,7 +3926,15 @@ mod tests {
             },
         ];
 
-        let err = commit_async_batch(&mut conn, account_id, &ops, &fence_writer, &committed, None);
+        let err = commit_async_batch(
+            &mut conn,
+            account_id,
+            &ops,
+            &fence_writer,
+            &committed,
+            None,
+            None,
+        );
         assert!(
             err.as_deref()
                 .is_some_and(|m| m.contains("simulated SL child write failure")),
@@ -2660,5 +4190,98 @@ mod tests {
             ver >= (3, 51, 3),
             "Bundled SQLite {version} is vulnerable to WAL-reset concurrent checkpoint bug (requires >= 3.51.3)"
         );
+    }
+
+    #[test]
+    fn health_snapshot_is_zero_io_and_reflects_writer_faults_and_recovery() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("health.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        let snap = db.health_snapshot();
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(snap.expected_schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(snap.integrity_ok);
+        assert!(snap.writable);
+        assert_eq!(snap.owner_epoch, 1);
+        assert!(!snap.restored_requires_reconcile);
+        assert_eq!(snap.last_backup_ms, None);
+        assert_eq!(db.write_count(), 0);
+
+        // Trigger a real writer fault via SQLite trigger and verify writable flips to false.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER fail_health_insert
+                 BEFORE INSERT ON order_intents
+                 BEGIN
+                     SELECT RAISE(ABORT, 'disk fault');
+                 END;",
+            )
+            .unwrap();
+        }
+        let fence = db.persistence_fence();
+        db.add_order(&sample_limit_order("VELO-HEALTH-FAIL"), None)
+            .unwrap();
+        let fail_seq = fence.current_seq();
+        assert!(rt.block_on(fence.wait_persisted(fail_seq)).is_err());
+        assert!(!db.health_snapshot().writable);
+
+        // Drop trigger and confirm a clean write restores writable = true.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch("DROP TRIGGER fail_health_insert;")
+                .unwrap();
+        }
+        db.add_order(&sample_limit_order("VELO-HEALTH-OK"), None)
+            .unwrap();
+        let ok_seq = fence.current_seq();
+        rt.block_on(fence.wait_persisted(ok_seq)).unwrap();
+        assert!(db.health_snapshot().writable);
+    }
+
+    #[test]
+    fn pre_migration_backup_retention_keeps_most_recent_ten_and_never_deletes_newest() {
+        let dir = TempDir::new().unwrap();
+        let stem = "velo-testnet.0123456789abcdef";
+        for i in 1u64..=12 {
+            let name = pre_migration_backup_filename_for_stem(stem, 2, 1_700_000_000_000 + i);
+            fs::write(dir.path().join(name), format!("backup-{i}")).unwrap();
+        }
+        // Unrelated stem must never be pruned.
+        let other = dir
+            .path()
+            .join(pre_migration_backup_filename_for_stem("velo-mainnet", 2, 1));
+        fs::write(&other, b"other-env").unwrap();
+
+        let newest = dir.path().join(pre_migration_backup_filename_for_stem(
+            stem,
+            2,
+            1_700_000_000_013,
+        ));
+        fs::write(&newest, b"newest").unwrap();
+
+        prune_pre_migration_backups(dir.path(), stem, &newest, PRE_MIGRATION_BACKUP_RETENTION);
+
+        assert!(newest.is_file());
+        assert!(other.is_file());
+        let kept: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&pre_migration_backup_prefix_for_stem(stem)))
+            .collect();
+        assert_eq!(kept.len(), PRE_MIGRATION_BACKUP_RETENTION);
+        // Oldest 3 (..001, ..002, ..003) should have been pruned; ..004..=..013 remain.
+        for dropped_i in 1u64..=3 {
+            let dropped =
+                pre_migration_backup_filename_for_stem(stem, 2, 1_700_000_000_000 + dropped_i);
+            assert!(!kept.contains(&dropped), "expected {dropped} to be pruned");
+        }
     }
 }

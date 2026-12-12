@@ -52,12 +52,11 @@ use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
-        CancelResult, CloseBatchResult,
-        CommandError, CommandResult, ExchangeResult, FundingPayment, InstrumentInfo,
-        InstrumentPage, MarginAdjustment, MarginSettings, MarginSettingsChange,
-        OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrder, PendingOrders,
-        PositionDetails, RecoveryState, RecoveryStatus, TwapCancelResult, TwapHistoryRow,
-        TwapPlacedResult,
+        CancelResult, CloseBatchResult, CommandError, CommandResult, DbHealthSummary,
+        ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment,
+        MarginSettings, MarginSettingsChange, OrderBatchItem, OrderBatchOutcome, OrderBatchResult,
+        PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
+        ServiceStatusReport, TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
     },
     strategy::StrategyBatchOrder,
 };
@@ -600,6 +599,22 @@ impl LiveNodeHost {
                                 if cancelled {
                                     break;
                                 }
+                                if ready_ctx.risk_gate.restored_reconcile_required()
+                                    && !ready_ctx.risk_gate.needs_account_twap_reconcile()
+                                {
+                                    if let Err(err) =
+                                        ready_ctx.risk_gate.complete_restored_reconcile()
+                                    {
+                                        eprintln!(
+                                            "velod live_host: failed to clear restored_requires_reconcile: {err}"
+                                        );
+                                    } else {
+                                        ready_ctx.risk_gate.sync_to_risk_engine(
+                                            &ready_ctx.risk_engine,
+                                            &instrument_ids,
+                                        );
+                                    }
+                                }
                             }
                             if let Some(gate) = &ready_ctx.recovery_gate {
                                 gate.open(gate.state().generation);
@@ -675,6 +690,31 @@ impl LiveNodeContext {
         self.intent_db.clone()
     }
 
+    /// Returns the persisted monotonic `owner_epoch` recorded for this node host.
+    #[must_use]
+    pub fn owner_epoch(&self) -> u64 {
+        self.risk_gate.owner_epoch()
+    }
+
+    /// Returns a pure in-memory [`DbHealthSummary`] snapshot for live DB-backed environments,
+    /// or `None` for in-memory environments (`paper` / `replay`).
+    #[must_use]
+    pub fn db_health(&self) -> Option<DbHealthSummary> {
+        self.intent_db
+            .as_ref()
+            .map(VeloIntentDatabase::health_snapshot)
+    }
+
+    /// Returns live [`ServiceStatusReport`] combining [`RecoveryStatus`] and optional DB health
+    /// for `query status`.
+    #[must_use]
+    pub fn service_status(&self) -> ServiceStatusReport {
+        ServiceStatusReport {
+            recovery: self.recovery_status(),
+            db: self.db_health(),
+        }
+    }
+
     /// Dynamically creates and starts a [`crate::bridge::VeloStrategyBridge`] on this `LiveNode`
     /// via Nautilus `Controller::create_strategy(bridge, true)`.
     pub fn attach_strategy(
@@ -724,7 +764,7 @@ impl LiveNodeContext {
                     .recovery_gate
                     .as_ref()
                     .is_none_or(|g| g.state().ready);
-                if rec_ready {
+                if rec_ready && !self.risk_gate.restored_reconcile_required() {
                     RecoveryState::Ready
                 } else {
                     RecoveryState::WaitingForReconciliation
@@ -986,7 +1026,10 @@ impl LiveNodeContext {
                             instruments: slice,
                         }));
                     }
-                    "status" | "recovery" => {
+                    "status" => {
+                        result.exchange = Some(ExchangeResult::ServiceStatus(self.service_status()));
+                    }
+                    "recovery" => {
                         result.exchange = Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
                     }
                     "risk" => {
@@ -2852,6 +2895,15 @@ impl LiveNodeContext {
                     // Partial/incomplete clearinghouse coverage: keep account-level reconciliation
                     // required fail-closed while retaining any lags discovered above.
                     self.risk_gate.set_twap_reconcile_required(true);
+                } else if self.risk_gate.restored_reconcile_required() {
+                    if let Err(err) = self.risk_gate.complete_restored_reconcile() {
+                        eprintln!(
+                            "velod live_host: failed to clear restored_requires_reconcile: {err}"
+                        );
+                    } else {
+                        self.risk_gate
+                            .sync_to_risk_engine(&self.risk_engine, instrument_ids);
+                    }
                 }
                 return;
             }
