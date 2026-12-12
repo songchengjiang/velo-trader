@@ -121,6 +121,12 @@ struct MockVenueState {
     fail_hip3_clearinghouse_times: AtomicU64,
     hip3_twap_history: Mutex<Vec<Value>>,
     on_first_hip3_twap_history_advance: Mutex<Option<(String, Vec<Value>, u64)>>,
+    extra_hip3_dex_count: AtomicU64,
+    info_delay_ms: AtomicU64,
+    clearinghouse_http_count: AtomicU64,
+    historical_orders: Mutex<Vec<Value>>,
+    user_fills: Mutex<Vec<Value>>,
+    active_extra_hip3_dex: Mutex<Option<(String, String)>>,
 }
 
 impl MockVenueState {
@@ -160,6 +166,12 @@ impl MockVenueState {
             fail_hip3_clearinghouse_times: AtomicU64::new(0),
             hip3_twap_history: Mutex::new(Vec::new()),
             on_first_hip3_twap_history_advance: Mutex::new(None),
+            extra_hip3_dex_count: AtomicU64::new(0),
+            info_delay_ms: AtomicU64::new(0),
+            clearinghouse_http_count: AtomicU64::new(0),
+            historical_orders: Mutex::new(Vec::new()),
+            user_fills: Mutex::new(Vec::new()),
+            active_extra_hip3_dex: Mutex::new(None),
         })
     }
 
@@ -225,6 +237,10 @@ async fn spawn_mock_http_server(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                let delay_ms = state.info_delay_ms.load(Ordering::SeqCst);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
 
                 let resp_json = match req_type {
                     "allPerpMetas" => {
@@ -249,6 +265,20 @@ async fn spawn_mock_http_server(
                                 "universe": [
                                     {
                                         "name": "xyz:TSLA",
+                                        "szDecimals": 2,
+                                        "maxLeverage": 10,
+                                        "onlyIsolated": false
+                                    }
+                                ],
+                                "collateralToken": 0
+                            }));
+                        }
+                        let extra_dexes = state.extra_hip3_dex_count.load(Ordering::SeqCst);
+                        for idx in 0..extra_dexes {
+                            metas.push(json!({
+                                "universe": [
+                                    {
+                                        "name": format!("hip{idx:02}:ASSET"),
                                         "szDecimals": 2,
                                         "maxLeverage": 10,
                                         "onlyIsolated": false
@@ -314,15 +344,86 @@ async fn spawn_mock_http_server(
                         "universe": []
                     }),
                     "perpDexs" => {
+                        let mut list = vec![Value::Null];
                         if state.enable_hip3_dex.load(Ordering::SeqCst) {
-                            json!([null, { "name": "xyz" }])
-                        } else {
-                            json!([null])
+                            list.push(json!({ "name": "xyz" }));
                         }
+                        let extra_dexes = state.extra_hip3_dex_count.load(Ordering::SeqCst);
+                        for idx in 0..extra_dexes {
+                            list.push(json!({ "name": format!("hip{idx:02}") }));
+                        }
+                        Value::Array(list)
                     }
                     "clearinghouseState" => {
+                        state
+                            .clearinghouse_http_count
+                            .fetch_add(1, Ordering::SeqCst);
                         let req_dex = req_json.get("dex").and_then(Value::as_str);
-                        if req_dex == Some("xyz") {
+                        let extra_active = state.active_extra_hip3_dex.lock().unwrap().clone();
+                        if let Some((active_dex, active_szi)) = extra_active
+                            && req_dex == Some(active_dex.as_str())
+                        {
+                            let pos_val = Decimal::from_str_exact(&active_szi)
+                                .map(|d| (d.abs() * Decimal::from(100)).normalize().to_string())
+                                .unwrap_or_else(|_| "0.0".to_owned());
+                            let asset_positions = if active_szi != "0.0" && active_szi != "0" {
+                                json!([{
+                                    "type": "oneWay",
+                                    "position": {
+                                        "coin": format!("{active_dex}:ASSET"),
+                                        "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                        "entryPx": "100.0",
+                                        "leverage": { "type": "cross", "value": 5 },
+                                        "liquidationPx": "50.0",
+                                        "marginUsed": "200.0",
+                                        "maxLeverage": 10,
+                                        "positionValue": pos_val,
+                                        "returnOnEquity": "0.0",
+                                        "szi": active_szi,
+                                        "unrealizedPnl": "0.0"
+                                    }
+                                }])
+                            } else {
+                                json!([])
+                            };
+                            json!({
+                                "assetPositions": asset_positions,
+                                "crossMaintenanceMarginUsed": "0.0",
+                                "crossMarginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "marginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "time": 1_700_000_000_000u64,
+                                "withdrawable": "100000.0"
+                            })
+                        } else if req_dex.is_some_and(|d| d.starts_with("hip")) {
+                            json!({
+                                "assetPositions": [],
+                                "crossMaintenanceMarginUsed": "0.0",
+                                "crossMarginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "marginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "time": 1_700_000_000_000u64,
+                                "withdrawable": "100000.0"
+                            })
+                        } else if req_dex == Some("xyz") {
                             let should_fail = state
                                 .fail_hip3_clearinghouse_times
                                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
@@ -460,7 +561,11 @@ async fn spawn_mock_http_server(
                         "balances": []
                     }),
                     "userAbstraction" => json!("disabled"),
-                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
+                    "historicalOrders" => {
+                        Value::Array(state.historical_orders.lock().unwrap().clone())
+                    }
+                    "userFills" => Value::Array(state.user_fills.lock().unwrap().clone()),
+                    "userFillsByTime" | "userFunding" => {
                         json!([])
                     }
                     "twapHistory" => {
@@ -474,27 +579,41 @@ async fn spawn_mock_http_server(
                             let _ = started_tx.send(());
                             let _ = release_rx.await;
                         }
-                        let req_dex = req_json.get("dex").and_then(Value::as_str);
-                        if req_dex == Some("xyz") {
-                            if let Some((new_szi, new_rows, fail_ch_times)) = state
-                                .on_first_hip3_twap_history_advance
-                                .lock()
-                                .unwrap()
-                                .take()
-                            {
-                                *state.hip3_position_szi.lock().unwrap() = new_szi;
-                                *state.hip3_twap_history.lock().unwrap() = new_rows;
-                                if fail_ch_times > 0 {
-                                    state
-                                        .fail_hip3_clearinghouse_times
-                                        .store(fail_ch_times, Ordering::SeqCst);
-                                }
+                        if let Some((new_szi, new_rows)) =
+                            state.on_first_twap_history_advance.lock().unwrap().take()
+                        {
+                            *state.position_szi.lock().unwrap() = new_szi;
+                            *state.twap_history.lock().unwrap() = new_rows;
+                        }
+                        if let Some((new_szi, new_rows, fail_ch_times)) = state
+                            .on_first_hip3_twap_history_advance
+                            .lock()
+                            .unwrap()
+                            .take()
+                        {
+                            *state.hip3_position_szi.lock().unwrap() = new_szi;
+                            *state.hip3_twap_history.lock().unwrap() = new_rows;
+                            if fail_ch_times > 0 {
+                                state
+                                    .fail_hip3_clearinghouse_times
+                                    .store(fail_ch_times, Ordering::SeqCst);
                             }
+                        }
+                        let should_fail = state
+                            .fail_twap_history_times
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
+                            })
+                            .is_ok();
+                        if should_fail {
+                            json!({ "error": "simulated twapHistory outage" })
+                        } else {
                             let req_user = req_json
                                 .get("user")
                                 .and_then(Value::as_str)
                                 .unwrap_or("0x0000000000000000000000000000000000000001");
-                            let mut rows = state.hip3_twap_history.lock().unwrap().clone();
+                            let mut rows = state.twap_history.lock().unwrap().clone();
+                            rows.extend(state.hip3_twap_history.lock().unwrap().clone());
                             for row in &mut rows {
                                 if let Some(st) =
                                     row.get_mut("state").and_then(Value::as_object_mut)
@@ -503,36 +622,6 @@ async fn spawn_mock_http_server(
                                 }
                             }
                             Value::Array(rows)
-                        } else {
-                            if let Some((new_szi, new_rows)) =
-                                state.on_first_twap_history_advance.lock().unwrap().take()
-                            {
-                                *state.position_szi.lock().unwrap() = new_szi;
-                                *state.twap_history.lock().unwrap() = new_rows;
-                            }
-                            let should_fail = state
-                                .fail_twap_history_times
-                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                                    if v > 0 { Some(v - 1) } else { None }
-                                })
-                                .is_ok();
-                            if should_fail {
-                                json!({ "error": "simulated twapHistory outage" })
-                            } else {
-                                let req_user = req_json
-                                    .get("user")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("0x0000000000000000000000000000000000000001");
-                                let mut rows = state.twap_history.lock().unwrap().clone();
-                                for row in &mut rows {
-                                    if let Some(st) =
-                                        row.get_mut("state").and_then(Value::as_object_mut)
-                                    {
-                                        st.insert("user".to_owned(), json!(req_user));
-                                    }
-                                }
-                                Value::Array(rows)
-                            }
                         }
                     }
                     "l2Book" => {
@@ -544,6 +633,8 @@ async fn spawn_mock_http_server(
                             ("2999.0", "3001.0")
                         } else if coin == "xyz:TSLA" {
                             ("199.9", "200.1")
+                        } else if coin.starts_with("hip") {
+                            ("99.9", "100.1")
                         } else {
                             ("49999.0", "50001.0")
                         };
@@ -565,6 +656,8 @@ async fn spawn_mock_http_server(
                             "3000.0"
                         } else if coin == "xyz:TSLA" {
                             "200.0"
+                        } else if coin.starts_with("hip") {
+                            "100.0"
                         } else {
                             "50000.0"
                         };
@@ -5850,6 +5943,271 @@ fn restored_reconcile_retry_recovers_in_single_run_and_allows_reduce_only_orders
                 "opening standard order after recovery must dispatch to venue WS: {:?}",
                 state_clone.actions()
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn multi_hip3_dex_startup_reconciliation_with_rtt_latency_succeeds_within_budget_and_enforces_hip3_exposure()
+ {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("multi_hip3_rtt_reconcile.sqlite3");
+
+        let state = MockVenueState::new();
+        // Simulate Hyperliquid testnet with 35 permissionless HIP-3 dexes (36 total clearinghouses)
+        // and 200ms artificial RTT latency per Info call (serial 36 * 200ms = 7.2s per sweep ->
+        // 14.4s across twapHistory + clearinghouseState, exceeding the 10s reconciliation timeout).
+        state.extra_hip3_dex_count.store(35, Ordering::SeqCst);
+        state.info_delay_ms.store(200, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.0".to_owned();
+        *state.active_extra_hip3_dex.lock().unwrap() =
+            Some(("hip12".to_owned(), "10.0".to_owned()));
+
+        // Historical filled orders (BTC + hip12:ASSET) replayed during Nautilus startup
+        // reconciliation MUST NOT pollute `order_intents` / `Unconfirmed Orders`.
+        *state.historical_orders.lock().unwrap() = vec![
+            json!({
+                "order": {
+                    "coin": "BTC",
+                    "side": "B",
+                    "limitPx": "50000.0",
+                    "sz": "0.0",
+                    "oid": 81001,
+                    "timestamp": 1_700_000_000_000u64,
+                    "origSz": "0.01",
+                    "cloid": "0x00000000000000000000000000081001"
+                },
+                "status": "filled",
+                "statusTimestamp": 1_700_000_001_000u64
+            }),
+            json!({
+                "order": {
+                    "coin": "hip12:ASSET",
+                    "side": "B",
+                    "limitPx": "100.0",
+                    "sz": "0.0",
+                    "oid": 81002,
+                    "timestamp": 1_700_000_002_000u64,
+                    "origSz": "10.0",
+                    "cloid": "0x00000000000000000000000000081002"
+                },
+                "status": "filled",
+                "statusTimestamp": 1_700_000_003_000u64
+            }),
+        ];
+        *state.user_fills.lock().unwrap() = vec![json!({
+            "coin": "hip12:ASSET",
+            "px": "100.0",
+            "sz": "10.0",
+            "side": "B",
+            "time": 1_700_000_003_000u64,
+            "startPosition": "0.0",
+            "dir": "Open Long",
+            "closedPnl": "0.0",
+            "hash": "0xabc1",
+            "oid": 81002,
+            "crossed": true,
+            "fee": "0.1",
+            "tid": 91002,
+            "feeToken": "USDC"
+        })];
+        // Active opening TWAP on `hip12:ASSET` (35 units @ $100 = $3,500) + $1,000 open position =
+        // $4,500 total exposure on `hip12:ASSET`.
+        *state.twap_history.lock().unwrap() = vec![json!({
+            "state": {
+                "coin": "hip12:ASSET",
+                "user": "0x0000000000000000000000000000000000000001",
+                "side": "B",
+                "sz": "35.0",
+                "executedSz": "0.0",
+                "executedNtl": "0.0",
+                "minutes": 10,
+                "reduceOnly": false,
+                "randomize": false,
+                "timestamp": 1_700_000_004_000u64
+            },
+            "status": { "status": "activated", "description": "" },
+            "time": 1_700_000_004_000u64,
+            "twapId": 96001
+        })];
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(5_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_check = Arc::clone(&state);
+
+        let started = std::time::Instant::now();
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let elapsed = started.elapsed();
+
+            // 1. Account-wide TWAP + position startup reconciliation completes cleanly well within
+            //    budget (no timeout) despite 36 clearinghouses and 200ms RTT!
+            let status = ctx.recovery_status();
+            assert_eq!(
+                status.state,
+                velo_command::protocol::RecoveryState::Ready,
+                "expected Ready after multi-dex startup reconcile, got: {status:?}"
+            );
+            assert_eq!(status.last_error, None, "unexpected error: {status:?}");
+            assert!(
+                !ctx.risk_gate().needs_account_twap_reconcile(),
+                "account TWAP reconcile gate must be cleared"
+            );
+            assert!(
+                elapsed < Duration::from_secs(8),
+                "36-dex startup reconciliation with 200ms RTT must stay well below serial timeout, took {elapsed:?}"
+            );
+            assert_eq!(
+                state_check.twap_history_http_count.load(Ordering::SeqCst),
+                1,
+                "startup must issue exactly 1 account-wide twapHistory request across 36 dexes"
+            );
+            assert!(
+                state_check.clearinghouse_http_count.load(Ordering::SeqCst) <= 10,
+                "activity-pruned clearinghouse sweep must not fan out to all 36 dexes, saw {}",
+                state_check.clearinghouse_http_count.load(Ordering::SeqCst)
+            );
+
+            // 2. Clean DB reconciling historical filled orders MUST report 0 Unconfirmed Orders!
+            assert_eq!(
+                status.pending_count, 0,
+                "historical filled orders must not pollute order_intents / Unconfirmed Orders"
+            );
+            assert_eq!(ctx.pending_orders().total, 0);
+
+            // 3. Active HIP-3 exposure ($1,000 position + $3,500 active TWAP = $4,500) is enforced:
+            //    adding $1,000 (`limit buy 10 at 100`) -> $5,500 > $5,000 -> REJECTED!
+            let over_hip12 = parse_command("limit buy 10 at 100").unwrap();
+            let err = ctx
+                .execute_manual_command(&over_hip12, Some("hip12:ASSET"))
+                .await
+                .expect_err("over-limit HIP-3 opening must be rejected");
+            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+            // 4. Compliant opening on default BTC clearinghouse ($2,500 <= $5,000) succeeds!
+            let btc_ok = parse_command("limit buy 0.05 at 50000").unwrap();
+            ctx.execute_manual_command(&btc_ok, Some("BTC"))
+                .await
+                .expect("compliant BTC opening must succeed");
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn twap_reconcile_failure_surfaces_waiting_status_blocks_openings_and_self_recovers_to_ready() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("twap_reconcile_status_recovery.sqlite3");
+
+        let state = MockVenueState::new();
+        *state.position_szi.lock().unwrap() = "0.1".to_owned();
+        // Fail `twapHistory` during initial startup so account-wide TWAP reconciliation stays
+        // incomplete on a fresh (non-restored) DB with `--max-market-exposure`.
+        state.fail_twap_history_times.store(100, Ordering::SeqCst);
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            None,
+            Some(Decimal::from(30_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_clone = Arc::clone(&state);
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // 1. While TWAP reconciliation is incomplete, `RecoveryStatus` MUST NOT falsely report
+            //    `Ready` — it must report `WaitingForReconciliation` with the diagnostic error!
+            let degraded = ctx.recovery_status();
+            assert_eq!(
+                degraded.state,
+                velo_command::protocol::RecoveryState::WaitingForReconciliation,
+                "incomplete TWAP reconcile must not show unqualified Ready: {degraded:?}"
+            );
+            assert!(
+                degraded
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("twapHistory")),
+                "last_error must surface twapHistory failure diagnostic: {degraded:?}"
+            );
+            assert!(ctx.risk_gate().needs_account_twap_reconcile());
+            assert!(ctx.risk_gate().account_reconcile_blocking());
+
+            // 2. Opening order is refused fail-closed while reduce-only remains allowed!
+            let open_cmd = parse_command("limit buy 0.05 at 50000").unwrap();
+            let err = ctx
+                .execute_manual_command(&open_cmd, Some("BTC"))
+                .await
+                .expect_err("opening order must be refused while TWAP reconcile is incomplete");
+            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+
+            let reduce_cmd = parse_command("limit sell 0.01 at 51000 reduce").unwrap();
+            ctx.execute_manual_command(&reduce_cmd, Some("BTC"))
+                .await
+                .expect("reduce-only order must remain allowed while TWAP reconcile is incomplete");
+
+            // 3. Venue recovers: background watcher retry automatically completes reconciliation
+            //    WITHOUT requiring a daemon restart or another failed order!
+            state_clone
+                .fail_twap_history_times
+                .store(0, Ordering::SeqCst);
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_status().state != velo_command::protocol::RecoveryState::Ready {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("background retry must self-recover RecoveryStatus to Ready once venue heals");
+
+            let healthy = ctx.recovery_status();
+            assert_eq!(healthy.state, velo_command::protocol::RecoveryState::Ready);
+            assert_eq!(healthy.last_error, None);
+            assert!(!ctx.risk_gate().needs_account_twap_reconcile());
+            assert!(!ctx.risk_gate().account_reconcile_blocking());
+
+            // 4. Compliant opening order ($2,500 + $5,000 pos = $7,500 <= $30,000) is admitted,
+            //    while over-limit opening order ($30,000 + $7,500 > $30,000) stays enforced!
+            ctx.execute_manual_command(&open_cmd, Some("BTC"))
+                .await
+                .expect("compliant opening order must succeed after recovery");
+            let over_cmd = parse_command("limit buy 0.6 at 50000").unwrap();
+            let over_err = ctx
+                .execute_manual_command(&over_cmd, Some("BTC"))
+                .await
+                .expect_err("exposure limit must remain enforced after recovery");
+            assert_eq!(over_err.code, "risk_market_limit", "got: {over_err:?}");
+
             Ok(())
         })
         .await

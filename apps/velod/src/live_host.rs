@@ -88,6 +88,9 @@ use crate::{
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget for account-wide multi-clearinghouse position snapshot reconciliation (covers normal
+/// activity-pruned sweeps in ~1s and saturated-history bounded-concurrency fallbacks).
+const ACCOUNT_RECONCILE_POSITION_TIMEOUT: Duration = Duration::from_secs(20);
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
@@ -318,11 +321,13 @@ fn spawn_ready_watcher(
                             }
                         }
                         if ready_ctx.live_execution_enabled {
-                            // If restore reconciliation failed initially, stay alive with
+                            // If startup or restore reconciliation failed initially (e.g.,
+                            // transient `twapHistory` or clearinghouse outage), stay alive with
                             // bounded backoff so the account self-recovers once the venue
-                            // recovers (without requiring an exposure limit or active TWAPs).
+                            // responds — clearing the fail-closed block and transitioning
+                            // `RecoveryStatus` to `Ready` without requiring a daemon restart.
                             let mut retry_backoff = Duration::from_millis(200);
-                            while ready_ctx.risk_gate.restored_reconcile_required() {
+                            while ready_ctx.risk_gate.account_reconcile_blocking() {
                                 if matches!(
                                     ready_ctx.node_handle.state(),
                                     NodeState::ShuttingDown | NodeState::Stopped
@@ -1428,7 +1433,7 @@ impl LiveNodeContext {
             NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
             NodeState::Running => {
                 let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
-                if rec_ready && !self.risk_gate.restored_reconcile_required() {
+                if rec_ready && !self.risk_gate.account_reconcile_blocking() {
                     RecoveryState::Ready
                 } else {
                     RecoveryState::WaitingForReconciliation
@@ -1679,9 +1684,9 @@ impl LiveNodeContext {
                 }
                 if self.live_execution_enabled
                     && self.is_running()
-                    && self.risk_gate.restored_reconcile_required()
+                    && self.risk_gate.account_reconcile_blocking()
                 {
-                    let _ = self.try_complete_restored_reconciliation().await;
+                    let _ = self.reconcile_account_recovery_if_needed().await;
                 }
                 if self.risk_gate.restored_reconcile_required() {
                     return Err(CommandError::new(
@@ -4140,7 +4145,10 @@ impl LiveNodeContext {
                 if has_exposure_limit {
                     self.risk_gate.set_twap_reconcile_required(true);
                 }
-                return Err("Venue twapHistory query timed out during reconciliation".to_owned());
+                return Err(format!(
+                    "Venue twapHistory query timed out during reconciliation (budget {}s)",
+                    VENUE_QUERY_TIMEOUT.as_secs()
+                ));
             }
         };
 
@@ -4211,7 +4219,7 @@ impl LiveNodeContext {
             }
 
             let snapshot = match timeout(
-                VENUE_QUERY_TIMEOUT,
+                ACCOUNT_RECONCILE_POSITION_TIMEOUT,
                 ext.query_all_position_snapshots(&instruments),
             )
             .await
@@ -4229,9 +4237,11 @@ impl LiveNodeContext {
                     if has_exposure_limit {
                         self.risk_gate.set_twap_reconcile_required(true);
                     }
-                    return Err(
-                        "Venue position snapshot timed out during reconciliation".to_owned()
-                    );
+                    return Err(format!(
+                        "Venue position snapshot timed out during reconciliation (budget {}s across {} instruments)",
+                        ACCOUNT_RECONCILE_POSITION_TIMEOUT.as_secs(),
+                        instruments.len()
+                    ));
                 }
             };
 
@@ -4317,10 +4327,25 @@ impl LiveNodeContext {
                     if has_exposure_limit {
                         self.risk_gate.set_twap_reconcile_required(true);
                     }
-                    return Err(
-                        "Incomplete clearinghouse position snapshot coverage during reconciliation"
-                            .to_owned(),
-                    );
+                    let detail = if !snapshot.failed_clearinghouses.is_empty() {
+                        format!(
+                            "failed {} clearinghouse(s): {}",
+                            snapshot.failed_clearinghouses.len(),
+                            snapshot.failed_clearinghouses.join(", ")
+                        )
+                    } else {
+                        let uncovered = instruments
+                            .iter()
+                            .filter(|i| {
+                                matches!(i, InstrumentAny::CryptoPerpetual(_))
+                                    && !snapshot.covered_instruments.contains(&i.id())
+                            })
+                            .count();
+                        format!("{uncovered} perpetual instrument(s) uncovered")
+                    };
+                    return Err(format!(
+                        "Incomplete clearinghouse position snapshot coverage during reconciliation ({detail})"
+                    ));
                 }
                 return Ok(());
             }

@@ -1315,6 +1315,16 @@ impl RiskAdmissionGate {
             .twap_reconcile_required
     }
 
+    /// Returns `true` when account-wide startup/restore reconciliation is incomplete and actively
+    /// blocking new opening orders (either due to a restored DB latch or incomplete account-wide
+    /// TWAP/position reconciliation while `max_market_exposure` is configured).
+    #[must_use]
+    pub fn account_reconcile_blocking(&self) -> bool {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        guard.restored_reconcile_required
+            || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
+    }
+
     /// Records that a `cancel twap` ACK was received.
     ///
     /// Because a cancel ACK carries no executed quantity, this NEVER releases the exposure

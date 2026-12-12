@@ -5109,10 +5109,13 @@ fn query_load_smart_order_parents(
 }
 
 fn is_velo_pre_submission_intent(order: &OrderAny) -> bool {
-    if order
-        .tags()
-        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == "RECONCILIATION"))
-    {
+    if order.is_closed() || order.init_event().reconciliation {
+        return false;
+    }
+    if order.tags().is_some_and(|tags| {
+        tags.iter()
+            .any(|t| t.as_str().eq_ignore_ascii_case("RECONCILIATION"))
+    }) {
         return false;
     }
     if order.strategy_id().as_str() == "EXTERNAL" {
@@ -5298,10 +5301,11 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
     // --- Only add_order and delete_order enqueue SQLite writes; everything else is hot-path No-op ---
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
-        // Only persist genuine pre-submission Velo/strategy intents (`Initialized`, no venue
-        // order ID yet, not `EXTERNAL` or `RECONCILIATION`). Persisting external/reconciled
-        // orders into `order_intents` would leak phantom pending intents and prevent Nautilus
-        // startup reconciliation from re-discovering external open orders across restarts.
+        // Only persist genuine open pre-submission Velo/strategy intents (`Initialized`, not
+        // closed, not `reconciliation = true`, no venue order ID yet, not `EXTERNAL` or
+        // `RECONCILIATION`). Persisting external/reconciled/closed historical orders into
+        // `order_intents` would leak phantom pending intents (`Unconfirmed Orders`) and prevent
+        // Nautilus startup reconciliation from re-discovering external open orders across restarts.
         if !is_velo_pre_submission_intent(order) {
             return Ok(());
         }
@@ -6909,5 +6913,168 @@ mod tests {
 
         let recoverable = v3_db.load_active_smart_order_parents().unwrap();
         assert_eq!(recoverable, vec![active_row, halted_with_child]);
+    }
+
+    #[test]
+    fn add_order_skips_closed_and_reconciliation_orders_leaving_zero_unconfirmed_intents() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("reconcile-filter.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        // 1. Historical already-closed (`Filled`) order -> MUST NOT be persisted in `order_intents`.
+        let mut filled_order = sample_limit_order("VELO-HIST-FILLED-1");
+        let submitted = OrderSubmitted::new(
+            filled_order.trader_id(),
+            filled_order.strategy_id(),
+            inst_id,
+            filled_order.client_order_id(),
+            account_id,
+            UUID4::new(),
+            ts,
+            ts,
+        );
+        filled_order
+            .apply(OrderEventAny::Submitted(submitted))
+            .unwrap();
+        let accepted = nautilus_model::events::OrderAccepted::new(
+            filled_order.trader_id(),
+            filled_order.strategy_id(),
+            inst_id,
+            filled_order.client_order_id(),
+            VenueOrderId::from("99001"),
+            account_id,
+            UUID4::new(),
+            ts,
+            ts,
+            true,
+        );
+        filled_order
+            .apply(OrderEventAny::Accepted(accepted))
+            .unwrap();
+        let filled = nautilus_model::events::OrderFilled::new(
+            filled_order.trader_id(),
+            filled_order.strategy_id(),
+            inst_id,
+            filled_order.client_order_id(),
+            VenueOrderId::from("99001"),
+            account_id,
+            nautilus_model::identifiers::TradeId::from("T-99001"),
+            OrderSide::Buy,
+            nautilus_model::enums::OrderType::Limit,
+            Quantity::from("0.1000"),
+            Price::from("50000.0"),
+            nautilus_model::types::Currency::USDC(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            ts,
+            ts,
+            true,
+            None,
+            None,
+            None,
+        );
+        filled_order.apply(OrderEventAny::Filled(filled)).unwrap();
+        assert!(filled_order.is_closed());
+        db.add_order(&filled_order, None).unwrap();
+
+        // 2. Synthetic Nautilus startup reconciliation order (`reconciliation = true`, still in
+        //    `OrderStatus::Initialized` at the moment `materialize_external_order` calls `add_order`,
+        //    even when the historical order carries a `VELO-` prefix and `VELO-MANUAL-001` claim).
+        let recon_init = nautilus_model::events::OrderInitialized::new(
+            TraderId::from("TRADER-TEST"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            ClientOrderId::from("VELO-HIST-RECON-99002"),
+            OrderSide::Buy,
+            nautilus_model::enums::OrderType::Limit,
+            Quantity::from("0.0500"),
+            TimeInForce::Gtc,
+            false,
+            false,
+            false,
+            true, // reconciliation = true
+            UUID4::new(),
+            ts,
+            ts,
+            Some(Price::from("49000.0")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let recon_order = OrderAny::from_events(vec![OrderEventAny::Initialized(recon_init)])
+            .expect("synthetic reconciliation order");
+        assert!(!recon_order.is_closed());
+        assert!(recon_order.init_event().reconciliation);
+        db.add_order(&recon_order, None).unwrap();
+
+        // 3. Explicitly `RECONCILIATION`-tagged order -> MUST NOT be persisted in `order_intents`.
+        let tagged_order = OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-TEST"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            ClientOrderId::from("VELO-TAGGED-99003"),
+            OrderSide::Buy,
+            Quantity::from("0.0500"),
+            Price::from("49000.0"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![Ustr::from("RECONCILIATION")]),
+            UUID4::new(),
+            ts,
+        ));
+        db.add_order(&tagged_order, None).unwrap();
+
+        assert_eq!(
+            db.list_order_intents().unwrap().len(),
+            0,
+            "historical/closed/reconciliation orders must leave 0 unconfirmed intents"
+        );
+        assert_eq!(
+            db.write_count(),
+            0,
+            "skipped historical/reconciliation orders must perform 0 SQLite writes"
+        );
+
+        // 4. Genuine open pre-submission Velo intent MUST still be persisted normally.
+        let velo_intent = sample_limit_order("VELO-LMT-LIVE-1");
+        db.add_order(&velo_intent, None).unwrap();
+        let intents = db.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].client_order_id,
+            ClientOrderId::from("VELO-LMT-LIVE-1")
+        );
     }
 }
