@@ -212,6 +212,19 @@ impl TestEnv {
         cmd
     }
 
+    fn velo_runner_cmd(&self) -> Command {
+        let mut cmd = Command::new(velo_runner_bin());
+        apply_no_window(&mut cmd);
+        clear_ambient_velo_env(&mut cmd);
+        cmd.current_dir(&self.work_dir)
+            .env("VELO_DATA_DIR", &self.data_dir)
+            .env("VELO_IPC_NAMESPACE", &self.namespace);
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
     fn run_velo(&self, args: &[&str]) -> Output {
         self.velo_cmd()
             .args(args)
@@ -1193,6 +1206,48 @@ fn seed_v2_intent_db(path: &Path, account_id: AccountId) -> (ClientOrderId, Stri
 #[test]
 fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
     let env = TestEnv::new("s1", &[Environment::Paper]);
+
+    // 0. All three matching workspace binaries report `--version` cleanly with identical build version.
+    let parse_version = |label: &str, out: Output| -> String {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        assert!(
+            out.status.success(),
+            "`{label} --version` failed ({:?})\nstdout: {stdout}\nstderr: {stderr}",
+            out.status.code()
+        );
+        let ver = stdout.split_whitespace().nth(1).unwrap_or("").to_owned();
+        assert!(
+            !ver.is_empty(),
+            "`{label} --version` produced unexpected output: {stdout:?}"
+        );
+        ver
+    };
+    let velo_ver = parse_version("velo", env.run_velo(&["--version"]));
+    let velod_ver = parse_version(
+        "velod",
+        env.velod_cmd()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run velod --version"),
+    );
+    let runner_ver = parse_version(
+        "velo-runner",
+        env.velo_runner_cmd()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run velo-runner --version"),
+    );
+    assert_eq!(
+        velo_ver, velod_ver,
+        "velo ({velo_ver}) and velod ({velod_ver}) versions must match"
+    );
+    assert_eq!(
+        velod_ver, runner_ver,
+        "velod ({velod_ver}) and velo-runner ({runner_ver}) versions must match"
+    );
 
     // 1. `velo --help` strictly lists top-level subcommands start/stop/status/backtest (bt)
     //    and does NOT expose top-level `velo opt`, `velo db`, or `velo connect`.
@@ -2354,16 +2409,14 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             }
         }
 
-        // Verify SmartOrderManager froze the chase parent.
+        // Verify SmartOrderManager froze the chase parent strictly into `halted`.
         let algos_after_nuke =
             env.run_velo_ok(&["--environment", "testnet", "query algos for BTC"]);
         let chase_status = extract_column_for_matching_row(&algos_after_nuke, 0, &chase_id, 4);
-        assert!(
-            matches!(
-                chase_status.as_deref(),
-                Some("halted" | "canceled" | "paused")
-            ),
-            "chase must be frozen/halted after nuke --all, got {chase_status:?}:\n{algos_after_nuke}"
+        assert_eq!(
+            chase_status.as_deref(),
+            Some("halted"),
+            "chase must be halted after nuke --all:\n{algos_after_nuke}"
         );
 
         // Opening order MUST fail closed while latched.

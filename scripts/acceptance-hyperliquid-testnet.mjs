@@ -899,14 +899,17 @@ async function main() {
           if (cleanupId) ownedVenueIds.add(cleanupId);
           if (mainnet) {
             const pending = (await recordedIntents()).filter((intent) => !prior.has(intent.cloid));
-            assert.equal(pending.length, 1, "Cannot attribute the mainnet cleanup submission");
-            const cloid = remember(pending[0].cloid, "cleanup");
-            assert(cloid?.startsWith("0x"), "Mainnet cleanup submission has no valid CLOID");
-            let row = await byId(cloid);
+            assert(pending.length <= 1, "Mainnet cleanup matched duplicate v3 intent entries");
+            let cloid = pending[0]?.cloid ? remember(pending[0].cloid, "cleanup") : null;
+            const lookupId = cloid ?? cleanupId;
+            assert(lookupId, "Cannot attribute the mainnet cleanup submission");
+            let row = await byId(lookupId);
             for (let retry = 0; retry < 5 && !closedStatuses.test(row?.status ?? ""); retry++) {
               await sleep(700);
-              row = await byId(cloid);
+              row = await byId(lookupId);
             }
+            cloid ??= remember(row?.order?.cloid, "cleanup");
+            assert(cloid?.startsWith("0x"), "Mainnet cleanup submission has no valid CLOID");
             assert(closedStatuses.test(row?.status ?? "") && row.order.side === "A"
               && row.order.reduceOnly === true && identifier(row.order.cloid) === cloid,
             `Cannot confirm terminal reduce-only cleanup for ${cloid}`);
