@@ -182,7 +182,7 @@ impl E2eDaemon {
         daemon
     }
 
-    fn cli_command(&self, expression: &str) -> Command {
+    fn cli_command(&self, arguments: &[&str]) -> Command {
         let cli_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
             .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
         assert!(
@@ -196,12 +196,15 @@ impl E2eDaemon {
                 "VELO_ALIASES_FILE",
                 std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
             )
-            .args(["--environment", self.environment.as_str(), expression]);
+            .args(["--environment", self.environment.as_str()])
+            .args(arguments);
         command
     }
 
     fn run_cli(&self, expression: &str) -> Output {
-        self.cli_command(expression).output().expect("run velo cli")
+        self.cli_command(&[expression])
+            .output()
+            .expect("run velo cli")
     }
 
     fn cli(&self, expression: &str) -> (Output, Value) {
@@ -1109,8 +1112,7 @@ fn e2e_paper_limit_ioc_receipts_are_submission_snapshots() {
     );
 
     let output = daemon
-        .cli_command("query quote")
-        .args(["--instrument", "BTC"])
+        .cli_command(&["--instrument", "BTC", "query quote"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -1205,7 +1207,7 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
                 };
                 result.exchange.unwrap()
             };
-            let mut cli = tokio::process::Command::from(daemon.cli_command("buy 0.01 for eth"));
+            let mut cli = tokio::process::Command::from(daemon.cli_command(&["buy 0.01 for eth"]));
             let observe = async {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
