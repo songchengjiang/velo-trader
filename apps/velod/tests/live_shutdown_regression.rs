@@ -8,10 +8,14 @@
 use std::{
     process::{Command, Stdio},
     rc::Rc,
+    sync::Mutex,
     time::Duration,
 };
 
-use nautilus_common::actor::registry::try_get_actor_unchecked;
+use nautilus_common::{
+    actor::registry::try_get_actor_unchecked,
+    msgbus::{self, switchboard::MessagingSwitchboard},
+};
 use nautilus_model::{
     identifiers::{AccountId, TraderId},
     types::Money,
@@ -24,6 +28,8 @@ use velod::{
     live_host::{LiveNodeHost, LiveNodeHostConfig},
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
 };
+
+static LIVE_NODE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn test_credentials() -> VenueCredentials {
     VenueCredentials {
@@ -49,6 +55,9 @@ fn assert_sqlite_integrity(path: &std::path::Path) {
 
 #[test]
 fn live_node_host_disposes_tls_references_and_intent_db_on_drop_and_startup_timeout() {
+    let _serial = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let registry = VenueRegistry::with_defaults();
     let venue = registry.default_venue();
     let account_id = AccountId::from(format!("{venue}-001").as_str());
@@ -257,4 +266,172 @@ fn velod_testnet_execute_startup_timeout_exits_with_code_1_without_abort() {
     let db_path = intent_db_path_in(&data_dir, Environment::Testnet, Some(&namespace))
         .expect("resolve namespaced intent DB path");
     assert_sqlite_integrity(&db_path);
+}
+
+#[test]
+fn rejected_second_live_node_build_preserves_existing_host_message_bus() {
+    let _serial = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let registry = VenueRegistry::with_defaults();
+    let venue = registry.default_venue();
+    let account_id = AccountId::from(format!("{venue}-001").as_str());
+    let data_process_endpoint = MessagingSwitchboard::data_engine_process();
+
+    let make_live_cfg = |db_path: std::path::PathBuf| LiveNodeHostConfig {
+        trader_id: TraderId::from("TRADER-TESTNET"),
+        venue,
+        venue_env: VenueEnvironment::Testnet,
+        account_id,
+        credentials: Some(test_credentials()),
+        live_options: VenueLiveOptions {
+            environment: VenueEnvironment::Testnet,
+            account_id: Some(account_id),
+            connect_execution: true,
+            base_url_http: Some("http://127.0.0.1:1".to_owned()),
+            base_url_ws: Some("ws://127.0.0.1:1".to_owned()),
+            ..VenueLiveOptions::default()
+        },
+        intent_db_path: Some(db_path),
+        max_order_notional: None,
+        max_market_exposure: None,
+        clear_risk_limits: false,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
+    };
+
+    // Case A: First host built via `LiveNodeHost::build`, then rejected by both `build` and `build_paper_with_rates`.
+    {
+        let dir = tempdir().expect("tempdir");
+        let first_db = dir.path().join("first-live.sqlite3");
+        let rejected_db = dir.path().join("rejected-live.sqlite3");
+        let first_host = LiveNodeHost::build(&registry, make_live_cfg(first_db.clone()))
+            .expect("build first LiveNodeHost");
+        let first_weak_cache = Rc::downgrade(&first_host.ctx.cache);
+        let first_bus =
+            msgbus::try_get_message_bus().expect("first host must install TLS MessageBus");
+        assert!(
+            first_bus.borrow().is_registered(data_process_endpoint),
+            "first host must register DataEngine.process endpoint"
+        );
+
+        let second_live = LiveNodeHost::build(&registry, make_live_cfg(rejected_db.clone()));
+        assert!(
+            second_live.is_err(),
+            "second LiveNodeHost::build must be rejected while first host is active"
+        );
+        let bus_after_live_reject =
+            msgbus::try_get_message_bus().expect("TLS MessageBus must still exist");
+        assert!(
+            Rc::ptr_eq(&first_bus, &bus_after_live_reject),
+            "rejected LiveNodeHost::build must not replace existing TLS MessageBus"
+        );
+        assert!(
+            first_bus.borrow().is_registered(data_process_endpoint),
+            "rejected LiveNodeHost::build must preserve first host's DataEngine.process endpoint"
+        );
+
+        let second_paper = LiveNodeHost::build_paper_with_rates(
+            &registry,
+            TraderId::from("TRADER-PAPER"),
+            venue,
+            Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            second_paper.is_err(),
+            "second LiveNodeHost::build_paper_with_rates must be rejected while first host is active"
+        );
+        let bus_after_paper_reject =
+            msgbus::try_get_message_bus().expect("TLS MessageBus must still exist");
+        assert!(
+            Rc::ptr_eq(&first_bus, &bus_after_paper_reject),
+            "rejected build_paper_with_rates must not replace existing TLS MessageBus"
+        );
+        assert!(
+            first_bus.borrow().is_registered(data_process_endpoint),
+            "rejected build_paper_with_rates must preserve first host's DataEngine.process endpoint"
+        );
+
+        drop(first_host);
+        assert!(
+            first_weak_cache.upgrade().is_none(),
+            "first host Cache must drop cleanly once first host drops"
+        );
+        assert!(
+            !first_bus.borrow().is_registered(data_process_endpoint),
+            "dropping first host must still dispose its own MessageBus"
+        );
+        assert_sqlite_integrity(&first_db);
+        std::fs::remove_file(&first_db).expect("remove first SQLite DB");
+        assert_sqlite_integrity(&rejected_db);
+        std::fs::remove_file(&rejected_db).expect("remove rejected SQLite DB");
+    }
+
+    // Case B: First host built via `build_paper_with_rates`, then rejected by both `build` and `build_paper_with_rates`.
+    {
+        let dir = tempdir().expect("tempdir");
+        let rejected_db = dir.path().join("rejected-live-after-paper.sqlite3");
+        let first_paper = LiveNodeHost::build_paper_with_rates(
+            &registry,
+            TraderId::from("TRADER-PAPER"),
+            venue,
+            Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("build first paper LiveNodeHost");
+        let first_weak_cache = Rc::downgrade(&first_paper.ctx.cache);
+        let first_bus =
+            msgbus::try_get_message_bus().expect("paper host must install TLS MessageBus");
+        assert!(
+            first_bus.borrow().is_registered(data_process_endpoint),
+            "paper host must register DataEngine.process endpoint"
+        );
+
+        assert!(
+            LiveNodeHost::build(&registry, make_live_cfg(rejected_db.clone())).is_err(),
+            "second LiveNodeHost::build must be rejected while paper host is active"
+        );
+        assert!(
+            first_bus.borrow().is_registered(data_process_endpoint),
+            "rejected LiveNodeHost::build must preserve paper host's DataEngine.process endpoint"
+        );
+
+        assert!(
+            LiveNodeHost::build_paper_with_rates(
+                &registry,
+                TraderId::from("TRADER-PAPER-2"),
+                venue,
+                Money::from("100000 USDC"),
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err(),
+            "second build_paper_with_rates must be rejected while paper host is active"
+        );
+        assert!(
+            first_bus.borrow().is_registered(data_process_endpoint),
+            "rejected build_paper_with_rates must preserve paper host's DataEngine.process endpoint"
+        );
+
+        drop(first_paper);
+        assert!(first_weak_cache.upgrade().is_none());
+        assert!(!first_bus.borrow().is_registered(data_process_endpoint));
+        assert_sqlite_integrity(&rejected_db);
+        std::fs::remove_file(&rejected_db).expect("remove rejected SQLite DB");
+    }
 }

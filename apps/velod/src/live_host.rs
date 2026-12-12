@@ -185,6 +185,47 @@ pub struct LiveNodeHost {
     pub ctx: LiveNodeContext,
 }
 
+/// Disposes the thread-local Nautilus `MessageBus` only when `LiveNodeBuilder::build()`
+/// installed a new bus before failing. Never disposes a bus that already existed on this
+/// thread (for example, when Nautilus rejects a second `LiveNode` before installing a bus).
+fn dispose_newly_installed_message_bus(prior_bus: Option<&Rc<RefCell<msgbus::MessageBus>>>) {
+    if let Some(current_bus) = msgbus::try_get_message_bus()
+        && prior_bus.is_none_or(|prev| !Rc::ptr_eq(prev, &current_bus))
+    {
+        current_bus.borrow_mut().dispose();
+    }
+}
+
+struct WatcherGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WatcherGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    async fn finish(&mut self, cancel: oneshot::Sender<()>) {
+        let _ = cancel.send(());
+        // Keep `self.handle` in place while awaiting so dropping the guard on cancellation
+        // still aborts an in-flight watcher task.
+        if let Some(handle) = self.handle.as_mut() {
+            let _ = handle.await;
+            self.handle = None;
+        }
+    }
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl Drop for LiveNodeHost {
     fn drop(&mut self) {
         // Nautilus `LiveNode` does not dispose itself on `Drop`. Without explicit disposal,
@@ -275,12 +316,15 @@ impl LiveNodeHost {
         let registration =
             plugin.register_live_clients(builder, cfg.credentials.as_ref(), &live_options)?;
 
+        let prior_bus = msgbus::try_get_message_bus();
         let mut node = match registration.builder.build() {
-            Ok(node) => node,
+            Ok(node) => {
+                drop(prior_bus);
+                node
+            }
             Err(err) => {
-                if let Some(bus) = msgbus::try_get_message_bus() {
-                    bus.borrow_mut().dispose();
-                }
+                dispose_newly_installed_message_bus(prior_bus.as_ref());
+                drop(prior_bus);
                 return Err(err);
             }
         };
@@ -470,12 +514,15 @@ impl LiveNodeHost {
             }),
         )?;
 
+        let prior_bus = msgbus::try_get_message_bus();
         let mut node = match builder.build() {
-            Ok(node) => node,
+            Ok(node) => {
+                drop(prior_bus);
+                node
+            }
             Err(err) => {
-                if let Some(bus) = msgbus::try_get_message_bus() {
-                    bus.borrow_mut().dispose();
-                }
+                dispose_newly_installed_message_bus(prior_bus.as_ref());
+                drop(prior_bus);
                 return Err(err);
             }
         };
@@ -548,26 +595,7 @@ impl LiveNodeHost {
         //    `RiskEngine::TradingState::Reducing`.
         // 2) Once LiveNode reaches Running (post-reconciliation), sync risk limits + paused state
         //    into `RiskEngine` and open the venue `recovery_gate`.
-        struct WatcherGuard(Option<tokio::task::JoinHandle<()>>);
-
-        impl WatcherGuard {
-            async fn finish(&mut self, cancel: oneshot::Sender<()>) {
-                let _ = cancel.send(());
-                if let Some(handle) = self.0.take() {
-                    let _ = handle.await;
-                }
-            }
-        }
-
-        impl Drop for WatcherGuard {
-            fn drop(&mut self) {
-                if let Some(handle) = self.0.take() {
-                    handle.abort();
-                }
-            }
-        }
-
-        let mut watcher = WatcherGuard(Some(tokio::task::spawn_local(async move {
+        let mut watcher = WatcherGuard::new(tokio::task::spawn_local(async move {
             let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
             let mut claimed: std::collections::HashSet<InstrumentId> =
                 std::collections::HashSet::new();
@@ -608,9 +636,14 @@ impl LiveNodeHost {
                                 .risk_gate
                                 .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
                             if ready_ctx.live_execution_enabled {
-                                ready_ctx
-                                    .reconcile_startup_native_twaps(&instrument_ids)
-                                    .await;
+                                let cancelled = tokio::select! {
+                                    biased;
+                                    _ = &mut ready_cancel_rx => true,
+                                    () = ready_ctx.reconcile_startup_native_twaps(&instrument_ids) => false,
+                                };
+                                if cancelled {
+                                    break;
+                                }
                             }
                             if let Some(gate) = &ready_ctx.recovery_gate {
                                 gate.open(gate.state().generation);
@@ -623,7 +656,7 @@ impl LiveNodeHost {
                     }
                 }
             }
-        })));
+        }));
 
         let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));
         let mut host_fut = Box::pin(host_task(ctx));
@@ -3165,4 +3198,65 @@ pub fn load_venue_credentials(
     store
         .load(venue, environment, &AccountProfile::default())
         .map_err(venue_err_to_cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::{runtime::Builder, task::LocalSet};
+
+    use super::*;
+
+    #[test]
+    fn watcher_guard_aborts_in_flight_task_when_finish_is_cancelled() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let (cancel_tx, _cancel_rx) = oneshot::channel::<()>();
+            let (started_tx, started_rx) = oneshot::channel::<()>();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let retained = Rc::new(());
+            let weak_retained = Rc::downgrade(&retained);
+            let opened_gate = Arc::new(AtomicBool::new(false));
+            let opened_gate_task = Arc::clone(&opened_gate);
+
+            let mut guard = WatcherGuard::new(tokio::task::spawn_local(async move {
+                let _hold = retained;
+                let _ = started_tx.send(());
+                // Deliberately ignore `_cancel_rx` to model a blocked `.await` inside the watcher.
+                let _ = release_rx.await;
+                opened_gate_task.store(true, Ordering::SeqCst);
+            }));
+
+            started_rx.await.unwrap();
+
+            // Start awaiting `guard.finish(...)`, then cancel it while suspended on the task join.
+            {
+                let mut finish_fut = Box::pin(guard.finish(cancel_tx));
+                tokio::select! {
+                    biased;
+                    () = &mut finish_fut => panic!("watcher should still be blocked in flight"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            drop(guard);
+
+            // Release the blocked channel and yield so an unaborted task would run to completion.
+            let _ = release_tx.send(());
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+
+            assert!(
+                weak_retained.upgrade().is_none(),
+                "aborted watcher task must drop retained handles"
+            );
+            assert!(
+                !opened_gate.load(Ordering::SeqCst),
+                "aborted watcher task must never run post-reconciliation gate opening"
+            );
+        }));
+    }
 }
