@@ -33,6 +33,7 @@ use velo_venues::{BookFeedMode, VenueCredentials};
 use velod::{
     intent_db::VeloIntentDatabase,
     live_host::{HostedLiveNode, LiveNodeContext, LiveNodeHost, instrument_to_info},
+    smart_order_manager::SmartOrderManager,
 };
 
 use crate::{
@@ -215,17 +216,21 @@ impl LiveHotSwapController {
         req: LiveHostBuildRequest,
         err_code: &'static str,
         supervisor: &Rc<VeloStrategySupervisor>,
+        smart_orders: &Rc<SmartOrderManager>,
         stop_accepting: &mut watch::Receiver<()>,
     ) -> Result<(LiveNodeContext, HostedLiveNode), StartHostFailure> {
+        let is_live_exec = req.connect_execution;
         let host = self
             .factory
             .build_host(req)
             .map_err(StartHostFailure::Failed)?;
         let (ctx, mut hosted) = host.spawn_hosted(self.unexpected_exit_tx.clone());
         register_supervisor_emergency_participant(&ctx, supervisor);
+        smart_orders.attach_context(&ctx);
         let wait_res = tokio::select! {
             biased;
             () = wait_stop_accepting(stop_accepting) => {
+                smart_orders.detach_context();
                 drop(ctx);
                 let _ = hosted.stop_and_dispose().await;
                 return Err(StartHostFailure::Shutdown);
@@ -235,6 +240,7 @@ impl LiveHotSwapController {
         match wait_res {
             Ok(()) => {
                 if let Err(err) = ctx.risk_gate.commit_staged_risk_limits() {
+                    smart_orders.detach_context();
                     drop(ctx);
                     let _ = hosted.stop_and_dispose().await;
                     return Err(StartHostFailure::Failed(CommandError::new(
@@ -242,9 +248,19 @@ impl LiveHotSwapController {
                         format!("failed to commit risk limits to intent database: {err}"),
                     )));
                 }
+                if is_live_exec && let Err(err) = smart_orders.recover_from_db().await {
+                    smart_orders.detach_context();
+                    drop(ctx);
+                    let _ = hosted.stop_and_dispose().await;
+                    return Err(StartHostFailure::Failed(CommandError::new(
+                        err_code,
+                        format!("failed to recover persisted smart orders: {}", err.message),
+                    )));
+                }
                 Ok((ctx, hosted))
             }
             Err(err) => {
+                smart_orders.detach_context();
                 drop(ctx);
                 let _ = hosted.stop_and_dispose().await;
                 Err(StartHostFailure::Failed(CommandError::new(
@@ -260,6 +276,7 @@ impl LiveHotSwapController {
         &self,
         overrides: ConnectOverrides,
         supervisor: &Rc<VeloStrategySupervisor>,
+        smart_orders: &Rc<SmartOrderManager>,
         command_permits: &Semaphore,
         daemon_info: &RefCell<DaemonInfo>,
         reports: &Reports,
@@ -339,6 +356,12 @@ impl LiveHotSwapController {
                     format!("failed to read persisted emergency stop state: {err}"),
                 )
             })?;
+            db.load_active_smart_order_parents().map_err(|err| {
+                CommandError::new(
+                    code,
+                    format!("failed to read persisted smart orders: {err}"),
+                )
+            })?;
         }
 
         // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
@@ -403,7 +426,8 @@ impl LiveHotSwapController {
             ));
         }
 
-        // 7. Enter Transitioning, stop & dispose old LiveNodeHost (releases TLS + MessageBus).
+        // 7. Enter Transitioning, detach smart orders, stop & dispose old LiveNodeHost (releases TLS + MessageBus).
+        smart_orders.detach_context();
         *self.state.borrow_mut() = LiveSlotState::Transitioning;
         let old_host = self.active_host.borrow_mut().take();
         if let Some(old_host) = old_host {
@@ -427,7 +451,13 @@ impl LiveHotSwapController {
         };
         let init_code = self.execution_init_error_code();
         match self
-            .start_replacement_host(build_req, init_code, supervisor, stop_accepting)
+            .start_replacement_host(
+                build_req,
+                init_code,
+                supervisor,
+                smart_orders,
+                stop_accepting,
+            )
             .await
         {
             Ok((new_ctx, new_hosted)) => {
@@ -482,6 +512,7 @@ impl LiveHotSwapController {
                         ro_req,
                         "readonly_rollback_failed",
                         supervisor,
+                        smart_orders,
                         stop_accepting,
                     )
                     .await
@@ -536,9 +567,11 @@ impl LiveHotSwapController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn disconnect(
         &self,
         supervisor: &Rc<VeloStrategySupervisor>,
+        smart_orders: &Rc<SmartOrderManager>,
         command_permits: &Semaphore,
         daemon_info: &RefCell<DaemonInfo>,
         reports: &Reports,
@@ -577,11 +610,17 @@ impl LiveHotSwapController {
             }
         }
 
-        // 3. Fail-closed active strategy check BEFORE stopping live host.
+        // 3. Fail-closed active strategy and active smart-order checks BEFORE stopping live host.
         if supervisor.has_active_runs().await {
             return Err(CommandError::new(
                 "active_strategies_present",
                 "Active strategies are running; stop them with `strat stop *` before running `disconnect`.",
+            ));
+        }
+        if smart_orders.has_active_parents() {
+            return Err(CommandError::new(
+                "active_algos_present",
+                "Active smart orders are running; cancel them with `cancel algo <parent-id>` before running `disconnect`.",
             ));
         }
 
@@ -596,7 +635,7 @@ impl LiveHotSwapController {
             }
         };
 
-        // 5. Re-verify no emergency nuke or active strategies started while draining.
+        // 5. Re-verify no emergency nuke, active strategies, or active smart orders started while draining.
         {
             let guard = self.state.borrow();
             if let LiveSlotState::Ready(slot) = &*guard
@@ -614,8 +653,15 @@ impl LiveHotSwapController {
                 "Active strategies are running; stop them with `strat stop *` before running `disconnect`.",
             ));
         }
+        if smart_orders.has_active_parents() {
+            return Err(CommandError::new(
+                "active_algos_present",
+                "Active smart orders are running; cancel them with `cancel algo <parent-id>` before running `disconnect`.",
+            ));
+        }
 
-        // 6. Enter Transitioning, stop & dispose live LiveNodeHost (flushes WAL + unlocks DbFileLock).
+        // 6. Enter Transitioning, detach smart orders, stop & dispose live LiveNodeHost (flushes WAL + unlocks DbFileLock).
+        smart_orders.detach_context();
         *self.state.borrow_mut() = LiveSlotState::Transitioning;
         let old_host = self.active_host.borrow_mut().take();
         if let Some(old_host) = old_host {
@@ -625,7 +671,13 @@ impl LiveHotSwapController {
         // 7. Build & start read-only LiveNodeHost.
         let ro_req = self.readonly_build_request();
         match self
-            .start_replacement_host(ro_req, "disconnect_failed", supervisor, stop_accepting)
+            .start_replacement_host(
+                ro_req,
+                "disconnect_failed",
+                supervisor,
+                smart_orders,
+                stop_accepting,
+            )
             .await
         {
             Ok((ro_ctx, ro_hosted)) => {
@@ -778,10 +830,12 @@ pub async fn run_with_node_exit(
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
+    let smart_orders = Rc::new(SmartOrderManager::new());
     if let LocalBackend::Live { state, .. } = &backend
         && let LiveSlotState::Ready(slot) = &*state.borrow()
     {
         register_supervisor_emergency_participant(&slot.ctx, &supervisor);
+        smart_orders.attach_context(&slot.ctx);
     }
     let (accepting, stop_accepting) = watch::channel(());
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
@@ -817,6 +871,7 @@ pub async fn run_with_node_exit(
                     let backend = backend.clone();
                     let reports = reports.clone();
                     let supervisor = Rc::clone(&supervisor);
+                    let smart_orders = Rc::clone(&smart_orders);
                     let stop_accepting = stop_accepting.clone();
                     let daemon_info = Rc::clone(&daemon_info);
                     let ipc_shutdown_tx = ipc_shutdown_tx.clone();
@@ -829,6 +884,7 @@ pub async fn run_with_node_exit(
                             &backend,
                             &reports,
                             &supervisor,
+                            &smart_orders,
                             &daemon_info,
                             &command_permits,
                             ipc_shutdown_tx,
@@ -846,6 +902,7 @@ pub async fn run_with_node_exit(
         jobs.shutdown_nonblocking();
     }
     supervisor.shutdown().await;
+    smart_orders.shutdown().await;
     let _drained = connection_permits
         .acquire_many(total_connection_slots as u32)
         .await
@@ -860,6 +917,7 @@ async fn serve(
     backend: &LocalBackend,
     reports: &Reports,
     supervisor: &Rc<VeloStrategySupervisor>,
+    smart_orders: &Rc<SmartOrderManager>,
     daemon_info: &RefCell<DaemonInfo>,
     command_permits: &Semaphore,
     ipc_shutdown_tx: watch::Sender<bool>,
@@ -928,6 +986,7 @@ async fn serve(
         environment,
         backend,
         supervisor,
+        smart_orders,
         command_permits,
         daemon_info,
         reports,
@@ -1107,6 +1166,7 @@ async fn dispatch_request(
     environment: Environment,
     backend: &LocalBackend,
     supervisor: &Rc<VeloStrategySupervisor>,
+    smart_orders: &Rc<SmartOrderManager>,
     command_permits: &Semaphore,
     daemon_info: &RefCell<DaemonInfo>,
     reports: &Reports,
@@ -1148,6 +1208,7 @@ async fn dispatch_request(
                                 ws_action_inflight: *ws_action_inflight,
                             },
                             supervisor,
+                            smart_orders,
                             command_permits,
                             daemon_info,
                             reports,
@@ -1186,6 +1247,7 @@ async fn dispatch_request(
                     controller
                         .disconnect(
                             supervisor,
+                            smart_orders,
                             command_permits,
                             daemon_info,
                             reports,
@@ -1318,7 +1380,7 @@ async fn dispatch_request(
             let simulated = result.command.action.creates_order()
                 || matches!(
                     result.command.action,
-                    Action::Cancel { .. } | Action::CancelAll
+                    Action::Cancel { .. } | Action::CancelAll | Action::CancelAlgo { .. }
                 );
             Ok((simulated, res))
         }
@@ -1426,6 +1488,7 @@ async fn dispatch_readonly_live(
         Action::Cancel { .. }
         | Action::CancelAll
         | Action::CancelTwap { .. }
+        | Action::CancelAlgo { .. }
         | Action::ResolveTwap { .. }
         | Action::Amend { .. }
         | Action::Protect { .. }

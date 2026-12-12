@@ -162,6 +162,7 @@ pub struct VeloManualDesk {
     risk_gate: RiskAdmissionGate,
     intent_db: Option<VeloIntentDatabase>,
     paper_quote_instruments: HashSet<InstrumentId>,
+    algo_quote_instruments: HashSet<InstrumentId>,
 }
 
 impl fmt::Debug for VeloManualDesk {
@@ -192,12 +193,35 @@ impl VeloManualDesk {
             risk_gate,
             intent_db,
             paper_quote_instruments: HashSet::new(),
+            algo_quote_instruments: HashSet::new(),
         }
     }
 
     pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
-        if self.paper_quote_instruments.insert(instrument_id) {
+        let already_subscribed = self.paper_quote_instruments.contains(&instrument_id)
+            || self.algo_quote_instruments.contains(&instrument_id);
+        if self.paper_quote_instruments.insert(instrument_id) && !already_subscribed {
             self.subscribe_quotes(instrument_id, None, None);
+        }
+    }
+
+    /// Requests upstream live/paper quote subscription through `DataEngine` for an active smart
+    /// order instrument (deduplicated against `pin_paper_quotes`).
+    pub fn pin_algo_quotes(&mut self, instrument_id: InstrumentId) {
+        let already_subscribed = self.paper_quote_instruments.contains(&instrument_id)
+            || self.algo_quote_instruments.contains(&instrument_id);
+        if self.algo_quote_instruments.insert(instrument_id) && !already_subscribed {
+            self.subscribe_quotes(instrument_id, None, None);
+        }
+    }
+
+    /// Releases the smart-order quote pin for `instrument_id`, unsubscribing upstream when no
+    /// paper manual quote pin holds it.
+    pub fn unpin_algo_quotes(&mut self, instrument_id: InstrumentId) {
+        if self.algo_quote_instruments.remove(&instrument_id)
+            && !self.paper_quote_instruments.contains(&instrument_id)
+        {
+            self.unsubscribe_quotes(instrument_id, None, None);
         }
     }
 
@@ -366,7 +390,9 @@ impl VeloManualDesk {
 
 impl DataActor for VeloManualDesk {
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        for instrument_id in std::mem::take(&mut self.paper_quote_instruments) {
+        let mut pinned = std::mem::take(&mut self.paper_quote_instruments);
+        pinned.extend(std::mem::take(&mut self.algo_quote_instruments));
+        for instrument_id in pinned {
             self.unsubscribe_quotes(instrument_id, None, None);
         }
         Ok(())

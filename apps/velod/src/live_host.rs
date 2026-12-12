@@ -160,6 +160,9 @@ pub struct LiveNodeContext {
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
+    pub(crate) defer_smart_order_recovery: bool,
+    smart_order_manager:
+        Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -302,6 +305,16 @@ fn spawn_ready_watcher(
                             };
                             if nuke_cancelled {
                                 break;
+                            }
+                            if !ready_ctx.defer_smart_order_recovery {
+                                let algo_cancelled = tokio::select! {
+                                    biased;
+                                    () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                    _ = ready_ctx.recover_smart_orders_on_startup() => false,
+                                };
+                                if algo_cancelled {
+                                    break;
+                                }
                             }
                         }
                         if ready_ctx.live_execution_enabled {
@@ -691,6 +704,8 @@ impl LiveNodeHost {
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
+            defer_smart_order_recovery: cfg.defer_risk_limit_commit,
+            smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
@@ -884,6 +899,8 @@ impl LiveNodeHost {
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
+            defer_smart_order_recovery: false,
+            smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
@@ -1133,6 +1150,8 @@ impl LiveNodeHost {
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
+            defer_smart_order_recovery: defer_risk_limit_commit,
+            smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
@@ -1293,12 +1312,40 @@ impl LiveNodeContext {
     }
 
     /// Registers a weak handle to a local [`crate::nuke_manager::EmergencyStopParticipant`]
-    /// (e.g. `VeloStrategySupervisor` or future `SmartOrderManager`).
+    /// (e.g. `VeloStrategySupervisor` or `SmartOrderManager`).
     pub fn register_emergency_participant(
         &self,
         participant: std::rc::Weak<dyn crate::nuke_manager::EmergencyStopParticipant>,
     ) {
         self.nuke_state.register_participant(participant);
+    }
+
+    /// Registers a weak handle to the active [`crate::smart_order_manager::SmartOrderManager`]
+    /// (zero `Rc` cycles).
+    pub fn register_smart_order_manager(
+        &self,
+        manager: std::rc::Weak<crate::smart_order_manager::SmartOrderManager>,
+    ) {
+        *self.smart_order_manager.borrow_mut() = Some(manager);
+    }
+
+    /// Upgrades and returns the attached [`crate::smart_order_manager::SmartOrderManager`], if any.
+    #[must_use]
+    pub fn smart_order_manager(&self) -> Option<Rc<crate::smart_order_manager::SmartOrderManager>> {
+        self.smart_order_manager
+            .borrow()
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+    }
+
+    /// Recovers any persisted active smart-order parents from SQLite after startup reconciliation
+    /// and emergency nuke recovery complete.
+    pub async fn recover_smart_orders_on_startup(&self) {
+        if let Some(mgr) = self.smart_order_manager()
+            && let Err(err) = mgr.recover_from_db().await
+        {
+            eprintln!("velod live_host: smart-order startup recovery failed closed: {err}");
+        }
     }
 
     /// Returns a [`crate::nuke_manager::NukeManager`] handle bound to this context.
@@ -1617,6 +1664,9 @@ impl LiveNodeContext {
             }
             Action::Halt => {
                 let status = self.risk_gate.set_paused(true, Some(&self.risk_engine))?;
+                if let Some(mgr) = self.smart_order_manager() {
+                    mgr.on_halt();
+                }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
@@ -1642,6 +1692,9 @@ impl LiveNodeContext {
                 self.nuke_manager().record_explicit_resume().await?;
                 let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
                 self.nuke_state.sync_latched_flag(false);
+                if let Some(mgr) = self.smart_order_manager() {
+                    mgr.on_resume();
+                }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
@@ -1804,6 +1857,14 @@ impl LiveNodeContext {
                         let orders =
                             self.query_open_orders_from_cache(inst.as_ref().map(Instrument::id));
                         result.exchange = Some(ExchangeResult::Orders(orders));
+                    }
+                    "algos" => {
+                        let algos = if let Some(mgr) = self.smart_order_manager() {
+                            mgr.query_parents(effective_inst)?
+                        } else {
+                            Vec::new()
+                        };
+                        result.exchange = Some(ExchangeResult::SmartOrders(algos));
                     }
                     "order" => {
                         let id_str = order_id.as_deref().ok_or_else(|| {
@@ -2163,6 +2224,28 @@ impl LiveNodeContext {
                         return Err(venue_err_to_cmd(err));
                     }
                 }
+            }
+            Action::CancelAlgo { parent_id } => {
+                let mgr = self.smart_order_manager().ok_or_else(|| {
+                    CommandError::new(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not active on this node",
+                    )
+                })?;
+                let summary = mgr.cancel_parent(parent_id).await?;
+                result.exchange = Some(ExchangeResult::SmartOrder(summary));
+                return Ok(result);
+            }
+            Action::Chase { .. } | Action::Swarm { .. } | Action::Twap { .. } => {
+                let mgr = self.smart_order_manager().ok_or_else(|| {
+                    CommandError::new(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not active on this node",
+                    )
+                })?;
+                let summary = mgr.submit_command(command, instrument_query).await?;
+                result.exchange = Some(ExchangeResult::SmartOrder(summary));
+                return Ok(result);
             }
             Action::CancelTwap { twap_id } => {
                 let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;

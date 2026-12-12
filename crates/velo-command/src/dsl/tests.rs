@@ -2132,3 +2132,87 @@ fn nuke_parses_all_and_force_close_all_flags_and_rejects_duplicates() {
         assert!(compile(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn cancel_algo_and_query_algos_and_smart_order_modifiers_compile_cleanly() {
+    let cancel = compile("cancel algo ALGO-1234abcd").unwrap();
+    assert_eq!(cancel.action.kind(), ActionKind::Cancel);
+    assert_eq!(
+        cancel.action,
+        Action::CancelAlgo {
+            parent_id: "ALGO-1234abcd".to_owned(),
+        }
+    );
+    assert_eq!(cancel.required_capabilities, [RequiredCapability::Trade]);
+    assert_eq!(compile("cancel algo").unwrap_err().code, "incomplete_input");
+
+    let q_all = compile("query algos").unwrap();
+    assert_eq!(
+        q_all.action,
+        Action::Query {
+            target: "algos".to_owned(),
+            instrument: None,
+            order_id: None,
+            start_ms: None,
+            end_ms: None,
+            page: None,
+        }
+    );
+    let q_btc = compile("query algos for BTC").unwrap();
+    assert_eq!(
+        q_btc.action,
+        Action::Query {
+            target: "algos".to_owned(),
+            instrument: Some("BTC".to_owned()),
+            order_id: None,
+            start_ms: None,
+            end_ms: None,
+            page: None,
+        }
+    );
+
+    let swarm =
+        compile("swarm buy 0.010 into 3 irregular seed 42 over 10 limit 50000 for BTC").unwrap();
+    assert_eq!(swarm.instrument.as_deref(), Some("BTC"));
+    match swarm.action {
+        Action::Swarm {
+            side,
+            irregular,
+            seed,
+            duration,
+            limit_price,
+            ..
+        } => {
+            assert_eq!(side, OrderSide::Buy);
+            assert!(irregular);
+            assert_eq!(seed, Some(42));
+            assert_eq!(duration.unwrap().literal(), Some("10"));
+            assert_eq!(limit_price.unwrap().literal(), Some("50000"));
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let chase = compile("chase sell 0.010 to 50000 deadline 30 reduce for ETH").unwrap();
+    assert!(chase.reduce_only);
+    assert_eq!(chase.instrument.as_deref(), Some("ETH"));
+    match chase.action {
+        Action::Chase { side, deadline, .. } => {
+            assert_eq!(side, OrderSide::Sell);
+            assert_eq!(deadline.unwrap().literal(), Some("30"));
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let twap = compile("twap buy 0.010 into 4 over 60 limit 50500").unwrap();
+    match twap.action {
+        Action::Twap {
+            duration,
+            limit_price,
+            ..
+        } => {
+            assert_eq!(duration.unwrap().literal(), Some("60"));
+            assert_eq!(limit_price.unwrap().literal(), Some("50500"));
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+}

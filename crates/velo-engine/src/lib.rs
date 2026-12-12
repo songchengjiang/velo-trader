@@ -10,9 +10,11 @@ pub mod intent_db;
 pub mod manual_desk;
 pub mod order_planner;
 pub mod risk_gate;
+pub mod smart_order_planner;
 pub mod strategy_staging;
 
 pub use intent_db::{
     CURRENT_SCHEMA_VERSION, DbBackupReceipt, DbHealthSummary, DbRestoreReceipt, IntentDbError,
-    MIGRATIONS, MigrationStep, PersistedNukeTask, VeloIntentDatabase, migration_checksum,
+    LATEST_SCHEMA_VERSION, MIGRATIONS, MigrationStep, PersistedNukeTask, PersistedSmartOrderParent,
+    VeloIntentDatabase, migration_checksum,
 };

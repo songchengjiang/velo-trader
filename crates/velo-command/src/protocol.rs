@@ -321,6 +321,8 @@ pub enum ExchangeResult {
     TwapPlaced(TwapPlacedResult),
     TwapHistory(Vec<TwapHistoryRow>),
     TwapCancel(TwapCancelResult),
+    SmartOrder(SmartOrderSummary),
+    SmartOrders(Vec<SmartOrderSummary>),
     TrailingStopPlaced(TrailingStopPlacedResult),
     Orders(Vec<OrderStatusReport>),
     OrderHistory(Vec<OrderStatusReport>),
@@ -334,6 +336,37 @@ pub enum ExchangeResult {
     MarginAdjustment(MarginAdjustment),
     Account(AccountState),
     OrderStatus(Option<OrderStatusReport>),
+}
+
+/// Summary of a local parent-order smart algorithm (`Chase`, `Swarm`, or `LocalTwap`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SmartOrderSummary {
+    pub parent_id: String,
+    pub kind: String,
+    pub account_id: String,
+    pub instrument_id: String,
+    pub side: OrderSide,
+    pub reduce_only: bool,
+    pub status: String,
+    pub total_qty: Decimal,
+    pub filled_qty: Decimal,
+    pub remaining_qty: Decimal,
+    pub slice_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_slices: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_bound: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_child_id: Option<String>,
+    pub seed: u64,
+    pub owner_epoch: u64,
+    pub run_epoch: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]

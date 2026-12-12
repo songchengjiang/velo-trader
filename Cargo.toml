@@ -4,6 +4,7 @@ members = [
     "apps/velo-runner",
     "apps/velod",
     "crates/replay",
+    "crates/smart-orders",
     "crates/velo-command",
     "crates/velo-engine",
     "crates/velo-ts-runtime",
@@ -45,6 +46,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+smart-orders = { path = "crates/smart-orders" }
 ustr = "1"
 velo-command = { path = "crates/velo-command" }
 velo-engine = { path = "crates/velo-engine" }

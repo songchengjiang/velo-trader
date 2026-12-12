@@ -138,23 +138,28 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Chase.as_str(),
-        syntax: "chase <buy|sell> <amount> [stop <price>] to <target> [for <symbol>] | chase <buy|sell> risk <budget> stop <price> to <target>",
-        description: "Chase a price within a bound with optional stop-based sizing.",
+        syntax: "chase <buy|sell> <amount> [stop <price>] to <target> [deadline <seconds>] [reduce] [for <symbol>] | chase <buy|sell> risk <budget> stop <price> to <target>",
+        description: "Chase passive top-of-book within a strict worst-price bound with cancel-confirm + fill-reconcile re-pegging.",
         examples: &[
+            "chase buy 0.010 to 50000",
             "chase buy 50000$ to 0.12% --edge",
             "chase sell risk @risk_usd stop $click to @chase_bps --edge",
         ],
     },
     CommandHelp {
         name: ActionKind::Swarm.as_str(),
-        syntax: "swarm <buy|sell> <amount> into <slices> [irregular] [for <symbol>]",
-        description: "Split an order into slices with optional irregular spacing.",
-        examples: &["swarm sell 100% into 40 irregular reduce"],
+        syntax: "swarm <buy|sell> <amount> into <slices> [irregular] [seed <u64>] [over <seconds>] [limit <price>] [reduce] [for <symbol>]",
+        description: "Split an order into integer-step slices with optional deterministic irregular spacing and seed.",
+        examples: &[
+            "swarm buy 0.010 into 3",
+            "swarm sell 100% into 40 irregular reduce",
+            "swarm buy 0.010 into 3 irregular seed 42 over 10",
+        ],
     },
     CommandHelp {
         name: ActionKind::Twap.as_str(),
-        syntax: "twap <buy|sell> <amount> over <minutes> [randomize] [reduce] [for <symbol>] | twap <buy|sell> <amount> into <slices> [over <duration>] [for <symbol>]",
-        description: "Submit a native TWAP for 5 to 10080 minutes. Amount is a base-asset quantity, quote notional, or a percentage. The venue minimum is 100 USD of total notional. The into form models explicit slices in simulation.",
+        syntax: "twap <buy|sell> <amount> over <minutes> [randomize] [reduce] [for <symbol>] | twap <buy|sell> <amount> into <slices> [over <seconds>] [limit <price>] [reduce] [for <symbol>]",
+        description: "Submit a native exchange TWAP for 5 to 10080 minutes (`over <minutes>`), or a local restart-safe TWAP scheduler (`into <slices> [over <seconds>]`).",
         examples: &[
             "twap buy 150$ over 15",
             "twap buy 25% over 15",
@@ -174,14 +179,15 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Cancel.as_str(),
-        syntax: "cancel <venue-order-id|0x-cloid> [for <symbol>] | cancel all [for <symbol>] | cancel twap <twap-id> [for <symbol>]",
-        description: "Cancel one order by ID, cancel open order-book orders in one market, or cancel an exchange TWAP by its separate TWAP ID.",
+        syntax: "cancel <venue-order-id|0x-cloid> [for <symbol>] | cancel all [for <symbol>] | cancel twap <twap-id> [for <symbol>] | cancel algo <parent-id>",
+        description: "Cancel one order by ID, cancel open order-book orders in one market, cancel an exchange TWAP by its separate TWAP ID, or cancel a local smart-order parent by parent ID.",
         examples: &[
             "cancel 123456",
             "cancel 0x00112233445566778899aabbccddeeff",
             "cancel all",
             "cancel all for ETH",
             "cancel twap 123456",
+            "cancel algo ALGO-1",
         ],
     },
     CommandHelp {
@@ -250,8 +256,8 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Query.as_str(),
-        syntax: "query <status|pending|risk> | query instrument [symbol] | query instruments [page] | query <balance|balances|positions|orders|history> [for <symbol>] | query fills [for <symbol>] [from <unix-ms> [to <unix-ms>]] | query order <venue-order-id|0x-cloid> [for <symbol>] | query <quote|twap|leverage> | query funding [from <unix-ms> [to <unix-ms>]]",
-        description: "Balance, positions, orders, history, fills, and order lookup use the account when no market is selected and the selected market otherwise. Balance for a market shows its wallet or collateral view. Add for <symbol> to choose a market for one query. For fills, the scope can appear before or after the time range. Quote, leverage, funding, and TWAP require a selected market. Status, pending, risk, and instrument discovery work without a market selection. Risk limits use each instrument's quote currency.",
+        syntax: "query <status|pending|risk> | query instrument [symbol] | query instruments [page] | query <balance|balances|positions|orders|algos|history> [for <symbol>] | query fills [for <symbol>] [from <unix-ms> [to <unix-ms>]] | query order <venue-order-id|0x-cloid> [for <symbol>] | query <quote|twap|leverage> | query funding [from <unix-ms> [to <unix-ms>]]",
+        description: "Balance, positions, orders, algos, history, fills, and order lookup use the account when no market is selected and the selected market otherwise. Balance for a market shows its wallet or collateral view. Add for <symbol> to choose a market for one query. For fills, the scope can appear before or after the time range. Quote, leverage, funding, and TWAP require a selected market. Status, pending, risk, and instrument discovery work without a market selection. Risk limits use each instrument's quote currency.",
         examples: &[
             "query status",
             "query pending",
@@ -263,6 +269,8 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
             "query instruments 2",
             "query orders",
             "query orders for BTC",
+            "query algos",
+            "query algos for BTC",
             "query history",
             "query twap",
             "query fills",

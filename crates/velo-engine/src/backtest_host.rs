@@ -13,6 +13,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -34,8 +35,8 @@ use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
-    enums::{BookType, OrderSide, PositionSide},
-    events::{AccountState, PositionEvent},
+    enums::{BookType, OrderSide, OrderStatus, PositionSide},
+    events::{AccountState, OrderEventAny, PositionEvent},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
     },
@@ -51,7 +52,7 @@ use velo_command::{
     dsl::{Action, CompiledCommand},
     protocol::{
         BacktestSummary, CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult,
-        CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus,
+        CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus, SmartOrderSummary,
     },
 };
 use velo_replay::{
@@ -70,7 +71,11 @@ use crate::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
     risk_gate::RiskAdmissionGate,
+    smart_order_planner::{
+        build_child_order, build_smart_order_parent, parent_to_summary, quote_tick_to_market_quote,
+    },
 };
+use smart_orders::{ChildOrderEvent, SmartOrderAction, SmartOrderParent, SmartOrderStatus};
 
 /// Status snapshot of a running or completed [`BacktestHostHandle`] job.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -362,6 +367,7 @@ pub struct BacktestSnapshot {
     pub orders: Vec<OrderStatusReport>,
     pub fills: Vec<FillReport>,
     pub positions: Vec<PositionStatusReport>,
+    pub smart_orders: Vec<SmartOrderSummary>,
     pub summary: BacktestSummary,
     pub return_stats: Option<BacktestReturnStats>,
 }
@@ -835,6 +841,19 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
     let mut run_error: Option<anyhow::Error> = None;
+    let mut replay_smart_orders = ReplaySmartOrders::new(cfg.risk_gate.clone());
+    let pending_algo_events: Rc<RefCell<VecDeque<OrderEventAny>>> =
+        Rc::new(RefCell::new(VecDeque::new()));
+    if matches!(cfg.mode, BacktestRunMode::Replay { .. }) {
+        let queue = Rc::clone(&pending_algo_events);
+        msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                queue.borrow_mut().push_back(event.clone());
+            }),
+            None,
+        );
+    }
 
     match &cfg.mode {
         BacktestRunMode::Batch { .. } => loop {
@@ -1126,6 +1145,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                                     total_frames,
                                                     max_drawdown.get(),
                                                     &telemetries,
+                                                    replay_smart_orders.summaries(),
                                                 );
                                                 *snapshot.lock().unwrap() = live_snap;
                                             }
@@ -1181,14 +1201,32 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             instrument: inst_q,
                             reply,
                         } => {
+                            let now_ms = last_time_ms.unwrap_or(cfg.from_ms);
                             let res = execute_backtest_manual_command(
-                                &engine,
+                                &mut engine,
                                 venue,
                                 &instrument,
                                 &cfg.risk_gate,
+                                &mut replay_smart_orders,
+                                &pending_algo_events,
+                                now_ms,
+                                ran_any_chunk,
                                 &command,
                                 inst_q.as_deref(),
                             );
+                            let live_snap = capture_snapshot(
+                                &engine,
+                                venue,
+                                &instrument,
+                                cfg.initial_balance,
+                                first_time_ms,
+                                last_time_ms,
+                                total_frames,
+                                max_drawdown.get(),
+                                &telemetries,
+                                replay_smart_orders.summaries(),
+                            );
+                            *snapshot.lock().unwrap() = live_snap;
                             let _ = reply.send(res);
                         }
                     }
@@ -1242,6 +1280,15 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 last_time_ms = Some(frame_time_ms);
                 total_frames += 1;
 
+                replay_smart_orders.drive_step(
+                    &mut engine,
+                    &instrument,
+                    &cfg.risk_gate,
+                    &pending_algo_events,
+                    frame_time_ms,
+                    true,
+                );
+
                 let live_snap = capture_snapshot(
                     &engine,
                     venue,
@@ -1252,6 +1299,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                     total_frames,
                     max_drawdown.get(),
                     &telemetries,
+                    replay_smart_orders.summaries(),
                 );
                 *snapshot.lock().unwrap() = live_snap;
                 status_tx.send_modify(|s| {
@@ -1299,6 +1347,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         total_frames,
         max_drawdown.get(),
         &telemetries,
+        replay_smart_orders.summaries(),
     );
     if let Some(tracker) = return_tracker.as_ref() {
         let final_equity = final_snap.summary.final_equity.map(|m| m.as_decimal());
@@ -1306,6 +1355,10 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     }
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
+
+    // Unconditionally release all smart-order parent/child reservations BEFORE publishing
+    // terminal status or replying to `stop` so subsequent Replay jobs never inherit leaked caps.
+    replay_smart_orders.release_all_reservations(&cfg.risk_gate);
 
     let final_state = if run_error.is_some() {
         ReplayState::Failed
@@ -1460,6 +1513,7 @@ fn capture_snapshot(
     frames: u64,
     max_drawdown: Decimal,
     telemetries: &[BridgeTelemetry],
+    smart_orders: Vec<SmartOrderSummary>,
 ) -> BacktestSnapshot {
     let kernel = engine.kernel();
     let cache = kernel.cache.borrow();
@@ -1613,6 +1667,7 @@ fn capture_snapshot(
         orders,
         fills,
         positions,
+        smart_orders,
         summary,
         return_stats: None,
     }
@@ -1644,18 +1699,568 @@ pub fn validate_historical_instrument(
     ))
 }
 
+struct ReplayChildTrack {
+    parent_id: String,
+    allocated_notional: Decimal,
+    filled_notional: Decimal,
+}
+
+struct ReplaySmartOrders {
+    parents: BTreeMap<String, SmartOrderParent>,
+    children: HashMap<ClientOrderId, ReplayChildTrack>,
+    reserved_parent_ids: HashSet<String>,
+    next_seq: u64,
+    cleanup_gate: RiskAdmissionGate,
+}
+
+impl Drop for ReplaySmartOrders {
+    fn drop(&mut self) {
+        let gate = self.cleanup_gate.clone();
+        self.release_all_reservations(&gate);
+    }
+}
+
+impl ReplaySmartOrders {
+    fn new(cleanup_gate: RiskAdmissionGate) -> Self {
+        Self {
+            parents: BTreeMap::new(),
+            children: HashMap::new(),
+            reserved_parent_ids: HashSet::new(),
+            next_seq: 1,
+            cleanup_gate,
+        }
+    }
+
+    fn record_reserved_parent(&mut self, parent_id: String) {
+        self.reserved_parent_ids.insert(parent_id);
+    }
+
+    fn release_reserved_parent(&mut self, risk_gate: &RiskAdmissionGate, parent_id: &str) {
+        if self.reserved_parent_ids.remove(parent_id) {
+            risk_gate.release_parent_algo(parent_id);
+        }
+    }
+
+    fn release_all_reservations(&mut self, risk_gate: &RiskAdmissionGate) {
+        for (cid, track) in self.children.drain() {
+            risk_gate.settle_parent_child(
+                &track.parent_id,
+                &cid,
+                Decimal::ZERO,
+                track.allocated_notional,
+            );
+        }
+        for parent_id in self.reserved_parent_ids.drain() {
+            risk_gate.release_parent_algo(&parent_id);
+        }
+    }
+
+    fn next_parent_id(&mut self) -> String {
+        let id = format!("ALGO-R{}", self.next_seq);
+        self.next_seq += 1;
+        id
+    }
+
+    fn summaries(&self) -> Vec<SmartOrderSummary> {
+        let mut items: Vec<SmartOrderSummary> =
+            self.parents.values().map(parent_to_summary).collect();
+        items.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.parent_id.cmp(&a.parent_id))
+        });
+        items
+    }
+
+    fn pause_opening(&mut self, now_ms: u64) {
+        for parent in self.parents.values_mut() {
+            if !parent.reduce_only {
+                parent.pause(now_ms);
+            }
+        }
+    }
+
+    fn resume_paused(&mut self, now_ms: u64, risk_gate: &RiskAdmissionGate) {
+        let mut to_release = Vec::new();
+        for parent in self.parents.values_mut() {
+            if parent.resume(now_ms) && parent.status.is_terminal() && !parent.reduce_only {
+                to_release.push(parent.parent_id.clone());
+            }
+        }
+        for parent_id in to_release {
+            self.release_reserved_parent(risk_gate, &parent_id);
+        }
+    }
+
+    fn drive_step(
+        &mut self,
+        engine: &mut BacktestEngine,
+        instrument: &InstrumentAny,
+        risk_gate: &RiskAdmissionGate,
+        pending_events: &Rc<RefCell<VecDeque<OrderEventAny>>>,
+        now_ms: u64,
+        ran_any_chunk: bool,
+    ) {
+        for _ in 0..4 {
+            let mut did_work =
+                self.drain_events(engine, instrument, risk_gate, pending_events, now_ms);
+            did_work |= self.tick_active(engine, instrument, risk_gate, now_ms);
+            if !did_work {
+                break;
+            }
+            if ran_any_chunk {
+                settle_replay_at_current_ts(engine);
+            } else {
+                break;
+            }
+        }
+        let _ = self.drain_events(engine, instrument, risk_gate, pending_events, now_ms);
+    }
+
+    fn drain_events(
+        &mut self,
+        engine: &BacktestEngine,
+        instrument: &InstrumentAny,
+        risk_gate: &RiskAdmissionGate,
+        pending_events: &Rc<RefCell<VecDeque<OrderEventAny>>>,
+        now_ms: u64,
+    ) -> bool {
+        let mut acted = false;
+        let quote_tick = engine
+            .kernel()
+            .cache
+            .borrow()
+            .quote(&instrument.id())
+            .copied();
+        let market_quote = quote_tick.and_then(quote_tick_to_market_quote);
+
+        loop {
+            let Some(ev) = pending_events.borrow_mut().pop_front() else {
+                break;
+            };
+            let cid = ev.client_order_id();
+            let Some(parent_id) = self.children.get(&cid).map(|t| t.parent_id.clone()) else {
+                continue;
+            };
+            let (cache_filled_qty, cache_closed) = {
+                let cache = engine.kernel().cache.borrow();
+                cache
+                    .order(&cid)
+                    .map(|o| {
+                        (
+                            o.filled_qty().as_decimal(),
+                            o.is_closed() || o.status() == OrderStatus::Filled,
+                        )
+                    })
+                    .unwrap_or((Decimal::ZERO, false))
+            };
+
+            let child_event = match &ev {
+                OrderEventAny::Filled(f) => {
+                    if let Some(track) = self.children.get_mut(&cid) {
+                        track.filled_notional += f.last_qty.as_decimal() * f.last_px.as_decimal();
+                    }
+                    Some((
+                        ChildOrderEvent::Filled {
+                            client_order_id: cid.to_string(),
+                            cum_filled_qty: cache_filled_qty.max(f.last_qty.as_decimal()),
+                            is_closed: cache_closed,
+                        },
+                        cache_closed,
+                    ))
+                }
+                OrderEventAny::Canceled(c) => Some((
+                    ChildOrderEvent::Canceled {
+                        client_order_id: cid.to_string(),
+                        cum_filled_qty: cache_filled_qty,
+                        reason: c.reason.map(|r| r.to_string()),
+                    },
+                    true,
+                )),
+                OrderEventAny::Expired(_) => Some((
+                    ChildOrderEvent::Expired {
+                        client_order_id: cid.to_string(),
+                        cum_filled_qty: cache_filled_qty,
+                    },
+                    true,
+                )),
+                OrderEventAny::Rejected(r) => Some((
+                    ChildOrderEvent::Rejected {
+                        client_order_id: cid.to_string(),
+                        cum_filled_qty: cache_filled_qty,
+                        reason: r.reason.to_string(),
+                    },
+                    true,
+                )),
+                OrderEventAny::Denied(d) => Some((
+                    ChildOrderEvent::Denied {
+                        client_order_id: cid.to_string(),
+                        reason: d.reason.to_string(),
+                    },
+                    true,
+                )),
+                OrderEventAny::CancelRejected(r) => {
+                    if cache_closed {
+                        Some((
+                            ChildOrderEvent::Canceled {
+                                client_order_id: cid.to_string(),
+                                cum_filled_qty: cache_filled_qty,
+                                reason: None,
+                            },
+                            true,
+                        ))
+                    } else {
+                        if let Some(parent) = self.parents.get_mut(&parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error =
+                                Some(format!("Cancel rejected for child {cid}: {}", r.reason));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        }
+                        None
+                    }
+                }
+                OrderEventAny::CancelDenied(d) => {
+                    if cache_closed {
+                        Some((
+                            ChildOrderEvent::Canceled {
+                                client_order_id: cid.to_string(),
+                                cum_filled_qty: cache_filled_qty,
+                                reason: None,
+                            },
+                            true,
+                        ))
+                    } else {
+                        if let Some(parent) = self.parents.get_mut(&parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error =
+                                Some(format!("Cancel denied for child {cid}: {}", d.reason));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        }
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let Some((child_event, is_terminal)) = child_event else {
+                continue;
+            };
+            if is_terminal && let Some(track) = self.children.remove(&cid) {
+                let unfilled =
+                    (track.allocated_notional - track.filled_notional).max(Decimal::ZERO);
+                risk_gate.settle_parent_child(&parent_id, &cid, track.filled_notional, unfilled);
+            }
+
+            let (actions, release_parent) = if let Some(parent) = self.parents.get_mut(&parent_id) {
+                let actions = parent.on_child_event(child_event, now_ms, market_quote);
+                (actions, parent.status.is_terminal() && !parent.reduce_only)
+            } else {
+                (Vec::new(), false)
+            };
+            if release_parent {
+                self.release_reserved_parent(risk_gate, &parent_id);
+            }
+            if self.execute_actions(
+                engine, instrument, risk_gate, &parent_id, actions, quote_tick, now_ms,
+            ) {
+                acted = true;
+            }
+        }
+        acted
+    }
+
+    fn tick_active(
+        &mut self,
+        engine: &BacktestEngine,
+        instrument: &InstrumentAny,
+        risk_gate: &RiskAdmissionGate,
+        now_ms: u64,
+    ) -> bool {
+        let quote_tick = engine
+            .kernel()
+            .cache
+            .borrow()
+            .quote(&instrument.id())
+            .copied();
+        let market_quote = quote_tick.and_then(quote_tick_to_market_quote);
+        let ids: Vec<String> = self
+            .parents
+            .iter()
+            .filter(|(_, p)| p.status == SmartOrderStatus::Active)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut acted = false;
+        for parent_id in ids {
+            let (actions, release_parent) = if let Some(parent) = self.parents.get_mut(&parent_id) {
+                let actions = parent.on_tick(now_ms, market_quote);
+                (actions, parent.status.is_terminal() && !parent.reduce_only)
+            } else {
+                (Vec::new(), false)
+            };
+            if release_parent {
+                self.release_reserved_parent(risk_gate, &parent_id);
+            }
+            if self.execute_actions(
+                engine, instrument, risk_gate, &parent_id, actions, quote_tick, now_ms,
+            ) {
+                acted = true;
+            }
+        }
+        acted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_actions(
+        &mut self,
+        engine: &BacktestEngine,
+        instrument: &InstrumentAny,
+        risk_gate: &RiskAdmissionGate,
+        parent_id: &str,
+        actions: Vec<SmartOrderAction>,
+        quote_tick: Option<QuoteTick>,
+        now_ms: u64,
+    ) -> bool {
+        if actions.is_empty() {
+            return false;
+        }
+        let mut acted = false;
+        let kernel = engine.kernel();
+        let ts_now = kernel.clock.borrow().timestamp_ns();
+        let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+
+        for action in actions {
+            match action {
+                SmartOrderAction::SubmitChild {
+                    ref client_order_id,
+                    reduce_only,
+                    ..
+                } => {
+                    if !reduce_only && risk_gate.settings().paused {
+                        if let Some(parent) = self.parents.get_mut(parent_id) {
+                            parent.rollback_undispatched_submit(client_order_id, now_ms);
+                            parent.pause(now_ms);
+                        }
+                        continue;
+                    }
+                    let built = build_child_order(
+                        engine.trader_id(),
+                        StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                        instrument,
+                        &action,
+                        quote_tick,
+                        ts_now,
+                    );
+                    let (order, params, notional) = match built {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let release_parent =
+                                if let Some(parent) = self.parents.get_mut(parent_id) {
+                                    let _ = parent.on_child_event(
+                                        ChildOrderEvent::Denied {
+                                            client_order_id: client_order_id.clone(),
+                                            reason: err.message,
+                                        },
+                                        now_ms,
+                                        quote_tick.and_then(quote_tick_to_market_quote),
+                                    );
+                                    parent.status.is_terminal() && !parent.reduce_only
+                                } else {
+                                    false
+                                };
+                            if release_parent {
+                                self.release_reserved_parent(risk_gate, parent_id);
+                            }
+                            continue;
+                        }
+                    };
+                    let cid = order.client_order_id();
+                    let alloc_res = if reduce_only {
+                        risk_gate.check_submit_rate_limit(1)
+                    } else {
+                        let cache = kernel.cache.borrow();
+                        risk_gate.allocate_child_from_parent(parent_id, cid, notional, &cache)
+                    };
+                    if let Err(err) = alloc_res {
+                        let release_parent = if let Some(parent) = self.parents.get_mut(parent_id) {
+                            let _ = parent.on_child_event(
+                                ChildOrderEvent::Denied {
+                                    client_order_id: client_order_id.clone(),
+                                    reason: err.message,
+                                },
+                                now_ms,
+                                quote_tick.and_then(quote_tick_to_market_quote),
+                            );
+                            parent.status.is_terminal() && !parent.reduce_only
+                        } else {
+                            false
+                        };
+                        if release_parent {
+                            self.release_reserved_parent(risk_gate, parent_id);
+                        }
+                        continue;
+                    }
+                    self.children.insert(
+                        cid,
+                        ReplayChildTrack {
+                            parent_id: parent_id.to_owned(),
+                            allocated_notional: if reduce_only { Decimal::ZERO } else { notional },
+                            filled_notional: Decimal::ZERO,
+                        },
+                    );
+                    let position_id = if order.is_reduce_only() {
+                        let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+                        kernel
+                            .cache
+                            .borrow()
+                            .positions_open(None, Some(&order.instrument_id()), None, None, None)
+                            .into_iter()
+                            .find(|p| {
+                                p.strategy_id == manual_sid
+                                    && !p.quantity.is_zero()
+                                    && order.would_reduce_only(p.side, p.quantity)
+                            })
+                            .map(|p| p.id)
+                    } else {
+                        None
+                    };
+                    let submit_res = try_get_actor_unchecked::<VeloManualDesk>(&key)
+                        .ok_or_else(|| anyhow::anyhow!("VeloManualDesk not registered"))
+                        .and_then(|mut desk| {
+                            desk.submit_manual_order(order, position_id, None, params)
+                        });
+                    if let Err(err) = submit_res {
+                        if let Some(track) = self.children.remove(&cid) {
+                            risk_gate.settle_parent_child(
+                                parent_id,
+                                &cid,
+                                Decimal::ZERO,
+                                track.allocated_notional,
+                            );
+                        }
+                        let release_parent = if let Some(parent) = self.parents.get_mut(parent_id) {
+                            let _ = parent.on_child_event(
+                                ChildOrderEvent::Denied {
+                                    client_order_id: client_order_id.clone(),
+                                    reason: err.to_string(),
+                                },
+                                now_ms,
+                                quote_tick.and_then(quote_tick_to_market_quote),
+                            );
+                            parent.status.is_terminal() && !parent.reduce_only
+                        } else {
+                            false
+                        };
+                        if release_parent {
+                            self.release_reserved_parent(risk_gate, parent_id);
+                        }
+                    } else {
+                        acted = true;
+                    }
+                }
+                SmartOrderAction::CancelChild { client_order_id } => {
+                    let cid = ClientOrderId::from(client_order_id.as_str());
+                    let existing = kernel.cache.borrow().order(&cid).map(|o| (*o).clone());
+                    let Some(order) = existing else {
+                        if let Some(parent) = self.parents.get_mut(parent_id) {
+                            parent.awaiting_cancel_confirm = false;
+                            parent.last_error = Some(format!(
+                                "Cancel child {client_order_id} failed: order missing from Cache"
+                            ));
+                            parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                        }
+                        continue;
+                    };
+                    if order.is_closed() {
+                        if let Some(track) = self.children.remove(&cid) {
+                            let unfilled = (track.allocated_notional - track.filled_notional)
+                                .max(Decimal::ZERO);
+                            risk_gate.settle_parent_child(
+                                parent_id,
+                                &cid,
+                                track.filled_notional,
+                                unfilled,
+                            );
+                        }
+                        let (follow, release_parent) =
+                            if let Some(parent) = self.parents.get_mut(parent_id) {
+                                let follow = parent.on_child_event(
+                                    ChildOrderEvent::Canceled {
+                                        client_order_id,
+                                        cum_filled_qty: order.filled_qty().as_decimal(),
+                                        reason: None,
+                                    },
+                                    now_ms,
+                                    quote_tick.and_then(quote_tick_to_market_quote),
+                                );
+                                (follow, parent.status.is_terminal() && !parent.reduce_only)
+                            } else {
+                                (Vec::new(), false)
+                            };
+                        if release_parent {
+                            self.release_reserved_parent(risk_gate, parent_id);
+                        }
+                        if !follow.is_empty() {
+                            acted |= self.execute_actions(
+                                engine, instrument, risk_gate, parent_id, follow, quote_tick,
+                                now_ms,
+                            );
+                        }
+                        continue;
+                    }
+                    let cancel_res = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
+                        Some(mut desk) => desk.cancel_manual_order(&order, None),
+                        None => Err(anyhow::anyhow!(
+                            "VeloManualDesk actor missing while canceling child {client_order_id}"
+                        )),
+                    };
+                    match cancel_res {
+                        Ok(_) => acted = true,
+                        Err(err) => {
+                            if let Some(parent) = self.parents.get_mut(parent_id) {
+                                parent.awaiting_cancel_confirm = false;
+                                parent.last_error = Some(format!(
+                                    "Cancel child {client_order_id} dispatch failed: {err}"
+                                ));
+                                parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        acted
+    }
+}
+
+fn settle_replay_at_current_ts(engine: &mut BacktestEngine) {
+    let ts_now = engine.kernel().clock.borrow().timestamp_ns();
+    let alert_res = engine.kernel().clock.borrow_mut().set_time_alert_ns(
+        "velo-algo-replay-settle",
+        ts_now,
+        Some(nautilus_common::timer::TimeEventCallback::from(|_| {})),
+        Some(true),
+    );
+    if alert_res.is_ok() {
+        let _ = engine.run(Some(ts_now), Some(ts_now), None, true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_backtest_manual_command(
-    engine: &BacktestEngine,
+    engine: &mut BacktestEngine,
     venue: Venue,
     instrument: &InstrumentAny,
     risk_gate: &RiskAdmissionGate,
+    replay_smart_orders: &mut ReplaySmartOrders,
+    pending_algo_events: &Rc<RefCell<VecDeque<OrderEventAny>>>,
+    now_ms: u64,
+    ran_any_chunk: bool,
     command: &CompiledCommand,
     instrument_query: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
     if let Some(query) = command.instrument.as_deref().or(instrument_query) {
         validate_historical_instrument(instrument, query)?;
     }
-    let kernel = engine.kernel();
     let mut result = CommandResult {
         command: command.clone(),
         limit: None,
@@ -1666,16 +2271,158 @@ fn execute_backtest_manual_command(
 
     match &command.action {
         Action::Halt => {
-            let status = risk_gate.set_paused(true, Some(&kernel.risk_engine))?;
+            let status = risk_gate.set_paused(true, Some(&engine.kernel().risk_engine))?;
+            replay_smart_orders.pause_opening(now_ms);
             result.exchange = Some(ExchangeResult::RiskStatus(status));
             return Ok(result);
         }
         Action::Resume => {
-            let status = risk_gate.set_paused(false, Some(&kernel.risk_engine))?;
+            let status = risk_gate.set_paused(false, Some(&engine.kernel().risk_engine))?;
+            replay_smart_orders.resume_paused(now_ms, risk_gate);
+            replay_smart_orders.drive_step(
+                engine,
+                instrument,
+                risk_gate,
+                pending_algo_events,
+                now_ms,
+                ran_any_chunk,
+            );
             result.exchange = Some(ExchangeResult::RiskStatus(status));
             return Ok(result);
         }
+        Action::CancelAlgo { parent_id } => {
+            let quote_tick = engine
+                .kernel()
+                .cache
+                .borrow()
+                .quote(&instrument.id())
+                .copied();
+            let (actions, release_parent) = {
+                let parent = replay_smart_orders
+                    .parents
+                    .get_mut(parent_id)
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            "algo_not_found",
+                            format!("Smart order {parent_id:?} not found"),
+                        )
+                    })?;
+                let actions = parent.request_cancel(now_ms);
+                (actions, parent.status.is_terminal() && !parent.reduce_only)
+            };
+            if release_parent {
+                replay_smart_orders.release_reserved_parent(risk_gate, parent_id);
+            }
+            if replay_smart_orders.execute_actions(
+                engine, instrument, risk_gate, parent_id, actions, quote_tick, now_ms,
+            ) && ran_any_chunk
+            {
+                settle_replay_at_current_ts(engine);
+                let _ = replay_smart_orders.drain_events(
+                    engine,
+                    instrument,
+                    risk_gate,
+                    pending_algo_events,
+                    now_ms,
+                );
+            }
+            let summary = parent_to_summary(
+                replay_smart_orders
+                    .parents
+                    .get(parent_id)
+                    .expect("parent exists"),
+            );
+            result.exchange = Some(ExchangeResult::SmartOrder(summary));
+            return Ok(result);
+        }
+        Action::Chase { .. } | Action::Swarm { .. } | Action::Twap { .. } => {
+            let (quote, avail_balance, open_pos, ts_now) = {
+                let kernel = engine.kernel();
+                let cache = kernel.cache.borrow();
+                let quote = cache.quote(&instrument.id()).copied();
+                let avail = cache
+                    .account_for_venue(&venue)
+                    .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
+                    .map(|m| m.as_decimal());
+                let pos = cache
+                    .positions_open(None, Some(&instrument.id()), None, None, None)
+                    .into_iter()
+                    .find(|p| !p.quantity.is_zero())
+                    .map(|p| {
+                        let side = match p.side {
+                            PositionSide::Short => OrderSide::Sell,
+                            _ => OrderSide::Buy,
+                        };
+                        (side, p.quantity.as_decimal().abs())
+                    });
+                (quote, avail, pos, kernel.clock.borrow().timestamp_ns())
+            };
+            let plan_ctx = PlanContext {
+                trader_id: engine.trader_id(),
+                strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                instrument,
+                quote,
+                mark_price: None,
+                available_quote_balance: avail_balance,
+                open_position_qty: open_pos,
+                ts_init: ts_now,
+            };
+            let parent_id = replay_smart_orders.next_parent_id();
+            let account_id = format!("{venue}-001");
+            let (parent, parent_notional, ref_px) = build_smart_order_parent(
+                command,
+                &plan_ctx,
+                parent_id.clone(),
+                account_id,
+                risk_gate.owner_epoch(),
+                1,
+                now_ms,
+            )?;
+            if !parent.reduce_only
+                && parent.kind == smart_orders::SmartOrderKind::Chase
+                && let Some(max_order) = risk_gate.settings().max_order_notional
+                && parent_notional > max_order
+            {
+                return Err(CommandError::new(
+                    "risk_order_limit",
+                    format!(
+                        "Order notional {parent_notional} exceeds the per-order limit {max_order}"
+                    ),
+                ));
+            }
+            if !parent.reduce_only {
+                let cache = engine.kernel().cache.borrow();
+                risk_gate.reserve_parent_algo(
+                    &parent_id,
+                    instrument.id(),
+                    parent_notional,
+                    &cache,
+                    ref_px,
+                )?;
+                replay_smart_orders.record_reserved_parent(parent_id.clone());
+            }
+            replay_smart_orders
+                .parents
+                .insert(parent_id.clone(), parent);
+            replay_smart_orders.drive_step(
+                engine,
+                instrument,
+                risk_gate,
+                pending_algo_events,
+                now_ms,
+                ran_any_chunk,
+            );
+            let summary = parent_to_summary(
+                replay_smart_orders
+                    .parents
+                    .get(&parent_id)
+                    .expect("inserted parent exists"),
+            );
+            result.exchange = Some(ExchangeResult::SmartOrder(summary));
+            return Ok(result);
+        }
         Action::Cancel { order_id } => {
+            let kernel = engine.kernel();
             let order = {
                 let cache = kernel.cache.borrow();
                 let cid = ClientOrderId::from(order_id.as_str());
@@ -1706,6 +2453,7 @@ fn execute_backtest_manual_command(
             return Ok(result);
         }
         Action::CancelAll => {
+            let kernel = engine.kernel();
             let cids: Vec<ClientOrderId> = {
                 let cache = kernel.cache.borrow();
                 cache
@@ -1744,6 +2492,7 @@ fn execute_backtest_manual_command(
         _ => {}
     }
 
+    let kernel = engine.kernel();
     let (quote, avail_balance, open_pos, ts_now) = {
         let cache = kernel.cache.borrow();
         let quote = cache.quote(&instrument.id()).copied();
@@ -2053,5 +2802,91 @@ mod return_stats_tests {
         path_b.record_equity(2000, Decimal::from(200));
         let stats_b = path_b.finalize(Some(Decimal::from(200)));
         assert_eq!(stats_b.peak_drawdown_pct, Some(Decimal::from(25)));
+    }
+
+    #[test]
+    fn replay_smart_orders_drop_after_release_all_never_releases_new_jobs_reused_parent_id() {
+        let risk_gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(1_000)));
+        let cache = nautilus_common::cache::Cache::default();
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cid1 = ClientOrderId::from("VELO-ALGO-R1-S0-A0");
+        let cid2 = ClientOrderId::from("VELO-ALGO-R1-S0-A0-JOB2");
+
+        // Job 1 reserves ALGO-R1 ($400), allocates a child, then runs exit cleanup BEFORE Drop.
+        let mut job1 = ReplaySmartOrders::new(risk_gate.clone());
+        let parent_id = job1.next_parent_id();
+        assert_eq!(parent_id, "ALGO-R1");
+        risk_gate
+            .reserve_parent_algo(
+                &parent_id,
+                btc_id,
+                Decimal::from(400),
+                &cache,
+                Some(Decimal::from(50_000)),
+            )
+            .unwrap();
+        job1.record_reserved_parent(parent_id.clone());
+        risk_gate
+            .allocate_child_from_parent(&parent_id, cid1, Decimal::from(400), &cache)
+            .unwrap();
+        job1.children.insert(
+            cid1,
+            ReplayChildTrack {
+                parent_id: parent_id.clone(),
+                allocated_notional: Decimal::from(400),
+                filled_notional: Decimal::ZERO,
+            },
+        );
+        // Simulate terminal exit cleanup before `engine.dispose()` / `Drop`.
+        job1.release_all_reservations(&risk_gate);
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::ZERO
+        );
+
+        // Job 2 immediately starts on the same shared RiskAdmissionGate and reuses `ALGO-R1`!
+        let mut job2 = ReplaySmartOrders::new(risk_gate.clone());
+        let job2_parent_id = job2.next_parent_id();
+        assert_eq!(job2_parent_id, "ALGO-R1");
+        risk_gate
+            .reserve_parent_algo(
+                &job2_parent_id,
+                btc_id,
+                Decimal::from(500),
+                &cache,
+                Some(Decimal::from(50_000)),
+            )
+            .unwrap();
+        job2.record_reserved_parent(job2_parent_id.clone());
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::from(500)
+        );
+
+        // Now Job 1 drops! Its Drop MUST be a no-op and MUST NOT release Job 2's `ALGO-R1`.
+        drop(job1);
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::from(500),
+            "old job Drop must NEVER release a new job's reused parent reservation"
+        );
+        risk_gate
+            .allocate_child_from_parent(&job2_parent_id, cid2, Decimal::from(200), &cache)
+            .expect("Job 2's ALGO-R1 reservation must remain active for child allocations");
+        job2.children.insert(
+            cid2,
+            ReplayChildTrack {
+                parent_id: job2_parent_id,
+                allocated_notional: Decimal::from(200),
+                filled_notional: Decimal::ZERO,
+            },
+        );
+
+        // Dropping Job 2 cleanly releases Job 2's reservation.
+        drop(job2);
+        assert_eq!(
+            risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
+            Decimal::ZERO
+        );
     }
 }
