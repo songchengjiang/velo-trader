@@ -1338,8 +1338,21 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
 
     let target_path = scratch.path().join("locked-target.sqlite3");
     let target_journal = capture_real_hot_journal_db(scratch.path(), account_id, &target_path);
-    #[cfg(not(windows))]
-    let _ = target_journal;
+    let original_target_bytes = fs::read(&target_path).unwrap();
+    let original_journal_bytes = fs::read(&target_journal).unwrap();
+
+    // Restore repairs the parent directory permissions. A directory at the
+    // lock-file path still blocks lock acquisition before SQLite opens the target.
+    let mut lock_path = target_path.as_os_str().to_os_string();
+    lock_path.push(".velo.lock");
+    fs::create_dir(&lock_path).unwrap();
+    let err = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path)
+        .expect_err("restore with a blocked lock file must fail closed");
+    assert_eq!(err.code(), "db_restore_failed");
+    assert!(err.to_string().contains("lock file"), "{err}");
+    assert_eq!(fs::read(&target_path).unwrap(), original_target_bytes);
+    assert_eq!(fs::read(&target_journal).unwrap(), original_journal_bytes);
+    fs::remove_dir(&lock_path).unwrap();
 
     // Sub-case A: Lock `<target>-journal` without `FILE_SHARE_DELETE` (allowing read-only staging
     // so `read_target_owner_epoch_strict` succeeds, then blocking `EvacuatedSidecars::evacuate`
@@ -1348,8 +1361,6 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x1;
-        let original_target_bytes = fs::read(&target_path).unwrap();
-        let original_journal_bytes = fs::read(&target_journal).unwrap();
 
         // A1: Allow reads (`FILE_SHARE_READ`) but deny delete/rename -> reaches pre-publish
         // sidecar evacuation and MUST fail closed with `db_restore_failed`, leaving target untouched.
@@ -1424,28 +1435,6 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
             original_dest_journal_bytes,
             "failed backup_to MUST preserve destination -journal on rollback"
         );
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let ro_dir = scratch.path().join("ro-dir");
-        fs::create_dir_all(&ro_dir).unwrap();
-        let ro_target = ro_dir.join("target.sqlite3");
-        fs::copy(&target_path, &ro_target).unwrap();
-        let ro_orig = fs::read(&ro_target).unwrap();
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        // Privileged runners can ignore permission bits. A directory occupying the
-        // lock-file path blocks the same pre-publication operation under any UID.
-        match fs::File::create(ro_dir.join("write-probe")) {
-            Ok(_) => fs::create_dir(ro_dir.join("target.sqlite3.velo.lock")).unwrap(),
-            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
-        }
-        let result = VeloIntentDatabase::restore_from_backup(&backup_path, &ro_target);
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let err = result.expect_err("restore with a blocked lock file must fail closed");
-        assert_eq!(err.code(), "db_restore_failed");
-        assert_eq!(fs::read(&ro_target).unwrap(), ro_orig);
     }
 }
 
