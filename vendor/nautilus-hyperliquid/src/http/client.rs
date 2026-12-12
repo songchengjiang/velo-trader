@@ -2983,7 +2983,7 @@ impl HyperliquidHttpClient {
             timestamp: entry.order.timestamp,
             orig_sz: entry.order.orig_sz,
             cloid: entry.order.cloid,
-            tif: None,
+            tif: entry.order.tif,
             reduce_only: entry.order.reduce_only,
             trigger_px: None,
             is_market: None,
