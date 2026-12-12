@@ -14,6 +14,7 @@ import {
   recoverAndCancelMarketOrder,
   recoverAndCancelOwnedOrders,
   resolveCancelTargets,
+  resolveVenueInfoUrl,
 } from "./acceptance-hyperliquid-testnet.mjs";
 
 const TEST_USER = "0x0000000000000000000000000000000000000001";
@@ -31,8 +32,14 @@ async function withMockHyperliquidInfoServer(handler, fn) {
     );
     requests.push({ url: req.url, raw, body: parsed });
     const reply = await handler(parsed, raw);
-    const jsonText = typeof reply === "string" ? reply : JSON.stringify(reply);
-    res.writeHead(200, { "Content-Type": "application/json" });
+    const status = typeof reply === "object" && reply !== null && Number.isInteger(reply.__httpStatus)
+      ? reply.__httpStatus
+      : 200;
+    const bodyValue = typeof reply === "object" && reply !== null && "__body" in reply
+      ? reply.__body
+      : reply;
+    const jsonText = typeof bodyValue === "string" ? bodyValue : JSON.stringify(bodyValue);
+    res.writeHead(status, { "Content-Type": "application/json" });
     res.end(jsonText);
   });
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
@@ -135,13 +142,47 @@ test("Case A: empty order_intents recovers nested venue CLOID and terminal fille
       }
       return [];
     }, async ({ baseUrl, requests }) => {
-      const env = { VELO_MAINNET_HTTP_URL: baseUrl };
+      // Mainnet MUST ignore VELO_MAINNET_HTTP_URL (matching `velod`), while testnet honors VELO_TESTNET_HTTP_URL.
+      assert.equal(
+        resolveVenueInfoUrl(networks.mainnet, { VELO_MAINNET_HTTP_URL: baseUrl }),
+        "https://api.hyperliquid.xyz/info",
+        "mainnet must always resolve strictly to canonical production mainnet endpoint",
+      );
+      assert.equal(
+        resolveVenueInfoUrl(networks.testnet, { VELO_TESTNET_HTTP_URL: baseUrl }),
+        `${baseUrl}/info`,
+        "testnet must honor VELO_TESTNET_HTTP_URL loopback override",
+      );
+      // Non-loopback or non-http VELO_TESTNET_HTTP_URL must fail closed (matching `velod`).
+      assert.throws(
+        () => resolveVenueInfoUrl(networks.testnet, { VELO_TESTNET_HTTP_URL: "https://example.com" }),
+        /http: loopback/i,
+      );
+      assert.throws(
+        () => resolveVenueInfoUrl(networks.testnet, { VELO_TESTNET_HTTP_URL: "http://example.com:8080" }),
+        /loopback host/i,
+      );
+
+      // Inject mock HTTP transport explicitly via test-only `fetchInfo` parameter for mainnet tests.
+      const fetchLoopbackInfo = async (_network, body) => {
+        const res = await fetch(`${baseUrl}/info`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert(res.ok, `Mock info query returned HTTP ${res.status}`);
+        return JSON.parse(await res.text(), (_k, v, ctx) =>
+          typeof v === "number" && !Number.isSafeInteger(v) && /^\d+$/.test(ctx?.source)
+            ? ctx.source
+            : v,
+        );
+      };
       const byId = (id) => queryVenueOrderStatus({
         network: networks.mainnet,
         user: TEST_USER,
         expectedCoin: "BTC",
         id,
-        env,
+        fetchInfo: fetchLoopbackInfo,
       });
 
       const remembered = new Map();
@@ -368,5 +409,160 @@ test("Case B: dropped-receipt recovery (main + acceptMarket) never sends raw 0x 
   } finally {
     dbMain.cleanup();
     dbMarket.cleanup();
+  }
+});
+
+test("Case C: ordinary testnet cleanup (empty terminalRequired) still cancels persisted client_order_id on unknownOid", async () => {
+  const cloid = "0x5152535455565758595a5b5c5d5e5f60";
+  const oid = "666101";
+  const cid = "VELO-LMT-TESTNET-UNKNOWN-OID";
+
+  const statusByKey = new Map(); // Initially unknownOid (null) on venue orderStatus
+  const db = createV3IntentDb([{ client_order_id: cid, cloid }]);
+  try {
+    await withMockHyperliquidInfoServer((req) => {
+      if (req.type === "orderStatus") {
+        const entry = statusByKey.get(String(req.oid).toLowerCase());
+        if (!entry) return { status: "unknownOid" };
+        return `{"status":"order","order":{"status":"${entry.status}","statusTimestamp":1700000020000,"order":{"coin":"BTC","side":"B","limitPx":"48000.0","sz":"0.01","oid":${entry.oid},"origSz":"0.01","cloid":"${entry.cloid}","reduceOnly":false}}}`;
+      }
+      if (req.type === "openOrders") return [];
+      return [];
+    }, async ({ baseUrl }) => {
+      const env = { VELO_TESTNET_HTTP_URL: baseUrl };
+      const byId = (id) => queryVenueOrderStatus({
+        network: networks.testnet, user: TEST_USER, expectedCoin: "BTC", id, env,
+      });
+      const cancelCommands = [];
+      const session = {
+        async command(expr) {
+          cancelCommands.push(expr);
+          const target = expr.replace(/^cancel\s+/, "").trim();
+          assert(!/^0x/i.test(target), `must never send raw CLOID: ${expr}`);
+          if (target === cid) {
+            const canceled = { status: "canceled", oid, cloid };
+            statusByKey.set(cloid, canceled);
+            statusByKey.set(oid, canceled);
+          }
+          return { exitCode: 0, result: { exchange: { kind: "cancel", data: { order_id: target } } } };
+        },
+      };
+
+      const own = new Map();
+      const cloidToClientId = new Map();
+      for (const intent of await db.recordedIntents()) {
+        cloidToClientId.set(intent.cloid.toLowerCase(), intent.client_order_id);
+        own.set(intent.cloid, "buy");
+      }
+
+      // Ordinary testnet lifecycle/protection: `terminalRequired` is EMPTY!
+      const res = await recoverAndCancelOwnedOrders({
+        own,
+        cloidToClientId,
+        terminalRequired: new Set(),
+        dormantProtection: new Set(),
+        byId,
+        session,
+        network: networks.testnet,
+        user: TEST_USER,
+        coin: "BTC",
+        env,
+        retryDelayMs: 10,
+      });
+
+      assert.deepEqual(cancelCommands, [`cancel ${cid}`]);
+      assert.deepEqual(res.unconfirmed, []);
+      assert.deepEqual(res.errors, []);
+      assert(res.ownedVenueIds.has(oid));
+      assert.equal((await byId(cloid))?.status, "canceled");
+    });
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("Case D: HTTP 429 on order 1 still cancels order 1 via persisted client_order_id and continues to cancel order 2", async () => {
+  const cloid1 = "0x6162636465666768696a6b6c6d6e6f70";
+  const cid1 = "VELO-LMT-RATE-LIMITED-1";
+  const cloid2 = "0x7172737475767778797a7b7c7d7e7f80";
+  const oid2 = "666202";
+  const cid2 = "VELO-LMT-HEALTHY-2";
+
+  const statusByKey = new Map([
+    [cloid2, { status: "open", oid: oid2, cloid: cloid2 }],
+    [oid2, { status: "open", oid: oid2, cloid: cloid2 }],
+  ]);
+  const db = createV3IntentDb([
+    { client_order_id: cid1, cloid: cloid1 },
+    { client_order_id: cid2, cloid: cloid2 },
+  ]);
+
+  try {
+    await withMockHyperliquidInfoServer((req) => {
+      if (req.type === "orderStatus") {
+        const key = String(req.oid).toLowerCase();
+        if (key === cloid1) {
+          return { __httpStatus: 429, __body: { error: "rate limited" } };
+        }
+        const entry = statusByKey.get(key);
+        if (!entry) return { status: "unknownOid" };
+        return `{"status":"order","order":{"status":"${entry.status}","statusTimestamp":1700000030000,"order":{"coin":"BTC","side":"B","limitPx":"48000.0","sz":"0.01","oid":${entry.oid},"origSz":"0.01","cloid":"${entry.cloid}","reduceOnly":false}}}`;
+      }
+      if (req.type === "openOrders") {
+        return { __httpStatus: 429, __body: { error: "rate limited" } };
+      }
+      return [];
+    }, async ({ baseUrl }) => {
+      const env = { VELO_TESTNET_HTTP_URL: baseUrl };
+      const byId = (id) => queryVenueOrderStatus({
+        network: networks.testnet, user: TEST_USER, expectedCoin: "BTC", id, env,
+      });
+      const cancelCommands = [];
+      const session = {
+        async command(expr) {
+          cancelCommands.push(expr);
+          const target = expr.replace(/^cancel\s+/, "").trim();
+          assert(!/^0x/i.test(target), `must never send raw CLOID: ${expr}`);
+          if (target === oid2 || target === cid2) {
+            const canceled = { status: "canceled", oid: oid2, cloid: cloid2 };
+            statusByKey.set(cloid2, canceled);
+            statusByKey.set(oid2, canceled);
+          }
+          return { exitCode: 0, result: { exchange: { kind: "cancel", data: { order_id: target } } } };
+        },
+      };
+
+      const own = new Map();
+      const cloidToClientId = new Map();
+      for (const intent of await db.recordedIntents()) {
+        cloidToClientId.set(intent.cloid.toLowerCase(), intent.client_order_id);
+        own.set(intent.cloid, "buy");
+      }
+
+      const res = await recoverAndCancelOwnedOrders({
+        own,
+        cloidToClientId,
+        terminalRequired: new Set([cloid1, cloid2]),
+        dormantProtection: new Set(),
+        byId,
+        session,
+        network: networks.testnet,
+        user: TEST_USER,
+        coin: "BTC",
+        env,
+        retryDelayMs: 10,
+      });
+
+      // Order 1 STILL got canceled via persisted `cid1`, AND loop continued to cancel Order 2 via `oid2`!
+      assert.deepEqual(cancelCommands, [`cancel ${cid1}`, `cancel ${oid2}`]);
+      assert.deepEqual(res.unconfirmed, [cloid1]);
+      assert.equal(res.errors.length, 1);
+      assert.equal(res.errors[0].id, cloid1);
+      assert(res.errors[0].error.includes("HTTP 429"), res.errors[0].error);
+      assert(res.ownedVenueIds.has(oid2));
+      assert.equal((await byId(cloid2))?.status, "canceled");
+    });
+  } finally {
+    db.cleanup();
   }
 });

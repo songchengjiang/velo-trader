@@ -24,7 +24,6 @@ export const networks = {
     name: "mainnet", envFile: ".env.mainnet",
     credentials: ["HYPERLIQUID_PK", "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS"],
     infoUrl: "https://api.hyperliquid.xyz/info",
-    httpOverrideEnv: "VELO_MAINNET_HTTP_URL",
     evidencePrefix: "hl-mainnet-acceptance-",
   },
 };
@@ -842,18 +841,19 @@ async function main() {
             }
           }
         }
-        const { ownedVenueIds, ownedBuys, unconfirmed, neverActivated } = await recoverAndCancelOwnedOrders({
-          own,
-          cloidToClientId,
-          terminalRequired,
-          dormantProtection,
-          byId,
-          session,
-          network,
-          user: accountAddress,
-          coin: "BTC",
-          env,
-        });
+        const { ownedVenueIds, ownedBuys, unconfirmed, neverActivated, errors: cleanupErrors } =
+          await recoverAndCancelOwnedOrders({
+            own,
+            cloidToClientId,
+            terminalRequired,
+            dormantProtection,
+            byId,
+            session,
+            network,
+            user: accountAddress,
+            coin: "BTC",
+            env,
+          });
         buySize = Math.max(buySize, Array.from(ownedBuys.values()).reduce((total, fill) => total + fill, 0));
         let settled = await snapshot();
         assert.equal(settled.active.length, 0, "An open BTC order remains after exact-ID cancellation");
@@ -861,6 +861,11 @@ async function main() {
           "An unclear or active BTC TWAP remains");
         if (mainnet) {
           assert.equal(unconfirmed.length, 0, `Unconfirmed terminal state for ${unconfirmed.join(", ")}`);
+          assert.equal(
+            cleanupErrors.length,
+            0,
+            `Venue orderStatus lookup failed during cleanup: ${cleanupErrors.map((e) => `${e.id}: ${e.error}`).join("; ")}`,
+          );
         }
         if (settled.positions.length > 0 && twapId) {
           const slices = await venueInfo(network, JSON.stringify({
@@ -1064,8 +1069,29 @@ async function acceptMarket(session, instrument, recordedIntents, accountAddress
 }
 
 export function resolveVenueInfoUrl(network, envObj = process.env) {
-  const override = network?.httpOverrideEnv ? String(envObj?.[network.httpOverrideEnv] ?? "").trim() : "";
+  // Match `velod` (`apps/velod/src/main.rs`): ONLY `testnet` permits a loopback HTTP override.
+  // Mainnet ALWAYS resolves strictly to Hyperliquid's canonical production mainnet endpoint.
+  if (network?.name !== "testnet" || !network?.httpOverrideEnv) {
+    return network.infoUrl;
+  }
+  const override = String(envObj?.[network.httpOverrideEnv] ?? "").trim();
   if (!override) return network.infoUrl;
+  let parsed;
+  try {
+    parsed = new URL(override);
+  } catch {
+    assert.fail(`Invalid ${network.httpOverrideEnv}: ${redact(override)}`);
+  }
+  assert.equal(
+    parsed.protocol,
+    "http:",
+    `${network.httpOverrideEnv} must use http: loopback URL (got ${parsed.protocol})`,
+  );
+  const host = parsed.hostname.toLowerCase();
+  assert(
+    host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]",
+    `${network.httpOverrideEnv} must target a loopback host (got ${host})`,
+  );
   const trimmed = override.replace(/\/+$/, "");
   return trimmed.endsWith("/info") ? trimmed : `${trimmed}/info`;
 }
@@ -1156,25 +1182,45 @@ export async function recoverAndCancelOwnedOrders({
   coin,
   fetchInfo = venueInfo,
   env = process.env,
+  retryDelayMs = 700,
 }) {
   const ownedVenueIds = new Set();
   const ownedBuys = new Map();
   const unconfirmed = [];
   const neverActivated = [];
+  const errors = [];
+
   for (const [id, role] of own) {
-    let row = await byId(id);
-    if (!row && dormantProtection.has(id)) {
+    let row = null;
+    let lookupError = null;
+    try {
+      row = await byId(id);
+    } catch (error) {
+      lookupError = error;
+      row = null;
+    }
+
+    if (!lookupError && !row && dormantProtection.has(id)) {
       neverActivated.push(id);
       continue;
     }
+
     const mustConfirm = terminalRequired.has(id);
-    if ((!row && mustConfirm) || (row && !closedStatuses.test(row.status))) {
-      const clientOrderId = cloidToClientId.get(String(id).toLowerCase()) ?? null;
+    const clientOrderId = cloidToClientId.get(String(id).toLowerCase()) ?? null;
+    const alreadyClosed = !lookupError && Boolean(row && closedStatuses.test(row.status));
+    let confirmError = null;
+    let cancelAttempted = false;
+
+    if (!alreadyClosed) {
       const targets = await resolveCancelCandidatesWithOpenOrders({
         id, venueRow: row, clientOrderId, network, user, coin, fetchInfo, env,
-      });
+      }).catch(() => resolveCancelTargets(id, row, clientOrderId));
+
+      // Attempt safe non-CLOID cancellation whenever a trusted target exists (including when
+      // `byId` returned `null`/`unknownOid` in ordinary testnet mode OR threw HTTP 429/timeout).
       for (const target of targets) {
         assert(!/^0x/i.test(target), `Refusing to send raw CLOID to cancel: ${target}`);
+        cancelAttempted = true;
         try {
           await session.command(`cancel ${target}`);
           break;
@@ -1182,13 +1228,37 @@ export async function recoverAndCancelOwnedOrders({
           // Try next non-CLOID candidate if cache/venue rejected this identifier.
         }
       }
-      row = await byId(id);
-      for (let attempt = 0; (mustConfirm || targets.length > 0) && !closedStatuses.test(row?.status ?? "") && attempt < 5; attempt++) {
-        await sleep(700);
-        row = await byId(id);
+
+      if (mustConfirm || cancelAttempted || lookupError) {
+        try {
+          row = await byId(id);
+          confirmError = null;
+        } catch (error) {
+          confirmError = error;
+          row = null;
+        }
+        for (let attempt = 0; !closedStatuses.test(row?.status ?? "") && attempt < 5; attempt++) {
+          await sleep(retryDelayMs);
+          try {
+            row = await byId(id);
+            confirmError = null;
+          } catch (error) {
+            confirmError = error;
+            row = null;
+          }
+        }
       }
     }
-    if (mustConfirm && !closedStatuses.test(row?.status ?? "")) unconfirmed.push(id);
+
+    const isTerminal = Boolean(row && closedStatuses.test(row.status));
+    if (!isTerminal && (mustConfirm || lookupError || confirmError || cancelAttempted)) {
+      unconfirmed.push(id);
+    }
+    const finalErr = confirmError ?? (!isTerminal ? lookupError : null);
+    if (finalErr) {
+      errors.push({ id, error: redact(finalErr.message ?? String(finalErr)) });
+    }
+
     const venueId = identifier(row?.order?.oid);
     if (venueId) {
       ownedVenueIds.add(venueId);
@@ -1197,7 +1267,7 @@ export async function recoverAndCancelOwnedOrders({
       }
     }
   }
-  return { ownedVenueIds, ownedBuys, unconfirmed, neverActivated };
+  return { ownedVenueIds, ownedBuys, unconfirmed, neverActivated, errors };
 }
 
 export async function recoverAndCancelMarketOrder({
@@ -1227,7 +1297,7 @@ export async function recoverAndCancelMarketOrder({
   if (!seen || !closedStatuses.test(seen.status)) {
     const targets = await resolveCancelCandidatesWithOpenOrders({
       id, venueRow: seen, clientOrderId, network, user, coin, fetchInfo, env,
-    });
+    }).catch(() => resolveCancelTargets(id, seen, clientOrderId));
     assert(targets.length > 0, `Cannot resolve non-CLOID cancel target for ${id}`);
     let accepted = false;
     for (const target of targets) {
@@ -1281,7 +1351,8 @@ export async function confirmMainnetCleanupOrder({
   cloid ??= remember(row?.order?.cloid, "cleanup");
   assert(cloid?.startsWith("0x"), "Mainnet cleanup submission has no valid CLOID");
   assert(closedStatuses.test(row?.status ?? "") && row.order.side === "A"
-    && row.order.reduceOnly === true && identifier(row.order.cloid) === cloid,
+    && row.order.reduceOnly === true
+    && identifier(row.order.cloid)?.toLowerCase() === cloid.toLowerCase(),
   `Cannot confirm terminal reduce-only cleanup for ${cloid}`);
   const oid = identifier(row.order.oid);
   assert(oid && (!cleanupId || cleanupId === oid), "Mainnet cleanup OID did not match its CLOID");

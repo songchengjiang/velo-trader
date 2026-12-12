@@ -43,10 +43,10 @@
 - **PR T2-3（`feat/t2-3-step10-acceptance`）**：新增统一跨进程无头 CLI 验收套件 `apps/velod/tests/step_10.rs`（6 个场景，调用同构建真实 `velo` / `velod` / `velo-runner` 二进制，Windows 全程 `CREATE_NO_WINDOW`、Job Object 与受管进程树 RAII 清理守卫）、完善 `velo --help` `Commands:` 分段（`start`/`stop`/`status`/`backtest`/`help` 含 `bt` 别名）、对齐 `scripts/acceptance-hyperliquid-testnet.mjs` 与 `scripts/acceptance-hyperliquid-position.mjs` 至 UX-1 `connect` 热切换 + 三二进制校验 + `<VELO_DATA_DIR>/state/` SQLite v3 布局 + 真实场所 `orderStatus` 与丢回执恢复（附 `scripts/acceptance-hyperliquid-testnet.test.mjs` 离线回环回归），并同步阶段 10 文档。
   - **本轮实测验证结果（Windows x64，同构建 `cargo build --locked --workspace --bins`）**：
     - `cargo test --locked -p velod --test step_10 -- --list`：6 tests
-    - `cargo test --locked -p velod --test step_10 -- --test-threads=1`（连续复跑两轮）：**6 passed, 0 failed**（零遗留进程与零残留 `TempDir`）
+    - `cargo test --locked -p velod --test step_10 -- --test-threads=1`（连续复跑两轮）：**6 passed, 0 failed**（零遗留进程、零残留 `TempDir` 且系统临时目录零泄漏 `velo-strategy-*.ts`）
     - `cargo test --locked -p velod --test step_03 -- --test-threads=1`：**15 passed, 0 failed**
     - `cargo test --locked -p velod --test step_06 -- --test-threads=1`：**20 passed, 0 failed**
-    - `node --check scripts/acceptance-hyperliquid-testnet.mjs` / `acceptance-hyperliquid-position.mjs` / `acceptance-hyperliquid-testnet.test.mjs` 与 `node --test scripts/acceptance-hyperliquid-testnet.test.mjs`（2/2）均通过；
+    - `node --check scripts/acceptance-hyperliquid-testnet.mjs` / `acceptance-hyperliquid-position.mjs` / `acceptance-hyperliquid-testnet.test.mjs` 与 `node --test scripts/acceptance-hyperliquid-testnet.test.mjs`（**4/4**）均通过；
     - 三二进制隔离核对：`cargo tree -p velo-cli -i v8`、`cargo tree -p velo-cli -i velo-engine`、`cargo tree -p velod -i v8` 均为空（且 `step_10` 进程内校验 `Cargo.lock` 传递依赖图）；
     - **在线测试网说明**：本轮未在无授权凭据与窗口下执行真实外部 Hyperliquid 测试网下单，最终在线回归复验待 Owner 凭据与测试窗口执行，阶段 10 状态保持“部分验证”。
 

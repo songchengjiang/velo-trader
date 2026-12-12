@@ -151,23 +151,27 @@ fn clear_ambient_velo_env(cmd: &mut Command) {
 #[cfg(windows)]
 mod proc_guard {
     use std::{
-        ffi::c_void,
-        process::{Command, Stdio},
+        ffi::{OsString, c_void},
+        fs,
+        os::windows::ffi::OsStringExt,
+        path::{Path, PathBuf},
         thread,
         time::{Duration, Instant},
     };
 
-    use super::apply_no_window;
-
     type Handle = *mut c_void;
     type Bool = i32;
 
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS: u32 = 3;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     const STILL_ACTIVE: u32 = 259;
+    const WAIT_OBJECT_0: u32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
 
     #[repr(C)]
     struct JobObjectBasicLimitInformation {
@@ -202,6 +206,13 @@ mod proc_guard {
         peak_job_memory_used: usize,
     }
 
+    #[repr(C)]
+    struct JobObjectBasicProcessIdList {
+        number_of_assigned_processes: u32,
+        number_of_process_ids_in_list: u32,
+        process_id_list: [usize; 1],
+    }
+
     unsafe extern "system" {
         fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(
@@ -210,12 +221,138 @@ mod proc_guard {
             info: *const c_void,
             info_len: u32,
         ) -> Bool;
+        fn QueryInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *mut c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> Bool;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
         fn TerminateJobObject(job: Handle, exit_code: u32) -> Bool;
         fn OpenProcess(desired_access: u32, inherit_handle: Bool, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> Bool;
         fn TerminateProcess(process: Handle, exit_code: u32) -> Bool;
         fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> Bool;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn CloseHandle(handle: Handle) -> Bool;
+    }
+
+    fn normalize_win_path(path: &Path) -> String {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let lowered = resolved.to_string_lossy().to_ascii_lowercase();
+        lowered.strip_prefix(r"\\?\").unwrap_or(&lowered).to_owned()
+    }
+
+    fn query_image_path(handle: Handle) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` is writable for `len` UTF-16 code units and `handle` has query rights.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+
+    fn is_handle_alive(handle: Handle) -> bool {
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is a live process handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let ok = unsafe { GetExitCodeProcess(handle, &raw mut exit_code) };
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+
+    /// Pinned Win32 process handle for a single verified test-owned process instance.
+    /// Holding the OS handle prevents PID reuse and guarantees all liveness checks and
+    /// termination target ONLY that exact process instance.
+    pub(super) struct OwnedProcHandle {
+        pid: u32,
+        handle: Handle,
+    }
+
+    // SAFETY: Windows kernel process handles are thread-safe OS handles.
+    unsafe impl Send for OwnedProcHandle {}
+    unsafe impl Sync for OwnedProcHandle {}
+
+    impl OwnedProcHandle {
+        pub(super) fn capture_verified(
+            pid: u32,
+            expected_bin: &Path,
+            _expected_data_dir: &Path,
+        ) -> Option<Self> {
+            if pid == 0 || pid == std::process::id() {
+                return None;
+            }
+            let access = SYNCHRONIZE
+                | PROCESS_QUERY_LIMITED_INFORMATION
+                | PROCESS_TERMINATE
+                | PROCESS_SET_QUOTA;
+            // SAFETY: opens process handle with minimal rights needed for identity, job, and wait/terminate.
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            if handle.is_null() {
+                return None;
+            }
+            let verified = query_image_path(handle).is_some_and(|actual| {
+                normalize_win_path(&actual) == normalize_win_path(expected_bin)
+            });
+            if !verified || !is_handle_alive(handle) {
+                // SAFETY: handle is valid and unowned; close immediately on mismatch/exit.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self { pid, handle })
+        }
+
+        pub(super) fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub(super) fn is_alive(&self) -> bool {
+            is_handle_alive(self.handle)
+        }
+
+        pub(super) fn wait_dead(&self, timeout: Duration) -> bool {
+            if !self.is_alive() {
+                return true;
+            }
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: `self.handle` has `SYNCHRONIZE` access.
+            let rc = unsafe { WaitForSingleObject(self.handle, ms) };
+            rc == WAIT_OBJECT_0 || !self.is_alive()
+        }
+
+        pub(super) fn terminate_and_wait(&self, timeout: Duration) -> bool {
+            if !self.is_alive() {
+                return true;
+            }
+            // SAFETY: terminates ONLY this verified, handle-pinned process instance.
+            unsafe {
+                let _ = TerminateProcess(self.handle, 1);
+            }
+            self.wait_dead(timeout)
+        }
+    }
+
+    impl Drop for OwnedProcHandle {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: closes our owned process handle once retired/dropped.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
     }
 
     /// Anonymous per-`TestEnv` Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -247,18 +384,63 @@ mod proc_guard {
             Self { handle }
         }
 
-        pub(super) fn assign_pid(&self, pid: u32) {
-            if self.handle.is_null() || pid == 0 {
-                return;
+        pub(super) fn assign_handle(&self, proc_handle: &OwnedProcHandle) -> bool {
+            if self.handle.is_null() || proc_handle.handle.is_null() {
+                return false;
             }
-            // SAFETY: requests only quota/terminate rights on our owned child PID and closes handle.
-            unsafe {
-                let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-                if !proc_handle.is_null() {
-                    let _ = AssignProcessToJobObject(self.handle, proc_handle);
-                    let _ = CloseHandle(proc_handle);
+            // SAFETY: assigns our verified, handle-pinned process to this fresh anonymous job object.
+            unsafe { AssignProcessToJobObject(self.handle, proc_handle.handle) != 0 }
+        }
+
+        pub(super) fn process_ids(&self) -> Vec<u32> {
+            if self.handle.is_null() {
+                return Vec::new();
+            }
+            let mut words = 64usize;
+            loop {
+                let mut buffer = vec![0usize; words];
+                let byte_len = (buffer.len() * std::mem::size_of::<usize>()) as u32;
+                let mut returned = 0u32;
+                // SAFETY: `buffer` is `usize`-aligned and `byte_len` is its exact capacity in bytes.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle,
+                        JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
+                        buffer.as_mut_ptr().cast(),
+                        byte_len,
+                        &raw mut returned,
+                    )
+                };
+                if ok == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(ERROR_MORE_DATA) && words < 4096 {
+                        words *= 2;
+                        continue;
+                    }
+                    return Vec::new();
                 }
+                // SAFETY: `QueryInformationJobObject` succeeded and initialized the header + entries.
+                let list = unsafe { &*buffer.as_ptr().cast::<JobObjectBasicProcessIdList>() };
+                let count = list.number_of_process_ids_in_list as usize;
+                let list_ptr = std::ptr::addr_of!(list.process_id_list) as *const usize;
+                let header_words =
+                    (list_ptr as usize - buffer.as_ptr() as usize) / std::mem::size_of::<usize>();
+                let valid_count = count.min(buffer.len().saturating_sub(header_words));
+                // SAFETY: `valid_count` entries fit within `buffer` starting at `process_id_list`.
+                let pids = unsafe { std::slice::from_raw_parts(list_ptr, valid_count) };
+                return pids
+                    .iter()
+                    .filter_map(|&pid| u32::try_from(pid).ok())
+                    .filter(|&pid| pid != 0)
+                    .collect();
             }
+        }
+
+        pub(super) fn child_pids_for(&self, parent: &OwnedProcHandle) -> Vec<u32> {
+            self.process_ids()
+                .into_iter()
+                .filter(|&pid| pid != parent.pid())
+                .collect()
         }
 
         pub(super) fn terminate(&self) {
@@ -268,6 +450,17 @@ mod proc_guard {
                     let _ = TerminateJobObject(self.handle, 1);
                 }
             }
+        }
+
+        pub(super) fn wait_until_empty(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while !self.process_ids().is_empty() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            true
         }
     }
 
@@ -282,108 +475,19 @@ mod proc_guard {
             }
         }
     }
-
-    pub(super) fn pid_is_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        // SAFETY: queries exit code on PID and closes handle immediately.
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let mut exit_code: u32 = 0;
-            let ok = GetExitCodeProcess(handle, &raw mut exit_code);
-            let _ = CloseHandle(handle);
-            ok != 0 && exit_code == STILL_ACTIVE
-        }
-    }
-
-    pub(super) fn abrupt_kill_pid(pid: u32) {
-        if pid == 0 {
-            return;
-        }
-        // SAFETY: abruptly terminates only the explicitly tracked test-owned PID.
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !handle.is_null() {
-                let _ = TerminateProcess(handle, 1);
-                let _ = CloseHandle(handle);
-            }
-        }
-    }
-
-    pub(super) fn kill_owned_tree(pid: u32, _expected_marker: &str) {
-        if !pid_is_alive(pid) {
-            return;
-        }
-        let mut cmd = Command::new("taskkill");
-        apply_no_window(&mut cmd);
-        let _ = cmd
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        abrupt_kill_pid(pid);
-    }
-
-    pub(super) fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while pid_is_alive(pid) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        true
-    }
-
-    pub(super) fn find_child_pids(parent_pid: u32) -> Vec<u32> {
-        let mut cmd = Command::new("powershell");
-        apply_no_window(&mut cmd);
-        let Ok(out) = cmd
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "(Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent_pid}').ProcessId"
-                ),
-            ])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| line.trim().parse::<u32>().ok())
-            .collect()
-    }
 }
 
 #[cfg(unix)]
 mod proc_guard {
     use std::{
         fs,
+        path::Path,
         process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
 
-    pub(super) struct OwnedJob;
-
-    impl OwnedJob {
-        pub(super) fn new() -> Self {
-            Self
-        }
-        pub(super) fn assign_pid(&self, _pid: u32) {}
-        pub(super) fn terminate(&self) {}
-    }
-
-    pub(super) fn pid_is_alive(pid: u32) -> bool {
+    fn pid_is_alive_raw(pid: u32) -> bool {
         if pid == 0 {
             return false;
         }
@@ -396,31 +500,60 @@ mod proc_guard {
             .is_ok_and(|s| s.success())
     }
 
-    fn verify_owned_pid(pid: u32, expected_marker: &str) -> bool {
+    fn capture_start_time(pid: u32) -> Option<String> {
         #[cfg(target_os = "linux")]
-        if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
-            let text = String::from_utf8_lossy(&raw);
-            if text.contains("velod")
-                || text.contains("velo-runner")
-                || text.contains(expected_marker)
-            {
-                return true;
-            }
+        {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let rparen = stat.rfind(')')?;
+            let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+            // Field 22 overall (`starttime`) is index 19 after `)` (field 3 is index 0).
+            return fields.get(19).map(|s| (*s).to_owned());
         }
-        let Ok(out) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        let cmdline = String::from_utf8_lossy(&out.stdout);
-        cmdline.contains("velod")
-            || cmdline.contains("velo-runner")
-            || cmdline.contains(expected_marker)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "lstart="])
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (!text.is_empty()).then_some(text)
+        }
     }
 
-    pub(super) fn abrupt_kill_pid(pid: u32) {
+    fn verify_owned_env(pid: u32, expected_data_dir: &str, expected_tmp_dir: &str) -> bool {
+        let data_needle = format!("VELO_DATA_DIR={expected_data_dir}");
+        let source_prefix = format!("VELO_STRATEGY_SOURCE={expected_tmp_dir}");
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) {
+                return raw.split(|&b| b == 0).any(|entry| {
+                    entry == data_needle.as_bytes() || entry.starts_with(source_prefix.as_bytes())
+                });
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(out) = Command::new("ps")
+                .args(["eww", "-p", &pid.to_string(), "-o", "command="])
+                .stdin(Stdio::null())
+                .output()
+            else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.contains(&data_needle) || text.contains(&source_prefix)
+        }
+    }
+
+    fn send_sigkill(pid: u32) {
         if pid == 0 {
             return;
         }
@@ -432,34 +565,11 @@ mod proc_guard {
             .status();
     }
 
-    pub(super) fn kill_owned_tree(pid: u32, expected_marker: &str) {
-        if !pid_is_alive(pid) || !verify_owned_pid(pid, expected_marker) {
-            return;
-        }
-        for child in find_child_pids(pid) {
-            abrupt_kill_pid(child);
-        }
-        let _ = Command::new("kill")
-            .args(["-9", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        abrupt_kill_pid(pid);
-    }
-
-    pub(super) fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while pid_is_alive(pid) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        true
-    }
-
-    pub(super) fn find_child_pids(parent_pid: u32) -> Vec<u32> {
+    fn find_verified_child_pids(
+        parent_pid: u32,
+        expected_data_dir: &str,
+        expected_tmp_dir: &str,
+    ) -> Vec<u32> {
         let Ok(out) = Command::new("ps")
             .args(["-o", "pid=,ppid="])
             .stdin(Stdio::null())
@@ -473,9 +583,111 @@ mod proc_guard {
                 let mut parts = line.split_whitespace();
                 let pid = parts.next()?.parse::<u32>().ok()?;
                 let ppid = parts.next()?.parse::<u32>().ok()?;
-                (ppid == parent_pid).then_some(pid)
+                (ppid == parent_pid && verify_owned_env(pid, expected_data_dir, expected_tmp_dir))
+                    .then_some(pid)
             })
             .collect()
+    }
+
+    /// Launch-identity-verified Unix process tracker requiring matching `start_time` AND
+    /// immutable `VELO_DATA_DIR` / `VELO_STRATEGY_SOURCE` ownership before any signal is sent.
+    pub(super) struct OwnedProcHandle {
+        pid: u32,
+        start_time: String,
+        data_dir: String,
+        tmp_dir: String,
+    }
+
+    impl OwnedProcHandle {
+        pub(super) fn capture_verified(
+            pid: u32,
+            _expected_bin: &Path,
+            expected_data_dir: &Path,
+        ) -> Option<Self> {
+            if pid == 0 || pid == std::process::id() || !pid_is_alive_raw(pid) {
+                return None;
+            }
+            let data_dir = expected_data_dir.to_string_lossy().into_owned();
+            let tmp_dir = expected_data_dir
+                .parent()
+                .map(|root| root.join("tmp"))
+                .unwrap_or_else(|| expected_data_dir.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            if !verify_owned_env(pid, &data_dir, &tmp_dir) {
+                return None;
+            }
+            let start_time = capture_start_time(pid)?;
+            Some(Self {
+                pid,
+                start_time,
+                data_dir,
+                tmp_dir,
+            })
+        }
+
+        fn verify_still_owned(&self) -> bool {
+            capture_start_time(self.pid).as_deref() == Some(self.start_time.as_str())
+                && verify_owned_env(self.pid, &self.data_dir, &self.tmp_dir)
+        }
+
+        pub(super) fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub(super) fn is_alive(&self) -> bool {
+            pid_is_alive_raw(self.pid) && self.verify_still_owned()
+        }
+
+        pub(super) fn wait_dead(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while self.is_alive() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            true
+        }
+
+        pub(super) fn terminate_and_wait(&self, timeout: Duration) -> bool {
+            if !self.verify_still_owned() {
+                // Fail safe: never signal an unverified or reused PID.
+                return true;
+            }
+            let verified_children =
+                find_verified_child_pids(self.pid, &self.data_dir, &self.tmp_dir);
+            for child in verified_children {
+                if verify_owned_env(child, &self.data_dir, &self.tmp_dir) {
+                    send_sigkill(child);
+                }
+            }
+            if self.verify_still_owned() {
+                send_sigkill(self.pid);
+            }
+            self.wait_dead(timeout)
+        }
+    }
+
+    pub(super) struct OwnedJob;
+
+    impl OwnedJob {
+        pub(super) fn new() -> Self {
+            Self
+        }
+        pub(super) fn assign_handle(&self, _proc_handle: &OwnedProcHandle) -> bool {
+            true
+        }
+        pub(super) fn process_ids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+        pub(super) fn child_pids_for(&self, parent: &OwnedProcHandle) -> Vec<u32> {
+            find_verified_child_pids(parent.pid(), &parent.data_dir, &parent.tmp_dir)
+        }
+        pub(super) fn terminate(&self) {}
+        pub(super) fn wait_until_empty(&self, _timeout: Duration) -> bool {
+            true
+        }
     }
 }
 
@@ -523,16 +735,109 @@ fn extract_pid_from_cli_stdout(stdout: &str) -> Option<u32> {
     None
 }
 
-/// Isolated test environment owning a fresh `TempDir` (`data/`, `work/`), a per-test Windows
-/// Job Object / tracked owned PIDs, and bounded RAII daemon + process-tree teardown.
+fn parse_cli_environment(args: &[&str]) -> Environment {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let raw = if let Some(val) = arg.strip_prefix("--environment=") {
+            Some(val)
+        } else if let Some(val) = arg.strip_prefix("-e=") {
+            Some(val)
+        } else if matches!(arg, "--environment" | "-e") {
+            i += 1;
+            args.get(i).copied()
+        } else {
+            None
+        };
+        if let Some(val) = raw {
+            return match val.to_ascii_lowercase().as_str() {
+                "paper" => Environment::Paper,
+                "replay" => Environment::Replay,
+                "testnet" => Environment::Testnet,
+                "mainnet" => Environment::Mainnet,
+                _ => Environment::Paper,
+            };
+        }
+        i += 1;
+    }
+    Environment::Paper
+}
+
+fn daemon_lifecycle_verb(args: &[&str]) -> Option<&'static str> {
+    let first = *args.first()?;
+    match first {
+        "start" => Some("start"),
+        "status" => Some("status"),
+        "stop" => {
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i];
+                if matches!(a, "--environment" | "-e") {
+                    i += 2;
+                } else if a.starts_with("--environment=") || a.starts_with("-e=") {
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            Some("stop")
+        }
+        _ => None,
+    }
+}
+
+/// Per-daemon tracked ownership record pairing a pinned process handle (Windows OS `HANDLE`
+/// / Unix launch identity) with its own fresh per-daemon Windows Job Object so restarts nest
+/// cleanly underneath each `velo start`'s `ChildJob` and automatically capture all child
+/// `velo-runner` processes.
+struct TrackedDaemon {
+    handle: proc_guard::OwnedProcHandle,
+    job: proc_guard::OwnedJob,
+}
+
+impl TrackedDaemon {
+    fn capture(pid: u32, data_dir: &Path) -> Option<Self> {
+        let handle = proc_guard::OwnedProcHandle::capture_verified(pid, &velod_bin(), data_dir)?;
+        let job = proc_guard::OwnedJob::new();
+        let _ = job.assign_handle(&handle);
+        Some(Self { handle, job })
+    }
+
+    fn pid(&self) -> u32 {
+        self.handle.pid()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.handle.is_alive() || !self.job.process_ids().is_empty()
+    }
+
+    fn child_pids(&self) -> Vec<u32> {
+        self.job.child_pids_for(&self.handle)
+    }
+
+    fn wait_dead(&self, timeout: Duration) -> bool {
+        self.handle.wait_dead(timeout) && self.job.wait_until_empty(timeout)
+    }
+
+    fn terminate_and_wait(&self, timeout: Duration) -> bool {
+        self.job.terminate();
+        let proc_dead = self.handle.terminate_and_wait(timeout);
+        let job_empty = self.job.wait_until_empty(timeout);
+        proc_dead && job_empty
+    }
+}
+
+/// Isolated test environment owning a fresh `TempDir` (`data/`, `work/`, `tmp/`), per-daemon
+/// Windows Job Objects + pinned process handles (or Unix launch-identity records), and bounded
+/// RAII daemon + process-tree teardown.
 struct TestEnv {
     data_dir: PathBuf,
     work_dir: PathBuf,
+    tmp_dir: PathBuf,
     namespace: String,
     environments: Vec<Environment>,
     extra_env: Vec<(String, String)>,
-    job: Option<proc_guard::OwnedJob>,
-    owned_pids: Mutex<Vec<u32>>,
+    owned_daemons: Mutex<BTreeMap<&'static str, TrackedDaemon>>,
     root: Option<TempDir>,
 }
 
@@ -546,16 +851,18 @@ impl TestEnv {
         let root = TempDir::new().expect("create TempDir");
         let data_dir = root.path().join("data");
         let work_dir = root.path().join("work");
+        let tmp_dir = root.path().join("tmp");
         fs::create_dir_all(&data_dir).expect("create temp data_dir");
         fs::create_dir_all(&work_dir).expect("create temp work_dir");
+        fs::create_dir_all(&tmp_dir).expect("create temp tmp_dir");
         Self {
             data_dir,
             work_dir,
+            tmp_dir,
             namespace: next_namespace(prefix),
             environments: environments.to_vec(),
             extra_env: Vec::new(),
-            job: Some(proc_guard::OwnedJob::new()),
-            owned_pids: Mutex::new(Vec::new()),
+            owned_daemons: Mutex::new(BTreeMap::new()),
             root: Some(root),
         }
     }
@@ -573,17 +880,72 @@ impl TestEnv {
         self
     }
 
-    fn record_owned_pid(&self, pid: u32) {
+    fn track_owned_daemon(&self, env: Environment, pid: u32) -> bool {
         if pid == 0 {
-            return;
+            return false;
         }
-        if let Some(ref job) = self.job {
-            job.assign_pid(pid);
+        let env_key = env.as_str();
+        {
+            let daemons = self.owned_daemons.lock().unwrap();
+            if let Some(existing) = daemons.get(env_key)
+                && existing.pid() == pid
+                && existing.handle.is_alive()
+            {
+                return true;
+            }
         }
-        let mut pids = self.owned_pids.lock().unwrap();
-        if !pids.contains(&pid) {
-            pids.push(pid);
+        let Some(tracked) = TrackedDaemon::capture(pid, &self.data_dir) else {
+            return false;
+        };
+        self.owned_daemons.lock().unwrap().insert(env_key, tracked);
+        true
+    }
+
+    fn retire_owned_daemon(&self, env: Environment) {
+        let maybe_tracked = self.owned_daemons.lock().unwrap().remove(env.as_str());
+        if let Some(tracked) = maybe_tracked {
+            let _ = tracked.wait_dead(Duration::from_secs(2));
         }
+    }
+
+    fn tracked_daemon_count(&self) -> usize {
+        self.owned_daemons.lock().unwrap().len()
+    }
+
+    fn tracked_daemon_pid(&self, env: Environment) -> Option<u32> {
+        self.owned_daemons
+            .lock()
+            .unwrap()
+            .get(env.as_str())
+            .map(TrackedDaemon::pid)
+    }
+
+    fn child_pids_for_daemon(&self, env: Environment) -> Vec<u32> {
+        self.owned_daemons
+            .lock()
+            .unwrap()
+            .get(env.as_str())
+            .map(TrackedDaemon::child_pids)
+            .unwrap_or_default()
+    }
+
+    fn abrupt_kill_owned_daemon(&self, env: Environment) -> u32 {
+        let tracked = self
+            .owned_daemons
+            .lock()
+            .unwrap()
+            .remove(env.as_str())
+            .unwrap_or_else(|| panic!("expected tracked owned daemon handle for {env}"));
+        let pid = tracked.pid();
+        assert!(
+            tracked.handle.is_alive(),
+            "expected tracked owned daemon for {env} (pid {pid}) to be alive before abrupt kill"
+        );
+        assert!(
+            tracked.terminate_and_wait(Duration::from_secs(5)),
+            "abruptly killed owned daemon for {env} (pid {pid}) did not exit"
+        );
+        pid
     }
 
     fn velo_cmd(&self) -> Command {
@@ -594,7 +956,10 @@ impl TestEnv {
             .env("VELO_DATA_DIR", &self.data_dir)
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env("VELO_ALIASES_FILE", self.data_dir.join("aliases.json"))
-            .env("VELO_RUNNER", velo_runner_bin());
+            .env("VELO_RUNNER", velo_runner_bin())
+            .env("TMPDIR", &self.tmp_dir)
+            .env("TEMP", &self.tmp_dir)
+            .env("TMP", &self.tmp_dir);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -608,7 +973,10 @@ impl TestEnv {
         cmd.current_dir(&self.work_dir)
             .env("VELO_DATA_DIR", &self.data_dir)
             .env("VELO_IPC_NAMESPACE", &self.namespace)
-            .env("VELO_RUNNER", velo_runner_bin());
+            .env("VELO_RUNNER", velo_runner_bin())
+            .env("TMPDIR", &self.tmp_dir)
+            .env("TEMP", &self.tmp_dir)
+            .env("TMP", &self.tmp_dir);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -621,7 +989,10 @@ impl TestEnv {
         clear_ambient_velo_env(&mut cmd);
         cmd.current_dir(&self.work_dir)
             .env("VELO_DATA_DIR", &self.data_dir)
-            .env("VELO_IPC_NAMESPACE", &self.namespace);
+            .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env("TMPDIR", &self.tmp_dir)
+            .env("TEMP", &self.tmp_dir)
+            .env("TMP", &self.tmp_dir);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -635,10 +1006,21 @@ impl TestEnv {
             .stdin(Stdio::null())
             .output()
             .expect("execute velo CLI");
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(pid) = extract_pid_from_cli_stdout(&stdout) {
-                self.record_owned_pid(pid);
+        if out.status.success()
+            && let Some(verb) = daemon_lifecycle_verb(args)
+        {
+            let target_env = parse_cli_environment(args);
+            match verb {
+                "start" | "status" => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(pid) = extract_pid_from_cli_stdout(&stdout) {
+                        let _ = self.track_owned_daemon(target_env, pid);
+                    }
+                }
+                "stop" => {
+                    self.retire_owned_daemon(target_env);
+                }
+                _ => {}
             }
         }
         out
@@ -676,52 +1058,56 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
+        let mut envs_to_stop: BTreeSet<&'static str> =
+            self.environments.iter().map(|env| env.as_str()).collect();
+        if let Ok(daemons) = self.owned_daemons.lock() {
+            envs_to_stop.extend(daemons.keys().copied());
+        }
+
         let mut any_stop_failed = false;
-        for &env in &self.environments {
+        for env_key in envs_to_stop {
             let mut cmd = self.velo_cmd();
-            cmd.args(["stop", "--environment", env.as_str()]);
+            cmd.args(["stop", "--environment", env_key]);
             match run_command_bounded(&mut cmd, Duration::from_secs(5)) {
-                Some(status) if status.success() => {}
+                Some(status) if status.success() => {
+                    let still_alive = if let Ok(mut daemons) = self.owned_daemons.lock() {
+                        if let Some(tracked) = daemons.remove(env_key) {
+                            if tracked.wait_dead(Duration::from_secs(2)) {
+                                false
+                            } else {
+                                daemons.insert(env_key, tracked);
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if still_alive {
+                        any_stop_failed = true;
+                    }
+                }
                 _ => {
                     any_stop_failed = true;
                 }
             }
         }
 
-        let mut tracked: Vec<u32> = self
-            .owned_pids
+        let remaining: Vec<TrackedDaemon> = self
+            .owned_daemons
             .lock()
-            .map(|g| g.clone())
+            .map(|mut map| std::mem::take(&mut *map).into_values().collect())
             .unwrap_or_default();
-        let any_alive = tracked.iter().any(|&pid| proc_guard::pid_is_alive(pid));
+
+        let any_alive = remaining.iter().any(TrackedDaemon::is_alive);
         if any_stop_failed || any_alive {
-            // Snapshot child PIDs (e.g. `velo-runner`) before killing parents so we can wait for all of them.
-            let mut all_pids = tracked.clone();
-            for &pid in &tracked {
-                if proc_guard::pid_is_alive(pid) {
-                    for child_pid in proc_guard::find_child_pids(pid) {
-                        if !all_pids.contains(&child_pid) {
-                            all_pids.push(child_pid);
-                        }
-                    }
-                }
+            for tracked in &remaining {
+                let _ = tracked.terminate_and_wait(Duration::from_secs(3));
             }
-            if let Some(ref job) = self.job {
-                job.terminate();
-            }
-            for &pid in &tracked {
-                proc_guard::kill_owned_tree(pid, &self.namespace);
-            }
-            for &pid in &all_pids {
-                let _ = proc_guard::wait_pid_dead(pid, Duration::from_secs(3));
-            }
-            tracked = all_pids;
         }
-        // Close Job Object handle before removing TempDir.
-        drop(self.job.take());
-        for &pid in &tracked {
-            let _ = proc_guard::wait_pid_dead(pid, Duration::from_secs(1));
-        }
+        // Release all owned process and job handles before removing TempDir.
+        drop(remaining);
 
         // Remove TempDir with bounded retry to absorb Windows async handle release after kill.
         if let Some(root) = self.root.take() {
@@ -3334,18 +3720,23 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             "opening order while nuke-latched must fail closed:\n{latched_err}"
         );
 
-        // Abrupt crash-restart: kill the owned `velod` process abruptly (TerminateProcess / SIGKILL),
+        // Abrupt crash-restart: kill the owned `velod` process abruptly using its pinned OS
+        // handle (Windows `TerminateProcess`) / launch-verified identity (Unix `SIGKILL`),
         // then start fresh + `connect` and verify latch persists with ZERO venue dispatches!
         let pre_crash_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
         let pre_crash_pid: u32 = extract_kv(&pre_crash_status, "PID")
             .expect("pre-crash velod PID")
             .parse()
             .expect("numeric pre-crash PID");
-        assert!(proc_guard::pid_is_alive(pre_crash_pid));
-        proc_guard::abrupt_kill_pid(pre_crash_pid);
-        assert!(
-            proc_guard::wait_pid_dead(pre_crash_pid, Duration::from_secs(5)),
-            "abruptly killed velod PID {pre_crash_pid} did not exit"
+        let killed_pid = env.abrupt_kill_owned_daemon(Environment::Testnet);
+        assert_eq!(
+            killed_pid, pre_crash_pid,
+            "abrupt crash must target the exact tracked testnet daemon PID"
+        );
+        assert_eq!(
+            env.tracked_daemon_count(),
+            0,
+            "abruptly killed daemon handle must be retired immediately"
         );
 
         env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
@@ -3527,10 +3918,20 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             "restored owner_epoch bump & pending reconcile must dispatch ZERO orders to venue, got: {order_actions:?}"
         );
 
-        // 4. Allow reconciliation to succeed -> retry clears `restored_requires_reconcile` and admits fresh order!
+        // 4. Allow reconciliation to succeed -> wait until restore reconciliation clears
+        //    `DB Restored Reconcile: required`, then confirm a fresh opening order is admitted!
         mock_state
             .fail_twap_history_times
             .store(0, Ordering::SeqCst);
+        wait_until(
+            Duration::from_secs(15),
+            "DB Restored Reconcile clears after mock outage resolves",
+            || {
+                let _ = env.run_velo(&["--environment", "testnet", "query twap"]);
+                let status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+                (!has_kv_row(&status, "DB Restored Reconcile", "required")).then_some(())
+            },
+        );
         let post_reconcile_order = env.run_velo_ok(&[
             "--environment",
             "testnet",
@@ -3558,6 +3959,19 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
 // Shutdown Is Unavailable (Without Touching Sibling Unrelated Control Daemon)
 // ============================================================================
 
+fn list_staged_strategy_files(dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name.starts_with("velo-strategy-") && name.ends_with(".ts")).then_some(name)
+        })
+        .collect()
+}
+
 #[test]
 fn scenario_6_teardown_reaps_owned_daemon_and_runner_when_ipc_unavailable() {
     let mut env_a = TestEnv::new("s6-victim", &[Environment::Paper])
@@ -3567,8 +3981,34 @@ fn scenario_6_teardown_reaps_owned_daemon_and_runner_when_ipc_unavailable() {
         .with_env("VELO_PAPER_SIM", "1")
         .with_env("VELO_PAPER_SIM_STATIC_QUOTES", "1");
 
-    // 1. Start victim `TestEnv` A with an active TS strategy (`velo-runner` child process)
-    //    AND sibling unrelated control `TestEnv` B.
+    // 0. Graceful stop retirement & unverified-PID safety checks:
+    //    - Rejects unverified / wrong-image PIDs (e.g. current test runner PID).
+    //    - Graceful `velo stop` immediately retires the tracked daemon handle so a later
+    //      fallback teardown can never alias an already-stopped PID.
+    assert!(
+        !env_a.track_owned_daemon(Environment::Replay, std::process::id()),
+        "teardown tracker must reject unverified / non-daemon PIDs"
+    );
+    assert_eq!(env_a.tracked_daemon_count(), 0);
+
+    env_a.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+    let first_pid = env_a
+        .tracked_daemon_pid(Environment::Paper)
+        .expect("initial paper daemon tracked after start");
+    assert_eq!(env_a.tracked_daemon_count(), 1);
+    env_a.run_velo_ok(&["stop", "--environment", "paper"]);
+    assert_eq!(
+        env_a.tracked_daemon_count(),
+        0,
+        "graceful `velo stop` must immediately retire tracked daemon handle (pid {first_pid})"
+    );
+
+    // 1. Restart victim `TestEnv` A with an active TS strategy (`velo-runner` child process)
+    //    AND sibling unrelated control `TestEnv` B, verifying child `TEMP`/`TMP`/`TMPDIR`
+    //    isolation keeps staged `velo-strategy-*.ts` strictly inside `env_a.tmp_dir`.
+    let ambient_temp_dir = std::env::temp_dir();
+    let ambient_staged_before = list_staged_strategy_files(&ambient_temp_dir);
+
     write_strategy(
         &env_a.work_dir,
         "keepalive_strat",
@@ -3586,6 +4026,14 @@ export default VeloStrategy({
         .expect("victim velod PID")
         .parse()
         .expect("numeric victim velod PID");
+    assert_eq!(
+        env_a.tracked_daemon_pid(Environment::Paper),
+        Some(velod_a_pid)
+    );
+    let velod_a_probe =
+        proc_guard::OwnedProcHandle::capture_verified(velod_a_pid, &velod_bin(), &env_a.data_dir)
+            .expect("capture verified probe handle for victim velod");
+    assert!(velod_a_probe.is_alive());
 
     let workdir_a = env_a.work_dir.to_string_lossy().into_owned();
     let strat_out = env_a.run_velo_ok(&[
@@ -3603,23 +4051,52 @@ export default VeloStrategy({
         (state.as_deref() == Some("running")).then_some(())
     });
 
-    // Discover child `velo-runner` PID spawned by `velod_a_pid` and record it.
-    let runner_a_pids = wait_until(
+    // Assert staged `velo-strategy-*.ts` landed inside `env_a.tmp_dir` and NOT ambient temp dir.
+    let owned_staged = list_staged_strategy_files(&env_a.tmp_dir);
+    assert!(
+        !owned_staged.is_empty(),
+        "expected staged velo-strategy-*.ts inside owned tmp dir {}",
+        env_a.tmp_dir.display()
+    );
+    let ambient_staged_during = list_staged_strategy_files(&ambient_temp_dir);
+    let leaked_ambient: Vec<_> = ambient_staged_during
+        .difference(&ambient_staged_before)
+        .cloned()
+        .collect();
+    assert!(
+        leaked_ambient.is_empty(),
+        "child staging must NOT write velo-strategy-*.ts to ambient temp dir {}: {leaked_ambient:?}",
+        ambient_temp_dir.display()
+    );
+
+    // Discover child `velo-runner` PID strictly via `env_a`'s OwnedJob / VELO_DATA_DIR (no PowerShell).
+    let runner_a_probes = wait_until(
         Duration::from_secs(10),
-        "child velo-runner PID under victim velod",
+        "child velo-runner handle under victim velod",
         || {
-            let children = proc_guard::find_child_pids(velod_a_pid);
-            (!children.is_empty()).then_some(children)
+            let probes: Vec<_> = env_a
+                .child_pids_for_daemon(Environment::Paper)
+                .into_iter()
+                .filter_map(|rpid| {
+                    proc_guard::OwnedProcHandle::capture_verified(
+                        rpid,
+                        &velo_runner_bin(),
+                        &env_a.data_dir,
+                    )
+                })
+                .collect();
+            (!probes.is_empty()).then_some(probes)
         },
     );
-    assert!(proc_guard::pid_is_alive(velod_a_pid));
-    for &rpid in &runner_a_pids {
+    for probe in &runner_a_probes {
         assert!(
-            proc_guard::pid_is_alive(rpid),
-            "expected child velo-runner PID {rpid} alive before drop"
+            probe.is_alive(),
+            "expected child velo-runner PID {} alive before drop",
+            probe.pid()
         );
     }
     let root_a_path = env_a.root_path();
+    let tmp_a_path = env_a.tmp_dir.clone();
 
     // Start sibling unrelated control `TestEnv` B.
     env_b.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
@@ -3629,11 +4106,15 @@ export default VeloStrategy({
         .parse()
         .expect("numeric control velod PID");
     assert_ne!(velod_a_pid, velod_b_pid);
-    assert!(proc_guard::pid_is_alive(velod_b_pid));
+    let velod_b_probe =
+        proc_guard::OwnedProcHandle::capture_verified(velod_b_pid, &velod_bin(), &env_b.data_dir)
+            .expect("capture verified probe handle for sibling control velod");
+    assert!(velod_b_probe.is_alive());
 
     // 2. Render A's IPC shutdown unreachable so graceful `velo stop` cannot reach A's daemon,
     //    then drop A and verify bounded fallback teardown reaps BOTH `velod_a` and its `velo-runner`
-    //    child, cleans up A's TempDir, and leaves control `TestEnv` B completely untouched!
+    //    child, cleans up A's TempDir & owned `tmp/` (including staged `velo-strategy-*.ts`),
+    //    and leaves control `TestEnv` B completely untouched!
     env_a.namespace = next_namespace("s6-unreachable");
     let drop_start = Instant::now();
     drop(env_a);
@@ -3644,13 +4125,15 @@ export default VeloStrategy({
     );
 
     assert!(
-        !proc_guard::pid_is_alive(velod_a_pid),
-        "victim velod PID {velod_a_pid} must be dead after TestEnv drop"
+        !velod_a_probe.is_alive(),
+        "victim velod PID {} must be dead after TestEnv drop",
+        velod_a_probe.pid()
     );
-    for &rpid in &runner_a_pids {
+    for probe in &runner_a_probes {
         assert!(
-            !proc_guard::pid_is_alive(rpid),
-            "victim child velo-runner PID {rpid} must be dead after TestEnv drop"
+            !probe.is_alive(),
+            "victim child velo-runner PID {} must be dead after TestEnv drop",
+            probe.pid()
         );
     }
     assert!(
@@ -3658,11 +4141,26 @@ export default VeloStrategy({
         "victim TempDir {} must be removed after owned processes exit",
         root_a_path.display()
     );
+    assert!(
+        !tmp_a_path.exists(),
+        "victim owned tmp dir {} (including staged velo-strategy-*.ts) must be removed",
+        tmp_a_path.display()
+    );
+    let ambient_staged_after = list_staged_strategy_files(&ambient_temp_dir);
+    let leaked_ambient_after: Vec<_> = ambient_staged_after
+        .difference(&ambient_staged_before)
+        .cloned()
+        .collect();
+    assert!(
+        leaked_ambient_after.is_empty(),
+        "ambient temp dir must have zero leaked velo-strategy-*.ts after forced teardown: {leaked_ambient_after:?}"
+    );
 
     // Sibling unrelated control daemon B MUST still be alive and healthy!
     assert!(
-        proc_guard::pid_is_alive(velod_b_pid),
-        "sibling control velod PID {velod_b_pid} must stay alive"
+        velod_b_probe.is_alive(),
+        "sibling control velod PID {} must stay alive",
+        velod_b_probe.pid()
     );
     let status_b_after = env_b.run_velo_ok(&["status", "--environment", "paper"]);
     assert!(
@@ -3680,4 +4178,13 @@ export default VeloStrategy({
     assert!(quote_b.contains("50000"), "{quote_b}");
 
     env_b.run_velo_ok(&["stop", "--environment", "paper"]);
+    assert_eq!(
+        env_b.tracked_daemon_count(),
+        0,
+        "graceful stop of sibling control daemon must retire its tracked handle"
+    );
+    assert!(
+        !velod_b_probe.is_alive(),
+        "sibling control daemon must exit cleanly after graceful stop"
+    );
 }
