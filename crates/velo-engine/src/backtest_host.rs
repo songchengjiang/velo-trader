@@ -142,6 +142,8 @@ pub struct BacktestReturnStats {
     pub sharpe: Option<f64>,
     #[serde(default)]
     pub sharpe_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub peak_drawdown_pct: Option<Decimal>,
 }
 
 /// Online O(1)-memory Welford accumulator over periodic mark-to-market equity buckets.
@@ -151,6 +153,8 @@ pub struct ReturnBucketAccumulator {
     prev_closed_equity: f64,
     current_bucket: Option<u64>,
     current_bucket_equity: f64,
+    peak_equity: Decimal,
+    peak_drawdown_pct: Decimal,
     sample_count: u64,
     mean: f64,
     m2: f64,
@@ -164,23 +168,83 @@ impl ReturnBucketAccumulator {
     pub fn new(bucket_ms: u64, initial_equity: Decimal) -> Self {
         let bucket_ms = bucket_ms.max(1);
         let init = initial_equity.to_f64().unwrap_or(f64::NAN);
+        let valid_positive_init = init.is_finite() && init > 0.0;
         Self {
             bucket_ms,
             prev_closed_equity: init,
             current_bucket: None,
             current_bucket_equity: init,
+            peak_equity: if initial_equity > Decimal::ZERO {
+                initial_equity
+            } else {
+                Decimal::ZERO
+            },
+            peak_drawdown_pct: Decimal::ZERO,
             sample_count: 0,
             mean: 0.0,
             m2: 0.0,
-            non_positive_equity: !init.is_finite() || init <= 0.0,
+            non_positive_equity: !valid_positive_init,
             non_finite_return: false,
         }
+    }
+
+    fn update_peak_drawdown(&mut self, equity: Decimal) {
+        if equity > self.peak_equity {
+            self.peak_equity = equity;
+        }
+        if self.peak_equity > Decimal::ZERO {
+            let dd = self.peak_equity - equity;
+            if dd > Decimal::ZERO
+                && let Some(ratio) = dd.checked_div(self.peak_equity)
+                && let Some(pct) = ratio.checked_mul(Decimal::from(100))
+                && pct > self.peak_drawdown_pct
+            {
+                self.peak_drawdown_pct = pct;
+            }
+        }
+    }
+
+    /// Merges `count` intervening flat `0.0`-return buckets in O(1) time and O(1) memory
+    /// using Chan's parallel Welford merge formula.
+    fn merge_zero_returns(&mut self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if !self.prev_closed_equity.is_finite() || self.prev_closed_equity <= 0.0 {
+            self.non_positive_equity = true;
+            return;
+        }
+        let n_old = self.sample_count;
+        let Some(n_new) = n_old.checked_add(count) else {
+            self.non_finite_return = true;
+            return;
+        };
+        if n_old == 0 {
+            self.sample_count = n_new;
+            self.mean = 0.0;
+            self.m2 = 0.0;
+            return;
+        }
+        let n_f = n_old as f64;
+        let k_f = count as f64;
+        let n_new_f = n_new as f64;
+        let delta = -self.mean;
+        let new_mean = self.mean * (n_f / n_new_f);
+        let new_m2 = self.m2 + delta * delta * n_f * (k_f / n_new_f);
+        if !new_mean.is_finite() || !new_m2.is_finite() {
+            self.non_finite_return = true;
+            return;
+        }
+        self.sample_count = n_new;
+        self.mean = new_mean;
+        self.m2 = new_m2;
     }
 
     /// Records a mark-to-market equity observation at `ts_ms`.
     pub fn record_equity(&mut self, ts_ms: u64, equity: Decimal) {
         let bucket = ts_ms / self.bucket_ms;
         let eq = equity.to_f64().unwrap_or(f64::NAN);
+        self.update_peak_drawdown(equity);
         match self.current_bucket {
             None => {
                 self.current_bucket = Some(bucket);
@@ -189,9 +253,13 @@ impl ReturnBucketAccumulator {
             Some(cur) if bucket <= cur => {
                 self.current_bucket_equity = eq;
             }
-            Some(_) => {
+            Some(cur) => {
                 let closing_eq = self.current_bucket_equity;
                 self.close_bucket(closing_eq);
+                let gap = bucket - cur - 1;
+                if gap > 0 {
+                    self.merge_zero_returns(gap);
+                }
                 self.current_bucket = Some(bucket);
                 self.current_bucket_equity = eq;
             }
@@ -225,6 +293,9 @@ impl ReturnBucketAccumulator {
     /// Finalizes the open bucket (using `final_equity` when available) and computes statistics.
     #[must_use]
     pub fn finalize(&mut self, final_equity: Option<Decimal>) -> BacktestReturnStats {
+        if let Some(eq) = final_equity {
+            self.update_peak_drawdown(eq);
+        }
         if self.current_bucket.take().is_some() {
             let closing_eq = final_equity
                 .and_then(|d| d.to_f64())
@@ -263,6 +334,12 @@ impl ReturnBucketAccumulator {
             }
         };
 
+        let peak_drawdown_pct = Some(if self.peak_drawdown_pct.is_zero() {
+            Decimal::ZERO
+        } else {
+            self.peak_drawdown_pct.normalize()
+        });
+
         BacktestReturnStats {
             bucket_ms: self.bucket_ms,
             sample_count: self.sample_count,
@@ -271,6 +348,7 @@ impl ReturnBucketAccumulator {
             annualization_periods_per_year,
             sharpe,
             sharpe_unavailable_reason,
+            peak_drawdown_pct,
         }
     }
 }
@@ -1910,5 +1988,70 @@ mod return_stats_tests {
         if let Some(sd) = stats.std_dev {
             assert!(sd.is_finite());
         }
+    }
+
+    #[test]
+    fn gapped_buckets_zero_fill_and_match_naive_welford() {
+        let mut dense = ReturnBucketAccumulator::new(1000, Decimal::from(100));
+        dense.record_equity(0, Decimal::from(110));
+        dense.record_equity(1000, Decimal::from(105));
+        dense.record_equity(2000, Decimal::from(120));
+        let dense_stats = dense.finalize(Some(Decimal::from(120)));
+
+        let mut gapped = ReturnBucketAccumulator::new(1000, Decimal::from(100));
+        gapped.record_equity(0, Decimal::from(110));
+        gapped.record_equity(1000, Decimal::from(105));
+        gapped.record_equity(10_000, Decimal::from(120));
+        let gapped_stats = gapped.finalize(Some(Decimal::from(120)));
+
+        assert_eq!(dense_stats.sample_count, 3);
+        assert_eq!(gapped_stats.sample_count, 11);
+        assert!(
+            gapped_stats.sharpe.unwrap() < dense_stats.sharpe.unwrap(),
+            "gapped Sharpe ({:?}) must be strictly lower than dense Sharpe ({:?})",
+            gapped_stats.sharpe,
+            dense_stats.sharpe
+        );
+
+        // Verify Chan's O(1) merge matches naive loop-by-loop Welford even across k = 100_000.
+        let mut o1 = ReturnBucketAccumulator::new(1000, Decimal::from(100));
+        o1.record_equity(0, Decimal::from(110));
+        o1.record_equity(1000, Decimal::from(105));
+        o1.record_equity(100_002_000, Decimal::from(120));
+        let o1_stats = o1.finalize(Some(Decimal::from(120)));
+
+        let mut naive = ReturnBucketAccumulator::new(1000, Decimal::from(100));
+        naive.record_equity(0, Decimal::from(110));
+        naive.record_equity(1000, Decimal::from(105));
+        for b in 2..=100_001u64 {
+            naive.record_equity(b * 1000, Decimal::from(105));
+        }
+        naive.record_equity(100_002_000, Decimal::from(120));
+        let naive_stats = naive.finalize(Some(Decimal::from(120)));
+
+        assert_eq!(o1_stats.sample_count, naive_stats.sample_count);
+        assert_eq!(o1_stats.sample_count, 100_003);
+        assert!((o1_stats.mean_return.unwrap() - naive_stats.mean_return.unwrap()).abs() < 1e-12);
+        assert!((o1_stats.std_dev.unwrap() - naive_stats.std_dev.unwrap()).abs() < 1e-12);
+        assert!((o1_stats.sharpe.unwrap() - naive_stats.sharpe.unwrap()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn peak_relative_drawdown_pct_distinguishes_reviewer_paths() {
+        // Path A: 100 -> 200 -> 160 -> 200 => 20% peak-relative DD ($40 / $200)
+        let mut path_a = ReturnBucketAccumulator::new(1000, Decimal::from(100));
+        path_a.record_equity(0, Decimal::from(200));
+        path_a.record_equity(1000, Decimal::from(160));
+        path_a.record_equity(2000, Decimal::from(200));
+        let stats_a = path_a.finalize(Some(Decimal::from(200)));
+        assert_eq!(stats_a.peak_drawdown_pct, Some(Decimal::from(20)));
+
+        // Path B: 100 -> 120 -> 90 -> 200 => 25% peak-relative DD ($30 / $120)
+        let mut path_b = ReturnBucketAccumulator::new(1000, Decimal::from(100));
+        path_b.record_equity(0, Decimal::from(120));
+        path_b.record_equity(1000, Decimal::from(90));
+        path_b.record_equity(2000, Decimal::from(200));
+        let stats_b = path_b.finalize(Some(Decimal::from(200)));
+        assert_eq!(stats_b.peak_drawdown_pct, Some(Decimal::from(25)));
     }
 }

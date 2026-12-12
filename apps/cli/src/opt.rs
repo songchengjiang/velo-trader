@@ -31,8 +31,12 @@ const DEFAULT_BALANCE_USDC: &str = "10000";
 const DEFAULT_MAX_TRIALS: usize = 1000;
 const DEFAULT_RETURN_BUCKET_MS: u64 = 3_600_000;
 const DEFAULT_TOP: usize = 5;
-const SHARPE_BASIS: &str = "24x7_365d_simple_bucket_returns";
+const YEAR_MS: f64 = 365.0 * 86_400_000.0;
+const SHARPE_BASIS: &str = "24x7_365d_fixed_bucket_returns_zero_filled_gaps";
+const SHARPE_GAP_HANDLING: &str = "carry_forward_zero_return_buckets";
+const CALMAR_BASIS: &str = "linearized_365d_annualized_return_over_peak_relative_drawdown_pct";
 const CANCEL_EXIT_CODE: i32 = 130;
+const PIPE_EOF_GRACE_AFTER_EXIT: Duration = Duration::from_millis(250);
 
 static OPT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -355,6 +359,84 @@ pub fn resolve_windows(
     }
 }
 
+fn scale_to_i128(d: Decimal, target_scale: u32) -> Option<i128> {
+    let diff = target_scale.checked_sub(d.scale())?;
+    let factor = 10_i128.checked_pow(diff)?;
+    d.mantissa().checked_mul(factor)
+}
+
+fn exact_decimal_from_scaled_i128(mut mantissa: i128, mut scale: u32) -> Result<Decimal, String> {
+    if mantissa == 0 {
+        return Ok(Decimal::ZERO);
+    }
+    while scale > 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    Decimal::try_from_i128_with_scale(mantissa, scale)
+        .map(norm_decimal)
+        .map_err(|_| {
+            format!(
+                "value (mantissa={mantissa}, scale={scale}) cannot be represented exactly in Decimal without precision loss"
+            )
+        })
+}
+
+fn expand_decimal_range(
+    key: &str,
+    start: Decimal,
+    end: Decimal,
+    step: Decimal,
+    max_trials: usize,
+) -> Result<Vec<String>, String> {
+    let start = norm_decimal(start);
+    let end = norm_decimal(end);
+    let step = norm_decimal(step);
+    let common_scale = start.scale().max(end.scale()).max(step.scale());
+
+    let start_i = scale_to_i128(start, common_scale).ok_or_else(|| {
+        format!(
+            "Invalid range for '{key}': start ({start}) overflows exact scaled arithmetic at scale {common_scale}"
+        )
+    })?;
+    let end_i = scale_to_i128(end, common_scale).ok_or_else(|| {
+        format!(
+            "Invalid range for '{key}': end ({end}) overflows exact scaled arithmetic at scale {common_scale}"
+        )
+    })?;
+    let step_i = scale_to_i128(step, common_scale).ok_or_else(|| {
+        format!(
+            "Invalid range for '{key}': step ({step}) overflows exact scaled arithmetic at scale {common_scale}"
+        )
+    })?;
+    if step_i <= 0 {
+        return Err(format!(
+            "Invalid range for '{key}': step must be positive (got {step})"
+        ));
+    }
+    let step_u = u128::try_from(step_i).expect("positive step_i fits in u128");
+
+    let mut values = Vec::new();
+    let mut val_i = start_i;
+    loop {
+        let dec = exact_decimal_from_scaled_i128(val_i, common_scale)
+            .map_err(|err| format!("Invalid range for '{key}': {err}"))?;
+        values.push(dec.to_string());
+        if values.len() > max_trials {
+            return Err(format!(
+                "Parameter grid for '{key}' exceeds --max-trials ({max_trials})"
+            ));
+        }
+        if end_i.abs_diff(val_i) < step_u {
+            break;
+        }
+        val_i = val_i
+            .checked_add(step_i)
+            .ok_or_else(|| format!("Range arithmetic overflow for parameter '{key}'"))?;
+    }
+    Ok(values)
+}
+
 fn expand_single_param_spec(
     key: &str,
     spec: &str,
@@ -414,29 +496,7 @@ fn expand_single_param_spec(
                 "Invalid range for '{key}': start ({start}) must be <= end ({end})"
             ));
         }
-        let mut values = Vec::new();
-        let mut idx: u64 = 0;
-        loop {
-            let offset = step
-                .checked_mul(Decimal::from(idx))
-                .ok_or_else(|| format!("Range arithmetic overflow for parameter '{key}'"))?;
-            let current = start
-                .checked_add(offset)
-                .ok_or_else(|| format!("Range arithmetic overflow for parameter '{key}'"))?;
-            if current > end {
-                break;
-            }
-            values.push(norm_decimal(current).to_string());
-            if values.len() > max_trials {
-                return Err(format!(
-                    "Parameter grid for '{key}' exceeds --max-trials ({max_trials})"
-                ));
-            }
-            idx = idx
-                .checked_add(1)
-                .ok_or_else(|| format!("Range index overflow for parameter '{key}'"))?;
-        }
-        return Ok(values);
+        return expand_decimal_range(key, start, end, step, max_trials);
     }
     Ok(vec![spec.to_owned()])
 }
@@ -509,6 +569,8 @@ struct RunnerReturnStats {
     sharpe: Option<f64>,
     #[serde(default)]
     sharpe_unavailable_reason: Option<String>,
+    #[serde(default)]
+    peak_drawdown_pct: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -525,6 +587,7 @@ struct RunnerJsonOutput {
 pub struct WindowMetrics {
     pub net_pnl: Decimal,
     pub return_pct: Decimal,
+    pub annualized_return_pct: Option<f64>,
     pub fees: Decimal,
     pub max_drawdown: Decimal,
     pub max_drawdown_pct: Decimal,
@@ -540,6 +603,7 @@ fn metrics_from_runner(
     summary: &BacktestSummary,
     return_stats: Option<&RunnerReturnStats>,
     fallback_balance: Decimal,
+    window: TimeWindow,
 ) -> WindowMetrics {
     let initial_balance = summary
         .initial_balance
@@ -556,17 +620,28 @@ fn metrics_from_runner(
     };
     let fees = norm_decimal(summary.total_fees);
     let max_drawdown = norm_decimal(summary.max_drawdown);
-    let max_drawdown_pct = if initial_balance > Decimal::ZERO {
-        norm_decimal((max_drawdown / initial_balance) * Decimal::from(100))
-    } else {
-        Decimal::ZERO
+    let max_drawdown_pct = match return_stats.and_then(|r| r.peak_drawdown_pct) {
+        Some(pct) => norm_decimal(pct.max(Decimal::ZERO)),
+        None if initial_balance > Decimal::ZERO => {
+            norm_decimal((max_drawdown / initial_balance) * Decimal::from(100))
+        }
+        None => Decimal::ZERO,
     };
-    let calmar = if max_drawdown > Decimal::ZERO && max_drawdown_pct > Decimal::ZERO {
-        (return_pct / max_drawdown_pct)
+    let duration_ms = window.to_ms.saturating_sub(window.from_ms);
+    let annualized_return_pct = if duration_ms > 0 {
+        return_pct
             .to_f64()
+            .map(|r| r * (YEAR_MS / (duration_ms as f64)))
             .filter(|v| v.is_finite())
     } else {
         None
+    };
+    let calmar = match (annualized_return_pct, max_drawdown_pct.to_f64()) {
+        (Some(ann), Some(dd_pct)) if dd_pct > 0.0 => {
+            let ratio = ann / dd_pct;
+            ratio.is_finite().then_some(ratio)
+        }
+        _ => None,
     };
     let sample_count = return_stats.map_or(0, |r| r.sample_count);
     let sharpe = return_stats
@@ -580,6 +655,7 @@ fn metrics_from_runner(
     WindowMetrics {
         net_pnl,
         return_pct,
+        annualized_return_pct,
         fees,
         max_drawdown,
         max_drawdown_pct,
@@ -602,12 +678,21 @@ pub struct TrialReport {
     pub train: Option<WindowMetrics>,
     pub validate: Option<WindowMetrics>,
     pub holdout: Option<WindowMetrics>,
+    pub holdout_status: Option<String>,
+    pub holdout_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharpeMethodology {
     pub bucket_ms: u64,
     pub annualization_periods_per_year: f64,
+    pub basis: String,
+    pub gap_handling: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CalmarMethodology {
+    pub annualization_ms_per_year: f64,
     pub basis: String,
 }
 
@@ -623,8 +708,12 @@ pub struct OptReport {
     pub total_trials: usize,
     pub completed_trials: usize,
     pub failed_trials: usize,
+    pub holdout_trials: usize,
+    pub holdout_completed_trials: usize,
+    pub holdout_failed_trials: usize,
     pub windows: SplitWindows,
     pub sharpe_methodology: SharpeMethodology,
+    pub calmar_methodology: CalmarMethodology,
     pub trials: Vec<TrialReport>,
     pub top_trials: Vec<TrialReport>,
 }
@@ -694,18 +783,32 @@ pub fn rank_trials(trials: &mut [TrialReport], metric: OptMetric, use_validate: 
 
 #[cfg(windows)]
 mod platform_cancel {
-    use std::{io, os::windows::io::AsRawHandle, process::Child, ptr, sync::atomic::Ordering};
+    use std::{
+        io,
+        os::windows::{io::AsRawHandle, process::CommandExt},
+        process::{Child, Command},
+        ptr,
+        sync::atomic::Ordering,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use windows_sys::{
         Win32::{
-            Foundation::{CloseHandle, HANDLE},
+            Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
             System::{
                 Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                    Thread32Next,
+                },
                 JobObjects::{
                     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                    SetInformationJobObject, TerminateJobObject,
+                    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
                 },
+                Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
             },
         },
         core::BOOL,
@@ -745,60 +848,170 @@ mod platform_cancel {
         }
     }
 
-    pub struct ChildPoolJob {
+    struct ChildJob {
         handle: HANDLE,
     }
 
-    // SAFETY: Win32 Job Object kernel handles are safe to share across threads.
-    unsafe impl Send for ChildPoolJob {}
-    unsafe impl Sync for ChildPoolJob {}
-
-    impl ChildPoolJob {
-        pub fn new() -> Option<Self> {
-            // SAFETY: Creates an anonymous private Win32 Job Object.
+    impl ChildJob {
+        fn create_and_assign(child: &Child) -> io::Result<Self> {
+            // SAFETY: Creates a private anonymous Win32 Job Object.
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
             if handle.is_null() {
-                return None;
+                return Err(io::Error::last_os_error());
             }
+            let job = Self { handle };
             // SAFETY: POD struct safe to zero-initialize.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: `handle` is a valid job handle and `info` matches the expected struct size.
-            let ok = unsafe {
+            // SAFETY: `job.handle` is a valid owned job handle and `info` matches struct size.
+            if unsafe {
                 SetInformationJobObject(
-                    handle,
+                    job.handle,
                     JobObjectExtendedLimitInformation,
                     (&raw const info).cast(),
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
-            };
-            if ok == 0 {
-                // SAFETY: `handle` is an owned non-null handle.
-                unsafe { CloseHandle(handle) };
-                return None;
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
             }
-            Some(Self { handle })
+            // SAFETY: `job.handle` is valid and `child.as_raw_handle()` is a live suspended process.
+            if unsafe { AssignProcessToJobObject(job.handle, child.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
         }
 
-        pub fn assign(&self, child: &Child) {
-            // SAFETY: `self.handle` is a valid job handle and `child.as_raw_handle()` is live.
-            let _ = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) };
+        fn active_processes(&self) -> Option<u32> {
+            // SAFETY: POD struct safe to zero-initialize.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut returned = 0u32;
+            // SAFETY: `self.handle` is valid and `info` matches struct size.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    &mut returned,
+                )
+            };
+            (ok != 0).then_some(info.ActiveProcesses)
         }
 
-        pub fn terminate_all(&self) {
-            // SAFETY: `self.handle` is a valid job handle.
+        fn terminate_and_wait(&self, timeout: Duration) {
+            // SAFETY: `self.handle` is an owned valid Win32 Job Object handle.
             unsafe {
                 TerminateJobObject(self.handle, 1);
+            }
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                match self.active_processes() {
+                    Some(0) | None => break,
+                    Some(_) => thread::sleep(Duration::from_millis(10)),
+                }
             }
         }
     }
 
-    impl Drop for ChildPoolJob {
+    impl Drop for ChildJob {
         fn drop(&mut self) {
-            // SAFETY: `self.handle` is an owned non-null handle.
+            // SAFETY: `self.handle` is an owned non-null handle with KILL_ON_JOB_CLOSE.
             unsafe {
                 CloseHandle(self.handle);
             }
+        }
+    }
+
+    fn resume_suspended_process_threads(pid: u32) -> io::Result<()> {
+        // SAFETY: `TH32CS_SNAPTHREAD` snapshots system threads.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            // SAFETY: POD struct safe to zero-initialize; `dwSize` required before `Thread32First`.
+            let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+            if unsafe { Thread32First(snapshot, &mut entry) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut resumed = 0usize;
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    // SAFETY: Opening thread belonging to our freshly spawned suspended child.
+                    let thread =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                    if thread.is_null() {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // SAFETY: `thread` is a valid handle opened with `THREAD_SUSPEND_RESUME`.
+                    let prev_count = unsafe { ResumeThread(thread) };
+                    // SAFETY: Closing our owned thread handle.
+                    unsafe {
+                        CloseHandle(thread);
+                    }
+                    if prev_count == u32::MAX {
+                        return Err(io::Error::last_os_error());
+                    }
+                    resumed += 1;
+                }
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+                if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+            if resumed == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No threads found for suspended child pid {pid}"),
+                ));
+            }
+            Ok(())
+        })();
+        // SAFETY: `snapshot` is a valid handle.
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        result
+    }
+
+    pub struct ContainedChild {
+        pub child: Child,
+        job: ChildJob,
+    }
+
+    impl ContainedChild {
+        pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+            cmd.creation_flags(CREATE_SUSPENDED);
+            let mut child = cmd.spawn()?;
+            let job = match ChildJob::create_and_assign(&child) {
+                Ok(job) => job,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("failed to contain runner in Windows Job Object: {err}"),
+                    ));
+                }
+            };
+            if let Err(err) = resume_suspended_process_threads(child.id()) {
+                job.terminate_and_wait(Duration::from_secs(2));
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("failed to resume contained runner process: {err}"),
+                ));
+            }
+            Ok(Self { child, job })
+        }
+
+        pub fn terminate_tree(&mut self) {
+            self.job.terminate_and_wait(Duration::from_secs(5));
+            let _ = self.child.kill();
         }
     }
 }
@@ -808,7 +1021,8 @@ mod platform_cancel {
     use std::{
         io,
         mem::{self, MaybeUninit},
-        process::Child,
+        os::unix::process::CommandExt,
+        process::{Child, Command},
         ptr,
         sync::atomic::Ordering,
     };
@@ -863,22 +1077,50 @@ mod platform_cancel {
         }
     }
 
-    pub struct ChildPoolJob;
+    pub struct ContainedChild {
+        pub child: Child,
+        pgid: libc::pid_t,
+    }
 
-    impl ChildPoolJob {
-        pub fn new() -> Option<Self> {
-            Some(Self)
+    impl ContainedChild {
+        pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX `signal-safety(7)` and
+            // isolates the runner and all its descendants into a dedicated process group.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn()?;
+            let pgid = libc::pid_t::try_from(child.id())
+                .map_err(|_| io::Error::other(format!("invalid child pid {}", child.id())))?;
+            Ok(Self { child, pgid })
         }
 
-        pub fn assign(&self, _child: &Child) {}
-
-        pub fn terminate_all(&self) {}
+        pub fn terminate_tree(&mut self) {
+            if self.pgid > 0 {
+                // SAFETY: Negative PID targets the dedicated process group created by `setpgid(0, 0)`.
+                let rc = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+                if rc != 0 {
+                    let _ = self.child.kill();
+                }
+            } else {
+                let _ = self.child.kill();
+            }
+        }
     }
 }
 
 #[cfg(not(any(windows, unix)))]
 mod platform_cancel {
-    use std::{io, process::Child, sync::atomic::Ordering};
+    use std::{
+        io,
+        process::{Child, Command},
+        sync::atomic::Ordering,
+    };
 
     use super::OPT_CANCELLED;
 
@@ -897,16 +1139,20 @@ mod platform_cancel {
         }
     }
 
-    pub struct ChildPoolJob;
+    pub struct ContainedChild {
+        pub child: Child,
+    }
 
-    impl ChildPoolJob {
-        pub fn new() -> Option<Self> {
-            Some(Self)
+    impl ContainedChild {
+        pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+            Ok(Self {
+                child: cmd.spawn()?,
+            })
         }
 
-        pub fn assign(&self, _child: &Child) {}
-
-        pub fn terminate_all(&self) {}
+        pub fn terminate_tree(&mut self) {
+            let _ = self.child.kill();
+        }
     }
 }
 
@@ -917,11 +1163,22 @@ struct RunnerSpec {
     return_bucket_ms: u64,
 }
 
+#[derive(Default)]
+struct PipeDoneState {
+    stdout_done: bool,
+    stderr_done: bool,
+}
+
+impl PipeDoneState {
+    fn both_done(&self) -> bool {
+        self.stdout_done && self.stderr_done
+    }
+}
+
 fn spawn_and_collect_window(
     spec: &RunnerSpec,
     window: TimeWindow,
     params: &BTreeMap<String, String>,
-    job: Option<&platform_cancel::ChildPoolJob>,
 ) -> Result<WindowMetrics, String> {
     if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
         return Err("cancelled".to_owned());
@@ -965,32 +1222,31 @@ fn spawn_and_collect_window(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
+    let mut contained = platform_cancel::ContainedChild::spawn(&mut cmd)
         .map_err(|err| format!("Failed to spawn {}: {err}", spec.runner_bin.display()))?;
-    if let Some(pool_job) = job {
-        pool_job.assign(&child);
-    }
 
-    let mut child_stdout = child
+    let mut child_stdout = contained
+        .child
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture velo-runner stdout".to_owned())?;
-    let mut child_stderr = child
+    let mut child_stderr = contained
+        .child
         .stderr
         .take()
         .ok_or_else(|| "Failed to capture velo-runner stderr".to_owned())?;
 
-    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_pair = Arc::new((Mutex::new(PipeDoneState::default()), Condvar::new()));
     let wake_stdout = Arc::clone(&wake_pair);
+    let wake_stderr = Arc::clone(&wake_pair);
 
     let (status, stdout_bytes, stderr_bytes, was_cancelled) = thread::scope(|scope| {
         let out_handle = scope.spawn(move || {
             let mut buf = Vec::new();
             let _ = child_stdout.read_to_end(&mut buf);
             let (lock, cv) = &*wake_stdout;
-            if let Ok(mut done) = lock.lock() {
-                *done = true;
+            if let Ok(mut state) = lock.lock() {
+                state.stdout_done = true;
                 cv.notify_all();
             }
             buf
@@ -998,28 +1254,70 @@ fn spawn_and_collect_window(
         let err_handle = scope.spawn(move || {
             let mut buf = Vec::new();
             let _ = child_stderr.read_to_end(&mut buf);
+            let (lock, cv) = &*wake_stderr;
+            if let Ok(mut state) = lock.lock() {
+                state.stderr_done = true;
+                cv.notify_all();
+            }
             buf
         });
 
         let mut cancelled = false;
         let wait_status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
+            match contained.child.try_wait() {
+                Ok(Some(st)) => {
+                    // Normal child exit: wait briefly for stdout/stderr EOF. If a stray
+                    // descendant inherited the pipes and holds them open (or Ctrl+C arrived),
+                    // terminate the entire process tree BEFORE joining reader threads.
+                    let deadline = std::time::Instant::now() + PIPE_EOF_GRACE_AFTER_EXIT;
+                    loop {
+                        let both_done = wake_pair.0.lock().map(|s| s.both_done()).unwrap_or(false);
+                        if both_done {
+                            break;
+                        }
+                        if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+                            cancelled = true;
+                            contained.terminate_tree();
+                            break;
+                        }
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            contained.terminate_tree();
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        if let Ok(state) = wake_pair.0.lock()
+                            && !state.both_done()
+                        {
+                            let _ = wake_pair
+                                .1
+                                .wait_timeout(state, remaining.min(Duration::from_millis(25)));
+                        }
+                    }
+                    break Ok(st);
+                }
                 Ok(None) => {}
-                Err(err) => break Err(format!("Failed waiting for velo-runner: {err}")),
+                Err(err) => {
+                    contained.terminate_tree();
+                    let _ = contained.child.wait();
+                    break Err(format!("Failed waiting for velo-runner: {err}"));
+                }
             }
             if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
                 cancelled = true;
-                let _ = child.kill();
-                break child
+                // Terminate the entire process tree and reap the child BEFORE joining pipe
+                // reader threads so descendants holding inherited stdout/stderr pipes cannot hang.
+                contained.terminate_tree();
+                break contained
+                    .child
                     .wait()
                     .map_err(|err| format!("Failed reaping cancelled velo-runner: {err}"));
             }
             let (lock, cv) = &*wake_pair;
-            if let Ok(done) = lock.lock()
-                && !*done
+            if let Ok(state) = lock.lock()
+                && !state.both_done()
             {
-                let _ = cv.wait_timeout(done, Duration::from_millis(25));
+                let _ = cv.wait_timeout(state, Duration::from_millis(25));
             }
         };
 
@@ -1037,11 +1335,17 @@ fn spawn_and_collect_window(
     let parsed = serde_json::from_slice::<RunnerJsonOutput>(&stdout_bytes);
 
     match (status.success(), parsed) {
-        (true, Ok(payload)) if payload.status == "completed" => Ok(metrics_from_runner(
-            &payload.summary,
-            payload.return_stats.as_ref(),
-            spec.shared.balance,
-        )),
+        (true, Ok(payload)) if payload.status == "completed" => {
+            if payload.summary.frames == 0 {
+                return Err("window contained zero market frames".to_owned());
+            }
+            Ok(metrics_from_runner(
+                &payload.summary,
+                payload.return_stats.as_ref(),
+                spec.shared.balance,
+                window,
+            ))
+        }
         (_, Ok(payload)) => {
             let fault_msg = payload
                 .strategies
@@ -1075,7 +1379,6 @@ fn run_phase1_pool(
     grid: &[BTreeMap<String, String>],
     windows: &SplitWindows,
     jobs: usize,
-    pool_job: Option<&platform_cancel::ChildPoolJob>,
 ) -> Vec<TrialReport> {
     let total = grid.len();
     let results: Vec<Mutex<Option<TrialReport>>> = (0..total).map(|_| Mutex::new(None)).collect();
@@ -1096,14 +1399,14 @@ fn run_phase1_pool(
                         break;
                     }
                     let params = &grid[idx];
-                    let train_res = spawn_and_collect_window(spec, windows.train, params, pool_job);
+                    let train_res = spawn_and_collect_window(spec, windows.train, params);
                     if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
                         break;
                     }
                     let report = match train_res {
                         Ok(train_metrics) => {
                             if let Some(val_win) = windows.validate {
-                                match spawn_and_collect_window(spec, val_win, params, pool_job) {
+                                match spawn_and_collect_window(spec, val_win, params) {
                                     Ok(val_metrics) => TrialReport {
                                         rank: 0,
                                         trial_id: idx + 1,
@@ -1113,6 +1416,8 @@ fn run_phase1_pool(
                                         train: Some(train_metrics),
                                         validate: Some(val_metrics),
                                         holdout: None,
+                                        holdout_status: None,
+                                        holdout_error: None,
                                     },
                                     Err(err) => TrialReport {
                                         rank: 0,
@@ -1123,6 +1428,8 @@ fn run_phase1_pool(
                                         train: Some(train_metrics),
                                         validate: None,
                                         holdout: None,
+                                        holdout_status: None,
+                                        holdout_error: None,
                                     },
                                 }
                             } else {
@@ -1135,6 +1442,8 @@ fn run_phase1_pool(
                                     train: Some(train_metrics),
                                     validate: None,
                                     holdout: None,
+                                    holdout_status: None,
+                                    holdout_error: None,
                                 }
                             }
                         }
@@ -1147,6 +1456,8 @@ fn run_phase1_pool(
                             train: None,
                             validate: None,
                             holdout: None,
+                            holdout_status: None,
+                            holdout_error: None,
                         },
                     };
                     *results[idx].lock().unwrap() = Some(report);
@@ -1168,6 +1479,8 @@ fn run_phase1_pool(
                 train: None,
                 validate: None,
                 holdout: None,
+                holdout_status: None,
+                holdout_error: None,
             })
         })
         .collect()
@@ -1179,7 +1492,6 @@ fn run_phase2_holdout_pool(
     top_indices: &[usize],
     holdout_window: TimeWindow,
     jobs: usize,
-    pool_job: Option<&platform_cancel::ChildPoolJob>,
 ) {
     if top_indices.is_empty() {
         return;
@@ -1208,8 +1520,7 @@ fn run_phase2_holdout_pool(
                     if pos >= count {
                         break;
                     }
-                    let res =
-                        spawn_and_collect_window(spec, holdout_window, &params_list[pos], pool_job);
+                    let res = spawn_and_collect_window(spec, holdout_window, &params_list[pos]);
                     if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
                         break;
                     }
@@ -1224,9 +1535,13 @@ fn run_phase2_holdout_pool(
             match outcome {
                 Ok(metrics) => {
                     trials[trial_idx].holdout = Some(metrics);
+                    trials[trial_idx].holdout_status = Some("completed".to_owned());
+                    trials[trial_idx].holdout_error = None;
                 }
                 Err(err) => {
-                    trials[trial_idx].error = Some(format!("holdout window failed: {err}"));
+                    trials[trial_idx].holdout = None;
+                    trials[trial_idx].holdout_status = Some("failed".to_owned());
+                    trials[trial_idx].holdout_error = Some(err);
                 }
             }
         }
@@ -1275,11 +1590,13 @@ fn write_human_report(report: &OptReport) -> io::Result<()> {
     if let Some(h) = report.windows.holdout {
         writeln!(
             out,
-            "  {:<24} [{} .. {}) (top {} evaluated after selection)",
+            "  {:<24} [{} .. {}) (requested={} completed={} failed={})",
             "Holdout Window (ms)",
             h.from_ms,
             h.to_ms,
-            report.top_trials.len()
+            report.holdout_trials,
+            report.holdout_completed_trials,
+            report.holdout_failed_trials
         )?;
     }
 
@@ -1331,13 +1648,21 @@ fn write_human_report(report: &OptReport) -> io::Result<()> {
             let params_str = format_params_inline(&trial.params);
             if let Some(m) = sel {
                 if has_holdout {
-                    let (h_pnl, h_ret, h_shp) = match trial.holdout.as_ref() {
-                        Some(hm) => (
+                    let (h_pnl, h_ret, h_shp) = if trial.holdout_status.as_deref() == Some("failed")
+                    {
+                        (
+                            "FAILED".to_owned(),
+                            "FAILED".to_owned(),
+                            "FAILED".to_owned(),
+                        )
+                    } else if let Some(hm) = trial.holdout.as_ref() {
+                        (
                             hm.net_pnl.to_string(),
                             format!("{:.2}%", hm.return_pct),
                             fmt_opt_f64(hm.sharpe),
-                        ),
-                        None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+                        )
+                    } else {
+                        ("-".to_owned(), "-".to_owned(), "-".to_owned())
                     };
                     writeln!(
                         out,
@@ -1385,12 +1710,36 @@ fn write_human_report(report: &OptReport) -> io::Result<()> {
         }
     }
 
+    if report.holdout_failed_trials > 0 {
+        writeln!(out, "\nHoldout Failures ({})", report.holdout_failed_trials)?;
+        for trial in report
+            .top_trials
+            .iter()
+            .filter(|t| t.holdout_status.as_deref() == Some("failed"))
+        {
+            writeln!(
+                out,
+                "  rank={} #{:<3} [{}] {}",
+                trial.rank,
+                trial.trial_id,
+                format_params_inline(&trial.params),
+                trial.holdout_error.as_deref().unwrap_or("holdout failed")
+            )?;
+        }
+    }
+
     writeln!(
         out,
-        "\nSharpe methodology: bucket_ms={}, annualization_periods_per_year={:.2}, basis={}",
+        "\nSharpe methodology: bucket_ms={}, annualization_periods_per_year={:.2}, basis={}, gap_handling={}",
         report.sharpe_methodology.bucket_ms,
         report.sharpe_methodology.annualization_periods_per_year,
-        report.sharpe_methodology.basis
+        report.sharpe_methodology.basis,
+        report.sharpe_methodology.gap_handling
+    )?;
+    writeln!(
+        out,
+        "Calmar methodology: annualization_ms_per_year={:.0}, basis={}",
+        report.calmar_methodology.annualization_ms_per_year, report.calmar_methodology.basis
     )?;
     out.flush()
 }
@@ -1453,7 +1802,6 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
     let jobs = parsed.jobs.unwrap_or_else(default_jobs);
 
     let _cancel_guard = platform_cancel::CancelGuard::install()?;
-    let pool_job = platform_cancel::ChildPoolJob::new();
 
     let spec = RunnerSpec {
         runner_bin,
@@ -1464,12 +1812,9 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
 
     // Phase 1: Evaluate all parameter combinations on train (and validate if configured).
     // Holdout is strictly never executed or inspected during Phase 1 selection.
-    let mut trials = run_phase1_pool(&spec, &grid, &windows, jobs, pool_job.as_ref());
+    let mut trials = run_phase1_pool(&spec, &grid, &windows, jobs);
 
     if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
-        if let Some(ref job) = pool_job {
-            job.terminate_all();
-        }
         eprintln!("velo: optimization cancelled by user");
         return Ok(CANCEL_EXIT_CODE);
     }
@@ -1488,20 +1833,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         .collect();
 
     if let Some(holdout_window) = windows.holdout {
-        run_phase2_holdout_pool(
-            &spec,
-            &mut trials,
-            &top_indices,
-            holdout_window,
-            jobs,
-            pool_job.as_ref(),
-        );
+        run_phase2_holdout_pool(&spec, &mut trials, &top_indices, holdout_window, jobs);
     }
 
     if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
-        if let Some(ref job) = pool_job {
-            job.terminate_all();
-        }
         eprintln!("velo: optimization cancelled by user");
         return Ok(CANCEL_EXIT_CODE);
     }
@@ -1513,10 +1848,28 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         .map(|idx| trials[idx].clone())
         .collect();
 
-    let status = if completed_trials > 0 {
-        "completed"
+    let holdout_trials = if windows.holdout.is_some() {
+        top_trials.len()
     } else {
-        "failed"
+        0
+    };
+    let holdout_completed_trials = top_trials
+        .iter()
+        .filter(|t| t.holdout_status.as_deref() == Some("completed"))
+        .count();
+    let holdout_failed_trials = top_trials
+        .iter()
+        .filter(|t| t.holdout_status.as_deref() == Some("failed"))
+        .count();
+
+    let (status, exit_code) = if completed_trials == 0 {
+        ("failed", 1)
+    } else if holdout_failed_trials > 0 && holdout_completed_trials == 0 {
+        ("holdout_failed", 1)
+    } else if holdout_failed_trials > 0 {
+        ("completed_with_holdout_failures", 1)
+    } else {
+        ("completed", 0)
     };
 
     let report = OptReport {
@@ -1530,12 +1883,19 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         total_trials: trials.len(),
         completed_trials,
         failed_trials,
+        holdout_trials,
+        holdout_completed_trials,
+        holdout_failed_trials,
         windows,
         sharpe_methodology: SharpeMethodology {
             bucket_ms: parsed.return_bucket_ms,
-            annualization_periods_per_year: (365.0 * 86_400_000.0)
-                / (parsed.return_bucket_ms as f64),
+            annualization_periods_per_year: YEAR_MS / (parsed.return_bucket_ms as f64),
             basis: SHARPE_BASIS.to_owned(),
+            gap_handling: SHARPE_GAP_HANDLING.to_owned(),
+        },
+        calmar_methodology: CalmarMethodology {
+            annualization_ms_per_year: YEAR_MS,
+            basis: CALMAR_BASIS.to_owned(),
         },
         trials,
         top_trials,
@@ -1550,7 +1910,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         write_human_report(&report)?;
     }
 
-    Ok(if completed_trials > 0 { 0 } else { 1 })
+    Ok(exit_code)
 }
 
 #[cfg(test)]
@@ -1567,6 +1927,7 @@ mod tests {
         WindowMetrics {
             net_pnl: Decimal::from_str_exact(net_pnl).unwrap(),
             return_pct: Decimal::from_str_exact(return_pct).unwrap(),
+            annualized_return_pct: None,
             fees: Decimal::ZERO,
             max_drawdown: Decimal::from_str_exact(max_drawdown).unwrap(),
             max_drawdown_pct: Decimal::ZERO,
@@ -1598,6 +1959,8 @@ mod tests {
             train,
             validate,
             holdout: None,
+            holdout_status: None,
+            holdout_error: None,
         }
     }
 
@@ -1802,5 +2165,106 @@ mod tests {
         rank_trials(&mut tie_trials, OptMetric::ReturnPct, false);
         assert_eq!(tie_trials[0].params["k"], "a");
         assert_eq!(tie_trials[1].params["k"], "b");
+    }
+
+    #[test]
+    fn decimal_range_rejects_precision_loss_and_handles_max_min_endpoints() {
+        // Reviewer's precision-loss case must return an explicit error instead of silent rounding/duplicates.
+        let rounded = expand_param_grid(
+            &["p=9..9.000000000000000000000000001:0.0000000000000000000000000001".to_owned()],
+            100,
+        );
+        assert!(
+            rounded.is_err(),
+            "range requiring >28 sig digits must error instead of silently rounding: {rounded:?}"
+        );
+
+        // Single-point Decimal::MAX..Decimal::MAX:1 succeeds without overflow.
+        let max_s = Decimal::MAX.to_string();
+        let max_grid = expand_param_grid(&[format!("p={max_s}..{max_s}:1")], 10).unwrap();
+        assert_eq!(max_grid.len(), 1);
+        assert_eq!(max_grid[0]["p"], max_s);
+
+        // Single-point Decimal::MIN..Decimal::MIN:1 succeeds without overflow.
+        let min_s = Decimal::MIN.to_string();
+        let min_grid = expand_param_grid(&[format!("p={min_s}..{min_s}:1")], 10).unwrap();
+        assert_eq!(min_grid.len(), 1);
+        assert_eq!(min_grid[0]["p"], min_s);
+
+        // (Decimal::MAX - 1)..Decimal::MAX:2 emits [Decimal::MAX - 1] cleanly without overflow.
+        let max_minus_1 = (Decimal::MAX - Decimal::ONE).to_string();
+        let step2_grid = expand_param_grid(&[format!("p={max_minus_1}..{max_s}:2")], 10).unwrap();
+        assert_eq!(step2_grid.len(), 1);
+        assert_eq!(step2_grid[0]["p"], max_minus_1);
+    }
+
+    #[test]
+    fn calmar_uses_peak_relative_drawdown_pct_and_linearized_annualized_return() {
+        use nautilus_model::types::{Currency, Money};
+
+        // Reviewer's exact equal-duration paths:
+        //   Path A: 100 -> 200 -> 160 -> 200 (abs DD $40, peak-relative DD 20%)
+        //   Path B: 100 -> 120 -> 90  -> 200 (abs DD $30, peak-relative DD 25%)
+        let window = TimeWindow {
+            from_ms: 0,
+            to_ms: 30 * 86_400_000, // 30 days
+        };
+        let init = Money::from_decimal_exact(Decimal::from(100), Currency::USDC()).unwrap();
+        let final_eq = Money::from_decimal_exact(Decimal::from(200), Currency::USDC()).unwrap();
+
+        let summary_a = BacktestSummary {
+            frames: 10,
+            initial_balance: Some(init),
+            final_balance: Some(final_eq),
+            final_equity: Some(final_eq),
+            max_drawdown: Decimal::from(40),
+            ..BacktestSummary::default()
+        };
+        let stats_a = RunnerReturnStats {
+            bucket_ms: 86_400_000,
+            sample_count: 30,
+            mean_return: Some(0.02),
+            std_dev: Some(0.05),
+            annualization_periods_per_year: 365.0,
+            sharpe: Some(1.0),
+            sharpe_unavailable_reason: None,
+            peak_drawdown_pct: Some(Decimal::from(20)),
+        };
+
+        let summary_b = BacktestSummary {
+            frames: 10,
+            initial_balance: Some(init),
+            final_balance: Some(final_eq),
+            final_equity: Some(final_eq),
+            max_drawdown: Decimal::from(30),
+            ..BacktestSummary::default()
+        };
+        let stats_b = RunnerReturnStats {
+            bucket_ms: 86_400_000,
+            sample_count: 30,
+            mean_return: Some(0.02),
+            std_dev: Some(0.05),
+            annualization_periods_per_year: 365.0,
+            sharpe: Some(1.0),
+            sharpe_unavailable_reason: None,
+            peak_drawdown_pct: Some(Decimal::from(25)),
+        };
+
+        let metrics_a = metrics_from_runner(&summary_a, Some(&stats_a), Decimal::from(100), window);
+        let metrics_b = metrics_from_runner(&summary_b, Some(&stats_b), Decimal::from(100), window);
+
+        assert_eq!(metrics_a.max_drawdown_pct, Decimal::from(20));
+        assert_eq!(metrics_b.max_drawdown_pct, Decimal::from(25));
+        assert!(metrics_a.calmar.unwrap() > metrics_b.calmar.unwrap());
+
+        let mut trials = vec![
+            mk_trial(1, &[("path", "b")], "completed", Some(metrics_b), None),
+            mk_trial(2, &[("path", "a")], "completed", Some(metrics_a), None),
+        ];
+        rank_trials(&mut trials, OptMetric::Calmar, false);
+        assert_eq!(
+            trials[0].params["path"], "a",
+            "20% peak-relative DD path must outrank 25% peak-relative DD path under --metric calmar"
+        );
     }
 }

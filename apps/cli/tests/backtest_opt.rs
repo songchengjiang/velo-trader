@@ -119,8 +119,19 @@ export default VeloStrategy({
     assert_eq!(report_j1["sharpe_methodology"]["bucket_ms"], 1000);
     assert_eq!(
         report_j1["sharpe_methodology"]["basis"],
-        "24x7_365d_simple_bucket_returns"
+        "24x7_365d_fixed_bucket_returns_zero_filled_gaps"
     );
+    assert_eq!(
+        report_j1["sharpe_methodology"]["gap_handling"],
+        "carry_forward_zero_return_buckets"
+    );
+    assert_eq!(
+        report_j1["calmar_methodology"]["basis"],
+        "linearized_365d_annualized_return_over_peak_relative_drawdown_pct"
+    );
+    assert_eq!(report_j1["holdout_trials"], 2);
+    assert_eq!(report_j1["holdout_completed_trials"], 2);
+    assert_eq!(report_j1["holdout_failed_trials"], 0);
 
     // Deterministic ranking and metrics must be identical across --jobs 1 and --jobs 2
     assert_eq!(report_j1["trials"], report_j2["trials"]);
@@ -139,17 +150,23 @@ export default VeloStrategy({
 
     // Top 2 trials have holdout populated; non-top trials strictly have holdout == null
     assert!(trials[0]["holdout"].is_object(), "rank 1 must have holdout");
+    assert_eq!(trials[0]["holdout_status"], "completed");
+    assert!(trials[0]["holdout_error"].is_null());
     assert!(trials[1]["holdout"].is_object(), "rank 2 must have holdout");
+    assert_eq!(trials[1]["holdout_status"], "completed");
+    assert!(trials[1]["holdout_error"].is_null());
     assert!(
         trials[2]["holdout"].is_null(),
         "rank 3 must NOT be evaluated on holdout: {}",
         trials[2]
     );
+    assert!(trials[2]["holdout_status"].is_null());
     assert!(
         trials[3]["holdout"].is_null(),
         "rank 4 (holdout-favored short) must NOT be evaluated on holdout: {}",
         trials[3]
     );
+    assert!(trials[3]["holdout_status"].is_null());
     assert!(
         trials[0]["validate"]["sharpe"]
             .as_f64()
@@ -201,7 +218,11 @@ export default VeloStrategy({
         "{human_out}"
     );
     assert!(
-        human_out.contains("24x7_365d_simple_bucket_returns"),
+        human_out.contains("24x7_365d_fixed_bucket_returns_zero_filled_gaps"),
+        "{human_out}"
+    );
+    assert!(
+        human_out.contains("linearized_365d_annualized_return_over_peak_relative_drawdown_pct"),
         "{human_out}"
     );
 }
@@ -390,4 +411,637 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
         "stderr={}",
         String::from_utf8_lossy(&over_limit.stderr)
     );
+}
+
+#[test]
+fn holdout_total_and_partial_failures_report_explicit_status_exit_code_and_human_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let holdout_start_ns = (T0 + 24_000) * 1_000_000;
+
+    // 1. Total holdout failure: every top-K trial throws only in the holdout window.
+    let total_strat = dir.path().join("total_holdout_fail.ts");
+    fs::write(
+        &total_strat,
+        format!(
+            r#"
+import {{ VeloStrategy }} from "@velo/strategy-sdk";
+
+const HOLDOUT_START_NS = {holdout_start_ns}n;
+let entered = false;
+export default VeloStrategy({{
+  params: {{
+    bias: {{ type: "integer", default: 1, min: 1, max: 3 }},
+  }},
+  on_quote(ctx, q) {{
+    if (BigInt(q.ts_event) >= HOLDOUT_START_NS) {{
+      throw new Error("holdout_only_boom");
+    }}
+    if (entered) return;
+    entered = true;
+    const b = ctx.params.bias as number;
+    void ctx.trade.market({{ side: "BUY", amount: (b * 0.01).toFixed(5) }});
+  }},
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    let parquet = fixture_parquet();
+    let from_s = T0.to_string();
+    let to_s = (T0 + 30_000).to_string();
+
+    let total_json_out = Command::new(velo_bin())
+        .env("VELO_RUNNER", runner_bin())
+        .args([
+            "backtest",
+            "opt",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            total_strat.to_str().unwrap(),
+            "--param",
+            "bias=1,2,3",
+            "--split",
+            "60/20/20",
+            "--top",
+            "2",
+            "--jobs",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        total_json_out.status.code(),
+        Some(1),
+        "total holdout failure must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&total_json_out.stdout),
+        String::from_utf8_lossy(&total_json_out.stderr)
+    );
+    let total_json: Value = serde_json::from_slice(&total_json_out.stdout).unwrap();
+    assert_eq!(total_json["status"], "holdout_failed");
+    assert_eq!(total_json["completed_trials"], 3);
+    assert_eq!(total_json["failed_trials"], 0);
+    assert_eq!(total_json["holdout_trials"], 2);
+    assert_eq!(total_json["holdout_completed_trials"], 0);
+    assert_eq!(total_json["holdout_failed_trials"], 2);
+    let top = total_json["top_trials"].as_array().unwrap();
+    assert_eq!(top.len(), 2);
+    assert_eq!(top[0]["params"]["bias"], "3");
+    assert_eq!(top[1]["params"]["bias"], "2");
+    for t in top {
+        assert_eq!(t["status"], "completed");
+        assert!(t["error"].is_null());
+        assert!(t["holdout"].is_null());
+        assert_eq!(t["holdout_status"], "failed");
+        assert!(
+            t["holdout_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("holdout_only_boom")),
+            "expected holdout_error: {t}"
+        );
+    }
+
+    let total_human_out = Command::new(velo_bin())
+        .env("VELO_RUNNER", runner_bin())
+        .args([
+            "backtest",
+            "opt",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            total_strat.to_str().unwrap(),
+            "--param",
+            "bias=1,2,3",
+            "--split",
+            "60/20/20",
+            "--top",
+            "2",
+            "--jobs",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(total_human_out.status.code(), Some(1));
+    let total_human = String::from_utf8(total_human_out.stdout).unwrap();
+    assert!(
+        total_human.contains("Parameter Optimization Summary (holdout_failed)"),
+        "{total_human}"
+    );
+    assert!(total_human.contains("FAILED"), "{total_human}");
+    assert!(
+        total_human.contains("Holdout Failures (2)"),
+        "{total_human}"
+    );
+    assert!(total_human.contains("holdout_only_boom"), "{total_human}");
+
+    // 2. Partial holdout failure: rank 1 succeeds in holdout, rank 2 throws only in holdout.
+    let partial_strat = dir.path().join("partial_holdout_fail.ts");
+    fs::write(
+        &partial_strat,
+        format!(
+            r#"
+import {{ VeloStrategy }} from "@velo/strategy-sdk";
+
+const HOLDOUT_START_NS = {holdout_start_ns}n;
+let entered = false;
+export default VeloStrategy({{
+  params: {{
+    bias: {{ type: "integer", default: 1, min: 1, max: 3 }},
+  }},
+  on_quote(ctx, q) {{
+    const b = ctx.params.bias as number;
+    if (BigInt(q.ts_event) >= HOLDOUT_START_NS && b === 2) {{
+      throw new Error("partial_holdout_boom");
+    }}
+    if (entered) return;
+    entered = true;
+    void ctx.trade.market({{ side: "BUY", amount: (b * 0.01).toFixed(5) }});
+  }},
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    let partial_json_out = Command::new(velo_bin())
+        .env("VELO_RUNNER", runner_bin())
+        .args([
+            "backtest",
+            "opt",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            partial_strat.to_str().unwrap(),
+            "--param",
+            "bias=1,2,3",
+            "--split",
+            "60/20/20",
+            "--top",
+            "2",
+            "--jobs",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_json_out.status.code(), Some(1));
+    let partial_json: Value = serde_json::from_slice(&partial_json_out.stdout).unwrap();
+    assert_eq!(partial_json["status"], "completed_with_holdout_failures");
+    assert_eq!(partial_json["holdout_trials"], 2);
+    assert_eq!(partial_json["holdout_completed_trials"], 1);
+    assert_eq!(partial_json["holdout_failed_trials"], 1);
+    let ptop = partial_json["top_trials"].as_array().unwrap();
+    assert_eq!(ptop[0]["params"]["bias"], "3");
+    assert_eq!(ptop[0]["holdout_status"], "completed");
+    assert!(ptop[0]["holdout"].is_object());
+    assert!(ptop[0]["holdout_error"].is_null());
+    assert_eq!(ptop[1]["params"]["bias"], "2");
+    assert_eq!(ptop[1]["holdout_status"], "failed");
+    assert!(ptop[1]["holdout"].is_null());
+    assert!(
+        ptop[1]["holdout_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("partial_holdout_boom")),
+        "expected holdout_error: {}",
+        ptop[1]
+    );
+
+    let partial_human_out = Command::new(velo_bin())
+        .env("VELO_RUNNER", runner_bin())
+        .args([
+            "backtest",
+            "opt",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            partial_strat.to_str().unwrap(),
+            "--param",
+            "bias=1,2,3",
+            "--split",
+            "60/20/20",
+            "--top",
+            "2",
+            "--jobs",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_human_out.status.code(), Some(1));
+    let partial_human = String::from_utf8(partial_human_out.stdout).unwrap();
+    assert!(
+        partial_human.contains("Parameter Optimization Summary (completed_with_holdout_failures)"),
+        "{partial_human}"
+    );
+    assert!(
+        partial_human.contains("Holdout Failures (1)"),
+        "{partial_human}"
+    );
+    assert!(
+        partial_human.contains("partial_holdout_boom"),
+        "{partial_human}"
+    );
+}
+
+#[test]
+fn empty_validation_window_fails_trial_instead_of_ranking_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let strat = dir.path().join("simple.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  params: {
+    bias: { type: "integer", default: 1, min: 1, max: 2 },
+  },
+  on_quote() {},
+});
+"#,
+    )
+    .unwrap();
+
+    // Fixture has 30 frames in [T0, T0 + 30_000). Using [T0, T0 + 100_000) with --split 50/50
+    // gives train=[T0, T0 + 50_000) (30 frames) and validate=[T0 + 50_000, T0 + 100_000) (0 frames).
+    let parquet = fixture_parquet();
+    let out = Command::new(velo_bin())
+        .env("VELO_RUNNER", runner_bin())
+        .args([
+            "backtest",
+            "opt",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 100_000).to_string(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--param",
+            "bias=1,2",
+            "--split",
+            "50/50",
+            "--jobs",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "empty validation window must fail instead of ranking a winner: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["completed_trials"], 0);
+    assert_eq!(report["failed_trials"], 2);
+    assert!(report["top_trials"].as_array().unwrap().is_empty());
+    for trial in report["trials"].as_array().unwrap() {
+        assert_eq!(trial["status"], "failed");
+        assert!(
+            trial["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("window contained zero market frames")),
+            "expected zero-frame error: {trial}"
+        );
+    }
+}
+
+#[cfg(windows)]
+mod windows_ctrl_c_descendant_pipe {
+    use std::{
+        env,
+        fs::{self, File},
+        io,
+        os::windows::process::CommandExt,
+        path::PathBuf,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::{
+        Win32::{
+            Foundation::{CloseHandle, STILL_ACTIVE},
+            System::{
+                Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler},
+                Threading::{
+                    CREATE_NEW_CONSOLE, GetExitCodeProcess, OpenProcess,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                },
+            },
+        },
+        core::BOOL,
+    };
+
+    use super::{T0, fixture_parquet, velo_bin};
+
+    unsafe extern "system" fn driver_ignore_ctrl_c(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
+    }
+
+    fn is_pid_alive(pid: u32) -> bool {
+        // SAFETY: Querying process status with minimal `PROCESS_QUERY_LIMITED_INFORMATION` right.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        // SAFETY: `handle` is valid and `exit_code` is writable.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: Closing owned handle.
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+
+    #[test]
+    fn ctrl_c_terminates_descendant_holding_output_pipes_without_hanging() {
+        let current_exe = env::current_exe().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let ready_file = temp.path().join("ready");
+        let pid_file = temp.path().join("descendant_pid.txt");
+        let exit_file = temp.path().join("exit_code.txt");
+        let stdout_file = temp.path().join("stdout.log");
+        let stderr_file = temp.path().join("stderr.log");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        // Wrapper `.cmd` spawns a descendant test helper inheriting stdout/stderr and ignoring Ctrl+C.
+        let wrapper_cmd = temp.path().join("fake_runner_wrapper.cmd");
+        let cmd_body = format!(
+            "@echo off\r\n\"{}\" --exact windows_ctrl_c_descendant_pipe::descendant_holder --ignored --nocapture\r\n",
+            current_exe.display()
+        );
+        fs::write(&wrapper_cmd, cmd_body).unwrap();
+
+        let driver = Command::new(&current_exe)
+            .args([
+                "--exact",
+                "windows_ctrl_c_descendant_pipe::console_driver",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("VELO_OPT_TEST_WRAPPER", &wrapper_cmd)
+            .env("VELO_OPT_TEST_PARQUET", fixture_parquet())
+            .env("VELO_OPT_TEST_STRAT", &strat_file)
+            .env("VELO_OPT_TEST_READY_FILE", &ready_file)
+            .env("VELO_OPT_TEST_PID_FILE", &pid_file)
+            .env("VELO_OPT_TEST_EXIT_FILE", &exit_file)
+            .env("VELO_OPT_TEST_STDOUT_FILE", &stdout_file)
+            .env("VELO_OPT_TEST_STDERR_FILE", &stderr_file)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert!(
+            driver.status.success(),
+            "console driver failed: status={:?}\nstdout={}\nstderr={}",
+            driver.status,
+            String::from_utf8_lossy(&driver.stdout),
+            String::from_utf8_lossy(&driver.stderr)
+        );
+
+        let recorded_code: i32 = fs::read_to_string(&exit_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            recorded_code,
+            130,
+            "velo backtest opt must exit 130 on Ctrl+C: stderr={}",
+            fs::read_to_string(&stderr_file).unwrap_or_default()
+        );
+
+        let descendant_pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !is_pid_alive(descendant_pid),
+            "descendant pid {descendant_pid} survived Ctrl+C job termination"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn console_driver() {
+        let wrapper = PathBuf::from(env::var_os("VELO_OPT_TEST_WRAPPER").unwrap());
+        let parquet = PathBuf::from(env::var_os("VELO_OPT_TEST_PARQUET").unwrap());
+        let strat = PathBuf::from(env::var_os("VELO_OPT_TEST_STRAT").unwrap());
+        let ready_file = PathBuf::from(env::var_os("VELO_OPT_TEST_READY_FILE").unwrap());
+        let pid_file = PathBuf::from(env::var_os("VELO_OPT_TEST_PID_FILE").unwrap());
+        let exit_file = PathBuf::from(env::var_os("VELO_OPT_TEST_EXIT_FILE").unwrap());
+        let stdout_file = PathBuf::from(env::var_os("VELO_OPT_TEST_STDOUT_FILE").unwrap());
+        let stderr_file = PathBuf::from(env::var_os("VELO_OPT_TEST_STDERR_FILE").unwrap());
+
+        // Clear any inherited Ctrl+C ignore attribute before installing non-inherited handler.
+        assert_ne!(
+            unsafe { SetConsoleCtrlHandler(None, 0) },
+            0,
+            "SetConsoleCtrlHandler(None, 0) failed: {}",
+            io::Error::last_os_error()
+        );
+        assert_ne!(
+            unsafe { SetConsoleCtrlHandler(Some(driver_ignore_ctrl_c), 1) },
+            0,
+            "SetConsoleCtrlHandler failed: {}",
+            io::Error::last_os_error()
+        );
+
+        let mut child = Command::new(velo_bin())
+            .env("VELO_RUNNER", &wrapper)
+            .env("VELO_OPT_TEST_READY_FILE", &ready_file)
+            .env("VELO_OPT_TEST_PID_FILE", &pid_file)
+            .args([
+                "backtest",
+                "opt",
+                "--parquet",
+                parquet.to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 10_000).to_string(),
+                "--strategy",
+                strat.to_str().unwrap(),
+                "--param",
+                "bias=1,2",
+                "--jobs",
+                "1",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(&stdout_file).unwrap()))
+            .stderr(Stdio::from(File::create(&stderr_file).unwrap()))
+            .spawn()
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_file.is_file() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!(
+                    "velo backtest opt exited before descendant became ready: {status:?}, stderr={}",
+                    fs::read_to_string(&stderr_file).unwrap_or_default()
+                );
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for descendant ready file"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_ne!(
+            unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) },
+            0,
+            "GenerateConsoleCtrlEvent failed: {}",
+            io::Error::last_os_error()
+        );
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("velo backtest opt hung after Ctrl+C with descendant holding pipes open");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        let code = status.code().expect("Windows exit code");
+        fs::write(&exit_file, code.to_string()).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn descendant_holder() {
+        let ready_file = PathBuf::from(env::var_os("VELO_OPT_TEST_READY_FILE").unwrap());
+        let pid_file = PathBuf::from(env::var_os("VELO_OPT_TEST_PID_FILE").unwrap());
+
+        // Ignore Ctrl+C so this descendant survives console Ctrl+C and keeps inherited stdout/stderr open
+        // until the parent's Job Object terminates the process tree.
+        unsafe {
+            SetConsoleCtrlHandler(None, 1);
+        }
+        fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        fs::write(&ready_file, "ready").unwrap();
+        thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(unix)]
+mod unix_sigint_descendant_pipe {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::{T0, fixture_parquet, velo_bin};
+
+    #[test]
+    fn sigint_terminates_process_group_descendant_holding_pipes_without_hanging() {
+        let temp = tempfile::tempdir().unwrap();
+        let ready_file = temp.path().join("ready");
+        let pid_file = temp.path().join("descendant_pid.txt");
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        let wrapper = temp.path().join("fake_runner_wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n(trap '' INT; sleep 60) &\ndesc=$!\necho \"$desc\" > \"{}\"\necho ready > \"{}\"\nwait \"$desc\"\n",
+                pid_file.display(),
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let mut child = Command::new(velo_bin())
+            .env("VELO_RUNNER", &wrapper)
+            .args([
+                "backtest",
+                "opt",
+                "--parquet",
+                fixture_parquet().to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &(T0 + 10_000).to_string(),
+                "--strategy",
+                strat_file.to_str().unwrap(),
+                "--param",
+                "bias=1,2",
+                "--jobs",
+                "1",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_file.is_file() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for ready"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+        }
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("velo backtest opt hung after SIGINT with descendant holding pipes open");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.code(), Some(130));
+    }
 }
