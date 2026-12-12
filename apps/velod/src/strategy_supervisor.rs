@@ -2977,6 +2977,11 @@ fn build_strategy_host_command(
         .env(STRATEGY_SOURCE_ENV, source_path)
         .env(STRATEGY_PENDING_TRADES_ENV, pending_trade_limit.to_string())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(indicators) = indicators_path {
         command.env(STRATEGY_INDICATORS_ENV, indicators);
     }
@@ -4991,6 +4996,7 @@ fn evaluate_offline_paper_query(
                 execution_connected: false,
                 last_error: None,
                 db: None,
+                nuke_task: None,
             }));
         }
         "pending" => {
@@ -5410,6 +5416,48 @@ fn classify_command_error(message: String) -> CommandError {
         "strategy_command_failed"
     };
     CommandError::new(code, message)
+}
+
+#[async_trait::async_trait(?Send)]
+impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
+    fn participant_name(&self) -> &'static str {
+        "strategy_supervisor"
+    }
+
+    async fn freeze_and_cancel_pending(&self) -> velod::nuke_manager::EmergencyFreezeSummary {
+        let mut summary = velod::nuke_manager::EmergencyFreezeSummary {
+            participant: self.participant_name().to_owned(),
+            ..Default::default()
+        };
+        let pending_replays = {
+            let mut runs = self.runs.lock().await;
+            std::mem::take(&mut runs.pending_replay_starts)
+        };
+        for (_, pending) in pending_replays {
+            pending.cancel.cancel();
+            summary.canceled_pending_count += 1;
+            let _ = timeout(CALLBACK_TIMEOUT, pending.done).await;
+        }
+        match self
+            .handle(
+                &StrategyCommand::Stop { target: "*".into() },
+                None,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(runs) => {
+                for run in runs {
+                    summary.frozen_count += 1;
+                    summary.frozen_ids.push(run.run_id);
+                }
+            }
+            Err(err) if err.code == "strategy_not_found" => {}
+            Err(err) => summary.errors.push(err.to_string()),
+        }
+        summary
+    }
 }
 
 #[cfg(test)]

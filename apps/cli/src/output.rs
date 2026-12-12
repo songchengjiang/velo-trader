@@ -9,9 +9,9 @@ use velo_command::{
     protocol::{
         AccountConnectionStatus, AttachedProtectionState, CancelBatchResult, CancelBatchStatus,
         CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
-        DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult,
-        ProtectionKind, RecoveryState, RecoveryStatus, ReplayStatus, ScaleOrderOutcome,
-        ScaleResult, TwapHistoryRow,
+        DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, NukeReport,
+        NukeStatusSummary, NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState,
+        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -206,7 +206,49 @@ fn write_service_status(
     if let Some(db) = db {
         push_db_health_rows(&mut rows, db);
     }
+    if let Some(nuke) = &status.nuke_task {
+        push_nuke_status_rows(&mut rows, nuke);
+    }
     table(output, "Service Status", ["Field", "Value"], rows, "")
+}
+
+fn nuke_state_label(state: NukeTaskState) -> &'static str {
+    match state {
+        NukeTaskState::Latched => "Latched",
+        NukeTaskState::FreezingParticipants => "Freezing Participants",
+        NukeTaskState::Canceling => "Canceling Orders",
+        NukeTaskState::ReconcilingFills => "Reconciling Fills",
+        NukeTaskState::Reducing => "Reducing Positions",
+        NukeTaskState::Verifying => "Verifying",
+        NukeTaskState::CompletedLatched => "Completed (Latched)",
+        NukeTaskState::HaltedForManualReview => "Halted for Manual Review",
+    }
+}
+
+fn push_nuke_status_rows(rows: &mut Vec<[String; 2]>, nuke: &NukeStatusSummary) {
+    rows.push(field("Nuke Task ID", &nuke.task_id));
+    rows.push(field("Nuke State", nuke_state_label(nuke.state)));
+    rows.push(field(
+        "Nuke Mode",
+        if nuke.force_close_all {
+            "force-close-all"
+        } else {
+            "conservative (Velo-only)"
+        },
+    ));
+    rows.push(field("Nuke Latched", nuke.latched));
+    if nuke.external_order_count > 0 {
+        rows.push(field("Nuke External Orders", nuke.external_order_count));
+    }
+    if nuke.residual_position_count > 0 {
+        rows.push(field(
+            "Nuke Residual Positions",
+            nuke.residual_position_count,
+        ));
+    }
+    if !nuke.failure_reasons.is_empty() {
+        rows.push(field("Nuke Notes", nuke.failure_reasons.join("; ")));
+    }
 }
 
 pub(crate) fn write_replay_status(
@@ -438,6 +480,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ),
         ExchangeResult::CancelBatch(batch) => write_cancel_batch(output, batch),
         ExchangeResult::CloseBatch(batch) => write_close_batch(output, batch),
+        ExchangeResult::Nuke(report) => write_nuke_report(output, report),
         ExchangeResult::TwapPlaced(receipt) => table(
             output,
             "TWAP Order Receipt",
@@ -953,6 +996,237 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
     Ok(())
 }
 
+fn write_nuke_report(output: &mut impl Write, report: &NukeReport) -> io::Result<()> {
+    let mut summary_rows = vec![
+        field("Task ID", &report.task_id),
+        field("Account", &report.account_id),
+        field("State", nuke_state_label(report.state)),
+        field(
+            "Mode",
+            if report.force_close_all {
+                "Force Close All"
+            } else {
+                "Conservative (Velo-only)"
+            },
+        ),
+        field("Account Latched", report.latched),
+        field("Owner Epoch", report.owner_epoch),
+        field("Canceled Orders", report.canceled_orders.len()),
+        field("Reconciled Fills", report.reconciled_fills.len()),
+        field("Close Attempts", report.close_attempts.len()),
+        field(
+            "External Orders Untouched",
+            report.external_orders_untouched.len(),
+        ),
+        field("Residual Positions", report.residual_positions.len()),
+        field("Pending Intents", report.pending_intents.len()),
+    ];
+    if let Some(verified_ms) = report.verified_at_ms {
+        summary_rows.push(field("Verified At (ms)", verified_ms));
+    }
+    table(
+        output,
+        "Emergency Nuke Report",
+        ["Field", "Value"],
+        summary_rows,
+        "",
+    )?;
+
+    if !report.frozen_participants.is_empty() {
+        table(
+            output,
+            "Frozen Participants",
+            ["Participant", "Frozen", "Pending Canceled", "IDs", "Errors"],
+            report.frozen_participants.iter().map(|p| {
+                [
+                    p.participant.clone(),
+                    p.frozen_count.to_string(),
+                    p.canceled_pending_count.to_string(),
+                    if p.frozen_ids.is_empty() {
+                        "-".into()
+                    } else {
+                        p.frozen_ids.join(", ")
+                    },
+                    if p.errors.is_empty() {
+                        "-".into()
+                    } else {
+                        p.errors.join("; ")
+                    },
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.canceled_orders.is_empty() {
+        table(
+            output,
+            "Canceled Orders",
+            [
+                "Instrument",
+                "Client Order ID",
+                "Order ID",
+                "Side",
+                "Qty",
+                "Filled",
+                "Status",
+                "Message",
+            ],
+            report.canceled_orders.iter().map(|o| {
+                [
+                    o.instrument.clone(),
+                    optional(o.client_order_id.as_deref()),
+                    optional(o.venue_order_id.as_deref()),
+                    o.side.clone(),
+                    o.quantity.to_string(),
+                    o.filled_qty.to_string(),
+                    o.status.clone(),
+                    optional(o.message.as_deref()),
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.reconciled_fills.is_empty() {
+        table(
+            output,
+            "Reconciled Fills",
+            [
+                "Instrument",
+                "Client Order ID",
+                "Order ID",
+                "Side",
+                "Filled Qty",
+                "Order Qty",
+            ],
+            report.reconciled_fills.iter().map(|f| {
+                [
+                    f.instrument.clone(),
+                    f.client_order_id.clone(),
+                    optional(f.venue_order_id.as_deref()),
+                    f.side.clone(),
+                    f.filled_qty.to_string(),
+                    f.total_qty.to_string(),
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.close_attempts.is_empty() {
+        table(
+            output,
+            "Reduce-Only Close Attempts",
+            [
+                "Instrument",
+                "Action ID",
+                "Side",
+                "Requested",
+                "Filled",
+                "Status",
+                "Order ID",
+                "Message",
+            ],
+            report.close_attempts.iter().map(|c| {
+                [
+                    c.instrument.clone(),
+                    c.action_id.clone(),
+                    c.side.clone(),
+                    c.requested_qty.to_string(),
+                    c.filled_qty.to_string(),
+                    c.status.clone(),
+                    optional(c.venue_order_id.as_deref()),
+                    optional(c.message.as_deref()),
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.external_orders_untouched.is_empty() {
+        table(
+            output,
+            "External Orders Untouched",
+            [
+                "Instrument",
+                "Client Order ID",
+                "Order ID",
+                "Side",
+                "Qty",
+                "Filled",
+                "Status",
+                "Note",
+            ],
+            report.external_orders_untouched.iter().map(|o| {
+                [
+                    o.instrument.clone(),
+                    optional(o.client_order_id.as_deref()),
+                    optional(o.venue_order_id.as_deref()),
+                    o.side.clone(),
+                    o.quantity.to_string(),
+                    o.filled_qty.to_string(),
+                    o.status.clone(),
+                    optional(o.message.as_deref()),
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.residual_positions.is_empty() {
+        table(
+            output,
+            "Residual Positions",
+            ["Instrument", "Side", "Quantity", "Attribution"],
+            report.residual_positions.iter().map(|p| {
+                [
+                    p.instrument.clone(),
+                    p.side.clone(),
+                    p.quantity.to_string(),
+                    if p.unattributed {
+                        "Unattributed / External".into()
+                    } else {
+                        "Velo".into()
+                    },
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.pending_intents.is_empty() {
+        table(
+            output,
+            "Pending / Unknown Intents",
+            ["Request ID", "CLOID", "Instrument", "Intent"],
+            report.pending_intents.iter().map(|p| {
+                [
+                    p.request_id.clone(),
+                    optional(p.cloid.as_deref()),
+                    optional(p.instrument.as_deref()),
+                    p.intent.clone(),
+                ]
+            }),
+            "",
+        )?;
+    }
+
+    if !report.failure_reasons.is_empty() {
+        writeln!(output, "  Manual Review / Failure Reasons:")?;
+        for reason in &report.failure_reasons {
+            writeln!(output, "    - {reason}")?;
+        }
+    }
+    if report.latched {
+        writeln!(
+            output,
+            "  Account remains LATCHED (opening orders blocked). Run 'query status' and explicit 'resume' when ready."
+        )?;
+    }
+    Ok(())
+}
+
 fn write_orders(
     output: &mut impl Write,
     title: &str,
@@ -1337,6 +1611,7 @@ mod tests {
                 execution_connected: false,
                 last_error: Some("Venue unavailable".into()),
                 db: None,
+                nuke_task: None,
             }),
         )
         .unwrap();
@@ -2114,6 +2389,7 @@ mod tests {
                 execution_connected: true,
                 last_error: None,
                 db: Some(db),
+                nuke_task: None,
             }),
         )
         .unwrap();
@@ -2244,6 +2520,123 @@ mod tests {
             has_row(&ro_rendered, &["Execution", "read-only"]),
             "{ro_rendered}"
         );
+    }
+
+    #[test]
+    fn renders_nuke_report_and_recovery_status_nuke_summary() {
+        use velo_command::protocol::{
+            NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary, NukeReconciledFill,
+            NukeResidualPosition,
+        };
+
+        let report = NukeReport {
+            task_id: "nuke-1700000000000-01020304".into(),
+            account_id: "HYPERLIQUID-001".into(),
+            state: NukeTaskState::HaltedForManualReview,
+            force_close_all: false,
+            latched: true,
+            owner_epoch: 2,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_500,
+            verified_at_ms: None,
+            scope: velo_command::protocol::NukeScope::All,
+            instrument_scope: None,
+            attributed_instruments: vec![],
+            attributed_positions: std::collections::BTreeMap::new(),
+            frozen_participants: vec![NukeParticipantSummary {
+                participant: "strategy_supervisor".into(),
+                frozen_count: 1,
+                canceled_pending_count: 0,
+                frozen_ids: vec!["run-1".into()],
+                errors: vec![],
+            }],
+            canceled_orders: vec![NukeOrderSummary {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                client_order_id: Some("VELO-LMT-1".into()),
+                venue_order_id: Some("90001".into()),
+                cloid: None,
+                side: "BUY".into(),
+                quantity: "0.005".parse().unwrap(),
+                filled_qty: "0.001".parse().unwrap(),
+                status: "CANCELED".into(),
+                message: None,
+            }],
+            reconciled_fills: vec![NukeReconciledFill {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                client_order_id: "VELO-LMT-1".into(),
+                venue_order_id: Some("90001".into()),
+                side: "BUY".into(),
+                filled_qty: "0.001".parse().unwrap(),
+                total_qty: "0.005".parse().unwrap(),
+            }],
+            close_attempts: vec![NukeCloseAttempt {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                action_id: "nuke-close-1".into(),
+                side: "SELL".into(),
+                requested_qty: "0.005".parse().unwrap(),
+                filled_qty: "0.003".parse().unwrap(),
+                status: "CANCELED".into(),
+                venue_order_id: Some("90099".into()),
+                message: Some("Partial IOC fill".into()),
+            }],
+            external_orders_untouched: vec![NukeOrderSummary {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                client_order_id: Some("O-EXT-1".into()),
+                venue_order_id: Some("90002".into()),
+                cloid: None,
+                side: "SELL".into(),
+                quantity: "0.02".parse().unwrap(),
+                filled_qty: "0".parse().unwrap(),
+                status: "ACCEPTED".into(),
+                message: Some("Untouched in conservative mode".into()),
+            }],
+            residual_positions: vec![NukeResidualPosition {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                side: "LONG".into(),
+                quantity: "0.002".parse().unwrap(),
+                unattributed: true,
+            }],
+            pending_intents: vec![],
+            failure_reasons: vec!["External order detected".into()],
+        };
+
+        let mut nuke_out = Vec::new();
+        write_exchange(&mut nuke_out, &ExchangeResult::Nuke(report.clone())).unwrap();
+        let nuke_text = String::from_utf8(nuke_out).unwrap();
+        assert!(has_row(&nuke_text, &["State", "Halted for Manual Review"]));
+        assert!(has_row(&nuke_text, &["Mode", "Conservative (Velo-only)"]));
+        assert!(has_row(&nuke_text, &["Account Latched", "true"]));
+        assert!(
+            nuke_text.contains("External Orders Untouched"),
+            "{nuke_text}"
+        );
+        assert!(nuke_text.contains("Residual Positions"), "{nuke_text}");
+        assert!(nuke_text.contains("Unattributed / External"), "{nuke_text}");
+        assert!(nuke_text.contains("External order detected"), "{nuke_text}");
+
+        let mut status_out = Vec::new();
+        write_exchange(
+            &mut status_out,
+            &ExchangeResult::RecoveryStatus(RecoveryStatus {
+                state: RecoveryState::Ready,
+                pending_count: 0,
+                native_unconfirmed_count: 0,
+                account_configured: true,
+                execution_connected: true,
+                last_error: None,
+                db: None,
+                nuke_task: Some(report.to_status_summary(true)),
+            }),
+        )
+        .unwrap();
+        let status_text = String::from_utf8(status_out).unwrap();
+        assert!(has_row(
+            &status_text,
+            &["Nuke State", "Halted for Manual Review"],
+        ));
+        assert!(has_row(&status_text, &["Nuke Latched", "true"]));
+        assert!(has_row(&status_text, &["Nuke External Orders", "1"]));
+        assert!(has_row(&status_text, &["Nuke Residual Positions", "1"]));
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

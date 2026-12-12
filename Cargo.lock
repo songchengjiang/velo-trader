@@ -7045,6 +7045,8 @@ dependencies = [
  "clap",
  "libc",
  "nautilus-model",
+ "rust_decimal",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

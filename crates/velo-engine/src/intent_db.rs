@@ -65,7 +65,7 @@ use velo_command::data_dir::{
     backups_dir_in, ensure_private_dir, ensure_private_file,
     pre_migration_backup_filename_for_stem, pre_migration_backup_prefix_for_stem,
 };
-pub use velo_command::protocol::DbHealthSummary;
+pub use velo_command::protocol::{DbHealthSummary, NukeTaskState};
 use velo_venues::{IntentPersistenceFence, IntentPersistenceWriter, derive_cloid_hex};
 
 const MAX_WRITE_BATCH_OPS: usize = 64;
@@ -441,6 +441,42 @@ pub struct PersistedOrderIntent {
     pub client_id: Option<ClientId>,
 }
 
+/// Persisted crash-recoverable `nuke` task row (`nuke_tasks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedNukeTask {
+    pub task_id: String,
+    pub account_id: String,
+    pub state: NukeTaskState,
+    pub force_close_all: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub report_json: Option<String>,
+}
+
+impl PersistedNukeTask {
+    /// Returns `true` when this persisted nuke task requires the account to remain latched
+    /// (`paused = true`) on startup:
+    /// - Always `true` for any in-progress state (`Latched`..=`Verifying`).
+    /// - For `HaltedForManualReview`, `true` unless the persisted `NukeReport` explicitly
+    ///   recorded operator unlatch (`latched == false`). Missing or unparseable `report_json`
+    ///   fails closed (`true`).
+    /// - `false` for `CompletedLatched` (whose pause latch is governed by `account_risk_settings.paused`).
+    #[must_use]
+    pub fn requires_startup_latch(&self) -> bool {
+        if self.state.is_in_progress() {
+            return true;
+        }
+        if self.state == NukeTaskState::HaltedForManualReview {
+            return match self.report_json.as_deref() {
+                Some(json) => serde_json::from_str::<velo_command::protocol::NukeReport>(json)
+                    .map_or(true, |report| report.latched),
+                None => true,
+            };
+        }
+        false
+    }
+}
+
 enum DbCommand {
     // Async non-blocking hot-path mutations (batched in strict FIFO order)
     AddOrder {
@@ -496,6 +532,11 @@ enum DbCommand {
     ClearRestoredReconcile {
         reply: SyncSender<anyhow::Result<()>>,
     },
+    UpsertNukeTask {
+        seq: u64,
+        task: PersistedNukeTask,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
     // FIFO-ordered reads (automatically flush all prior writes before reading)
     ListOrderIntents {
         reply: SyncSender<anyhow::Result<Vec<PersistedOrderIntent>>>,
@@ -522,6 +563,12 @@ enum DbCommand {
     },
     KnownNativeVenueOrderIds {
         reply: SyncSender<anyhow::Result<std::collections::HashSet<String>>>,
+    },
+    LoadActiveNukeTask {
+        reply: SyncSender<anyhow::Result<Option<PersistedNukeTask>>>,
+    },
+    LoadLatestNukeTask {
+        reply: SyncSender<anyhow::Result<Option<PersistedNukeTask>>>,
     },
     Shutdown,
 }
@@ -1850,6 +1897,51 @@ impl VeloIntentDatabase {
     ) -> anyhow::Result<std::collections::HashSet<String>> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::KnownNativeVenueOrderIds { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Durably inserts or updates a crash-recoverable `nuke_tasks` row through the FIFO writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite upsert fails or the writer thread has stopped.
+    pub fn upsert_nuke_task(&self, task: &PersistedNukeTask) -> anyhow::Result<()> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::UpsertNukeTask {
+            seq,
+            task: task.clone(),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Loads any active (in-progress, non-terminal) `nuke_tasks` row for this account that must
+    /// resume across a process restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails or the stored state string is invalid.
+    pub fn load_active_nuke_task(&self) -> anyhow::Result<Option<PersistedNukeTask>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadActiveNukeTask { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Loads the most recent `nuke_tasks` row for this account (in-progress,
+    /// `HaltedForManualReview`, or `CompletedLatched`) for startup latch recovery and
+    /// `query status` inspection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails or the stored state string is invalid.
+    pub fn load_latest_nuke_task(&self) -> anyhow::Result<Option<PersistedNukeTask>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadLatestNukeTask { reply })?;
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
@@ -4344,6 +4436,50 @@ fn execute_single_cmd(
             }
             let _ = reply.send(res);
         }
+        DbCommand::UpsertNukeTask { seq, task, reply } => {
+            let created_ms = i64::try_from(task.created_at_ms).unwrap_or(i64::MAX);
+            let updated_ms = i64::try_from(task.updated_at_ms).unwrap_or(i64::MAX);
+            let res = conn
+                .execute(
+                    "INSERT INTO nuke_tasks (
+                        task_id, account_id, state, force_close_all,
+                        created_at_ms, updated_at_ms, report_json
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(task_id) DO UPDATE SET
+                        account_id = excluded.account_id,
+                        state = excluded.state,
+                        force_close_all = excluded.force_close_all,
+                        updated_at_ms = excluded.updated_at_ms,
+                        report_json = excluded.report_json",
+                    params![
+                        task.task_id,
+                        account_id.as_str(),
+                        task.state.as_str(),
+                        i64::from(task.force_close_all),
+                        created_ms,
+                        updated_ms,
+                        task.report_json,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
+            }
+            let _ = reply.send(res);
+        }
         DbCommand::ListOrderIntents { reply } => {
             let res = query_order_intents(conn, account_id);
             let _ = reply.send(res);
@@ -4377,6 +4513,14 @@ fn execute_single_cmd(
         }
         DbCommand::KnownNativeVenueOrderIds { reply } => {
             let res = query_known_native_venue_order_ids(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadActiveNukeTask { reply } => {
+            let res = query_load_active_nuke_task(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadLatestNukeTask { reply } => {
+            let res = query_load_latest_nuke_task(conn, account_id);
             let _ = reply.send(res);
         }
         DbCommand::AddOrder { .. }
@@ -4627,6 +4771,83 @@ fn query_known_native_venue_order_ids(
     Ok(out)
 }
 
+fn query_load_latest_nuke_task(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<Option<PersistedNukeTask>> {
+    let row: Option<(String, String, String, i64, i64, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json
+             FROM nuke_tasks
+             WHERE account_id = ?1
+             ORDER BY updated_at_ms DESC, created_at_ms DESC, rowid DESC
+             LIMIT 1",
+            params![account_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        task_id,
+        acct,
+        state_raw,
+        force_close_all,
+        created_at_ms,
+        updated_at_ms,
+        report_json,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let state = NukeTaskState::parse(&state_raw).ok_or_else(|| {
+        anyhow::anyhow!("invalid persisted nuke_tasks.state {state_raw:?} for task {task_id}")
+    })?;
+    Ok(Some(PersistedNukeTask {
+        task_id,
+        account_id: acct,
+        state,
+        force_close_all: force_close_all != 0,
+        created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
+        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
+        report_json,
+    }))
+}
+
+fn query_load_active_nuke_task(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<Option<PersistedNukeTask>> {
+    let latest = query_load_latest_nuke_task(conn, account_id)?;
+    Ok(latest.filter(|task| task.state.is_in_progress()))
+}
+
+fn is_velo_pre_submission_intent(order: &OrderAny) -> bool {
+    if order
+        .tags()
+        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == "RECONCILIATION"))
+    {
+        return false;
+    }
+    if order.strategy_id().as_str() == "EXTERNAL" {
+        return false;
+    }
+    if order.status() != OrderStatus::Initialized || order.venue_order_id().is_some() {
+        return false;
+    }
+    let cid = order.client_order_id();
+    let s = cid.as_str();
+    s.starts_with("VELO-") || s.starts_with("O-")
+}
+
 #[async_trait]
 impl CacheDatabaseAdapter for VeloIntentDatabase {
     fn close(&mut self) -> anyhow::Result<()> {
@@ -4799,6 +5020,13 @@ impl CacheDatabaseAdapter for VeloIntentDatabase {
     // --- Only add_order and delete_order enqueue SQLite writes; everything else is hot-path No-op ---
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
+        // Only persist genuine pre-submission Velo/strategy intents (`Initialized`, no venue
+        // order ID yet, not `EXTERNAL` or `RECONCILIATION`). Persisting external/reconciled
+        // orders into `order_intents` would leak phantom pending intents and prevent Nautilus
+        // startup reconciliation from re-discovering external open orders across restarts.
+        if !is_velo_pre_submission_intent(order) {
+            return Ok(());
+        }
         let seq = self.inner.fence.allocate_seq();
         self.inner
             .fence
@@ -6042,5 +6270,213 @@ mod tests {
         fs::remove_file(&lock_alias).unwrap();
 
         drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    }
+
+    #[test]
+    fn nuke_tasks_upsert_load_active_and_load_latest_persist_across_reopen() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("nuke-tasks.sqlite3");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        assert_eq!(db.load_active_nuke_task().unwrap(), None);
+        assert_eq!(db.load_latest_nuke_task().unwrap(), None);
+
+        // External / reconciled orders must NOT pollute `order_intents`, while genuine
+        // pre-submission strategy intents (`Initialized`, non-EXTERNAL) MUST be persisted.
+        let external = OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-TEST"),
+            StrategyId::from("EXTERNAL"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            ClientOrderId::from("777001"),
+            OrderSide::Buy,
+            Quantity::from("0.1000"),
+            Price::from("50000.0"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![ustr::Ustr::from("RECONCILIATION")]),
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000u64),
+        ));
+        db.add_order(&external, None).unwrap();
+        assert!(db.list_order_intents().unwrap().is_empty());
+
+        let strat_intent = sample_limit_order("O-STRAT-INTENT-1");
+        db.add_order(&strat_intent, None).unwrap();
+        assert_eq!(db.list_order_intents().unwrap().len(), 1);
+        db.remove_order_intent(&strat_intent.client_order_id())
+            .unwrap();
+        assert!(db.list_order_intents().unwrap().is_empty());
+
+        let task1 = PersistedNukeTask {
+            task_id: "nuke-1".into(),
+            account_id: account_id.to_string(),
+            state: NukeTaskState::Canceling,
+            force_close_all: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_100,
+            report_json: Some(r#"{"task_id":"nuke-1"}"#.into()),
+        };
+        db.upsert_nuke_task(&task1).unwrap();
+        assert_eq!(db.load_active_nuke_task().unwrap(), Some(task1.clone()));
+        assert_eq!(db.load_latest_nuke_task().unwrap(), Some(task1.clone()));
+
+        // Transition task1 to HaltedForManualReview -> not in-progress, still latest.
+        let halted = PersistedNukeTask {
+            state: NukeTaskState::HaltedForManualReview,
+            updated_at_ms: 1_700_000_000_200,
+            ..task1.clone()
+        };
+        db.upsert_nuke_task(&halted).unwrap();
+        assert_eq!(db.load_active_nuke_task().unwrap(), None);
+        assert_eq!(db.load_latest_nuke_task().unwrap(), Some(halted.clone()));
+
+        // Reopen across simulated restart -> HaltedForManualReview persists cleanly.
+        drop(db);
+        let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        assert_eq!(reopened.load_active_nuke_task().unwrap(), None);
+        assert_eq!(reopened.load_latest_nuke_task().unwrap(), Some(halted));
+
+        // Supersede with force-close-all task2 -> active while Reducing, then CompletedLatched.
+        let task2 = PersistedNukeTask {
+            task_id: "nuke-2".into(),
+            account_id: account_id.to_string(),
+            state: NukeTaskState::Reducing,
+            force_close_all: true,
+            created_at_ms: 1_700_000_000_300,
+            updated_at_ms: 1_700_000_000_350,
+            report_json: Some(r#"{"task_id":"nuke-2"}"#.into()),
+        };
+        reopened.upsert_nuke_task(&task2).unwrap();
+        assert_eq!(
+            reopened.load_active_nuke_task().unwrap(),
+            Some(task2.clone())
+        );
+
+        let done = PersistedNukeTask {
+            state: NukeTaskState::CompletedLatched,
+            updated_at_ms: 1_700_000_000_400,
+            ..task2
+        };
+        reopened.upsert_nuke_task(&done).unwrap();
+        assert_eq!(reopened.load_active_nuke_task().unwrap(), None);
+        assert_eq!(reopened.load_latest_nuke_task().unwrap(), Some(done));
+    }
+
+    #[test]
+    fn persisted_nuke_task_requires_startup_latch_respects_explicit_resume_and_fails_closed() {
+        let base = |state: NukeTaskState, report_json: Option<String>| PersistedNukeTask {
+            task_id: "nuke-latch".into(),
+            account_id: "HYPERLIQUID-001".into(),
+            state,
+            force_close_all: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            report_json,
+        };
+
+        // Any in-progress state ALWAYS requires startup latch, even if report_json says latched=false.
+        let unlatched_json = Some(
+            serde_json::to_string(&velo_command::protocol::NukeReport {
+                task_id: "nuke-latch".into(),
+                account_id: "HYPERLIQUID-001".into(),
+                state: NukeTaskState::HaltedForManualReview,
+                force_close_all: false,
+                latched: false,
+                owner_epoch: 1,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+                verified_at_ms: None,
+                scope: velo_command::protocol::NukeScope::All,
+                instrument_scope: None,
+                attributed_instruments: Vec::new(),
+                attributed_positions: std::collections::BTreeMap::new(),
+                frozen_participants: Vec::new(),
+                canceled_orders: Vec::new(),
+                reconciled_fills: Vec::new(),
+                close_attempts: Vec::new(),
+                external_orders_untouched: Vec::new(),
+                residual_positions: Vec::new(),
+                pending_intents: Vec::new(),
+                failure_reasons: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let latched_json = Some(
+            serde_json::to_string(&velo_command::protocol::NukeReport {
+                task_id: "nuke-latch".into(),
+                account_id: "HYPERLIQUID-001".into(),
+                state: NukeTaskState::HaltedForManualReview,
+                force_close_all: false,
+                latched: true,
+                owner_epoch: 1,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+                verified_at_ms: None,
+                scope: velo_command::protocol::NukeScope::All,
+                instrument_scope: None,
+                attributed_instruments: Vec::new(),
+                attributed_positions: std::collections::BTreeMap::new(),
+                frozen_participants: Vec::new(),
+                canceled_orders: Vec::new(),
+                reconciled_fills: Vec::new(),
+                close_attempts: Vec::new(),
+                external_orders_untouched: Vec::new(),
+                residual_positions: Vec::new(),
+                pending_intents: Vec::new(),
+                failure_reasons: Vec::new(),
+            })
+            .unwrap(),
+        );
+
+        for state in [
+            NukeTaskState::Latched,
+            NukeTaskState::FreezingParticipants,
+            NukeTaskState::Canceling,
+            NukeTaskState::ReconcilingFills,
+            NukeTaskState::Reducing,
+            NukeTaskState::Verifying,
+        ] {
+            assert!(
+                base(state, unlatched_json.clone()).requires_startup_latch(),
+                "in-progress state {state:?} must always require startup latch"
+            );
+        }
+
+        // HaltedForManualReview: latched when unacknowledged, missing JSON, or corrupt JSON;
+        // unlatched ONLY after explicit resume persisted `latched: false`.
+        assert!(
+            base(NukeTaskState::HaltedForManualReview, latched_json.clone())
+                .requires_startup_latch()
+        );
+        assert!(base(NukeTaskState::HaltedForManualReview, None).requires_startup_latch());
+        assert!(
+            base(
+                NukeTaskState::HaltedForManualReview,
+                Some("{corrupt".into())
+            )
+            .requires_startup_latch()
+        );
+        assert!(
+            !base(NukeTaskState::HaltedForManualReview, unlatched_json.clone())
+                .requires_startup_latch()
+        );
+
+        // CompletedLatched relies on `account_risk_settings.paused` rather than forcing re-latch.
+        assert!(!base(NukeTaskState::CompletedLatched, latched_json).requires_startup_latch());
+        assert!(!base(NukeTaskState::CompletedLatched, unlatched_json).requires_startup_latch());
     }
 }

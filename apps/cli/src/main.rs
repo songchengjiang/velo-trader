@@ -1,6 +1,7 @@
 mod aliases;
 mod daemon;
 mod indicators;
+mod opt;
 mod output;
 mod strategy_watch;
 
@@ -38,6 +39,8 @@ const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
 const EXCHANGE_CLOSE_ALL_TIMEOUT: Duration = Duration::from_secs(40);
 const ACCOUNT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(40);
+const NUKE_CLI_TIMEOUT: Duration =
+    Duration::from_secs(STRATEGY_STOP_TIMEOUT.as_secs() + EXCHANGE_CLOSE_ALL_TIMEOUT.as_secs());
 const INCOMPLETE_INPUT: &str = "incomplete_input";
 const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
 const ALIAS_SAVE_HELP: &str = "  alias <name> <command>  Save a local command alias";
@@ -140,15 +143,19 @@ fn try_backtest_passthrough(
             let status = backtest_runner::run(&runner, args)?;
             Ok(Some(child_exit_code(status)))
         }
+        Some(sub) if sub == "opt" => {
+            let code = opt::run(args)?;
+            Ok(Some(code))
+        }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
-                "Run a stateless headless parallel backtest via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n\nRun `velo backtest run --help` for full option details."
+                "Run a stateless headless backtest or parallel parameter optimization via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n\nRun `velo backtest run --help` or `velo backtest opt --help` for full option details."
             );
             Ok(Some(0))
         }
         _ => {
             eprintln!(
-                "velo: interactive backtest mode has been removed; use `velo backtest run ...` (or `velo bt run ...`). Run `velo backtest run --help` for options."
+                "velo: interactive backtest mode has been removed; use `velo backtest run ...` or `velo backtest opt ...` (or `velo bt run ...` / `velo bt opt ...`). Run `velo backtest --help` for options."
             );
             Ok(Some(1))
         }
@@ -525,7 +532,7 @@ mod backtest_runner {
     }
 }
 
-fn resolve_velo_runner() -> io::Result<PathBuf> {
+pub(crate) fn resolve_velo_runner() -> io::Result<PathBuf> {
     if let Some(explicit) = env::var_os("VELO_RUNNER").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         if path.is_file() {
@@ -1181,6 +1188,9 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
         {
             return ACCOUNT_CONNECTION_TIMEOUT;
         }
+        Some(word) if word.eq_ignore_ascii_case("nuke") => {
+            return NUKE_CLI_TIMEOUT;
+        }
         Some(word) if word.eq_ignore_ascii_case("handover") => {
             return HANDOVER_CLI_TIMEOUT;
         }
@@ -1198,6 +1208,7 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     if let Ok(compiled) = compile(expression) {
         match compiled.action {
             Action::Connect { .. } | Action::Disconnect => return ACCOUNT_CONNECTION_TIMEOUT,
+            Action::Nuke { .. } => return NUKE_CLI_TIMEOUT,
             Action::CancelAll => return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5),
             Action::CustomStrategyCommand { .. }
             | Action::Strategy {
@@ -1537,6 +1548,17 @@ mod tests {
             Options::try_parse_from(["velo", "--environment", "testnet", "nuke", "--all"]).unwrap();
         assert_eq!(options.environment, Some(Environment::Testnet));
         assert_eq!(options.command.join(" "), "nuke --all");
+        let forced = Options::try_parse_from([
+            "velo",
+            "--environment",
+            "testnet",
+            "nuke",
+            "--all",
+            "--force-close-all",
+        ])
+        .unwrap();
+        assert_eq!(forced.environment, Some(Environment::Testnet));
+        assert_eq!(forced.command.join(" "), "nuke --all --force-close-all");
         let clear = Options::try_parse_from(["velo", "use", "--clear"]).unwrap();
         assert_eq!(clear.command.join(" "), "use --clear");
         let mainnet = Options::try_parse_from([
@@ -2250,6 +2272,7 @@ mod tests {
                                 execution_connected: false,
                                 last_error: Some("temporary venue WS outage".into()),
                                 db: None,
+                                nuke_task: None,
                             })),
                         },
                     },
@@ -2269,6 +2292,7 @@ mod tests {
                                 execution_connected: false,
                                 last_error: Some("temporary venue WS outage".into()),
                                 db: None,
+                                nuke_task: None,
                             })),
                         },
                     },
@@ -2610,5 +2634,33 @@ mod tests {
 
         let _ = stop_tx.send(());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn nuke_uses_dedicated_cli_timeout_across_all_environments() {
+        assert!(
+            NUKE_CLI_TIMEOUT >= Duration::from_secs(60),
+            "NUKE_CLI_TIMEOUT must cover strategy stop + cancel + close confirmation windows"
+        );
+        for environment in [
+            Environment::Paper,
+            Environment::Replay,
+            Environment::Testnet,
+            Environment::Mainnet,
+        ] {
+            for expression in [
+                "nuke",
+                "nuke --all",
+                "nuke --all --force-close-all",
+                "nuke --force-close-all",
+                "NUKE --all",
+            ] {
+                assert_eq!(
+                    command_timeout(environment, expression),
+                    NUKE_CLI_TIMEOUT,
+                    "unexpected timeout for {expression:?} in {environment:?}"
+                );
+            }
+        }
     }
 }

@@ -147,10 +147,10 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             let jobs =
                 Arc::new(ReplayJobManager::new(registry, reports.clone(), None, None).unwrap());
             let backend = LocalBackend::Historical(jobs.clone());
-            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
+            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
                 environment,
                 jobs: jobs.clone(),
-            });
+            }));
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let input_command = |path: &Path| {
                 format!(
@@ -950,8 +950,9 @@ mod hot_swap_tests {
                         ws_action_inflight: None,
                         db_health: None,
                     });
-                    let supervisor =
-                        VeloStrategySupervisor::new(SupervisorBackend::OfflineUnavailable(env));
+                    let supervisor = Rc::new(VeloStrategySupervisor::new(
+                        SupervisorBackend::OfflineUnavailable(env),
+                    ));
                     for expr in ["connect", "disconnect"] {
                         let err = dispatch_request(
                             replay_request(expr),
@@ -1283,10 +1284,10 @@ mod hot_swap_tests {
                 initial_hosted,
                 None,
             ));
-            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
+            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
                 environment: Environment::Testnet,
                 state: Rc::clone(&shared_state),
-            });
+            }));
             let backend = LocalBackend::Live {
                 state: Rc::clone(&shared_state),
                 hot_swap: Some(Rc::clone(&hot_swap)),
@@ -2873,5 +2874,241 @@ mod hot_swap_tests {
                     .unwrap();
             }));
         }
+    }
+
+    #[test]
+    fn hot_swap_connect_recovers_nuke_latch_registers_participant_and_disconnect_blocks_while_nuke_in_progress()
+     {
+        use velo_command::protocol::{NukeReport, NukeScope, NukeTaskState};
+        use velod::intent_db::PersistedNukeTask;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-nuke-hotswap.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
+
+            // Pre-seed SQLite with a HaltedForManualReview nuke task + latched pause BEFORE `connect`.
+            {
+                let db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                db.set_risk_paused(true).unwrap();
+                let seeded_report = NukeReport {
+                    task_id: "nuke-seeded-hotswap-1".into(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::HaltedForManualReview,
+                    force_close_all: false,
+                    latched: true,
+                    owner_epoch: db.owner_epoch(),
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_100,
+                    verified_at_ms: None,
+                    scope: NukeScope::All,
+                    instrument_scope: None,
+                    attributed_instruments: vec![],
+                    attributed_positions: std::collections::BTreeMap::new(),
+                    frozen_participants: vec![],
+                    canceled_orders: vec![],
+                    reconciled_fills: vec![],
+                    close_attempts: vec![],
+                    external_orders_untouched: vec![],
+                    residual_positions: vec![],
+                    pending_intents: vec![],
+                    failure_reasons: vec!["Pre-existing manual review latch".into()],
+                };
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: seeded_report.task_id.clone(),
+                    account_id: venue_acct.to_string(),
+                    state: NukeTaskState::HaltedForManualReview,
+                    force_close_all: false,
+                    created_at_ms: seeded_report.created_at_ms,
+                    updated_at_ms: seeded_report.updated_at_ms,
+                    report_json: Some(serde_json::to_string(&seeded_report).unwrap()),
+                })
+                .unwrap();
+            }
+
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = LiveConnectionPresets {
+                max_market_exposure: None,
+                ..default_presets()
+            };
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            // Read-only startup MUST NOT open intent_db or recover persisted nuke state.
+            assert!(initial_ctx.intent_db().is_none());
+            assert!(initial_ctx.latest_nuke_report().is_none());
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+
+            let endpoint =
+                Endpoint::with_namespace(Environment::Testnet, &next_ns("nuke-hotswap")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Connect live execution: `recover_nuke_task_on_startup` restores the latched
+            //    `HaltedForManualReview` task and keeps the account paused!
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected connect ok");
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let recovered = {
+                    let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                        panic!("expected Ready after connect");
+                    };
+                    slot.ctx
+                        .latest_nuke_report()
+                        .is_some_and(|r| r.task_id == "nuke-seeded-hotswap-1")
+                        && slot.ctx.risk_gate.status().paused
+                };
+                if recovered {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected recover_nuke_task_on_startup to restore seeded nuke report on connect"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("expected query status ok after connect");
+            };
+            let Some(ExchangeResult::RecoveryStatus(status)) = result.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            let nuke_summary = status
+                .nuke_task
+                .expect("expected recovered nuke_task summary after connect");
+            assert_eq!(nuke_summary.state, NukeTaskState::HaltedForManualReview);
+            assert!(nuke_summary.latched);
+
+            // 2. While an emergency nuke is in progress, `disconnect` MUST fail closed with
+            //    `nuke_in_progress` and leave the live host running with zero teardown.
+            let ro_builds_before = controls.ro_build_count.load(Ordering::Acquire);
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("expected Ready");
+                };
+                slot.ctx.risk_gate.set_nuke_in_progress(true);
+            }
+            let disc_err = send_ipc_cmd(&endpoint, "disconnect").await;
+            let Reply::CommandError { error } = disc_err else {
+                panic!("expected nuke_in_progress error on disconnect, got {disc_err:?}");
+            };
+            assert_eq!(error.code, "nuke_in_progress", "{error}");
+            assert_eq!(
+                controls.ro_build_count.load(Ordering::Acquire),
+                ro_builds_before,
+                "live host must not be torn down while nuke is in progress"
+            );
+            {
+                let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                    panic!("live host must stay Ready after rejected disconnect");
+                };
+                assert!(slot.execute_enabled);
+                slot.ctx.risk_gate.set_nuke_in_progress(false);
+            }
+
+            // 3. `VeloStrategySupervisor` must stay registered as an `EmergencyStopParticipant`
+            //    on the post-`connect` LiveNodeContext so `nuke --all` freezes it.
+            let nuke_reply = send_ipc_cmd(&endpoint, "nuke --all").await;
+            let Reply::CommandResult { result, .. } = nuke_reply else {
+                panic!("expected nuke --all ok on connected live host, got {nuke_reply:?}");
+            };
+            let Some(ExchangeResult::Nuke(report)) = result.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert!(
+                report
+                    .frozen_participants
+                    .iter()
+                    .any(|p| p.participant == "strategy_supervisor"),
+                "expected strategy_supervisor participant to stay registered across connect hot-swap: {:?}",
+                report.frozen_participants
+            );
+
+            // 4. Once nuke is no longer in progress, `disconnect` succeeds cleanly back to RO.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await else {
+                panic!("expected disconnect ok after nuke completed");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+        }));
     }
 }

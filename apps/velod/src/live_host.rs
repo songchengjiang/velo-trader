@@ -159,6 +159,7 @@ pub struct LiveNodeContext {
     strategy_pending_native_twaps: Rc<RefCell<HashMap<i64, (StrategyId, InstrumentId)>>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
+    pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -285,6 +286,23 @@ fn spawn_ready_watcher(
                         }
                         if let Some(tx) = &initial_ready_tx {
                             let _ = tx.send(true);
+                        }
+                        // Resume any crash-interrupted emergency nuke task (or preserve a
+                        // HaltedForManualReview latch) once startup reconciliation has
+                        // populated Cache and `recovery_gate` allows reduce-only actions.
+                        // Signaling `initial_ready_tx` immediately beforehand ensures `connect`
+                        // does not spuriously time out on a slow venue recovery sweep while
+                        // `recover_nuke_task_on_startup()` still synchronously loads SQLite and
+                        // enters `InProgressGuard` on this same tick before any venue `.await`.
+                        if ready_ctx.live_execution_enabled {
+                            let nuke_cancelled = tokio::select! {
+                                biased;
+                                () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                _ = ready_ctx.recover_nuke_task_on_startup() => false,
+                            };
+                            if nuke_cancelled {
+                                break;
+                            }
                         }
                         if ready_ctx.live_execution_enabled {
                             // If restore reconciliation failed initially, stay alive with
@@ -641,6 +659,11 @@ impl LiveNodeHost {
         let mut extensions = HashMap::new();
         extensions.insert(cfg.venue, registration.extension);
 
+        let nuke_state = Rc::new(crate::nuke_manager::NukeManagerState::new());
+        if let Some(db) = &intent_db {
+            nuke_state.seed_from_db(db, risk_gate.owner_epoch());
+        }
+
         let ctx = LiveNodeContext {
             trader_id: cfg.trader_id,
             primary_venue: cfg.venue,
@@ -667,6 +690,7 @@ impl LiveNodeHost {
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
+            nuke_state,
         };
 
         Ok(Self { node, ctx })
@@ -859,6 +883,7 @@ impl LiveNodeHost {
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
+            nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
         };
 
         Ok(Self { node, ctx })
@@ -1076,6 +1101,11 @@ impl LiveNodeHost {
         let exec_engine = kernel.exec_engine.clone();
         let data_engine = kernel.data_engine.clone();
 
+        let nuke_state = Rc::new(crate::nuke_manager::NukeManagerState::new());
+        if let Some(db) = &intent_db {
+            nuke_state.seed_from_db(db, risk_gate.owner_epoch());
+        }
+
         let ctx = LiveNodeContext {
             trader_id,
             primary_venue: venue,
@@ -1102,6 +1132,7 @@ impl LiveNodeHost {
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
+            nuke_state,
         };
 
         Ok(Self { node, ctx })
@@ -1256,6 +1287,45 @@ impl LiveNodeContext {
         self.risk_gate.owner_epoch()
     }
 
+    /// Validates that a caller's expected `owner_epoch` matches the active DB epoch.
+    pub fn validate_owner_epoch(&self, expected_epoch: u64) -> Result<(), CommandError> {
+        self.risk_gate.validate_owner_epoch(expected_epoch)
+    }
+
+    /// Registers a weak handle to a local [`crate::nuke_manager::EmergencyStopParticipant`]
+    /// (e.g. `VeloStrategySupervisor` or future `SmartOrderManager`).
+    pub fn register_emergency_participant(
+        &self,
+        participant: std::rc::Weak<dyn crate::nuke_manager::EmergencyStopParticipant>,
+    ) {
+        self.nuke_state.register_participant(participant);
+    }
+
+    /// Returns a [`crate::nuke_manager::NukeManager`] handle bound to this context.
+    #[must_use]
+    pub fn nuke_manager(&self) -> crate::nuke_manager::NukeManager<'_> {
+        crate::nuke_manager::NukeManager::new(self)
+    }
+
+    /// Returns `true` while a crash-recoverable emergency `nuke` task is actively executing.
+    #[must_use]
+    pub fn is_nuke_in_progress(&self) -> bool {
+        self.nuke_state.is_in_progress() || self.risk_gate.is_nuke_in_progress()
+    }
+
+    /// Returns the latest structured [`velo_command::protocol::NukeReport`] if a nuke task has
+    /// run or been loaded from SQLite.
+    #[must_use]
+    pub fn latest_nuke_report(&self) -> Option<velo_command::protocol::NukeReport> {
+        self.nuke_state.latest_report()
+    }
+
+    /// Resumes any incomplete persisted nuke task on startup (or preserves a
+    /// `HaltedForManualReview` latch across restarts).
+    pub async fn recover_nuke_task_on_startup(&self) -> Option<velo_command::protocol::NukeReport> {
+        self.nuke_manager().recover_on_startup().await
+    }
+
     /// Returns a pure in-memory [`DbHealthSummary`] snapshot for live DB-backed environments,
     /// or `None` for in-memory environments (`paper` / `replay`).
     #[must_use]
@@ -1333,6 +1403,9 @@ impl LiveNodeContext {
             .as_ref()
             .and_then(|db| db.pending_native_attempts().ok())
             .map_or(0, |rows| rows.len() as u32);
+        let nuke_task = self
+            .nuke_state
+            .status_summary(self.risk_gate.settings().paused);
         RecoveryStatus {
             state,
             pending_count,
@@ -1341,6 +1414,7 @@ impl LiveNodeContext {
             execution_connected,
             last_error: self.last_reconcile_error.borrow().clone(),
             db: self.db_health(),
+            nuke_task,
         }
     }
 
@@ -1348,22 +1422,31 @@ impl LiveNodeContext {
     /// from `VeloIntentDatabase` (displayed by `query pending`).
     #[must_use]
     pub fn pending_orders(&self) -> PendingOrders {
-        let mut orders = self
-            .intent_db
-            .as_ref()
-            .and_then(|db| db.list_order_intents().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| PendingOrder {
-                request_id: row.client_order_id.to_string(),
-                cloid: Some(row.cloid),
-                instrument: Some(row.instrument_id.to_string()),
-                intent: format!("{} {} {}", row.order_type, row.side, row.qty),
-            })
-            .collect::<Vec<_>>();
-        if let Some(db) = &self.intent_db
-            && let Ok(native_rows) = db.pending_native_attempts()
-        {
+        self.try_pending_orders().unwrap_or(PendingOrders {
+            total: 0,
+            orders: Vec::new(),
+        })
+    }
+
+    /// Fallible variant of [`Self::pending_orders`] that propagates SQLite intent-journal
+    /// read errors instead of silently treating an unreadable journal as empty.
+    pub fn try_pending_orders(&self) -> Result<PendingOrders, String> {
+        let mut orders = Vec::new();
+        if let Some(db) = &self.intent_db {
+            let intent_rows = db
+                .list_order_intents()
+                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+            for row in intent_rows {
+                orders.push(PendingOrder {
+                    request_id: row.client_order_id.to_string(),
+                    cloid: Some(row.cloid),
+                    instrument: Some(row.instrument_id.to_string()),
+                    intent: format!("{} {} {}", row.order_type, row.side, row.qty),
+                });
+            }
+            let native_rows = db
+                .pending_native_attempts()
+                .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
             for row in native_rows {
                 orders.push(PendingOrder {
                     request_id: format!("TWAP-UNKNOWN-{}", row.sequence),
@@ -1373,10 +1456,10 @@ impl LiveNodeContext {
                 });
             }
         }
-        PendingOrders {
+        Ok(PendingOrders {
             total: orders.len() as u32,
             orders,
-        }
+        })
     }
 
     /// Explicitly resolves an unconfirmed `OutcomeUnknown` native TWAP attempt after operator
@@ -1538,20 +1621,46 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::Resume => {
+                if self.is_nuke_in_progress() {
+                    return Err(CommandError::new(
+                        "nuke_in_progress",
+                        "Cannot resume opening orders while an emergency nuke task is in progress.",
+                    ));
+                }
                 if self.live_execution_enabled
                     && self.is_running()
                     && self.risk_gate.restored_reconcile_required()
                 {
                     let _ = self.try_complete_restored_reconciliation().await;
                 }
+                if self.risk_gate.restored_reconcile_required() {
+                    return Err(CommandError::new(
+                        "reconciliation_required",
+                        "Post-restore reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
+                    ));
+                }
+                self.nuke_manager().record_explicit_resume().await?;
                 let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
+                self.nuke_state.sync_latched_flag(false);
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
-            Action::Nuke { .. } => {
-                let _ = self.risk_gate.set_paused(true, Some(&self.risk_engine))?;
-                let close_batch = self.nuke_all().await?;
-                result.exchange = Some(ExchangeResult::CloseBatch(close_batch));
+            Action::Nuke {
+                all,
+                force_close_all,
+            } => {
+                let scope = if *all {
+                    None
+                } else if let Some(q) = instrument_query {
+                    Some(self.resolve_instrument(q)?.id())
+                } else {
+                    None
+                };
+                let report = self
+                    .nuke_manager()
+                    .execute_nuke(*all, *force_close_all, scope)
+                    .await?;
+                result.exchange = Some(ExchangeResult::Nuke(report));
                 return Ok(result);
             }
             Action::Query {
@@ -2916,7 +3025,7 @@ impl LiveNodeContext {
             .map(|p| p.id)
     }
 
-    fn submit_via_manual_desk(
+    pub(crate) fn submit_via_manual_desk(
         &self,
         order: OrderAny,
         params: Option<Params>,
@@ -3146,6 +3255,7 @@ impl LiveNodeContext {
                     entry.status,
                     velo_venues::VenueTwapStatus::Finished
                         | velo_venues::VenueTwapStatus::Terminated
+                        | velo_venues::VenueTwapStatus::Stopped
                         | velo_venues::VenueTwapStatus::Error
                 )
             {
@@ -3343,6 +3453,7 @@ impl LiveNodeContext {
                         entry.status,
                         velo_venues::VenueTwapStatus::Finished
                             | velo_venues::VenueTwapStatus::Terminated
+                            | velo_venues::VenueTwapStatus::Stopped
                             | velo_venues::VenueTwapStatus::Error
                     )
             })
@@ -3957,6 +4068,7 @@ impl LiveNodeContext {
                     row.status,
                     velo_venues::VenueTwapStatus::Finished
                         | velo_venues::VenueTwapStatus::Terminated
+                        | velo_venues::VenueTwapStatus::Stopped
                         | velo_venues::VenueTwapStatus::Error
                 )
             {
@@ -3974,7 +4086,9 @@ impl LiveNodeContext {
             }
             if matches!(
                 row.status,
-                velo_venues::VenueTwapStatus::Activated | velo_venues::VenueTwapStatus::Unknown
+                velo_venues::VenueTwapStatus::Activated
+                    | velo_venues::VenueTwapStatus::WaitingForTrigger
+                    | velo_venues::VenueTwapStatus::Unknown
             ) {
                 let ref_px = self
                     .resolve_twap_startup_ref_px(row.instrument_id, Some(row))
@@ -4319,25 +4433,6 @@ impl LiveNodeContext {
 
         Ok(CloseBatchResult { items, omitted: 0 })
     }
-
-    async fn nuke_all(&self) -> Result<CloseBatchResult, CommandError> {
-        {
-            let instruments: std::collections::HashSet<_> = self
-                .cache
-                .borrow()
-                .orders_open(None, None, None, None, None)
-                .into_iter()
-                .map(|order| order.instrument_id())
-                .collect();
-            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
-            if let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&key) {
-                let _ = instruments.into_iter().try_for_each(|instrument_id| {
-                    desk.cancel_all_manual_orders(instrument_id, None)
-                });
-            }
-        }
-        self.close_all_positions(None).await
-    }
 }
 
 fn amendment_total_quantity(
@@ -4399,7 +4494,7 @@ fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, Command
     }
 }
 
-fn denial_reason_to_cmd(reason: &str) -> CommandError {
+pub(crate) fn denial_reason_to_cmd(reason: &str) -> CommandError {
     if reason.contains("disconnected") {
         CommandError::new("execution_disconnected", reason)
     } else if reason.contains("reconciliation") {

@@ -323,9 +323,14 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Nuke.as_str(),
-        syntax: "nuke [--all]",
-        description: "Preview an emergency halt in simulation, with --all for global scope. Use halt to pause opening orders on Hyperliquid.",
-        examples: &["nuke --all"],
+        syntax: "nuke [--all] [--force-close-all]",
+        description: "Crash-recoverable emergency stop. Latches the account fail-closed, freezes active strategies, cancels provably Velo-owned open orders, reconciles fills, and closes Velo-attributed positions with reduce-only orders. In default conservative mode, external orders and unattributed positions halt for manual review instead of blind closing; pass --force-close-all to cancel all open orders and close all positions.",
+        examples: &[
+            "nuke",
+            "nuke --all",
+            "nuke --all --force-close-all",
+            "nuke --force-close-all",
+        ],
     },
 ];
 

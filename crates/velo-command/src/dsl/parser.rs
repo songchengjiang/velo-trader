@@ -323,9 +323,41 @@ impl<'a> Parser<'a> {
             ActionKind::CustomStrategyCommand => {
                 unreachable!("CustomStrategyCommand is parsed outside BUILTIN_ACTIONS")
             }
-            ActionKind::Nuke => Action::Nuke {
-                all: self.accept("--all"),
-            },
+            ActionKind::Nuke => {
+                let mut all = false;
+                let mut force_close_all = false;
+                loop {
+                    if self.at("--all") {
+                        let tok = self.peek().expect("checked --all");
+                        if all {
+                            return Err(DslError::new(
+                                "invalid_argument",
+                                tok.start,
+                                "Duplicate --all flag",
+                            ));
+                        }
+                        self.advance();
+                        all = true;
+                    } else if self.at("--force-close-all") {
+                        let tok = self.peek().expect("checked --force-close-all");
+                        if force_close_all {
+                            return Err(DslError::new(
+                                "invalid_argument",
+                                tok.start,
+                                "Duplicate --force-close-all flag",
+                            ));
+                        }
+                        self.advance();
+                        force_close_all = true;
+                    } else {
+                        break;
+                    }
+                }
+                Action::Nuke {
+                    all,
+                    force_close_all,
+                }
+            }
         })
     }
 

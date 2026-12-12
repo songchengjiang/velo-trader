@@ -26,11 +26,14 @@ use nautilus_model::{
     identifiers::StrategyId,
     instruments::{Instrument, InstrumentAny},
 };
+use rust_decimal::Decimal;
+use serde_json::Value;
 use tokio::sync::watch;
 use velo_command::{
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery,
-        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyMarketCallbacks,
+        StrategyParamSpec, StrategyParamType, StrategyQuery, StrategyQueryResult, StrategyState,
+        StrategyStatus, StrategyTrade, StrategyTradeResult,
     },
     strategy_wire::build_bar_type_table,
 };
@@ -105,6 +108,72 @@ impl StrategyHostChannel for InProcessChannel {
     }
 }
 
+/// Coerces raw CLI `--param KEY=VALUE` strings against a strategy's declared parameter schema.
+pub fn coerce_cli_params(
+    schema: &BTreeMap<String, StrategyParamSpec>,
+    raw_params: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut coerced = BTreeMap::new();
+    for (key, raw) in raw_params {
+        let spec = schema
+            .get(key)
+            .ok_or_else(|| format!("Unknown strategy parameter '{key}'"))?;
+        let value = match spec.param_type {
+            StrategyParamType::Number => {
+                if raw.trim() != raw || raw.is_empty() {
+                    return Err(format!(
+                        "Parameter '{key}' must be a finite number, got {raw:?}"
+                    ));
+                }
+                let parsed = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        format!("Parameter '{key}' must be a finite number, got {raw:?}")
+                    })?;
+                let normalized = if parsed == 0.0 { 0.0 } else { parsed };
+                let num = serde_json::Number::from_f64(normalized).ok_or_else(|| {
+                    format!("Parameter '{key}' must be a finite number, got {raw:?}")
+                })?;
+                Value::Number(num)
+            }
+            StrategyParamType::Integer => {
+                if raw.trim() != raw || raw.is_empty() {
+                    return Err(format!("Parameter '{key}' must be an integer, got {raw:?}"));
+                }
+                let parsed = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("Parameter '{key}' must be an integer, got {raw:?}"))?;
+                Value::Number(parsed.into())
+            }
+            StrategyParamType::Decimal => {
+                if raw.trim() != raw || raw.is_empty() || raw.starts_with('+') {
+                    return Err(format!(
+                        "Parameter '{key}' must be a valid decimal string, got {raw:?}"
+                    ));
+                }
+                Decimal::from_str_exact(raw).map_err(|err| {
+                    format!("Parameter '{key}' must be a valid decimal string, got {raw:?}: {err}")
+                })?;
+                Value::String(raw.clone())
+            }
+            StrategyParamType::Boolean => match raw.as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => {
+                    return Err(format!(
+                        "Parameter '{key}' must be 'true' or 'false', got {raw:?}"
+                    ));
+                }
+            },
+            StrategyParamType::String => Value::String(raw.clone()),
+        };
+        coerced.insert(key.clone(), value);
+    }
+    Ok(coerced)
+}
+
 /// `Send` single-init factory moved onto `BacktestEngine`'s dedicated OS thread to construct
 /// [`InProcessBacktestStepHandler`] and its [`BridgeSubscriptions`] with a single V8 startup.
 pub struct InProcessBacktestStepHandlerFactory {
@@ -113,6 +182,7 @@ pub struct InProcessBacktestStepHandlerFactory {
     instrument: InstrumentAny,
     bar_type: Option<BarType>,
     indicator_bars: BTreeMap<String, BarType>,
+    initial_raw_params: BTreeMap<String, String>,
     pending_trade_limit: usize,
     guard_config: RuntimeGuardConfig,
     status_tx: watch::Sender<StrategyStatus>,
@@ -135,10 +205,19 @@ impl InProcessBacktestStepHandlerFactory {
             instrument,
             bar_type,
             indicator_bars,
+            initial_raw_params: BTreeMap::new(),
             pending_trade_limit: SIMULATED_PENDING_TRADES,
             guard_config,
             status_tx,
         }
+    }
+
+    /// Attaches raw CLI `--param KEY=VALUE` overrides to be coerced and validated against the
+    /// strategy's declared parameter schema before `on_start` and before stepping any frames.
+    #[must_use]
+    pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self {
+        self.initial_raw_params = raw_params;
+        self
     }
 
     fn record_fault(status_tx: &watch::Sender<StrategyStatus>, message: &str) {
@@ -196,6 +275,25 @@ impl InProcessBacktestStepHandlerFactory {
             }
         };
 
+        let declared_schema = runtime.param_schema().clone();
+        let default_params = runtime.params().clone();
+        let param_version = runtime.param_version();
+        let commands = runtime.commands().to_vec();
+        self.status_tx.send_modify(|s| {
+            s.param_version = param_version;
+            s.params = default_params;
+            s.param_schema = declared_schema.clone();
+            s.commands = commands;
+        });
+
+        let initial_params = match coerce_cli_params(&declared_schema, &self.initial_raw_params) {
+            Ok(coerced) => coerced,
+            Err(message) => {
+                Self::record_fault(&self.status_tx, &message);
+                return Err(io::Error::other(message));
+            }
+        };
+
         let execution_callbacks = runtime.execution_callbacks;
         let subscribed = StrategyMarketCallbacks {
             quote: callbacks.quote || indicators.inputs.quote,
@@ -218,13 +316,26 @@ impl InProcessBacktestStepHandlerFactory {
             finished: false,
         };
 
-        match handler.run_start(instrument_id, self.bar_type, self.indicator_bars) {
+        match handler.run_start(
+            instrument_id,
+            self.bar_type,
+            self.indicator_bars,
+            initial_params,
+        ) {
             Ok((start_logs, start_cmds)) => {
+                let resolved_params = handler.runtime.params().clone();
+                let resolved_version = handler.runtime.param_version();
+                let resolved_schema = handler.runtime.param_schema().clone();
+                let resolved_commands = handler.runtime.commands().to_vec();
                 handler.core.set_startup_commands(start_cmds);
                 handler
                     .core
                     .publish_status(&handler.status_tx, start_logs, |s| {
                         s.state = StrategyState::Running;
+                        s.param_version = resolved_version;
+                        s.params = resolved_params;
+                        s.param_schema = resolved_schema;
+                        s.commands = resolved_commands;
                     });
             }
             Err(err) => {
@@ -320,10 +431,16 @@ impl InProcessBacktestStepHandler {
         instrument_id: nautilus_model::identifiers::InstrumentId,
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
+        initial_params: BTreeMap<String, Value>,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
         let mut logs = self
             .tokio_rt
-            .block_on(self.runtime.start(instrument_id, bar_type, indicator_bars))
+            .block_on(self.runtime.start_with_params(
+                instrument_id,
+                bar_type,
+                indicator_bars,
+                initial_params,
+            ))
             .map_err(io::Error::other)?;
         let queued = self.drain_emitted_trades();
         self.core.extend_queued_trades(queued);

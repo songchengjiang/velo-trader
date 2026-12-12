@@ -1373,7 +1373,13 @@ fn reads_buttons_and_hotkeys_from_the_design_sample() {
                 command.edge
             );
         } else {
-            assert_eq!(command.action, Action::Nuke { all: true });
+            assert_eq!(
+                command.action,
+                Action::Nuke {
+                    all: true,
+                    force_close_all: false,
+                }
+            );
             assert!(
                 command
                     .required_capabilities
@@ -2060,5 +2066,69 @@ fn connect_and_disconnect_parse_options_case_insensitively_and_reject_invalid_fo
         "disconnect now",
     ] {
         assert!(compile(bad).is_err(), "expected error for {bad:?}");
+    }
+}
+
+#[test]
+fn nuke_parses_all_and_force_close_all_flags_and_rejects_duplicates() {
+    let bare = compile("nuke").unwrap();
+    assert_eq!(
+        bare.action,
+        Action::Nuke {
+            all: false,
+            force_close_all: false,
+        }
+    );
+    assert_eq!(
+        bare.required_capabilities,
+        [RequiredCapability::Trade, RequiredCapability::Emergency]
+    );
+
+    let all_only = compile("nuke --all").unwrap();
+    assert_eq!(
+        all_only.action,
+        Action::Nuke {
+            all: true,
+            force_close_all: false,
+        }
+    );
+
+    let force_only = compile("nuke --force-close-all").unwrap();
+    assert_eq!(
+        force_only.action,
+        Action::Nuke {
+            all: false,
+            force_close_all: true,
+        }
+    );
+
+    let both = compile("nuke --all --force-close-all").unwrap();
+    assert_eq!(
+        both.action,
+        Action::Nuke {
+            all: true,
+            force_close_all: true,
+        }
+    );
+
+    let reversed = compile("nuke --force-close-all --all").unwrap();
+    assert_eq!(reversed.action, both.action);
+
+    // Backward-compatible serde deserialization without force_close_all
+    let legacy: Action = serde_json::from_str(r#"{"kind":"nuke","all":true}"#).unwrap();
+    assert_eq!(
+        legacy,
+        Action::Nuke {
+            all: true,
+            force_close_all: false,
+        }
+    );
+
+    for bad in [
+        "nuke --all --all",
+        "nuke --force-close-all --force-close-all",
+        "nuke --unknown-flag",
+    ] {
+        assert!(compile(bad).is_err(), "{bad}");
     }
 }

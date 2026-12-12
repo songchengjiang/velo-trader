@@ -214,6 +214,7 @@ impl LiveHotSwapController {
         &self,
         req: LiveHostBuildRequest,
         err_code: &'static str,
+        supervisor: &Rc<VeloStrategySupervisor>,
         stop_accepting: &mut watch::Receiver<()>,
     ) -> Result<(LiveNodeContext, HostedLiveNode), StartHostFailure> {
         let host = self
@@ -221,6 +222,7 @@ impl LiveHotSwapController {
             .build_host(req)
             .map_err(StartHostFailure::Failed)?;
         let (ctx, mut hosted) = host.spawn_hosted(self.unexpected_exit_tx.clone());
+        register_supervisor_emergency_participant(&ctx, supervisor);
         let wait_res = tokio::select! {
             biased;
             () = wait_stop_accepting(stop_accepting) => {
@@ -257,7 +259,7 @@ impl LiveHotSwapController {
     async fn connect(
         &self,
         overrides: ConnectOverrides,
-        supervisor: &VeloStrategySupervisor,
+        supervisor: &Rc<VeloStrategySupervisor>,
         command_permits: &Semaphore,
         daemon_info: &RefCell<DaemonInfo>,
         reports: &Reports,
@@ -410,7 +412,7 @@ impl LiveHotSwapController {
         };
         let init_code = self.execution_init_error_code();
         match self
-            .start_replacement_host(build_req, init_code, stop_accepting)
+            .start_replacement_host(build_req, init_code, supervisor, stop_accepting)
             .await
         {
             Ok((new_ctx, new_hosted)) => {
@@ -461,7 +463,12 @@ impl LiveHotSwapController {
                 // Fail-closed rollback: immediately restore read-only LiveNodeHost.
                 let ro_req = self.readonly_build_request();
                 match self
-                    .start_replacement_host(ro_req, "readonly_rollback_failed", stop_accepting)
+                    .start_replacement_host(
+                        ro_req,
+                        "readonly_rollback_failed",
+                        supervisor,
+                        stop_accepting,
+                    )
                     .await
                 {
                     Ok((ro_ctx, ro_hosted)) => {
@@ -516,7 +523,7 @@ impl LiveHotSwapController {
 
     async fn disconnect(
         &self,
-        supervisor: &VeloStrategySupervisor,
+        supervisor: &Rc<VeloStrategySupervisor>,
         command_permits: &Semaphore,
         daemon_info: &RefCell<DaemonInfo>,
         reports: &Reports,
@@ -530,22 +537,28 @@ impl LiveHotSwapController {
             ));
         };
 
-        // 2. Idempotency check BEFORE touching the running host.
+        // 2. Idempotency & emergency nuke in-progress check BEFORE touching the running host.
         {
             let guard = self.state.borrow();
-            if let LiveSlotState::Ready(slot) = &*guard
-                && !slot.execute_enabled
-            {
-                return Ok(AccountConnectionStatus {
-                    environment: self.environment,
-                    connected: false,
-                    already_in_state: true,
-                    account_id: None,
-                    max_order_notional: None,
-                    max_market_exposure: None,
-                    ws_action_inflight: None,
-                    db: None,
-                });
+            if let LiveSlotState::Ready(slot) = &*guard {
+                if !slot.execute_enabled {
+                    return Ok(AccountConnectionStatus {
+                        environment: self.environment,
+                        connected: false,
+                        already_in_state: true,
+                        account_id: None,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        ws_action_inflight: None,
+                        db: None,
+                    });
+                }
+                if slot.ctx.is_nuke_in_progress() {
+                    return Err(CommandError::new(
+                        "nuke_in_progress",
+                        "Emergency `nuke` is in progress; wait for completion before running `disconnect`.",
+                    ));
+                }
             }
         }
 
@@ -568,7 +581,18 @@ impl LiveHotSwapController {
             }
         };
 
-        // 5. Re-verify no active strategies started while draining.
+        // 5. Re-verify no emergency nuke or active strategies started while draining.
+        {
+            let guard = self.state.borrow();
+            if let LiveSlotState::Ready(slot) = &*guard
+                && slot.ctx.is_nuke_in_progress()
+            {
+                return Err(CommandError::new(
+                    "nuke_in_progress",
+                    "Emergency `nuke` is in progress; wait for completion before running `disconnect`.",
+                ));
+            }
+        }
         if supervisor.has_active_runs().await {
             return Err(CommandError::new(
                 "active_strategies_present",
@@ -586,7 +610,7 @@ impl LiveHotSwapController {
         // 7. Build & start read-only LiveNodeHost.
         let ro_req = self.readonly_build_request();
         match self
-            .start_replacement_host(ro_req, "disconnect_failed", stop_accepting)
+            .start_replacement_host(ro_req, "disconnect_failed", supervisor, stop_accepting)
             .await
         {
             Ok((ro_ctx, ro_hosted)) => {
@@ -643,6 +667,16 @@ impl LiveHotSwapController {
             }
         }
     }
+}
+
+fn register_supervisor_emergency_participant(
+    ctx: &LiveNodeContext,
+    supervisor: &Rc<VeloStrategySupervisor>,
+) {
+    let participant: std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant> =
+        Rc::downgrade(supervisor)
+            as std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant>;
+    ctx.register_emergency_participant(participant);
 }
 
 async fn wait_stop_accepting(stop_accepting: &mut watch::Receiver<()>) {
@@ -729,6 +763,11 @@ pub async fn run_with_node_exit(
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
+    if let LocalBackend::Live { state, .. } = &backend
+        && let LiveSlotState::Ready(slot) = &*state.borrow()
+    {
+        register_supervisor_emergency_participant(&slot.ctx, &supervisor);
+    }
     let (accepting, stop_accepting) = watch::channel(());
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
     let daemon_info = Rc::new(RefCell::new(daemon_info));
@@ -805,7 +844,7 @@ async fn serve(
     environment: Environment,
     backend: &LocalBackend,
     reports: &Reports,
-    supervisor: &VeloStrategySupervisor,
+    supervisor: &Rc<VeloStrategySupervisor>,
     daemon_info: &RefCell<DaemonInfo>,
     command_permits: &Semaphore,
     ipc_shutdown_tx: watch::Sender<bool>,
@@ -1052,7 +1091,7 @@ async fn dispatch_request(
     expected_execute_mode: Option<bool>,
     environment: Environment,
     backend: &LocalBackend,
-    supervisor: &VeloStrategySupervisor,
+    supervisor: &Rc<VeloStrategySupervisor>,
     command_permits: &Semaphore,
     daemon_info: &RefCell<DaemonInfo>,
     reports: &Reports,

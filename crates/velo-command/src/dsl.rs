@@ -222,6 +222,8 @@ pub enum Action {
     },
     Nuke {
         all: bool,
+        #[serde(default)]
+        force_close_all: bool,
     },
 }
 

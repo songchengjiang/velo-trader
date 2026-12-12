@@ -777,6 +777,7 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                         execution_connected: true,
                         last_error: None,
                         db: Some(served_health.clone()),
+                        nuke_task: None,
                     });
                     let wire_json = serde_json::to_value(&status_exchange).unwrap();
                     assert_eq!(wire_json["kind"], "recovery_status");

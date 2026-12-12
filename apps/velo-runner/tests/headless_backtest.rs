@@ -2152,7 +2152,7 @@ mod windows_ctrl_c_passthrough {
 
     use super::{cli_bin, runner_bin};
 
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CTRL_C_EVENT: u32 = 0;
     const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
 
@@ -2282,7 +2282,7 @@ export default VeloStrategy({{
                 .env("VELO_CTRLC_STDOUT", &stdout_file)
                 .env("VELO_CTRLC_STDERR", &stderr_file)
                 .env("VELO_CTRLC_EXIT", &exit_file)
-                .creation_flags(CREATE_NEW_CONSOLE)
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -2343,7 +2343,7 @@ export default VeloStrategy({{
         let exit_file = PathBuf::from(env::var_os("VELO_CTRLC_EXIT").unwrap());
 
         // Clear any inherited `SetConsoleCtrlHandler(None, 1)` ignore attribute (which Windows
-        // inherits even across `CREATE_NEW_CONSOLE`) before installing our non-inherited custom
+        // inherits even across `CREATE_NO_WINDOW`) before installing our non-inherited custom
         // handler and spawning descendants.
         let cleared = unsafe { SetConsoleCtrlHandler(None, 0) };
         assert_ne!(
@@ -2436,4 +2436,304 @@ export default VeloStrategy({{
         let code = status.code().expect("Windows process must have exit code");
         fs::write(&exit_file, code.to_string()).unwrap();
     }
+}
+
+#[test]
+fn param_overrides_apply_all_types_and_reject_invalid_before_stepping_frames() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("params.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 100, "101.0", "101.5"),
+            (T0 + 200, "102.0", "102.5"),
+        ],
+    );
+
+    let strat = dir.path().join("typed_params.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let traded = false;
+export default VeloStrategy({
+  params: {
+    alpha: { type: "number", default: 1.0, min: 0.5, max: 5.0 },
+    count: { type: "integer", default: 2, min: 1, max: 10 },
+    qty: { type: "decimal", default: "0.01", min: "0.005", max: "0.1" },
+    enabled: { type: "boolean", default: false },
+    mode: { type: "string", default: "maker", enum: ["maker", "taker"] },
+  },
+  on_start(ctx) {
+    ctx.log(
+      `start_params:v=${ctx.paramVersion}:a=${ctx.params.alpha}:c=${ctx.params.count}:q=${ctx.params.qty}:e=${ctx.params.enabled}:m=${ctx.params.mode}`
+    );
+  },
+  on_quote(ctx, _q) {
+    if (traded || !ctx.params.enabled) return;
+    traded = true;
+    void ctx.trade.market({ side: "BUY", amount: String(ctx.params.qty) });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let from_s = T0.to_string();
+    let to_s = (T0 + 1000).to_string();
+    let base_args = [
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        &from_s,
+        "--to",
+        &to_s,
+        "--strategy",
+        strat.to_str().unwrap(),
+        "--param",
+        "alpha=2.5",
+        "--param",
+        "count=7",
+        "--param",
+        "qty=0.025",
+        "--param",
+        "enabled=true",
+        "--param",
+        "mode=taker",
+        "--json",
+    ];
+
+    // Direct `velo-runner run` + `velo backtest run` + `velo bt run`
+    let mut expected_params = None;
+    for mode in ["runner", "backtest", "bt"] {
+        let out = match mode {
+            "runner" => Command::new(runner_bin())
+                .arg("run")
+                .args(base_args)
+                .output()
+                .unwrap(),
+            prefix => Command::new(cli_bin())
+                .env("VELO_RUNNER", runner_bin())
+                .args([prefix, "run"])
+                .args(base_args)
+                .output()
+                .unwrap(),
+        };
+        assert!(
+            out.status.success(),
+            "mode `{mode}` failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["status"], "completed", "{json}");
+        assert_eq!(json["summary"]["frames"], 3);
+        assert_eq!(json["summary"]["fill_count"], 1);
+        let st = &json["strategies"][0];
+        assert_eq!(st["param_version"], 1);
+        assert_eq!(st["params"]["alpha"], 2.5);
+        assert_eq!(st["params"]["count"], 7);
+        assert_eq!(st["params"]["qty"], "0.025");
+        assert_eq!(st["params"]["enabled"], true);
+        assert_eq!(st["params"]["mode"], "taker");
+        assert!(st["param_schema"].as_object().unwrap().len() == 5);
+        let logs: Vec<&str> = st["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            logs.contains(&"start_params:v=1:a=2.5:c=7:q=0.025:e=true:m=taker"),
+            "unexpected logs for `{mode}`: {logs:?}"
+        );
+        if let Some(prev) = &expected_params {
+            assert_eq!(prev, &st["params"]);
+        } else {
+            expected_params = Some(st["params"].clone());
+        }
+    }
+
+    // Reject unknown param and out-of-bounds param BEFORE stepping any frames
+    for (bad_param, expected_substr) in [
+        ("bogus=1", "Unknown strategy parameter 'bogus'"),
+        ("count=999", "exceeds max"),
+        ("mode=invalid", "allowed enum"),
+    ] {
+        let out = Command::new(runner_bin())
+            .args([
+                "run",
+                "--parquet",
+                parquet.to_str().unwrap(),
+                "--from",
+                &from_s,
+                "--to",
+                &to_s,
+                "--strategy",
+                strat.to_str().unwrap(),
+                "--param",
+                bad_param,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for --param {bad_param}"
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["status"], "failed", "{json}");
+        assert_eq!(
+            json["summary"]["frames"], 0,
+            "invalid param must fail before stepping frames: {json}"
+        );
+        let st = &json["strategies"][0];
+        assert_eq!(st["state"], "faulted", "{st}");
+        let err = st["last_error"].as_str().unwrap_or("");
+        assert!(
+            err.contains(expected_substr),
+            "expected {expected_substr:?} in last_error for {bad_param}, got {err:?}"
+        );
+    }
+
+    // Reject --param when multiple --strategy flags are supplied
+    let multi = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--param",
+            "count=5",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!multi.status.success());
+    assert!(
+        String::from_utf8_lossy(&multi.stderr).contains("single-strategy"),
+        "stderr={}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+}
+
+#[test]
+fn return_bucket_ms_emits_optional_return_stats_and_omits_by_default() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("returns.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (T0, "100.0", "100.5"),
+            (T0 + 1000, "103.0", "103.5"),
+            (T0 + 2000, "101.0", "101.5"),
+            (T0 + 3000, "106.0", "106.5"),
+            (T0 + 4000, "105.0", "105.5"),
+            (T0 + 5000, "110.0", "110.5"),
+        ],
+    );
+
+    let strat = dir.path().join("buy_and_hold.ts");
+    fs::write(
+        &strat,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let entered = false;
+export default VeloStrategy({
+  on_quote(ctx, _q) {
+    if (entered) return;
+    entered = true;
+    void ctx.trade.market({ side: "BUY", amount: "1.00000" });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let from_s = T0.to_string();
+    let to_s = (T0 + 6000).to_string();
+
+    // Default run omits return_stats (byte-compatible 3-key top-level JSON)
+    let default_out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(default_out.status.success());
+    let default_json: Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    assert_eq!(default_json.as_object().unwrap().len(), 3);
+    assert!(default_json.get("return_stats").is_none());
+
+    // With --return-bucket-ms 1000, return_stats is present with finite Sharpe
+    let bucket_out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--return-bucket-ms",
+            "1000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bucket_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&bucket_out.stderr)
+    );
+    let bucket_json: Value = serde_json::from_slice(&bucket_out.stdout).unwrap();
+    let rs = bucket_json["return_stats"]
+        .as_object()
+        .expect("return_stats must be present");
+    assert_eq!(rs["bucket_ms"], 1000);
+    assert!(rs["sample_count"].as_u64().unwrap() >= 2, "{rs:?}");
+    let sharpe = rs["sharpe"].as_f64().expect("finite sharpe expected");
+    assert!(sharpe.is_finite(), "{rs:?}");
+    assert!(rs["sharpe_unavailable_reason"].is_null(), "{rs:?}");
+
+    // Reject --return-bucket-ms 0
+    let zero_out = Command::new(runner_bin())
+        .args([
+            "run",
+            "--parquet",
+            parquet.to_str().unwrap(),
+            "--from",
+            &from_s,
+            "--to",
+            &to_s,
+            "--strategy",
+            strat.to_str().unwrap(),
+            "--return-bucket-ms",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero_out.status.success());
 }
