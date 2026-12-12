@@ -56,7 +56,7 @@ pub struct PlanContext<'a> {
 #[derive(Clone, Debug)]
 pub enum PlannedSubmission {
     Single {
-        order: OrderAny,
+        order: Box<OrderAny>,
         params: Option<Params>,
         risk: Vec<ProposedRiskOrder>,
     },
@@ -675,7 +675,7 @@ impl OrderPlanner {
             notional: Some(budget_notional),
         }];
         Ok(PlannedSubmission::Single {
-            order,
+            order: Box::new(order),
             params,
             risk,
         })
@@ -774,7 +774,7 @@ impl OrderPlanner {
             notional: Some(order_notional(qty, price)),
         }];
         Ok(PlannedSubmission::Single {
-            order,
+            order: Box::new(order),
             params: None,
             risk,
         })
@@ -1080,7 +1080,7 @@ impl OrderPlanner {
         }];
 
         Ok(PlannedSubmission::Single {
-            order,
+            order: Box::new(order),
             params,
             risk,
         })
@@ -1424,7 +1424,7 @@ impl OrderPlanner {
         }];
 
         Ok(PlannedSubmission::Single {
-            order,
+            order: Box::new(order),
             params,
             risk,
         })
@@ -1472,7 +1472,7 @@ impl OrderPlanner {
             None,
         ));
         Ok(PlannedSubmission::Single {
-            order,
+            order: Box::new(order),
             params: None,
             risk: Vec::new(),
         })

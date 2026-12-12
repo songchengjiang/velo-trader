@@ -442,7 +442,7 @@ impl BacktestStrategyCore {
                 Ok(cmd) => {
                     let tracked_orders = match &cmd {
                         BufferedStrategyCommand::SubmitOrder { order, .. } => {
-                            Some(vec![order.clone()])
+                            Some(vec![order.as_ref().clone()])
                         }
                         BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
                             if !is_batch
@@ -822,7 +822,7 @@ pub fn answer_backtest_query(
                                 0.into(),
                                 None,
                                 Some(p.id),
-                                Some(Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO)),
+                                Some(p.avg_px_open),
                             )
                         })
                         .collect()

@@ -390,7 +390,7 @@ struct MemPipe {
 }
 
 impl MemPipe {
-    fn new() -> (MemPipeWriter, MemPipeReader) {
+    fn endpoints() -> (MemPipeWriter, MemPipeReader) {
         let pipe = Self {
             state: Arc::new((
                 Mutex::new(SharedPipeInner {
@@ -620,8 +620,8 @@ fn wire_empty_log_callback_round_trip_uses_at_most_4_io_calls() {
 
     // 1. SyncWire host <-> SyncWire runner (counting every single Read::read & Write::write call)
     {
-        let (req_tx, req_rx) = MemPipe::new();
-        let (rep_tx, rep_rx) = MemPipe::new();
+        let (req_tx, req_rx) = MemPipe::endpoints();
+        let (rep_tx, rep_rx) = MemPipe::endpoints();
 
         let host_writes = Arc::new(AtomicUsize::new(0));
         let host_write_bytes = Arc::new(AtomicUsize::new(0));
@@ -1085,7 +1085,7 @@ impl SubprocessBenchStepHandler {
 impl Drop for SubprocessBenchStepHandler {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = self.runtime.block_on(async {
+            self.runtime.block_on(async {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             });
@@ -1253,7 +1253,7 @@ impl BacktestStepHandler for SubprocessBenchStepHandler {
             }
         });
         if let Some(mut child) = self.child.take() {
-            let _ = self.runtime.block_on(async {
+            self.runtime.block_on(async {
                 let _ = timeout(Duration::from_secs(3), child.wait()).await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;

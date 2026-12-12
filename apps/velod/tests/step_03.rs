@@ -792,13 +792,13 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                     assert_eq!(wire_json["data"]["db"]["owner_epoch"], 2);
                     let reply = Reply::CommandResult {
                         simulated: false,
-                        result: velo_command::protocol::CommandResult {
+                        result: Box::new(velo_command::protocol::CommandResult {
                             command: compiled,
                             limit: None,
                             quote: None,
                             market_estimate: None,
                             exchange: Some(status_exchange),
-                        },
+                        }),
                     };
                     write_frame(&mut stream, &reply).await.unwrap();
                     served_query_status = true;
@@ -1926,6 +1926,7 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     let os_lock_path = PathBuf::from(format!("{}.velo.lock", os_locked_target.display()));
     let os_lock_file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&os_lock_path)
@@ -2195,6 +2196,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         let os_lock_path = state_dir.join("state.sqlite3.velo.lock");
         let os_lock_file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&os_lock_path)

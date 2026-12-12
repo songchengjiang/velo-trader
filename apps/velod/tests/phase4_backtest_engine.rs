@@ -196,7 +196,7 @@ fn make_market_buy(
         None,
     ));
     BufferedStrategyCommand::SubmitOrder {
-        order,
+        order: Box::new(order),
         position_id: None,
         params: None,
         risk: vec![ProposedRiskOrder {

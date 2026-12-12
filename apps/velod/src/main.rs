@@ -779,7 +779,6 @@ fn run(args: Args) -> Result<(), RunError> {
 
     drop(local_set);
     drop(listener);
-    drop(service);
     drop(runtime);
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
     result.and(output)

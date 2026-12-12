@@ -169,7 +169,7 @@ async fn paper_cli_waits_past_five_seconds_for_cancel_batch_status() {
         &mut stream,
         &Reply::CommandResult {
             simulated: true,
-            result: CommandResult {
+            result: Box::new(CommandResult {
                 command: compile(EXPRESSION).unwrap(),
                 limit: None,
                 quote: None,
@@ -186,7 +186,7 @@ async fn paper_cli_waits_past_five_seconds_for_cancel_batch_status() {
                         message: Some("Cancel confirmation timed out".into()),
                     }],
                 })),
-            },
+            }),
         },
     )
     .await;
@@ -362,13 +362,13 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
             assert_eq!(request.expression, expression);
             let reply = Reply::CommandResult {
                 simulated,
-                result: CommandResult {
+                result: Box::new(CommandResult {
                     command: compile(expression).unwrap(),
                     limit: None,
                     quote: simulated.then_some(quote),
                     market_estimate,
                     exchange,
-                },
+                }),
             };
             write_frame(&mut stream, &reply).await.unwrap();
         })
@@ -542,7 +542,8 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
     };
     let mut first = start();
     let mut second = start();
-    let steps: &[(bool, &[&str], Option<&str>, Option<&str>)] = &[
+    type SessionStep<'a> = (bool, &'a [&'a str], Option<&'a str>, Option<&'a str>);
+    let steps: &[SessionStep<'_>] = &[
         (true, &["use eth"], None, Some("ETH")),
         (true, &["strat start observe_btc"], Some("ETH"), Some("ETH")),
         (
@@ -580,7 +581,7 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
             let reply = match confirmed {
                 Some(symbol) => Reply::CommandResult {
                     simulated: false,
-                    result: CommandResult {
+                    result: Box::new(CommandResult {
                         command: compile(command).unwrap(),
                         limit: None,
                         quote: None,
@@ -598,7 +599,7 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
                                 size_increment: Quantity::from("0.001"),
                             }))
                         },
-                    },
+                    }),
                 },
                 None => Reply::CommandError {
                     error: CommandError::new("unknown_instrument", "Unknown instrument"),

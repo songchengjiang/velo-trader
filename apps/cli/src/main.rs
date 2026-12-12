@@ -1970,13 +1970,13 @@ mod tests {
                             }
                             Reply::CommandResult {
                                 simulated: false,
-                                result: CommandResult {
+                                result: Box::new(CommandResult {
                                     command: compiled,
                                     limit: None,
                                     quote: None,
                                     market_estimate: None,
                                     exchange: None,
-                                },
+                                }),
                             }
                         }
                     }
@@ -1987,13 +1987,13 @@ mod tests {
                         }
                         Reply::CommandResult {
                             simulated: false,
-                            result: CommandResult {
+                            result: Box::new(CommandResult {
                                 command: compiled,
                                 limit: None,
                                 quote: None,
                                 market_estimate: None,
                                 exchange: None,
-                            },
+                            }),
                         }
                     }
                 };
@@ -2258,7 +2258,7 @@ mod tests {
                     },
                     IpcRequest::Command(cmd) => Reply::CommandResult {
                         simulated: false,
-                        result: CommandResult {
+                        result: Box::new(CommandResult {
                             command: compile(&cmd.expression).unwrap(),
                             limit: None,
                             quote: None,
@@ -2274,11 +2274,11 @@ mod tests {
                                 db: None,
                                 nuke_task: None,
                             })),
-                        },
+                        }),
                     },
                     IpcRequest::GuardedCommand(guarded) => Reply::CommandResult {
                         simulated: false,
-                        result: CommandResult {
+                        result: Box::new(CommandResult {
                             command: compile(&guarded.guarded_command.expression).unwrap(),
                             limit: None,
                             quote: None,
@@ -2294,7 +2294,7 @@ mod tests {
                                 db: None,
                                 nuke_task: None,
                             })),
-                        },
+                        }),
                     },
                     IpcRequest::Control(ControlRequest::Shutdown) => Reply::ShutdownAck,
                 };
@@ -2475,13 +2475,13 @@ mod tests {
                         s_dispatches.fetch_add(1, Ordering::AcqRel);
                         Reply::CommandResult {
                             simulated: false,
-                            result: CommandResult {
+                            result: Box::new(CommandResult {
                                 command: compile(&cmd.expression).unwrap(),
                                 limit: None,
                                 quote: None,
                                 market_estimate: None,
                                 exchange: None,
-                            },
+                            }),
                         }
                     }
                     Err(_) => {

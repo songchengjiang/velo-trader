@@ -1100,7 +1100,7 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
                     assert_eq!(req.expression, "replay status");
                     let reply = Reply::CommandResult {
                         simulated: false,
-                        result: velo_command::protocol::CommandResult {
+                        result: Box::new(velo_command::protocol::CommandResult {
                             command: velo_command::dsl::compile("replay status").unwrap(),
                             limit: None,
                             quote: None,
@@ -1108,7 +1108,7 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
                             exchange: Some(velo_command::protocol::ExchangeResult::ReplayStatus(
                                 velo_command::protocol::ReplayStatus::default(),
                             )),
-                        },
+                        }),
                     };
                     write_frame(&mut stream, &reply).await.unwrap();
                     assert!(

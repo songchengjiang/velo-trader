@@ -541,7 +541,7 @@ enum DbCommand {
     /// Atomic multi-leg order list (e.g. `NormalTpsl` bracket or batch `SubmitOrderList`)
     /// enqueued as one indivisible message so queue slicing can never split its legs.
     AddOrderList {
-        entries: Vec<(u64, Box<OrderAny>, Option<ClientId>)>,
+        entries: OrderListEntries,
     },
     DeleteOrder {
         seq: u64,
@@ -694,9 +694,11 @@ impl CheckpointNotifier {
     }
 }
 
+type OrderListEntries = Vec<(u64, Box<OrderAny>, Option<ClientId>)>;
+
 struct StagedOrderList {
     expected_len: usize,
-    entries: Vec<(u64, Box<OrderAny>, Option<ClientId>)>,
+    entries: OrderListEntries,
 }
 
 /// RAII scope grouping all `add_order` calls for an `OrderListId` into a single atomic
@@ -1070,9 +1072,11 @@ impl VeloIntentDatabase {
                     is_memory,
                     cmd_rx,
                     fence_writer,
-                    committed_for_writer,
-                    notifier_for_writer,
-                    health_for_writer,
+                    WriterState {
+                        committed_write_count: committed_for_writer,
+                        checkpoint_notifier: notifier_for_writer,
+                        health: health_for_writer,
+                    },
                 );
             }) {
             Ok(handle) => handle,
@@ -1727,7 +1731,7 @@ impl VeloIntentDatabase {
     }
 
     fn flush_all_staged_order_lists(&self) -> anyhow::Result<()> {
-        let drained: Vec<Vec<(u64, Box<OrderAny>, Option<ClientId>)>> = {
+        let drained: Vec<OrderListEntries> = {
             let mut staged = self
                 .inner
                 .staged_lists
@@ -4036,15 +4040,23 @@ fn op_seq_bounds(cmd: &DbCommand) -> Option<(u64, u64)> {
     }
 }
 
+struct WriterState {
+    committed_write_count: Arc<AtomicU64>,
+    checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
+    health: Arc<DbHealthState>,
+}
+
 fn run_writer_loop(
     mut conn: Connection,
     account_id: AccountId,
     is_memory: bool,
     rx: mpsc::Receiver<DbCommand>,
     fence_writer: IntentPersistenceWriter,
-    committed_write_count: Arc<AtomicU64>,
-    checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
-    health: Arc<DbHealthState>,
+    WriterState {
+        committed_write_count,
+        checkpoint_notifier,
+        health,
+    }: WriterState,
 ) {
     let mut pending: Vec<DbCommand> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
     let mut carry_over: Option<DbCommand> = None;
@@ -4971,7 +4983,8 @@ fn query_load_latest_nuke_task(
     conn: &Connection,
     account_id: AccountId,
 ) -> anyhow::Result<Option<PersistedNukeTask>> {
-    let row: Option<(String, String, String, i64, i64, i64, Option<String>)> = conn
+    type NukeTaskRow = (String, String, String, i64, i64, i64, Option<String>);
+    let row: Option<NukeTaskRow> = conn
         .query_row(
             "SELECT task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json
              FROM nuke_tasks

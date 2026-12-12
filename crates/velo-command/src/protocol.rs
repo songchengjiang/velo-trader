@@ -259,7 +259,7 @@ pub struct Request {
 pub enum Reply {
     CommandResult {
         simulated: bool,
-        result: CommandResult,
+        result: Box<CommandResult>,
     },
     CommandError {
         error: CommandError,
@@ -275,7 +275,7 @@ impl From<Result<CommandResult, CommandError>> for Reply {
         match result {
             Ok(result) => Self::CommandResult {
                 simulated: true,
-                result,
+                result: Box::new(result),
             },
             Err(error) => Self::CommandError { error },
         }
@@ -838,7 +838,7 @@ pub struct ScaleOrderResult {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum ScaleOrderOutcome {
-    Accepted(OrderStatusReport),
+    Accepted(Box<OrderStatusReport>),
     Rejected(CommandError),
     Unknown(CommandError),
 }
@@ -968,7 +968,7 @@ pub struct CloseBatchItem {
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum CloseBatchOutcome {
     Flat,
-    Submitted(OrderStatusReport),
+    Submitted(Box<OrderStatusReport>),
     Failed(CommandError),
     Unknown(CommandError),
 }

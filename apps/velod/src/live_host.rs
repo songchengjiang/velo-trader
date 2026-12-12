@@ -2342,7 +2342,7 @@ impl LiveNodeContext {
                 risk,
             } => {
                 self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
-                let rx = self.submit_via_manual_desk(order, params)?;
+                let rx = self.submit_via_manual_desk(*order, params)?;
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
                     .await
                     .map_err(|_| {
@@ -2481,7 +2481,7 @@ impl LiveNodeContext {
                     ts_now,
                     None,
                     Some(p.id),
-                    Some(Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO)),
+                    Some(p.avg_px_open),
                 )
             })
             .collect()
@@ -2768,7 +2768,7 @@ impl LiveNodeContext {
                         CommandError::new("strategy_not_found", "Strategy bridge is not active")
                     })?;
                     bridge
-                        .submit_strategy_order(order, pos_id, None, params)
+                        .submit_strategy_order(*order, pos_id, None, params)
                         .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
                 };
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
@@ -3722,7 +3722,7 @@ impl LiveNodeContext {
             // simultaneously so no concurrent `resolve twap` promotion can escape handover.
             let mut remaining_accepted = Vec::new();
             let mut has_newly_promoted = false;
-            for ((sid, twap_id), _) in self.strategy_native_twaps.borrow().iter() {
+            for (sid, twap_id) in self.strategy_native_twaps.borrow().keys() {
                 if *sid == strategy_id {
                     if !attempted_twaps.contains(twap_id) {
                         has_newly_promoted = true;
@@ -4347,10 +4347,9 @@ impl LiveNodeContext {
                 .positions_open(None, Some(&inst_id), None, None, None)
                 .into_iter()
                 .find(|p| !p.quantity.is_zero())
-                && let Ok(px) = Decimal::try_from(pos.avg_px_open)
-                && px > Decimal::ZERO
+                && pos.avg_px_open > Decimal::ZERO
             {
-                return px;
+                return pos.avg_px_open;
             }
         }
         let inst_opt = self.cache.borrow().instrument(&inst_id).cloned();
@@ -4432,7 +4431,7 @@ impl LiveNodeContext {
                         });
                         continue;
                     }
-                    match self.submit_via_manual_desk(order, params) {
+                    match self.submit_via_manual_desk(*order, params) {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
                             Ok(Ok(
                                 ManualOrderAck::Accepted {
@@ -4448,7 +4447,7 @@ impl LiveNodeContext {
                                 items.push(velo_command::protocol::CloseBatchItem {
                                     instrument: inst.id(),
                                     outcome: velo_command::protocol::CloseBatchOutcome::Submitted(
-                                        r,
+                                        Box::new(r),
                                     ),
                                 });
                             }
