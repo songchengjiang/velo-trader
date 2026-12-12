@@ -721,16 +721,16 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
 /// Ensures an application-ready `velod` is serving `environment` before sending a normal DSL
 /// command: probes/waits for an already-bound daemon via `DaemonInfo` (falling back cleanly for
 /// older daemons that do not implement `DaemonInfo`), or auto-spawns a detached read-only `velod`
-/// if none is running.
-pub async fn ensure_ready_for_command(environment: Environment) -> Result<(), io::Error> {
+/// if none is running, returning the observed [`DaemonProbe`] so callers can inspect live mode.
+pub async fn ensure_ready_for_command(environment: Environment) -> Result<DaemonProbe, io::Error> {
     let endpoint = Endpoint::for_environment(environment)?;
     match probe_or_wait_for_existing(&endpoint, environment, PROBE_ATTEMPT_TIMEOUT).await? {
-        DaemonProbe::Ready(_) | DaemonProbe::LegacyReady => return Ok(()),
+        probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady) => return Ok(probe),
         DaemonProbe::NotRunning => {}
     }
     let spec = auto_start_spec(environment);
-    let _ = spawn_or_converge(&endpoint, &spec).await?;
-    Ok(())
+    let (probe, _) = spawn_or_converge(&endpoint, &spec).await?;
+    Ok(probe)
 }
 
 /// Serializes the final endpoint check + log rotation + detached spawn behind a cross-process

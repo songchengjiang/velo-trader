@@ -27,7 +27,7 @@ use velo_command::{
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
         AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, Environment,
-        ExchangeResult, Reply, Request, ScaleOrderOutcome,
+        ExchangeResult, GuardedCommandRequest, IpcRequest, Reply, Request, ScaleOrderOutcome,
     },
     strategy::{HANDOVER_CLI_TIMEOUT, STRATEGY_STOP_TIMEOUT},
     strategy_workspace::{resolve_workdir, strategy_names, workspace_subdirectory},
@@ -724,10 +724,10 @@ async fn refresh_live_execution_mode_on_endpoint(
         Ok(daemon::DaemonProbe::Ready(info)) => {
             *live_connected = info.is_live_execution_enabled();
         }
-        Ok(daemon::DaemonProbe::NotRunning) => {
+        Ok(daemon::DaemonProbe::NotRunning | daemon::DaemonProbe::LegacyReady) => {
             *live_connected = false;
         }
-        Ok(daemon::DaemonProbe::LegacyReady) | Err(_) => {}
+        Err(_) => {}
     }
 }
 
@@ -952,6 +952,10 @@ async fn execute_on_endpoint(
         Reply::CommandResult { simulated, result } => (simulated, result),
         Reply::CommandError { error } => {
             sync_live_connected_from_error(environment, &error, live_connected);
+            if error.code == "incompatible_daemon_version" {
+                refresh_live_execution_mode_on_endpoint(endpoint, environment, live_connected)
+                    .await;
+            }
             if (error.code == INCOMPLETE_INPUT || error.code == "invalid_candle_interval")
                 && let Some(item) = help_for_expression(expression)
             {
@@ -1005,13 +1009,24 @@ fn sync_live_connected_from_error(
     error: &CommandError,
     live_connected: &mut bool,
 ) {
-    if matches!(environment, Environment::Testnet | Environment::Mainnet)
-        && matches!(
-            error.code.as_str(),
-            "already_connected" | "mode_changed_to_live"
-        )
-    {
-        *live_connected = true;
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+        return;
+    }
+    match error.code.as_str() {
+        "already_connected" | "mode_changed_to_live" => {
+            *live_connected = true;
+        }
+        "mode_changed_to_readonly"
+        | "account_not_connected"
+        | "unconfigured_account"
+        | "mainnet_account_not_configured"
+        | "testnet_account_not_configured"
+        | "account_not_configured"
+        | "mainnet_execution_required"
+        | "execution_required" => {
+            *live_connected = false;
+        }
+        _ => {}
     }
 }
 
@@ -1379,6 +1394,22 @@ async fn send_command(
     .await
 }
 
+fn is_cli_mode_guard_exempt(expression: &str) -> bool {
+    compile(expression).is_ok_and(|cmd| {
+        matches!(
+            cmd.action,
+            Action::Connect { .. }
+                | Action::Disconnect
+                | Action::Use { .. }
+                | Action::Query { .. }
+                | Action::Replay { .. }
+                | Action::Strategy {
+                    command: StrategyCommand::Status { .. } | StrategyCommand::Commands { .. }
+                }
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_command_on_endpoint(
     endpoint: &Endpoint,
@@ -1390,34 +1421,71 @@ async fn send_command_on_endpoint(
     expected_execute_mode: Option<bool>,
     command_timeout: Duration,
 ) -> Result<Reply, Box<dyn Error>> {
+    let guarded_mode = expected_execute_mode
+        .filter(|_| matches!(environment, Environment::Testnet | Environment::Mainnet));
+
+    // Ensure application-level readiness via DaemonInfo before sending a normal DSL command
+    // (covers mid-startup bound velod, concurrent cold starts, auto-start, and legacy fallback)
+    // and retain the probed DaemonInfo so stale interactive prompts fail closed before dispatch.
+    let probe = if auto_start
+        && daemon::supports_auto_start(environment)
+        && !is_offline_incomplete_input(expression)
+    {
+        Some(daemon::ensure_ready_for_command(environment).await?)
+    } else if guarded_mode.is_some() && !is_offline_incomplete_input(expression) {
+        daemon::query_daemon_info(endpoint, Duration::from_secs(5))
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    if let (Some(expected_live), Some(daemon::DaemonProbe::Ready(info))) = (guarded_mode, &probe)
+        && !is_cli_mode_guard_exempt(expression)
+    {
+        if !expected_live && info.is_live_execution_enabled() {
+            return Ok(Reply::CommandError {
+                error: CommandError::new(
+                    "mode_changed_to_live",
+                    "Daemon mode changed to LIVE in another session; prompt refreshed. Re-enter the command to execute live.",
+                ),
+            });
+        }
+        if expected_live && !info.is_live_execution_enabled() {
+            return Ok(Reply::CommandError {
+                error: CommandError::new(
+                    "mode_changed_to_readonly",
+                    "Daemon mode changed to read-only in another session; prompt refreshed. Run `connect` to re-enable live execution.",
+                ),
+            });
+        }
+    }
+
     let request = Request {
         expression: expression.to_owned(),
         instrument: instrument.map(str::to_owned),
         workdir: workdir.map(Path::to_path_buf),
-        expected_execute_mode,
     };
-
-    // Ensure application-level readiness via DaemonInfo before sending a normal DSL command
-    // (covers mid-startup bound velod, concurrent cold starts, auto-start, and legacy fallback).
-    if auto_start
-        && daemon::supports_auto_start(environment)
-        && !is_offline_incomplete_input(expression)
-    {
-        daemon::ensure_ready_for_command(environment).await?;
-    }
+    let wire_request = match guarded_mode {
+        Some(expected_live) => IpcRequest::GuardedCommand(GuardedCommandRequest {
+            guarded_command: request,
+            expected_execute_mode: expected_live,
+        }),
+        None => IpcRequest::Command(request),
+    };
 
     let mut stream = connect(endpoint).await.map_err(|error| {
         io::Error::new(error.kind(), format!("could not connect to velod: {error}"))
     })?;
 
-    timeout(command_timeout, async {
-        write_frame(&mut stream, &request).await?;
-        read_frame(&mut stream).await?.ok_or_else(|| {
-            io::Error::new(
+    let reply: Reply = timeout(command_timeout, async {
+        write_frame(&mut stream, &wire_request).await?;
+        let frame: Option<Reply> = read_frame(&mut stream).await?;
+        frame.ok_or_else(|| {
+            Box::<dyn Error>::from(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "velod closed the connection without a reply",
-            )
-            .into()
+            ))
         })
     })
     .await
@@ -1429,7 +1497,24 @@ async fn send_command_on_endpoint(
                 command_timeout.as_secs()
             ),
         )
-    })?
+    })??;
+
+    if guarded_mode.is_some()
+        && let Reply::CommandError { ref error } = reply
+        && matches!(
+            error.code.as_str(),
+            "invalid_frame" | "invalid_request" | "unsupported_protocol_version"
+        )
+    {
+        return Ok(Reply::CommandError {
+            error: CommandError::new(
+                "incompatible_daemon_version",
+                "Running velod is an older version that does not support guarded interactive dispatch; stop and restart velod with the matching binary.",
+            ),
+        });
+    }
+
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -1757,6 +1842,37 @@ mod tests {
             assert!(!paper_connected, "{code} must never flip paper");
         }
 
+        // Read-only / disconnected error codes must flip a stale `:LIVE` prompt back to `:ro`.
+        for code in [
+            "mode_changed_to_readonly",
+            "account_not_connected",
+            "unconfigured_account",
+            "mainnet_account_not_configured",
+            "testnet_account_not_configured",
+            "account_not_configured",
+            "mainnet_execution_required",
+            "execution_required",
+        ] {
+            let err = CommandError::new(code, "mode is read-only");
+            let mut mainnet_connected = true;
+            sync_live_connected_from_error(Environment::Mainnet, &err, &mut mainnet_connected);
+            assert!(
+                !mainnet_connected,
+                "{code} must flip mainnet prompt from LIVE back to ro"
+            );
+            assert_eq!(
+                format_prompt(Environment::Mainnet, mainnet_connected, None),
+                "velo[mainnet:ro]> "
+            );
+
+            let mut testnet_connected = true;
+            sync_live_connected_from_error(Environment::Testnet, &err, &mut testnet_connected);
+            assert!(
+                !testnet_connected,
+                "{code} must flip testnet prompt from LIVE back to ro"
+            );
+        }
+
         // Unrelated errors leave `live_connected` unchanged.
         let other = CommandError::new("transition_in_progress", "busy");
         let mut unchanged = false;
@@ -1817,9 +1933,9 @@ mod tests {
                         },
                     },
                     IpcRequest::Control(ControlRequest::Shutdown) => Reply::ShutdownAck,
-                    IpcRequest::Command(cmd) => {
-                        let compiled = compile(&cmd.expression).unwrap();
-                        if cmd.expected_execute_mode == Some(false) && live_now {
+                    IpcRequest::GuardedCommand(guarded) => {
+                        let compiled = compile(&guarded.guarded_command.expression).unwrap();
+                        if !guarded.expected_execute_mode && live_now {
                             Reply::CommandError {
                                 error: CommandError::new(
                                     "mode_changed_to_live",
@@ -1840,6 +1956,22 @@ mod tests {
                                     exchange: None,
                                 },
                             }
+                        }
+                    }
+                    IpcRequest::Command(cmd) => {
+                        let compiled = compile(&cmd.expression).unwrap();
+                        if live_now && compiled.action.creates_order() {
+                            server_orders.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Reply::CommandResult {
+                            simulated: false,
+                            result: CommandResult {
+                                command: compiled,
+                                limit: None,
+                                quote: None,
+                                market_estimate: None,
+                                exchange: None,
+                            },
                         }
                     }
                 };
@@ -1917,14 +2049,31 @@ mod tests {
         .unwrap();
         assert_eq!(dispatched_live_orders.load(Ordering::Acquire), 1);
 
-        // 5. Client B runs `disconnect` -> Client A's prompt refreshes back to `mainnet:ro`.
+        // 5. Client B runs `disconnect` while Client A still shows `:LIVE` -> submitting `halt`
+        //    under stale `:LIVE` prompt is rejected with `mode_changed_to_readonly` (never `velo: ok`),
+        //    and Client A's prompt immediately flips back to `mainnet:ro`.
         daemon_live.store(false, Ordering::Release);
-        refresh_live_execution_mode_on_endpoint(
+        let stale_live_mode = Some(live_connected);
+        let stale_live_err = execute_on_endpoint(
             &endpoint,
+            false,
             Environment::Mainnet,
+            &mut instrument,
             &mut live_connected,
+            None,
+            stale_live_mode,
+            None,
+            "halt",
+            &mut out,
         )
-        .await;
+        .await
+        .unwrap_err();
+        assert!(
+            stale_live_err
+                .to_string()
+                .contains("mode_changed_to_readonly"),
+            "expected mode_changed_to_readonly for stale LIVE halt after disconnect, got: {stale_live_err}"
+        );
         assert!(!live_connected);
         assert_eq!(
             format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
@@ -1987,7 +2136,7 @@ mod tests {
                         };
                         let _ = write_frame(&mut stream, &reply).await;
                     }
-                    IpcRequest::Command(_) => {
+                    IpcRequest::Command(_) | IpcRequest::GuardedCommand(_) => {
                         // Flip daemon execution mode right before stalling past the client timeout,
                         // simulating an ambiguous `connect` timeout whose transition actually succeeded.
                         server_live.store(true, Ordering::Release);
@@ -2104,6 +2253,25 @@ mod tests {
                             })),
                         },
                     },
+                    IpcRequest::GuardedCommand(guarded) => Reply::CommandResult {
+                        simulated: false,
+                        result: CommandResult {
+                            command: compile(&guarded.guarded_command.expression).unwrap(),
+                            limit: None,
+                            quote: None,
+                            market_estimate: None,
+                            exchange: Some(ExchangeResult::RecoveryStatus(RecoveryStatus {
+                                state: RecoveryState::WaitingForReconciliation,
+                                pending_count: 0,
+                                native_unconfirmed_count: 0,
+                                account_configured: true,
+                                // Venue WS transport is temporarily disconnected while daemon mode is LIVE!
+                                execution_connected: false,
+                                last_error: Some("temporary venue WS outage".into()),
+                                db: None,
+                            })),
+                        },
+                    },
                     IpcRequest::Control(ControlRequest::Shutdown) => Reply::ShutdownAck,
                 };
                 let _ = write_frame(&mut stream, &reply).await;
@@ -2142,6 +2310,303 @@ mod tests {
             format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
             "velo[mainnet:LIVE]> "
         );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repl_mixed_version_legacy_70_endpoint_swap_and_no_daemon_info_never_dispatch_live_order()
+     {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        };
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{CommandResult, ControlRequest, DaemonInfo},
+        };
+
+        // Exact pre-UX-1 7.0 `velod` request deserialization mirror: tries `ControlRequest`
+        // (`{"control": "daemon_info" | "shutdown"}`), then `Request` (top-level `expression`,
+        // silently ignoring unknown fields), and rejects everything else with `invalid_frame`.
+        enum Legacy70IpcRequest {
+            Control(ControlRequest),
+            Command(Request),
+        }
+
+        // Server behavior modes:
+        // 0 = RO DaemonInfo (initial)
+        // 1 = Legacy 7.0 `--execute` DaemonInfo (execute_enabled = true, new PID)
+        // 2 = TOCTOU swap: first DaemonInfo returns RO, immediately flips to mode 1 before command
+        // 3 = Legacy pre-DaemonInfo daemon (returns `invalid_frame` on DaemonInfo -> LegacyReady)
+        let mode = Arc::new(AtomicU8::new(0));
+        let pid = Arc::new(AtomicU32::new(1001));
+        let legacy_dispatches = Arc::new(AtomicUsize::new(0));
+        let legacy_parse_rejections = Arc::new(AtomicUsize::new(0));
+
+        let ns = format!("cli-mixed-v70-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Mainnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let s_mode = Arc::clone(&mode);
+        let s_pid = Arc::clone(&pid);
+        let s_dispatches = Arc::clone(&legacy_dispatches);
+        let s_rejections = Arc::clone(&legacy_parse_rejections);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let parsed = match read_frame::<_, serde_json::Value>(&mut stream).await {
+                    Ok(Some(val)) => {
+                        if let Ok(ctrl) = serde_json::from_value::<ControlRequest>(val.clone()) {
+                            Ok(Some(Legacy70IpcRequest::Control(ctrl)))
+                        } else if let Ok(cmd) = serde_json::from_value::<Request>(val) {
+                            Ok(Some(Legacy70IpcRequest::Command(cmd)))
+                        } else {
+                            Err(())
+                        }
+                    }
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(()),
+                };
+                let cur_mode = s_mode.load(Ordering::Acquire);
+                let reply = match parsed {
+                    Ok(Some(Legacy70IpcRequest::Control(ControlRequest::DaemonInfo))) => {
+                        match cur_mode {
+                            0 => Reply::DaemonInfo {
+                                info: DaemonInfo {
+                                    pid: s_pid.load(Ordering::Acquire),
+                                    environment: Environment::Mainnet,
+                                    execute_enabled: false,
+                                    offline: false,
+                                    book_feed: "l2Book".into(),
+                                    log_path: None,
+                                    max_order_notional: None,
+                                    max_market_exposure: None,
+                                    max_order_submit_rate: None,
+                                    max_order_modify_rate: None,
+                                    ws_action_inflight: Some(24),
+                                    db_health: None,
+                                },
+                            },
+                            1 => Reply::DaemonInfo {
+                                info: DaemonInfo {
+                                    pid: s_pid.load(Ordering::Acquire),
+                                    environment: Environment::Mainnet,
+                                    execute_enabled: true,
+                                    offline: false,
+                                    book_feed: "l2Book".into(),
+                                    log_path: None,
+                                    max_order_notional: None,
+                                    max_market_exposure: None,
+                                    max_order_submit_rate: None,
+                                    max_order_modify_rate: None,
+                                    ws_action_inflight: Some(24),
+                                    db_health: None,
+                                },
+                            },
+                            2 => {
+                                // Simulate TOCTOU: return RO on this last probe, then swap
+                                // endpoint to legacy 7.0 `--execute` before command delivery!
+                                s_mode.store(1, Ordering::Release);
+                                s_pid.store(2002, Ordering::Release);
+                                Reply::DaemonInfo {
+                                    info: DaemonInfo {
+                                        pid: 1001,
+                                        environment: Environment::Mainnet,
+                                        execute_enabled: false,
+                                        offline: false,
+                                        book_feed: "l2Book".into(),
+                                        log_path: None,
+                                        max_order_notional: None,
+                                        max_market_exposure: None,
+                                        max_order_submit_rate: None,
+                                        max_order_modify_rate: None,
+                                        ws_action_inflight: Some(24),
+                                        db_health: None,
+                                    },
+                                }
+                            }
+                            _ => Reply::CommandError {
+                                error: CommandError::new(
+                                    "invalid_frame",
+                                    "IPC frame payload is malformed",
+                                ),
+                            },
+                        }
+                    }
+                    Ok(Some(Legacy70IpcRequest::Control(ControlRequest::Shutdown))) => {
+                        Reply::ShutdownAck
+                    }
+                    Ok(Some(Legacy70IpcRequest::Command(cmd))) => {
+                        s_dispatches.fetch_add(1, Ordering::AcqRel);
+                        Reply::CommandResult {
+                            simulated: false,
+                            result: CommandResult {
+                                command: compile(&cmd.expression).unwrap(),
+                                limit: None,
+                                quote: None,
+                                market_estimate: None,
+                                exchange: None,
+                            },
+                        }
+                    }
+                    Err(_) => {
+                        s_rejections.fetch_add(1, Ordering::AcqRel);
+                        Reply::CommandError {
+                            error: CommandError::new(
+                                "invalid_frame",
+                                "IPC frame payload is malformed",
+                            ),
+                        }
+                    }
+                    Ok(None) => continue,
+                };
+                let _ = write_frame(&mut stream, &reply).await;
+            }
+        });
+
+        let mut instrument = None;
+        let mut live_connected = false;
+        let mut out = Vec::new();
+
+        // Initial prompt on RO endpoint.
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, None),
+            "velo[mainnet:ro]> "
+        );
+
+        // Case A: Endpoint restarted with legacy 7.0 `velod --execute` (new PID, execute_enabled=true).
+        // Readiness probe sees LIVE and blocks BEFORE sending any command!
+        mode.store(1, Ordering::Release);
+        pid.store(2001, Ordering::Release);
+        let err_a = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            Some(false),
+            None,
+            "limit buy 0.01 at 50000 for BTC",
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_a.to_string().contains("mode_changed_to_live"),
+            "Case A expected mode_changed_to_live, got: {err_a}"
+        );
+        assert_eq!(
+            legacy_dispatches.load(Ordering::Acquire),
+            0,
+            "Case A must dispatch zero commands to legacy 7.0 --execute daemon"
+        );
+        assert!(live_connected, "Case A must refresh prompt state to LIVE");
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, None),
+            "velo[mainnet:LIVE]> "
+        );
+
+        // Case B: TOCTOU swap BETWEEN last RO `daemon_info` probe and command delivery to legacy 7.0.
+        // Guarded wire shape fails deserialization on legacy 7.0 BEFORE dispatch!
+        live_connected = false;
+        mode.store(2, Ordering::Release);
+        let err_b = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            Some(false),
+            None,
+            "limit buy 0.01 at 50000 for BTC",
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_b.to_string().contains("incompatible_daemon_version"),
+            "Case B expected incompatible_daemon_version, got: {err_b}"
+        );
+        assert_eq!(
+            legacy_dispatches.load(Ordering::Acquire),
+            0,
+            "Case B TOCTOU swap must execute ZERO orders on legacy 7.0 daemon"
+        );
+        assert_eq!(
+            legacy_parse_rejections.load(Ordering::Acquire),
+            1,
+            "Case B legacy 7.0 parser must reject GuardedCommand at deserialization"
+        );
+        assert!(
+            live_connected,
+            "Case B must reconcile prompt from DaemonInfo after guarded rejection"
+        );
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, None),
+            "velo[mainnet:LIVE]> "
+        );
+
+        // Case C: Legacy daemon with NO usable `DaemonInfo` (`LegacyReady`).
+        // Prompt stays `:ro`, REPL still sends `GuardedCommand`, legacy 7.0 rejects before dispatch!
+        mode.store(3, Ordering::Release);
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert!(
+            !live_connected,
+            "LegacyReady without DaemonInfo must never display LIVE"
+        );
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, None),
+            "velo[mainnet:ro]> "
+        );
+        let err_c = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            Some(false),
+            None,
+            "limit buy 0.01 at 50000 for BTC",
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_c.to_string().contains("incompatible_daemon_version"),
+            "Case C expected incompatible_daemon_version, got: {err_c}"
+        );
+        assert_eq!(
+            legacy_dispatches.load(Ordering::Acquire),
+            0,
+            "Case C LegacyReady daemon must execute ZERO orders"
+        );
+        assert_eq!(legacy_parse_rejections.load(Ordering::Acquire), 2);
+        assert!(!live_connected);
 
         let _ = stop_tx.send(());
         server.await.unwrap();

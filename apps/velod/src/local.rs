@@ -817,7 +817,7 @@ async fn serve(
         request = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream)) => request,
     };
 
-    let request = match request {
+    let (request, expected_execute_mode) = match request {
         Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
             let reply = Reply::DaemonInfo {
                 info: effective_daemon_info(daemon_info, backend),
@@ -832,7 +832,10 @@ async fn serve(
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
             return;
         }
-        Ok(Ok(Some(IpcRequest::Command(request)))) => request,
+        Ok(Ok(Some(IpcRequest::GuardedCommand(guarded)))) => {
+            (guarded.guarded_command, Some(guarded.expected_execute_mode))
+        }
+        Ok(Ok(Some(IpcRequest::Command(request)))) => (request, None),
         Ok(Err(error)) => {
             let reply = Reply::CommandError {
                 error: frame_error(error),
@@ -867,6 +870,7 @@ async fn serve(
 
     let mut reply = match dispatch_request(
         request,
+        expected_execute_mode,
         environment,
         backend,
         supervisor,
@@ -946,23 +950,36 @@ fn mode_changed_to_live_error() -> CommandError {
     )
 }
 
+fn mode_changed_to_readonly_error() -> CommandError {
+    CommandError::new(
+        "mode_changed_to_readonly",
+        "Daemon mode changed to read-only in another session; prompt refreshed. Run `connect` to re-enable live execution.",
+    )
+}
+
 fn check_stale_execute_mode(
     expected_execute_mode: Option<bool>,
     environment: Environment,
     backend: &LocalBackend,
     action: &Action,
 ) -> Result<(), CommandError> {
-    if expected_execute_mode != Some(false)
-        || !matches!(environment, Environment::Testnet | Environment::Mainnet)
+    let Some(expected_live) = expected_execute_mode else {
+        return Ok(());
+    };
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet)
         || is_mode_guard_exempt_action(action)
     {
         return Ok(());
     }
     if let LocalBackend::Live { state, .. } = backend
         && let LiveSlotState::Ready(slot) = &*state.borrow()
-        && slot.execute_enabled
     {
-        return Err(mode_changed_to_live_error());
+        if !expected_live && slot.execute_enabled {
+            return Err(mode_changed_to_live_error());
+        }
+        if expected_live && !slot.execute_enabled {
+            return Err(mode_changed_to_readonly_error());
+        }
     }
     Ok(())
 }
@@ -1023,6 +1040,7 @@ fn limit_cancel_batch_reply(reply: &mut Reply) {
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     request: Request,
+    expected_execute_mode: Option<bool>,
     environment: Environment,
     backend: &LocalBackend,
     supervisor: &VeloStrategySupervisor,
@@ -1146,7 +1164,7 @@ async fn dispatch_request(
 
     // 2. Fail-closed stale-RO prompt guard before dispatching live-mutating commands.
     check_stale_execute_mode(
-        request.expected_execute_mode,
+        expected_execute_mode,
         environment,
         backend,
         &result.command.action,
@@ -1261,13 +1279,16 @@ async fn dispatch_request(
             };
             if environment != Environment::Paper && !slot.execute_enabled {
                 // Read-only live market data mode (prior to `connect` or after `disconnect`)
-                let simulated = environment != Environment::Mainnet;
-                let res =
-                    dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
-                        .await?;
-                return Ok((simulated, res));
+                if expected_execute_mode == Some(true)
+                    && matches!(environment, Environment::Testnet | Environment::Mainnet)
+                    && !is_mode_guard_exempt_action(&result.command.action)
+                {
+                    return Err(mode_changed_to_readonly_error());
+                }
+                return dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
+                    .await;
             }
-            if request.expected_execute_mode == Some(false)
+            if expected_execute_mode == Some(false)
                 && matches!(environment, Environment::Testnet | Environment::Mainnet)
                 && slot.execute_enabled
                 && !is_mode_guard_exempt_action(&result.command.action)
@@ -1296,12 +1317,13 @@ async fn dispatch_readonly_live(
     result: CommandResult,
     environment: Environment,
     instrument_query: Option<&str>,
-) -> Result<CommandResult, CommandError> {
+) -> Result<(bool, CommandResult), CommandError> {
     match &result.command.action {
         Action::Use { .. } => {
-            return ctx
+            let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
-                .await;
+                .await?;
+            return Ok((false, res));
         }
         Action::Query { target, .. }
             if matches!(target.as_str(), "instrument" | "instruments" | "quote") =>
@@ -1309,22 +1331,76 @@ async fn dispatch_readonly_live(
             if target != "instruments" && instrument_query.is_none() {
                 return Err(instrument_required());
             }
-            return ctx
+            let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
-                .await;
+                .await?;
+            return Ok((false, res));
         }
-        _ => {}
+        Action::Query { .. } => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "query account or execution state",
+            ));
+        }
+        Action::Halt | Action::Resume => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "manage account trading risk",
+            ));
+        }
+        Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. } => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "change margin settings",
+            ));
+        }
+        Action::Cancel { .. }
+        | Action::CancelAll
+        | Action::CancelTwap { .. }
+        | Action::ResolveTwap { .. }
+        | Action::Amend { .. }
+        | Action::Protect { .. }
+        | Action::Close { .. }
+        | Action::CloseAll
+        | Action::Nuke { .. } => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "manage live orders or positions",
+            ));
+        }
+        Action::Limit { .. } | Action::Market { .. } => {
+            let plain = result.command.condition.is_none()
+                && !result.command.reduce_only
+                && !result.command.edge;
+            if !plain {
+                return Err(crate::command::unconfigured_account(
+                    environment,
+                    "submit live orders",
+                ));
+            }
+            let inst = match instrument_query {
+                Some(q) => ctx.resolve_instrument(q)?,
+                None => return Err(instrument_required()),
+            };
+            let quote = ctx.query_quote(&inst).await.ok();
+            let evaluated = crate::command::evaluate_compiled(result, environment, &inst, quote)?;
+            if evaluated.limit.is_some() || evaluated.market_estimate.is_some() {
+                // Always mark read-only order previews as `simulated = true` (including mainnet)
+                // so the CLI renders `ok (simulated)` rather than `velo: ok`.
+                return Ok((true, evaluated));
+            }
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "submit live orders",
+            ));
+        }
+        _ => {
+            return Err(crate::command::unconfigured_account(
+                environment,
+                "submit live orders",
+            ));
+        }
     }
-
-    let inst = match instrument_query {
-        Some(q) => ctx.resolve_instrument(q)?,
-        None if requires_explicit_instrument(&result.command) => {
-            return Err(instrument_required());
-        }
-        None => InstrumentAny::CryptoPerpetual(crate::command::instrument()?),
-    };
-    let quote = ctx.query_quote(&inst).await.ok();
-    crate::command::evaluate_compiled(result, environment, &inst, quote)
 }
 
 fn dispatch_offline(

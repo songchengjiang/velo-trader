@@ -36,7 +36,6 @@ fn replay_request(expression: impl Into<String>) -> Request {
         expression: expression.into(),
         instrument: None,
         workdir: None,
-        expected_execute_mode: None,
     }
 }
 
@@ -185,6 +184,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 async move {
                     dispatch_request(
                         replay_request(expression),
+                        None,
                         environment,
                         backend_ref,
                         supervisor_ref,
@@ -817,18 +817,22 @@ mod hot_swap_tests {
         expr: &str,
         expected_execute_mode: Option<bool>,
     ) -> Reply {
+        use velo_command::protocol::GuardedCommandRequest;
+
         let mut client = connect(endpoint).await.unwrap();
-        write_frame(
-            &mut client,
-            &Request {
-                expression: expr.to_owned(),
-                instrument: None,
-                workdir: None,
-                expected_execute_mode,
-            },
-        )
-        .await
-        .unwrap();
+        let req = Request {
+            expression: expr.to_owned(),
+            instrument: None,
+            workdir: None,
+        };
+        let wire = match expected_execute_mode {
+            Some(expected) => IpcRequest::GuardedCommand(GuardedCommandRequest {
+                guarded_command: req,
+                expected_execute_mode: expected,
+            }),
+            None => IpcRequest::Command(req),
+        };
+        write_frame(&mut client, &wire).await.unwrap();
         timeout(Duration::from_secs(10), read_frame::<_, Reply>(&mut client))
             .await
             .unwrap()
@@ -951,6 +955,7 @@ mod hot_swap_tests {
                     for expr in ["connect", "disconnect"] {
                         let err = dispatch_request(
                             replay_request(expr),
+                            None,
                             env,
                             &backend,
                             &supervisor,
@@ -1303,6 +1308,7 @@ mod hot_swap_tests {
                 let _permit = permits.try_acquire().unwrap();
                 let err = dispatch_request(
                     replay_request("connect"),
+                    None,
                     Environment::Testnet,
                     &backend,
                     &supervisor,
@@ -2566,5 +2572,204 @@ mod hot_swap_tests {
                 .unwrap();
             hot_swap.shutdown_active_host().await.unwrap();
         }));
+    }
+
+    #[test]
+    fn hot_swap_readonly_and_post_disconnect_reject_live_mutations_and_mark_previews_simulated() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for env in [Environment::Mainnet, Environment::Testnet] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local = LocalSet::new();
+            rt.block_on(local.run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let db_path = dir.path().join(format!("velo-{env}-ro-reject.sqlite3"));
+                let registry = Arc::new(VenueRegistry::with_defaults());
+                let controls = Arc::new(TestFactoryControls::default());
+                let presets = LiveConnectionPresets {
+                    max_market_exposure: None,
+                    ..default_presets()
+                };
+                let factory = Box::new(TestLiveHostFactory {
+                    registry: Arc::clone(&registry),
+                    db_path: db_path.clone(),
+                    controls: Arc::clone(&controls),
+                });
+
+                let initial_host = factory
+                    .build_host(LiveHostBuildRequest {
+                        environment: env,
+                        connect_execution: false,
+                        credentials: None,
+                        preopened_intent_db: None,
+                        ws_action_inflight: presets.ws_action_inflight,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        clear_risk_limits: false,
+                        defer_risk_limit_commit: false,
+                        max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                        max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                        book_feed: presets.book_feed,
+                    })
+                    .unwrap();
+                let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (initial_ctx, mut initial_hosted) =
+                    initial_host.spawn_hosted(Some(exit_tx.clone()));
+                initial_hosted
+                    .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                initial_hosted.arm_unexpected_exit();
+
+                let shared_state =
+                    new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+                let hot_swap = Rc::new(LiveHotSwapController::new(
+                    env,
+                    presets.clone(),
+                    factory,
+                    Rc::clone(&shared_state),
+                    initial_hosted,
+                    Some(exit_tx),
+                ));
+
+                let endpoint = Endpoint::with_namespace(env, &next_ns("ro-reject")).unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(env, &presets);
+
+                let server = tokio::task::spawn_local({
+                    let backend = LocalBackend::Live {
+                        state: Rc::clone(&shared_state),
+                        hot_swap: Some(Rc::clone(&hot_swap)),
+                    };
+                    async move {
+                        run_with_node_exit(
+                            &mut listener,
+                            env,
+                            std::future::pending(),
+                            backend,
+                            reports,
+                            daemon_info,
+                            Some(exit_rx),
+                        )
+                        .await
+                    }
+                });
+
+                let expected_unconfigured = match env {
+                    Environment::Mainnet => "mainnet_account_not_configured",
+                    _ => "testnet_account_not_configured",
+                };
+
+                // 1. Connect, then another client disconnects back to read-only.
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                    panic!("{env}: expected connect ok");
+                };
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "disconnect").await
+                else {
+                    panic!("{env}: expected disconnect ok");
+                };
+                // Allow fixture quotes to populate cache so market previews can compute on testnet.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+
+                // 2. Stale `:LIVE` client (`expected_execute_mode = Some(true)`) submitting `halt`
+                //    or even a previewable `limit` MUST be rejected with `mode_changed_to_readonly`.
+                for expr in ["halt", "limit buy 0.01 at 50000 for BTC"] {
+                    let Reply::CommandError { error } =
+                        send_ipc_cmd_with_mode(&endpoint, expr, Some(true)).await
+                    else {
+                        panic!(
+                            "{env}: expected mode_changed_to_readonly for stale LIVE `{expr}` after disconnect"
+                        );
+                    };
+                    assert_eq!(error.code, "mode_changed_to_readonly", "{env} {expr}");
+                }
+
+                // 3. Unqualified (`None`) or RO (`Some(false)`) live account / risk / order /
+                //    emergency / algo mutations and non-public queries MUST fail closed (never ok).
+                for expr in [
+                    "halt",
+                    "resume",
+                    "cancel all",
+                    "nuke",
+                    "query risk",
+                    "query pending",
+                    "query status",
+                    "close all",
+                    "stop sell 0.01 at 49000 for BTC",
+                    "limit buy 10% at 50000 for BTC",
+                    "limit buy 0.01 at 50000 reduce for BTC",
+                ] {
+                    let reply = send_ipc_cmd(&endpoint, expr).await;
+                    let Reply::CommandError { error } = reply else {
+                        panic!("{env}: read-only `{expr}` must fail closed, got {reply:?}");
+                    };
+                    assert_eq!(error.code, expected_unconfigured, "{env} `{expr}`: {error}");
+                }
+
+                // 4. Plain `limit` preview succeeds with `simulated = true` on BOTH mainnet & testnet!
+                let limit_reply =
+                    send_ipc_cmd_with_mode(&endpoint, "limit buy 0.01 at 50000 for BTC", Some(false))
+                        .await;
+                let Reply::CommandResult { simulated, result } = limit_reply else {
+                    panic!("{env}: expected read-only limit preview, got {limit_reply:?}");
+                };
+                assert!(
+                    simulated,
+                    "{env}: read-only limit preview must always return simulated=true"
+                );
+                assert!(
+                    result.limit.is_some(),
+                    "{env}: read-only limit preview must include LimitResult"
+                );
+
+                // 5. Plain `market` preview succeeds with `simulated = true` on testnet, and fails
+                //    closed with `mainnet_account_not_configured` on mainnet (no silent empty ok).
+                let market_reply = send_ipc_cmd(&endpoint, "buy 0.01 for BTC").await;
+                if env == Environment::Testnet {
+                    let Reply::CommandResult { simulated, result } = market_reply else {
+                        panic!("testnet: expected read-only market preview, got {market_reply:?}");
+                    };
+                    assert!(simulated, "testnet market preview must return simulated=true");
+                    assert!(
+                        result.market_estimate.is_some(),
+                        "testnet market preview must include MarketEstimate"
+                    );
+                } else {
+                    let Reply::CommandError { error } = market_reply else {
+                        panic!("mainnet: read-only market must fail closed, got {market_reply:?}");
+                    };
+                    assert_eq!(error.code, "mainnet_account_not_configured");
+                }
+
+                // 6. Reconnect cleanly and verify prior rejected `halt` did NOT pause the account!
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                    panic!("{env}: expected reconnect ok");
+                };
+                {
+                    let LiveSlotState::Ready(slot) = &*shared_state.borrow() else {
+                        panic!("{env}: expected Ready");
+                    };
+                    assert!(
+                        !slot.ctx.risk_gate.status().paused,
+                        "{env}: rejected read-only halt must leave reconnected account unpaused"
+                    );
+                }
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+            }));
+        }
     }
 }

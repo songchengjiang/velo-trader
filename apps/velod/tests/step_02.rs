@@ -133,7 +133,11 @@ async fn accept_mock_command(
                 };
                 write_frame(&mut stream, &reply).await.unwrap();
             }
-            IpcRequest::Command(request) => return (stream, request),
+            IpcRequest::Command(request)
+            | IpcRequest::GuardedCommand(velo_command::protocol::GuardedCommandRequest {
+                guarded_command: request,
+                ..
+            }) => return (stream, request),
             IpcRequest::Control(other) => panic!("unexpected control request in mock: {other:?}"),
         }
     }
@@ -1966,7 +1970,6 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
         expression: format!("query {target}"),
         instrument: Some("BTC".into()),
         workdir: None,
-        expected_execute_mode: None,
     };
 
     timeout(WAIT, async {
@@ -1989,7 +1992,6 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
                 expression: LIMIT.into(),
                 instrument: Some("BTC".into()),
                 workdir: None,
-                expected_execute_mode: None,
             },
         )
         .await
@@ -2048,7 +2050,6 @@ async fn malformed_frames_do_not_interrupt_following_commands() {
                 expression: LIMIT.into(),
                 instrument: Some("BTC".into()),
                 workdir: None,
-                expected_execute_mode: None,
             },
         )
         .await

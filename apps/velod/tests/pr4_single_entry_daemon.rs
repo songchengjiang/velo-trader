@@ -819,7 +819,6 @@ async fn shutdown_under_concurrent_active_connections_completes_without_deadlock
             expression: "query instruments".into(),
             instrument: None,
             workdir: None,
-            expected_execute_mode: None,
         },
     )
     .await
