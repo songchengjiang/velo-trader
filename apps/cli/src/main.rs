@@ -10,7 +10,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, ExitStatus},
     sync::mpsc,
     thread,
     time::Duration,
@@ -114,20 +114,8 @@ fn try_backtest_passthrough(
     match args.next() {
         Some(sub) if sub == "run" => {
             let runner = resolve_velo_runner()?;
-            let status = Command::new(&runner)
-                .arg("run")
-                .args(args)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!("failed to execute {}: {err}", runner.display()),
-                    )
-                })?;
-            Ok(Some(status.code().unwrap_or(1)))
+            let status = backtest_runner::run(&runner, args)?;
+            Ok(Some(child_exit_code(status)))
         }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
@@ -141,6 +129,376 @@ fn try_backtest_passthrough(
             );
             Ok(Some(1))
         }
+    }
+}
+
+fn child_exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+#[cfg(windows)]
+mod backtest_runner {
+    use std::{
+        ffi::OsString,
+        io,
+        path::Path,
+        process::{Command, ExitStatus, Stdio},
+    };
+
+    use windows_sys::{
+        Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
+        core::BOOL,
+    };
+
+    unsafe extern "system" fn ignore_ctrl_c(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
+    }
+
+    struct CtrlCGuard {
+        installed: bool,
+    }
+
+    impl CtrlCGuard {
+        fn install() -> Self {
+            // SAFETY: `ignore_ctrl_c` matches `PHANDLER_ROUTINE` and touches no Rust state.
+            // Unlike `SetConsoleCtrlHandler(None, 1)`, a custom handler is not inherited by
+            // child processes, so `velo-runner` still receives `CTRL_C_EVENT` normally while
+            // `velo` stays alive to wait for and propagate `velo-runner`'s exit code.
+            let installed = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) } != 0;
+            Self { installed }
+        }
+    }
+
+    impl Drop for CtrlCGuard {
+        fn drop(&mut self) {
+            if self.installed {
+                // SAFETY: Removes the exact handler function installed by `CtrlCGuard::install`.
+                unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 0) };
+            }
+        }
+    }
+
+    pub(super) fn run(
+        runner: &Path,
+        args: impl Iterator<Item = OsString>,
+    ) -> io::Result<ExitStatus> {
+        let _ctrl_c_guard = CtrlCGuard::install();
+        let mut child = Command::new(runner)
+            .arg("run")
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to execute {}: {err}", runner.display()),
+                )
+            })?;
+        child.wait().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed waiting for {}: {err}", runner.display()),
+            )
+        })
+    }
+}
+
+#[cfg(unix)]
+mod backtest_runner {
+    use std::{
+        ffi::OsString,
+        io,
+        mem::{self, MaybeUninit},
+        os::unix::process::{CommandExt, ExitStatusExt},
+        path::Path,
+        process::{Command, ExitStatus, Stdio},
+        ptr,
+    };
+
+    // Minimal handler so Linux and macOS queue `SIGCHLD` for `sigwait` instead of discarding it
+    // as default-ignored.
+    extern "C" fn noop_sigchld(_: libc::c_int) {}
+
+    struct SigwaitGuard {
+        wait_set: libc::sigset_t,
+        old_mask: libc::sigset_t,
+        prev_sigchld: libc::sigaction,
+    }
+
+    impl SigwaitGuard {
+        fn install() -> io::Result<Self> {
+            let mut wait_set = single_signal_set(libc::SIGINT)?;
+            // SAFETY: `wait_set` is initialized and `SIGCHLD` is a valid signal number.
+            if unsafe { libc::sigaddset(&mut wait_set, libc::SIGCHLD) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut prev_sigchld = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: Zero-initializing `libc::sigaction` is valid across Unix platforms,
+            // including targets with extra platform fields such as `sa_restorer`.
+            let mut sigchld_action: libc::sigaction = unsafe { mem::zeroed() };
+            // SAFETY: `sigchld_action.sa_mask` points to valid `sigset_t` storage.
+            if unsafe { libc::sigemptyset(&mut sigchld_action.sa_mask) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            sigchld_action.sa_flags = libc::SA_RESTART;
+            sigchld_action.sa_sigaction = noop_sigchld as *const () as libc::sighandler_t;
+            // SAFETY: `sigchld_action` is fully initialized and `prev_sigchld` is writable.
+            if unsafe { libc::sigaction(libc::SIGCHLD, &sigchld_action, prev_sigchld.as_mut_ptr()) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `sigaction` succeeded and initialized `prev_sigchld`.
+            let prev_sigchld = unsafe { prev_sigchld.assume_init() };
+
+            let mut old_mask = MaybeUninit::<libc::sigset_t>::uninit();
+            // SAFETY: `wait_set` is initialized and `old_mask` is writable.
+            let rc =
+                unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &wait_set, old_mask.as_mut_ptr()) };
+            if rc != 0 {
+                // SAFETY: Restore `prev_sigchld` before propagating the error.
+                unsafe { libc::sigaction(libc::SIGCHLD, &prev_sigchld, ptr::null_mut()) };
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            // SAFETY: `pthread_sigmask` succeeded and initialized `old_mask`.
+            let old_mask = unsafe { old_mask.assume_init() };
+
+            Ok(Self {
+                wait_set,
+                old_mask,
+                prev_sigchld,
+            })
+        }
+    }
+
+    impl Drop for SigwaitGuard {
+        fn drop(&mut self) {
+            // Drain any pending `SIGINT` / `SIGCHLD` that arrived after reaping (or before spawn
+            // failure) so restoring `old_mask` cannot terminate `velo` after capturing the
+            // runner's exit status.
+            drain_pending_signal(libc::SIGINT);
+            drain_pending_signal(libc::SIGCHLD);
+            // SAFETY: `prev_sigchld` was retrieved from `sigaction(SIGCHLD, ...)` in `install`.
+            unsafe { libc::sigaction(libc::SIGCHLD, &self.prev_sigchld, ptr::null_mut()) };
+            // SAFETY: `old_mask` was retrieved from `pthread_sigmask` in `install`.
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, ptr::null_mut()) };
+        }
+    }
+
+    fn single_signal_set(sig: libc::c_int) -> io::Result<libc::sigset_t> {
+        let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `set` points to valid `sigset_t` storage.
+        if unsafe { libc::sigemptyset(set.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `set` was initialized by `sigemptyset`.
+        let mut set = unsafe { set.assume_init() };
+        // SAFETY: `set` is initialized and `sig` is a valid signal number.
+        if unsafe { libc::sigaddset(&mut set, sig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(set)
+    }
+
+    fn drain_pending_signal(sig: libc::c_int) {
+        let Ok(single) = single_signal_set(sig) else {
+            return;
+        };
+        loop {
+            let mut pending = MaybeUninit::<libc::sigset_t>::uninit();
+            // SAFETY: `pending` points to writable `sigset_t` storage.
+            if unsafe { libc::sigpending(pending.as_mut_ptr()) } != 0 {
+                break;
+            }
+            // SAFETY: `sigpending` succeeded and initialized `pending`.
+            let pending = unsafe { pending.assume_init() };
+            // SAFETY: `pending` is initialized and `sig` is a valid signal number.
+            if unsafe { libc::sigismember(&pending, sig) } != 1 {
+                break;
+            }
+            let mut drained: libc::c_int = 0;
+            // SAFETY: `sig` is blocked on this single main thread and reported pending by
+            // `sigpending`, so `sigwait` consumes it immediately without blocking.
+            let rc = unsafe { libc::sigwait(&single, &mut drained) };
+            if rc != 0 && rc != libc::EINTR {
+                break;
+            }
+        }
+    }
+
+    fn spawn_and_wait_default(
+        runner: &Path,
+        args: impl Iterator<Item = OsString>,
+    ) -> io::Result<ExitStatus> {
+        let mut child = Command::new(runner)
+            .arg("run")
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to execute {}: {err}", runner.display()),
+                )
+            })?;
+        child.wait().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed waiting for {}: {err}", runner.display()),
+            )
+        })
+    }
+
+    pub(super) fn run(
+        runner: &Path,
+        args: impl Iterator<Item = OsString>,
+    ) -> io::Result<ExitStatus> {
+        let mut prev_sigint = MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: `prev_sigint` points to writable `sigaction` storage.
+        let sigint_ignored =
+            unsafe { libc::sigaction(libc::SIGINT, ptr::null(), prev_sigint.as_mut_ptr()) } == 0
+                && {
+                    // SAFETY: `sigaction` succeeded and initialized `prev_sigint`.
+                    let prev = unsafe { prev_sigint.assume_init() };
+                    (prev.sa_flags & libc::SA_SIGINFO) == 0 && prev.sa_sigaction == libc::SIG_IGN
+                };
+        if sigint_ignored {
+            return spawn_and_wait_default(runner, args);
+        }
+
+        let guard = SigwaitGuard::install()?;
+        let old_mask = guard.old_mask;
+
+        let mut cmd = Command::new(runner);
+        cmd.arg("run")
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        // SAFETY: `pthread_sigmask` is async-signal-safe per POSIX `signal-safety(7)` and
+        // restores the exact original signal mask in the child before `execve`; `SIGCHLD`
+        // resets to `SIG_DFL` automatically across `execve`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, ptr::null_mut());
+                if rc != 0 {
+                    return Err(io::Error::from_raw_os_error(rc));
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed to execute {}: {err}", runner.display()),
+            )
+        })?;
+        let pid = libc::pid_t::try_from(child.id()).map_err(|_| {
+            io::Error::other(format!(
+                "invalid child pid {} for {}",
+                child.id(),
+                runner.display()
+            ))
+        })?;
+        if pid <= 0 {
+            return Err(io::Error::other(format!(
+                "invalid child pid {pid} for {}",
+                runner.display()
+            )));
+        }
+
+        loop {
+            let mut raw_status: libc::c_int = 0;
+            // SAFETY: `pid > 0` is our unreaped child process and `raw_status` is writable.
+            let waited = unsafe { libc::waitpid(pid, &mut raw_status, libc::WNOHANG) };
+            if waited == pid {
+                return Ok(ExitStatus::from_raw(raw_status));
+            }
+            if waited < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("failed waiting for {}: {err}", runner.display()),
+                ));
+            }
+
+            // `waited == 0`: child is guaranteed unreaped (alive or zombie), so the kernel
+            // cannot recycle `pid` before our next `waitpid`. Forwarding `SIGINT` here in
+            // normal main-thread context eliminates both PID-reuse races and signal-handler
+            // `errno` hazards.
+            let mut sig: libc::c_int = 0;
+            // SAFETY: `guard.wait_set` contains only blocked signals `{SIGINT, SIGCHLD}` and
+            // `sig` is writable.
+            let rc = unsafe { libc::sigwait(&guard.wait_set, &mut sig) };
+            if rc == libc::EINTR {
+                continue;
+            }
+            if rc != 0 {
+                let err = io::Error::from_raw_os_error(rc);
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("failed waiting for {}: {err}", runner.display()),
+                ));
+            }
+            if sig == libc::SIGINT {
+                // SAFETY: `pid > 0` is guaranteed unreaped and this runs on the main thread.
+                unsafe { libc::kill(pid, libc::SIGINT) };
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod backtest_runner {
+    use std::{
+        ffi::OsString,
+        io,
+        path::Path,
+        process::{Command, ExitStatus, Stdio},
+    };
+
+    pub(super) fn run(
+        runner: &Path,
+        args: impl Iterator<Item = OsString>,
+    ) -> io::Result<ExitStatus> {
+        let mut child = Command::new(runner)
+            .arg("run")
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to execute {}: {err}", runner.display()),
+                )
+            })?;
+        child.wait().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed waiting for {}: {err}", runner.display()),
+            )
+        })
     }
 }
 
