@@ -1338,8 +1338,8 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
 
     let target_path = scratch.path().join("locked-target.sqlite3");
     let target_journal = capture_real_hot_journal_db(scratch.path(), account_id, &target_path);
-    let original_target_bytes = fs::read(&target_path).unwrap();
-    let original_journal_bytes = fs::read(&target_journal).unwrap();
+    #[cfg(not(windows))]
+    let _ = target_journal;
 
     // Sub-case A: Lock `<target>-journal` without `FILE_SHARE_DELETE` (allowing read-only staging
     // so `read_target_owner_epoch_strict` succeeds, then blocking `EvacuatedSidecars::evacuate`
@@ -1348,6 +1348,8 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x1;
+        let original_target_bytes = fs::read(&target_path).unwrap();
+        let original_journal_bytes = fs::read(&target_journal).unwrap();
 
         // A1: Allow reads (`FILE_SHARE_READ`) but deny delete/rename -> reaches pre-publish
         // sidecar evacuation and MUST fail closed with `db_restore_failed`, leaving target untouched.
@@ -1390,17 +1392,16 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     }
 
     // Sub-case B: `backup_to` targeting an existing backup whose `-journal` is locked.
-    let live_db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
-    let dest_backup = scratch.path().join("existing-backup.sqlite3");
-    let dest_journal = PathBuf::from(format!("{}-journal", dest_backup.display()));
-    live_db.backup_to(&dest_backup).unwrap();
-    fs::write(&dest_journal, b"locked-stale-backup-journal").unwrap();
-    let original_backup_bytes = fs::read(&dest_backup).unwrap();
-    let original_dest_journal_bytes = fs::read(&dest_journal).unwrap();
-
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        let live_db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
+        let dest_backup = scratch.path().join("existing-backup.sqlite3");
+        let dest_journal = PathBuf::from(format!("{}-journal", dest_backup.display()));
+        live_db.backup_to(&dest_backup).unwrap();
+        fs::write(&dest_journal, b"locked-stale-backup-journal").unwrap();
+        let original_backup_bytes = fs::read(&dest_backup).unwrap();
+        let original_dest_journal_bytes = fs::read(&dest_journal).unwrap();
         let locked_handle = fs::OpenOptions::new()
             .read(true)
             .write(true)
