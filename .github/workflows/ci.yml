@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Rust gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch locked dependencies and the native V8 archive
+        run: |
+          cargo fetch --locked
+          # Cargo fetch does not download the archive used by V8's build script.
+          v8_package=$(cargo pkgid --locked --offline -p v8)
+          v8_version=${v8_package##*@}
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          case "$host" in
+            *-pc-windows-msvc) archive="rusty_v8_release_${host}.lib.gz" ;;
+            *-apple-darwin|*-unknown-linux-gnu) archive="librusty_v8_release_${host}.a.gz" ;;
+            *) echo "Unsupported V8 host: $host" >&2; exit 1 ;;
+          esac
+          archive_path="$RUNNER_TEMP/$archive"
+          curl --fail --location --retry 3 --silent --show-error \
+            --output "$archive_path" \
+            "https://github.com/denoland/rusty_v8/releases/download/v${v8_version}/${archive}"
+          printf 'RUSTY_V8_ARCHIVE=%s\nCARGO_NET_OFFLINE=true\n' "$archive_path" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint all workspace targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check that the CLI and daemon do not depend on V8
+        run: |
+          for package in velo-cli velod; do
+            tree=$(cargo tree --locked --prefix none --color never -p "$package")
+            if [[ $tree =~ (^|$'\n')v8[[:blank:]]v[0-9] ]]; then
+              echo "::error::Unexpected v8 dependency in $package"
+              exit 1
+            fi
+            echo "$package has no v8 dependency"
+          done
+
+      - name: Build workspace binaries
+        run: cargo build --locked --workspace --bins
+
+      - name: Run offline tests
+        env:
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: localhost,127.0.0.1,::1
+          VELO_TESTNET_HTTP_URL: http://127.0.0.1:1
+          VELO_TESTNET_WS_URL: ws://127.0.0.1:1
+        run: |
+          cargo test --locked --offline \
+            -p smart-orders -p velo-command -p velo-replay -p velo-venues \
+            -p velo-engine -p velo-ts-runtime -p velo-cli
+          cargo test --locked --offline -p velo-runner \
+            --test headless_backtest --test strategy_wire_host
+          cargo test --locked --offline -p velod --lib --bins -- --test-threads=1
+
+          daemon_tests=(
+            --test step_01 --test step_02 --test step_03 --test step_06
+            --test t1_1_smart_orders --test t1_2_strategy_controls
+            --test pr4_single_entry_daemon --test live_shutdown_regression
+          )
+          if [[ -f apps/velod/tests/step_10.rs ]]; then
+            daemon_tests+=(--test step_10)
+          fi
+          cargo test --locked --offline -p velod "${daemon_tests[@]}" -- --test-threads=1
