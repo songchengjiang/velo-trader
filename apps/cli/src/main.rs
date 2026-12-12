@@ -37,6 +37,7 @@ const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
 const EXCHANGE_CLOSE_ALL_TIMEOUT: Duration = Duration::from_secs(40);
+const ACCOUNT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(40);
 const INCOMPLETE_INPUT: &str = "incomplete_input";
 const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
 const ALIAS_SAVE_HELP: &str = "  alias <name> <command>  Save a local command alias";
@@ -83,6 +84,26 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    let options = match Options::try_parse() {
+        Ok(options) => options,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                err.exit();
+            }
+            let raw_args: Vec<String> = env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if daemon::has_removed_execute_flag(raw_args.iter().map(String::as_str)) {
+                eprintln!("velo: {}", daemon::removed_execute_message(None));
+                return ExitCode::from(2);
+            }
+            err.exit();
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -93,7 +114,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(Options::parse())) {
+    match runtime.block_on(run(options)) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("velo: {error}");
@@ -533,6 +554,16 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         options.instrument.is_some() || options.workdir.is_some(),
         &options.command,
     ) {
+        Ok(Some(daemon::ControlCommand::Start(args))) => {
+            let detach = args.detach;
+            let info = daemon::run_start(args).await?;
+            if !detach && io::stdin().is_terminal() && io::stdout().is_terminal() {
+                return Ok(
+                    run_session(info.environment, None, None, Some(info.execute_enabled)).await?,
+                );
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         Ok(Some(control)) => return daemon::run_control(control).await,
         Ok(None) => {}
         Err(daemon::ControlParseOutcome::DisplayedHelp) => return Ok(ExitCode::SUCCESS),
@@ -582,11 +613,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             };
             instrument = Some(confirmed_instrument(result.exchange.as_ref())?.to_owned());
         }
-        Ok(run_session(environment, instrument, workdir).await?)
+        Ok(run_session(environment, instrument, workdir, None).await?)
     } else {
+        let mut live_connected = false;
         if let Some(watch) = execute(
             environment,
             &mut instrument,
+            &mut live_connected,
             workdir,
             &options.command.join(" "),
         )
@@ -652,24 +685,51 @@ impl SessionInput {
     }
 }
 
+pub(crate) fn format_prompt(
+    environment: Environment,
+    live_connected: bool,
+    instrument: Option<&str>,
+) -> String {
+    let env_tag = match environment {
+        Environment::Testnet | Environment::Mainnet => {
+            let mode = if live_connected { "LIVE" } else { "ro" };
+            format!("{environment}:{mode}")
+        }
+        Environment::Paper | Environment::Replay => environment.as_str().to_owned(),
+    };
+    match instrument {
+        Some(symbol) => format!("velo[{env_tag} {symbol}]> "),
+        None => format!("velo[{env_tag}]> "),
+    }
+}
+
 async fn run_session(
     environment: Environment,
     mut instrument: Option<String>,
     workdir: Option<&Path>,
+    initial_live_connected: Option<bool>,
 ) -> io::Result<ExitCode> {
     let interactive = io::stdin().is_terminal();
     let show_prompt = interactive && io::stdout().is_terminal();
+    let mut live_connected = match initial_live_connected {
+        Some(connected) => connected,
+        None if show_prompt
+            && matches!(environment, Environment::Testnet | Environment::Mainnet) =>
+        {
+            daemon::probe_daemon_info(environment)
+                .await
+                .is_some_and(|info| info.execute_enabled)
+        }
+        None => false,
+    };
     let mut interrupt = strategy_watch::interrupt()?;
     let mut input = SessionInput::new()?;
     let mut failed = false;
     loop {
         if show_prompt {
+            let prompt = format_prompt(environment, live_connected, instrument.as_deref());
             let mut stdout = io::stdout().lock();
-            if let Some(symbol) = &instrument {
-                write!(stdout, "velo[{symbol}]> ")?;
-            } else {
-                write!(stdout, "velo> ")?;
-            }
+            write!(stdout, "{prompt}")?;
             stdout.flush()?;
         }
         let line = tokio::select! {
@@ -687,7 +747,13 @@ async fn run_session(
                 let command = tokio::select! {
                     biased;
                     _ = interrupt.recv() => break,
-                    command = execute(environment, &mut instrument, workdir, expression) => command,
+                    command = execute(
+                        environment,
+                        &mut instrument,
+                        &mut live_connected,
+                        workdir,
+                        expression,
+                    ) => command,
                 };
                 let result = match command {
                     Ok(Some(watch)) => {
@@ -721,6 +787,7 @@ async fn run_session(
 async fn execute(
     environment: Environment,
     instrument: &mut Option<String>,
+    live_connected: &mut bool,
     workdir: Option<&Path>,
     expression: &str,
 ) -> Result<Option<WatchCommand>, Box<dyn Error>> {
@@ -859,6 +926,17 @@ async fn execute(
     if let Some(symbol) = next_instrument {
         *instrument = Some(symbol.to_owned());
     }
+    match result.exchange.as_ref() {
+        Some(ExchangeResult::AccountConnection(status)) => {
+            *live_connected = status.connected;
+        }
+        Some(ExchangeResult::RecoveryStatus(status))
+            if matches!(environment, Environment::Testnet | Environment::Mainnet) =>
+        {
+            *live_connected = status.execution_connected;
+        }
+        _ => {}
+    }
     Ok(None)
 }
 
@@ -969,14 +1047,16 @@ fn terminal_command_error(environment: Environment, mut error: CommandError) -> 
         match error.code.as_str() {
             "mainnet_execution_required" => {
                 error.code = "execution_required".into();
-                error.message = "Order and account commands require velod with --execute".into();
+                error.message =
+                    "Order and account commands require a live connection; run `connect` (or `velo --environment mainnet connect`)"
+                        .into();
             }
             "mainnet_account_not_configured" => error.code = "account_not_configured".into(),
             _ => {}
         }
         error.message = error
             .message
-            .replace("--environment mainnet ", "")
+            .replace("velod --environment mainnet ", "velod ")
             .replace("Hyperliquid mainnet ", "Hyperliquid ")
             .replace("Hyperliquid Mainnet ", "Hyperliquid ");
     }
@@ -1004,6 +1084,11 @@ fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
 fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut command = expression.split_whitespace();
     match command.next() {
+        Some(word)
+            if word.eq_ignore_ascii_case("connect") || word.eq_ignore_ascii_case("disconnect") =>
+        {
+            return ACCOUNT_CONNECTION_TIMEOUT;
+        }
         Some(word) if word.eq_ignore_ascii_case("handover") => {
             return HANDOVER_CLI_TIMEOUT;
         }
@@ -1020,6 +1105,7 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     }
     if let Ok(compiled) = compile(expression) {
         match compiled.action {
+            Action::Connect { .. } | Action::Disconnect => return ACCOUNT_CONNECTION_TIMEOUT,
             Action::CancelAll => return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5),
             Action::CustomStrategyCommand { .. }
             | Action::Strategy {
@@ -1153,7 +1239,11 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
         Some(name) => {
             let item = COMMAND_HELP
                 .iter()
-                .find(|item| item.name == name)
+                .find(|item| {
+                    item.name == name
+                        || (matches!(item.name, "connect" | "disconnect")
+                            && item.name.eq_ignore_ascii_case(name))
+                })
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -1403,13 +1493,13 @@ mod tests {
         for (code, message, expected) in [
             (
                 "mainnet_execution_required",
-                "Mainnet order and account commands require velod --environment mainnet --execute",
-                "execution_required: Order and account commands require velod with --execute",
+                "Mainnet order and account commands require connect",
+                "execution_required: Order and account commands require a live connection; run `connect` (or `velo --environment mainnet connect`)",
             ),
             (
                 "mainnet_account_not_configured",
-                "Start velod with --environment mainnet --execute to query the Hyperliquid account",
-                "account_not_configured: Start velod with --execute to query the Hyperliquid account",
+                "Run `connect` (or `velo --environment mainnet connect`) to query the Hyperliquid account",
+                "account_not_configured: Run `connect` (or `velo --environment mainnet connect`) to query the Hyperliquid account",
             ),
             (
                 "market_data_unavailable",
@@ -1425,13 +1515,81 @@ mod tests {
             Environment::Testnet,
             CommandError::new(
                 "execution_unavailable",
-                "Risk controls require velod --environment testnet --execute",
+                "Risk controls require `connect` (or `velo --environment testnet connect`)",
             ),
         );
         assert_eq!(
             error.to_string(),
-            "execution_unavailable: Risk controls require velod --environment testnet --execute"
+            "execution_unavailable: Risk controls require `connect` (or `velo --environment testnet connect`)"
         );
+    }
+
+    #[test]
+    fn repl_prompt_reflects_environment_mode_and_selected_instrument() {
+        assert_eq!(
+            format_prompt(Environment::Testnet, false, None),
+            "velo[testnet:ro]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Testnet, false, Some("BTC")),
+            "velo[testnet:ro BTC]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Testnet, true, None),
+            "velo[testnet:LIVE]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Testnet, true, Some("BTC")),
+            "velo[testnet:LIVE BTC]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Mainnet, false, None),
+            "velo[mainnet:ro]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Mainnet, true, Some("ETH")),
+            "velo[mainnet:LIVE ETH]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Paper, false, None),
+            "velo[paper]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Paper, true, Some("BTC")),
+            "velo[paper BTC]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Replay, false, None),
+            "velo[replay]> "
+        );
+        assert_eq!(
+            format_prompt(Environment::Replay, false, Some("BTC")),
+            "velo[replay BTC]> "
+        );
+    }
+
+    #[test]
+    fn connect_and_disconnect_receive_extended_hot_swap_timeout() {
+        for environment in [
+            Environment::Paper,
+            Environment::Testnet,
+            Environment::Mainnet,
+            Environment::Replay,
+        ] {
+            for expression in [
+                "connect",
+                "CONNECT ws-inflight 64",
+                "disconnect",
+                "DISCONNECT",
+            ] {
+                assert_eq!(
+                    command_timeout(environment, expression),
+                    ACCOUNT_CONNECTION_TIMEOUT,
+                    "{environment:?} {expression:?}"
+                );
+                assert!(ACCOUNT_CONNECTION_TIMEOUT >= Duration::from_secs(35));
+            }
+        }
     }
 
     #[test]

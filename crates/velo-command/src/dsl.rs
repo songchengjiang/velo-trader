@@ -82,6 +82,17 @@ pub enum Action {
     },
     Halt,
     Resume,
+    Connect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_order_notional: Option<Decimal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_market_exposure: Option<Decimal>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear_risk_limits: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_action_inflight: Option<u16>,
+    },
+    Disconnect,
     Amend {
         order_id: ClientOrderId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,6 +342,8 @@ pub enum ActionKind {
     Resolve,
     Halt,
     Resume,
+    Connect,
+    Disconnect,
     Amend,
     Protect,
     Close,
@@ -406,6 +419,8 @@ impl Action {
             Self::ResolveTwap { .. } => ActionKind::Resolve,
             Self::Halt => ActionKind::Halt,
             Self::Resume => ActionKind::Resume,
+            Self::Connect { .. } => ActionKind::Connect,
+            Self::Disconnect => ActionKind::Disconnect,
             Self::Amend { .. } => ActionKind::Amend,
             Self::Protect { .. } => ActionKind::Protect,
             Self::Close { .. } | Self::CloseAll => ActionKind::Close,
@@ -445,6 +460,8 @@ impl ActionKind {
             Self::Resolve => "resolve",
             Self::Halt => "halt",
             Self::Resume => "resume",
+            Self::Connect => "connect",
+            Self::Disconnect => "disconnect",
             Self::Amend => "amend",
             Self::Protect => "protect",
             Self::Close => "close",
@@ -478,6 +495,8 @@ impl ActionKind {
             | Self::Resolve
             | Self::Halt
             | Self::Resume
+            | Self::Connect
+            | Self::Disconnect
             | Self::Amend
             | Self::Protect
             | Self::Close
@@ -501,6 +520,8 @@ pub const BUILTIN_ACTIONS: &[ActionKind] = &[
     ActionKind::Resolve,
     ActionKind::Halt,
     ActionKind::Resume,
+    ActionKind::Connect,
+    ActionKind::Disconnect,
     ActionKind::Amend,
     ActionKind::Protect,
     ActionKind::Close,

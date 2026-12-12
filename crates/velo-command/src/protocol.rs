@@ -255,6 +255,7 @@ pub enum ExchangeResult {
     Instrument(InstrumentInfo),
     Instruments(InstrumentPage),
     RecoveryStatus(RecoveryStatus),
+    AccountConnection(AccountConnectionStatus),
     RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
@@ -420,6 +421,23 @@ pub struct RecoveryStatus {
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<DbHealthSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountConnectionStatus {
+    pub environment: Environment,
+    pub connected: bool,
+    pub already_in_state: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_notional: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_market_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_action_inflight: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<DbHealthSummary>,
 }
@@ -1129,5 +1147,66 @@ mod tests {
             panic!("expected legacy RecoveryStatus");
         };
         assert_eq!(legacy_decoded.db, None);
+    }
+
+    #[test]
+    fn account_connection_status_round_trips_with_and_without_db_health() {
+        let db = DbHealthSummary {
+            schema_version: 2,
+            expected_schema_version: 2,
+            integrity_ok: true,
+            writable: true,
+            owner_epoch: 5,
+            restored_requires_reconcile: false,
+            last_backup_ms: Some(1_700_000_000_000),
+            db_path: "/tmp/velo-testnet.sqlite3".into(),
+        };
+        let connected = ExchangeResult::AccountConnection(AccountConnectionStatus {
+            environment: Environment::Testnet,
+            connected: true,
+            already_in_state: false,
+            account_id: Some("HYPERLIQUID-001".into()),
+            max_order_notional: Some("1000".parse().unwrap()),
+            max_market_exposure: Some("5000".parse().unwrap()),
+            ws_action_inflight: Some(64),
+            db: Some(db.clone()),
+        });
+        let encoded = serde_json::to_value(&connected).unwrap();
+        assert_eq!(encoded["kind"], "account_connection");
+        assert_eq!(encoded["data"]["environment"], "testnet");
+        assert_eq!(encoded["data"]["connected"], true);
+        assert_eq!(encoded["data"]["already_in_state"], false);
+        assert_eq!(encoded["data"]["account_id"], "HYPERLIQUID-001");
+        assert_eq!(encoded["data"]["ws_action_inflight"], 64);
+        assert_eq!(encoded["data"]["db"]["owner_epoch"], 5);
+        let ExchangeResult::AccountConnection(decoded) = serde_json::from_value(encoded).unwrap()
+        else {
+            panic!("expected AccountConnection");
+        };
+        assert!(decoded.connected);
+        assert_eq!(decoded.db, Some(db));
+
+        let disconnected = ExchangeResult::AccountConnection(AccountConnectionStatus {
+            environment: Environment::Mainnet,
+            connected: false,
+            already_in_state: true,
+            account_id: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            ws_action_inflight: None,
+            db: None,
+        });
+        let disc_json = serde_json::to_value(&disconnected).unwrap();
+        assert_eq!(disc_json["kind"], "account_connection");
+        assert_eq!(disc_json["data"]["connected"], false);
+        assert_eq!(disc_json["data"]["already_in_state"], true);
+        assert!(disc_json["data"].get("db").is_none());
+        let ExchangeResult::AccountConnection(disc_decoded) =
+            serde_json::from_value(disc_json).unwrap()
+        else {
+            panic!("expected AccountConnection");
+        };
+        assert!(!disc_decoded.connected);
+        assert!(disc_decoded.already_in_state);
     }
 }

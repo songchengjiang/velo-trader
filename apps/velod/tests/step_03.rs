@@ -913,7 +913,6 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
     let allowed_flags = [
         "--environment",
         "--offline",
-        "--execute",
         "--ws-action-inflight",
         "--max-order-submit-rate",
         "--max-order-modify-rate",
@@ -925,6 +924,10 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
         "--help",
         "--version",
     ];
+    assert!(
+        !velod_help_text.contains("--execute"),
+        "velod --help must NOT expose removed --execute flag:\n{velod_help_text}"
+    );
     for token in velod_help_text.split_whitespace() {
         if token.starts_with("--") {
             let flag = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');

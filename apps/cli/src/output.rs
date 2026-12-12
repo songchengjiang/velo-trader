@@ -7,10 +7,11 @@ use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Mo
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
-        AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
-        CloseBatchResult, CommandResult, DaemonInfo, DbHealthSummary, ExchangeResult,
-        InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind, RecoveryState,
-        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        AccountConnectionStatus, AttachedProtectionState, CancelBatchResult, CancelBatchStatus,
+        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonInfo, DbHealthSummary,
+        ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind,
+        RecoveryState, RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult,
+        TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -132,6 +133,54 @@ fn push_db_health_rows(rows: &mut Vec<[String; 2]>, db: &DbHealthSummary) {
     }
 }
 
+fn write_account_connection(
+    output: &mut impl Write,
+    status: &AccountConnectionStatus,
+) -> io::Result<()> {
+    let mode = if status.connected {
+        "LIVE"
+    } else {
+        "read-only"
+    };
+    let state = match (status.connected, status.already_in_state) {
+        (true, true) => "Already connected",
+        (true, false) => "Connected",
+        (false, true) => "Already read-only",
+        (false, false) => "Disconnected",
+    };
+    let mut rows = vec![
+        field("Environment", status.environment),
+        field("Mode", mode),
+        field("State", state),
+    ];
+    if let Some(account_id) = &status.account_id {
+        rows.push(field("Account ID", account_id));
+    }
+    if let Some(inflight) = status.ws_action_inflight {
+        rows.push(field("WS Action Inflight", inflight));
+    }
+    if status.connected || status.max_order_notional.is_some() {
+        rows.push(field(
+            "Max Order Notional",
+            status
+                .max_order_notional
+                .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
+        ));
+    }
+    if status.connected || status.max_market_exposure.is_some() {
+        rows.push(field(
+            "Max Market Exposure",
+            status
+                .max_market_exposure
+                .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
+        ));
+    }
+    if let Some(db) = &status.db {
+        push_db_health_rows(&mut rows, db);
+    }
+    table(output, "Account Connection", ["Field", "Value"], rows, "")
+}
+
 fn write_service_status(
     output: &mut impl Write,
     status: &RecoveryStatus,
@@ -210,6 +259,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::RecoveryStatus(status) => {
             write_service_status(output, status, status.db.as_ref())
         }
+        ExchangeResult::AccountConnection(status) => write_account_connection(output, status),
         ExchangeResult::RiskStatus(status) => table(
             output,
             "Trading Risk",
@@ -2075,6 +2125,66 @@ mod tests {
             &service_rendered,
             &["DB Restored Reconcile", "required"],
         ));
+    }
+
+    #[test]
+    fn account_connection_renders_connected_and_disconnected_tables() {
+        let db = DbHealthSummary {
+            schema_version: 2,
+            expected_schema_version: 2,
+            integrity_ok: true,
+            writable: true,
+            owner_epoch: 2,
+            restored_requires_reconcile: false,
+            last_backup_ms: None,
+            db_path: "/tmp/velo-testnet.sqlite3".into(),
+        };
+        let mut out = Vec::new();
+        write_exchange(
+            &mut out,
+            &ExchangeResult::AccountConnection(AccountConnectionStatus {
+                environment: velo_command::protocol::Environment::Testnet,
+                connected: true,
+                already_in_state: false,
+                account_id: Some("HYPERLIQUID-001".into()),
+                max_order_notional: Some("1000".parse().unwrap()),
+                max_market_exposure: None,
+                ws_action_inflight: Some(64),
+                db: Some(db),
+            }),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(has_row(&rendered, &["Environment", "testnet"]));
+        assert!(has_row(&rendered, &["Mode", "LIVE"]));
+        assert!(has_row(&rendered, &["State", "Connected"]));
+        assert!(has_row(&rendered, &["Account ID", "HYPERLIQUID-001"]));
+        assert!(has_row(&rendered, &["WS Action Inflight", "64"]));
+        assert!(has_row(&rendered, &["Max Order Notional", "1000"]));
+        assert!(has_row(
+            &rendered,
+            &["Max Market Exposure", "Not configured"]
+        ));
+        assert!(has_row(&rendered, &["DB Schema", "v2/v2"]));
+
+        let mut disc_out = Vec::new();
+        write_exchange(
+            &mut disc_out,
+            &ExchangeResult::AccountConnection(AccountConnectionStatus {
+                environment: velo_command::protocol::Environment::Testnet,
+                connected: false,
+                already_in_state: true,
+                account_id: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                ws_action_inflight: None,
+                db: None,
+            }),
+        )
+        .unwrap();
+        let disc_rendered = String::from_utf8(disc_out).unwrap();
+        assert!(has_row(&disc_rendered, &["Mode", "read-only"]));
+        assert!(has_row(&disc_rendered, &["State", "Already read-only"]));
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

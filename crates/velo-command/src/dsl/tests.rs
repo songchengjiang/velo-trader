@@ -1954,3 +1954,111 @@ fn resolve_twap_parses_bind_and_dismiss_and_rejects_invalid_inputs() {
         assert!(compile(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn connect_and_disconnect_parse_options_case_insensitively_and_reject_invalid_forms() {
+    // Plain connect / disconnect (including case-insensitive verbs)
+    for text in ["connect", "CONNECT", "Connect"] {
+        let cmd = compile(text).unwrap_or_else(|err| panic!("{text}: {err}"));
+        assert_eq!(
+            cmd.action,
+            Action::Connect {
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                ws_action_inflight: None,
+            }
+        );
+        assert_eq!(cmd.required_capabilities, [RequiredCapability::Trade]);
+        assert!(!cmd.edge && !cmd.reduce_only && cmd.condition.is_none());
+        let wire = serde_json::to_value(&cmd.action).unwrap();
+        assert_eq!(serde_json::from_value::<Action>(wire).unwrap(), cmd.action);
+    }
+
+    for text in ["disconnect", "DISCONNECT", "Disconnect"] {
+        let cmd = compile(text).unwrap_or_else(|err| panic!("{text}: {err}"));
+        assert_eq!(cmd.action, Action::Disconnect);
+        assert_eq!(cmd.required_capabilities, [RequiredCapability::Trade]);
+        assert!(!cmd.edge && !cmd.reduce_only && cmd.condition.is_none());
+    }
+
+    // All valid connect options (both bare decimals and quote `$` decimals)
+    let full = compile("CONNECT max-notional 1000.50 max-exposure 5000$ ws-inflight 64").unwrap();
+    assert_eq!(
+        full.action,
+        Action::Connect {
+            max_order_notional: Some("1000.50".parse().unwrap()),
+            max_market_exposure: Some("5000".parse().unwrap()),
+            clear_risk_limits: false,
+            ws_action_inflight: Some(64),
+        }
+    );
+
+    let cleared = compile("connect clear-risk-limits ws-inflight 100").unwrap();
+    assert_eq!(
+        cleared.action,
+        Action::Connect {
+            max_order_notional: None,
+            max_market_exposure: None,
+            clear_risk_limits: true,
+            ws_action_inflight: Some(100),
+        }
+    );
+
+    let min_ws = compile("connect ws-inflight 1").unwrap();
+    assert_eq!(
+        min_ws.action,
+        Action::Connect {
+            max_order_notional: None,
+            max_market_exposure: None,
+            clear_risk_limits: false,
+            ws_action_inflight: Some(1),
+        }
+    );
+
+    // Help lookup works case-insensitively for connect/disconnect
+    assert_eq!(help_for_expression("connect").unwrap().name, "connect");
+    assert_eq!(
+        help_for_expression("CONNECT max-notional").unwrap().name,
+        "connect"
+    );
+    assert_eq!(
+        help_for_expression("DISCONNECT").unwrap().name,
+        "disconnect"
+    );
+
+    // Reject conflicts, duplicates, out-of-range/invalid values, if/edge/reduce/for, and unknown tokens
+    for bad in [
+        "connect clear-risk-limits max-notional 100",
+        "connect max-notional 100 clear-risk-limits",
+        "connect max-exposure 500 clear-risk-limits",
+        "connect clear-risk-limits max-exposure 500",
+        "connect max-notional 100 max-notional 200",
+        "connect max-exposure 500 max-exposure 600",
+        "connect clear-risk-limits clear-risk-limits",
+        "connect ws-inflight 10 ws-inflight 20",
+        "connect max-notional",
+        "connect max-notional 0",
+        "connect max-notional -100",
+        "connect max-notional 10%",
+        "connect max-notional abc",
+        "connect max-exposure 0",
+        "connect ws-inflight",
+        "connect ws-inflight 0",
+        "connect ws-inflight 101",
+        "connect ws-inflight 1.5",
+        "connect ws-inflight -5",
+        "connect if $spread_bps < 3bps",
+        "connect --edge",
+        "connect reduce",
+        "connect for BTC",
+        "connect bogus",
+        "disconnect if $spread_bps < 3bps",
+        "disconnect --edge",
+        "disconnect reduce",
+        "disconnect for BTC",
+        "disconnect now",
+    ] {
+        assert!(compile(bad).is_err(), "expected error for {bad:?}");
+    }
+}

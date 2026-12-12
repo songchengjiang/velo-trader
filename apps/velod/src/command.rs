@@ -134,7 +134,7 @@ pub(crate) fn unconfigured_account(environment: Environment, action: &str) -> Co
     };
     CommandError::new(
         code,
-        format!("Start velod with --environment {environment} --execute to {action}"),
+        format!("Run `connect` (or `velo --environment {environment} connect`) to {action}"),
     )
 }
 
