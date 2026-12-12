@@ -868,11 +868,20 @@ impl SmartOrderManager {
 
             let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() else {
                 let _ = parent.halt(now_ms, "Invalid instrument_id on startup recovery");
-                self.persist_parent_best_effort(&ctx, &parent);
-                self.state
-                    .borrow_mut()
-                    .parents
-                    .insert(parent.parent_id.clone(), parent);
+                let mut st = self.state.borrow_mut();
+                let ManagerState {
+                    parents,
+                    last_persist_errors,
+                    next_persist_retry_at,
+                    ..
+                } = &mut *st;
+                self.finalize_parent_after_transition(
+                    &ctx,
+                    &parent,
+                    last_persist_errors,
+                    next_persist_retry_at,
+                );
+                parents.insert(parent.parent_id.clone(), parent);
                 continue;
             };
 
@@ -1053,18 +1062,28 @@ impl SmartOrderManager {
                     parent.status,
                     SmartOrderStatus::Canceling | SmartOrderStatus::Halted
                 ) {
-                if parent.status == SmartOrderStatus::Canceling {
-                    parent.awaiting_cancel_confirm = true;
-                }
+                parent.awaiting_cancel_confirm = true;
                 Some(cid_str)
             } else {
                 None
             };
 
-            self.persist_parent_best_effort(&ctx, &parent);
             let should_run = parent.status == SmartOrderStatus::Active;
             {
                 let mut st = self.state.borrow_mut();
+                let ManagerState {
+                    parents,
+                    children,
+                    last_persist_errors,
+                    next_persist_retry_at,
+                    ..
+                } = &mut *st;
+                self.finalize_parent_after_transition(
+                    &ctx,
+                    &parent,
+                    last_persist_errors,
+                    next_persist_retry_at,
+                );
                 let open_child_entry = recovered_open_child
                     .map(|(cid, _, notional)| (cid, notional))
                     .or_else(|| {
@@ -1075,7 +1094,7 @@ impl SmartOrderManager {
                 if let Some((open_cid, open_notional)) = open_child_entry
                     && (parent.status.is_active() || redrive_cancel_cid.is_some())
                 {
-                    st.children.insert(
+                    children.insert(
                         open_cid,
                         ChildTrack {
                             parent_id: parent_id.clone(),
@@ -1089,7 +1108,7 @@ impl SmartOrderManager {
                         },
                     );
                 }
-                st.parents.insert(parent_id.clone(), parent);
+                parents.insert(parent_id.clone(), parent);
             }
             if let Some(cid_str) = redrive_cancel_cid {
                 cancels_to_redrive.push((parent_id.clone(), inst_id, cid_str));
@@ -1239,10 +1258,22 @@ impl SmartOrderManager {
                 }
                 parent.awaiting_cancel_confirm = true;
                 let parent_id = parent.parent_id.clone();
-                self.persist_parent_best_effort(ctx, &parent);
                 {
                     let mut st = self.state.borrow_mut();
-                    st.children.insert(
+                    let ManagerState {
+                        parents,
+                        children,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                        ..
+                    } = &mut *st;
+                    self.finalize_parent_after_transition(
+                        ctx,
+                        &parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                    children.insert(
                         active_cid,
                         ChildTrack {
                             parent_id: parent_id.clone(),
@@ -1250,7 +1281,7 @@ impl SmartOrderManager {
                             filled_notional: Decimal::ZERO,
                         },
                     );
-                    st.parents.insert(parent_id.clone(), parent);
+                    parents.insert(parent_id.clone(), parent);
                 }
                 cancels_to_redrive.push((parent_id, inst_id, active_cid_str));
             }
@@ -1278,7 +1309,12 @@ impl SmartOrderManager {
                         next_persist_retry_at,
                     );
                 } else if newly_halted {
-                    self.persist_parent_best_effort(ctx, &parent);
+                    self.finalize_parent_after_transition(
+                        ctx,
+                        &parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
                 }
                 parents.insert(parent.parent_id.clone(), parent);
             }
@@ -1305,7 +1341,7 @@ impl SmartOrderManager {
                     if last_persist_errors.is_empty() {
                         *next_persist_retry_at = None;
                     }
-                    if !parent.reduce_only {
+                    if !parent.reduce_only && parent.active_child_id.is_none() {
                         ctx.risk_gate.release_parent_algo(&parent.parent_id);
                     }
                     true
@@ -1372,15 +1408,18 @@ impl SmartOrderManager {
                 continue;
             };
             if self.persist_parent_strict(&ctx, &parent).is_ok() {
-                self.state
-                    .borrow_mut()
-                    .last_persist_errors
-                    .remove(&parent_id);
-                if !parent.reduce_only {
-                    ctx.risk_gate.release_parent_algo(&parent_id);
-                }
-                if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
-                    unpin_insts.push(inst_id);
+                let has_tracked_child = {
+                    let mut st = self.state.borrow_mut();
+                    st.last_persist_errors.remove(&parent_id);
+                    st.children.values().any(|t| t.parent_id == parent_id)
+                };
+                if parent.active_child_id.is_none() && !has_tracked_child {
+                    if !parent.reduce_only {
+                        ctx.risk_gate.release_parent_algo(&parent_id);
+                    }
+                    if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                        unpin_insts.push(inst_id);
+                    }
                 }
                 any_recovered = true;
             }
@@ -1420,6 +1459,10 @@ impl SmartOrderManager {
     }
 
     fn persist_parent_best_effort(&self, ctx: &LiveNodeContext, parent: &SmartOrderParent) {
+        debug_assert!(
+            !parent.status.is_terminal(),
+            "terminal smart-order states must use finalize_parent_after_transition / persist_parent_strict"
+        );
         if let Some(db) = &ctx.intent_db
             && let Ok(row) = parent_to_persisted(parent)
         {
@@ -1539,12 +1582,24 @@ impl SmartOrderManager {
                         true,
                     ))
                 } else {
-                    if let Some(parent) = self.state.borrow_mut().parents.get_mut(&parent_id) {
+                    let mut st = self.state.borrow_mut();
+                    let ManagerState {
+                        parents,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                        ..
+                    } = &mut *st;
+                    if let Some(parent) = parents.get_mut(&parent_id) {
                         parent.awaiting_cancel_confirm = false;
                         parent.last_error =
                             Some(format!("Cancel rejected for child {cid}: {}", r.reason));
                         parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
-                        self.persist_parent_best_effort(&ctx, parent);
+                        self.finalize_parent_after_transition(
+                            &ctx,
+                            parent,
+                            last_persist_errors,
+                            next_persist_retry_at,
+                        );
                     }
                     self.state_notify.notify_waiters();
                     None
@@ -1561,12 +1616,24 @@ impl SmartOrderManager {
                         true,
                     ))
                 } else {
-                    if let Some(parent) = self.state.borrow_mut().parents.get_mut(&parent_id) {
+                    let mut st = self.state.borrow_mut();
+                    let ManagerState {
+                        parents,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                        ..
+                    } = &mut *st;
+                    if let Some(parent) = parents.get_mut(&parent_id) {
                         parent.awaiting_cancel_confirm = false;
                         parent.last_error =
                             Some(format!("Cancel denied for child {cid}: {}", d.reason));
                         parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
-                        self.persist_parent_best_effort(&ctx, parent);
+                        self.finalize_parent_after_transition(
+                            &ctx,
+                            parent,
+                            last_persist_errors,
+                            next_persist_retry_at,
+                        );
                     }
                     self.state_notify.notify_waiters();
                     None
@@ -1869,13 +1936,24 @@ impl SmartOrderManager {
                     let existing = ctx.cache.borrow().order(&cid).map(|o| (*o).clone());
                     let Some(order) = existing else {
                         let mut st = self.state.borrow_mut();
-                        if let Some(parent) = st.parents.get_mut(parent_id) {
+                        let ManagerState {
+                            parents,
+                            last_persist_errors,
+                            next_persist_retry_at,
+                            ..
+                        } = &mut *st;
+                        if let Some(parent) = parents.get_mut(parent_id) {
                             parent.awaiting_cancel_confirm = false;
                             parent.last_error = Some(format!(
                                 "Cancel child {client_order_id} failed: order missing from Cache"
                             ));
                             parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
-                            self.persist_parent_best_effort(ctx, parent);
+                            self.finalize_parent_after_transition(
+                                ctx,
+                                parent,
+                                last_persist_errors,
+                                next_persist_retry_at,
+                            );
                         }
                         self.state_notify.notify_waiters();
                         continue;
@@ -1959,13 +2037,24 @@ impl SmartOrderManager {
                     };
                     if let Err(err) = cancel_res {
                         let mut st = self.state.borrow_mut();
-                        if let Some(parent) = st.parents.get_mut(parent_id) {
+                        let ManagerState {
+                            parents,
+                            last_persist_errors,
+                            next_persist_retry_at,
+                            ..
+                        } = &mut *st;
+                        if let Some(parent) = parents.get_mut(parent_id) {
                             parent.awaiting_cancel_confirm = false;
                             parent.last_error = Some(format!(
                                 "Cancel child {client_order_id} dispatch failed: {err}"
                             ));
                             parent.updated_at_ms = parent.updated_at_ms.max(now_ms);
-                            self.persist_parent_best_effort(ctx, parent);
+                            self.finalize_parent_after_transition(
+                                ctx,
+                                parent,
+                                last_persist_errors,
+                                next_persist_retry_at,
+                            );
                         }
                         self.state_notify.notify_waiters();
                     }

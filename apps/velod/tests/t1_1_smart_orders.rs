@@ -4319,3 +4319,411 @@ fn live_nuke_freeze_holds_budget_on_sqlite_failure_and_recovers_via_background_r
         .unwrap();
     });
 }
+
+#[test]
+fn live_recovery_halt_arms_retry_on_sqlite_failure_and_blocks_later_restart_resurrection() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("recovery-halt-sqlite-fail.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        // 1. Seed SQLite with a persisted `Active` 4-slice LocalTwap BETWEEN slices
+        //    (slice 0 filled, `active_child_id = None`, remaining 0.0075 BTC ~= $375 at $50k).
+        let twap_id = "ALGO-REC-HALT-RETRY".to_owned();
+        {
+            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let mut twap = smart_orders::SmartOrderParent::new_local_twap(
+                smart_orders::SmartOrderParams {
+                    parent_id: twap_id.clone(),
+                    account_id: account_id.to_string(),
+                    instrument_id: btc_id.to_string(),
+                    side: nautilus_model::enums::OrderSide::Buy,
+                    reduce_only: false,
+                    total_qty: dec("0.010"),
+                    size_increment: dec("0.0005"),
+                    price_increment: dec("1"),
+                    deadline_ms: Some(200_000),
+                    price_bound: Some(dec("50000")),
+                    owner_epoch: db.owner_epoch(),
+                    run_epoch: 1,
+                    seed: 7,
+                    now_ms: 100_000,
+                },
+                4,
+                100_000,
+            )
+            .unwrap();
+            let a0 = twap.on_tick(100_000, None);
+            assert_eq!(a0.len(), 1);
+            let cid0 = twap.active_child_id.clone().unwrap();
+            twap.reconcile_recovered_child_event(
+                smart_orders::ChildOrderEvent::Filled {
+                    client_order_id: cid0,
+                    cum_filled_qty: dec("0.0025"),
+                    is_closed: true,
+                },
+                100_010,
+            );
+            assert_eq!(twap.status, smart_orders::SmartOrderStatus::Active);
+            assert!(twap.active_child_id.is_none());
+            assert_eq!(twap.remaining_qty, dec("0.0075"));
+            db.upsert_smart_order_parent(
+                &velo_engine::smart_order_planner::parent_to_persisted(&twap).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // 2. Boot host with `max_market_exposure = $100` (< $375 remaining TWAP notional) while
+        //    SQLite UPDATE fails -> recovery halts TWAP in memory and MUST arm background retry!
+        {
+            let host = LiveNodeHost::build_offline_live_for_test(
+                &registry,
+                TraderId::from("TRADER-REC-HALT-1"),
+                venue,
+                account_id,
+                true,
+                Some(&db_path),
+                None,
+                None,
+                Some(Decimal::from(100)),
+                false,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            let db_path_inner = db_path.clone();
+            let tid = twap_id.clone();
+            host.run_hosted(|ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let _ = timeout(Duration::from_millis(250), async {
+                    while !ctx.risk_gate.needs_account_twap_reconcile() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                ctx.risk_gate.set_twap_reconcile_required(false);
+
+                let raw_conn = rusqlite::Connection::open(&db_path_inner).unwrap();
+                raw_conn
+                    .execute_batch(
+                        "CREATE TRIGGER inject_rec_halt_fail
+                         BEFORE UPDATE ON smart_order_parents
+                         WHEN NEW.status = 'halted'
+                         BEGIN
+                             SELECT RAISE(ABORT, 'injected_rec_halt_fail');
+                         END;",
+                    )
+                    .unwrap();
+
+                let mgr = Rc::new(SmartOrderManager::new());
+                mgr.set_test_clock_ms(Some(115_000));
+                mgr.attach_context(&ctx);
+                mgr.recover_from_db().await.unwrap();
+
+                // Parent is Halted in memory, retry is armed (`has_active_parents() == true`),
+                // and SQLite still holds `active` while writes fail!
+                let mem_parent = mgr
+                    .query_parents(Some("BTC"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|a| a.parent_id == tid)
+                    .unwrap();
+                assert_eq!(mem_parent.status, "halted");
+                assert!(
+                    mem_parent
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("risk reservation rejected"),
+                    "expected risk reservation rejection, got {:?}",
+                    mem_parent.last_error
+                );
+                assert!(
+                    mgr.has_active_parents(),
+                    "failed terminal halt write during recover_from_db must arm retry and keep has_active_parents() true"
+                );
+                let db = ctx.intent_db.as_ref().unwrap();
+                let row_during_fault = db
+                    .load_smart_order_parents(10)
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.parent_id == tid)
+                    .unwrap();
+                assert_eq!(row_during_fault.status, "active");
+
+                // Restore SQLite writability WITHOUT any child event or `cancel algo` ->
+                // background driver MUST automatically persist `halted` and clear retry state!
+                raw_conn
+                    .execute_batch("DROP TRIGGER inject_rec_halt_fail;")
+                    .unwrap();
+
+                timeout(Duration::from_secs(3), async {
+                    loop {
+                        let db_status = db
+                            .load_smart_order_parents(10)
+                            .unwrap()
+                            .into_iter()
+                            .find(|r| r.parent_id == tid)
+                            .map(|r| r.status);
+                        if db_status.as_deref() == Some("halted")
+                            && db.load_active_smart_order_parents().unwrap().is_empty()
+                            && !mgr.has_active_parents()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("driver loop did not automatically persist Halted recovery row after DB recovery");
+
+                mgr.shutdown().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // 3. Subsequent restart with a RAISED `max_market_exposure = $10,000` MUST load ZERO
+        //    active TWAPs and emit ZERO child orders (no resurrection of the halted TWAP!).
+        {
+            let host = LiveNodeHost::build_offline_live_for_test(
+                &registry,
+                TraderId::from("TRADER-REC-HALT-2"),
+                venue,
+                account_id,
+                true,
+                Some(&db_path),
+                None,
+                None,
+                Some(Decimal::from(10_000)),
+                false,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            let tid = twap_id.clone();
+            host.run_hosted(|ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let _ = timeout(Duration::from_millis(250), async {
+                    while !ctx.risk_gate.needs_account_twap_reconcile() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                ctx.risk_gate.set_twap_reconcile_required(false);
+
+                let mgr = Rc::new(SmartOrderManager::new());
+                mgr.set_test_clock_ms(Some(120_000));
+                mgr.attach_context(&ctx);
+                mgr.recover_from_db().await.unwrap();
+
+                assert!(!mgr.has_active_parents());
+                let queried = mgr
+                    .query_parents(Some("BTC"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|a| a.parent_id == tid)
+                    .unwrap();
+                assert_eq!(queried.status, "halted");
+                assert!(
+                    ctx.cache
+                        .borrow()
+                        .orders(None, Some(&btc_id), None, None, None)
+                        .is_empty(),
+                    "restarted host with raised cap must NOT resurrect or dispatch the halted TWAP"
+                );
+
+                mgr.shutdown().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+fn mock_live_recovery_open_child_halt_still_cancels_and_repairs_sqlite_after_write_failure() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mock-live-open-halt-persist-fail.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let host = LiveNodeHost::build(
+            &registry,
+            LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-MOCK-OPEN-HALT-FAIL"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    base_url_http: Some(format!("http://{http_addr}")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..VenueLiveOptions::default()
+                },
+                credentials: Some(test_credentials()),
+                intent_db_path: Some(db_path.clone()),
+                preopened_intent_db: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                defer_risk_limit_commit: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            },
+        )
+        .unwrap();
+
+        let db_path_inner = db_path.clone();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open");
+
+            let db = ctx.intent_db.as_ref().unwrap().clone();
+            let mgr1 = Rc::new(SmartOrderManager::new());
+            mgr1.attach_context(&ctx);
+
+            let cmd = parse_command("chase buy 0.010 to 40000 for BTC").unwrap();
+            let res = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::SmartOrder(s1)) = res.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let pid = s1.parent_id.clone();
+
+            timeout(Duration::from_secs(5), async {
+                while state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("child did not rest on mock venue");
+
+            // Detach while parent is Active in SQLite and child is open on venue; pause account
+            // AND block `halted` SQLite updates!
+            mgr1.detach_context();
+            ctx.risk_gate
+                .set_paused(true, Some(&ctx.risk_engine))
+                .unwrap();
+
+            let raw_conn = rusqlite::Connection::open(&db_path_inner).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER inject_open_halt_persist_fail
+                     BEFORE UPDATE ON smart_order_parents
+                     WHEN NEW.status = 'halted'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_open_halt_persist_fail');
+                     END;",
+                )
+                .unwrap();
+
+            let mgr2 = Rc::new(SmartOrderManager::new());
+            mgr2.attach_context(&ctx);
+            mgr2.recover_from_db().await.unwrap();
+
+            // Even while SQLite `halted` writes fail, `CancelChild` MUST still be dispatched and
+            // close the open venue order, while `has_active_parents()` stays true (retry armed)!
+            timeout(Duration::from_secs(5), async {
+                while !state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("failed SQLite write must NOT block dispatching CancelChild on recovery");
+
+            assert!(
+                mgr2.has_active_parents(),
+                "failed terminal halted persist must keep retry armed"
+            );
+            let row_during_fault = db
+                .load_smart_order_parents(10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == pid)
+                .unwrap();
+            assert_eq!(row_during_fault.status, "active");
+
+            // Restore SQLite writability -> background driver repairs SQLite to `halted` with
+            // `active_child_id = None` and clears `has_active_parents()`!
+            raw_conn
+                .execute_batch("DROP TRIGGER inject_open_halt_persist_fail;")
+                .unwrap();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let row = db
+                        .load_smart_order_parents(10)
+                        .unwrap()
+                        .into_iter()
+                        .find(|r| r.parent_id == pid)
+                        .unwrap();
+                    let parsed: smart_orders::SmartOrderParent =
+                        serde_json::from_str(&row.state_json).unwrap();
+                    if row.status == "halted"
+                        && parsed.active_child_id.is_none()
+                        && db.load_active_smart_order_parents().unwrap().is_empty()
+                        && !mgr2.has_active_parents()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("background retry did not repair Halted row with cleared active_child_id");
+
+            mgr2.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    });
+}
