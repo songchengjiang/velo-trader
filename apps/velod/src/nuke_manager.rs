@@ -435,12 +435,12 @@ impl<'a> NukeManager<'a> {
         let Ok(owned_lock) = Arc::clone(&self.ctx.nuke_state.run_lock).try_lock_owned() else {
             return Err(self.nuke_in_progress_error());
         };
-        self.ensure_no_unresolved_recovery()?;
-        let in_progress = OwnedInProgressGuard::enter(self.ctx.clone());
-
         self.ctx
             .risk_gate
             .set_paused(true, Some(&self.ctx.risk_engine))?;
+        self.ensure_no_unresolved_recovery()?;
+        let in_progress = OwnedInProgressGuard::enter(self.ctx.clone());
+
         let mut report = self.build_initial_report(force_close_all, instrument_scope);
         self.persist_report(&mut report)?;
         self.ctx.nuke_state.clear_detached_failure();
@@ -493,11 +493,11 @@ impl<'a> NukeManager<'a> {
         instrument_scope: Option<InstrumentId>,
     ) -> Result<NukeReport, CommandError> {
         let _lock = self.ctx.nuke_state.run_lock.lock().await;
-        self.ensure_no_unresolved_recovery()?;
-        let _in_progress = InProgressGuard::enter(self.ctx);
         self.ctx
             .risk_gate
             .set_paused(true, Some(&self.ctx.risk_engine))?;
+        self.ensure_no_unresolved_recovery()?;
+        let _in_progress = InProgressGuard::enter(self.ctx);
         let mut report = self.build_initial_report(force_close_all, instrument_scope);
         self.persist_report(&mut report)?;
         self.ctx.nuke_state.clear_detached_failure();

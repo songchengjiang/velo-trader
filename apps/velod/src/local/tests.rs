@@ -4521,6 +4521,7 @@ mod hot_swap_tests {
         None,
         TerminalWriteWithRestart,
         ReducingWriteScopedNuke,
+        CorruptNukeTasksRead,
     }
 
     fn run_slow_nuke_ipc_scenario(ns_prefix: &str, mode: SlowNukeFailureMode) {
@@ -4554,6 +4555,7 @@ mod hot_swap_tests {
                 ch_release: Notify,
                 next_oid: std::sync::atomic::AtomicU64,
                 next_tid: std::sync::atomic::AtomicU64,
+                dispatched_actions: std::sync::atomic::AtomicU64,
                 ws_tx: broadcast::Sender<Value>,
             }
 
@@ -4565,6 +4567,7 @@ mod hot_swap_tests {
                 ch_release: Notify::new(),
                 next_oid: std::sync::atomic::AtomicU64::new(93_000),
                 next_tid: std::sync::atomic::AtomicU64::new(700_000),
+                dispatched_actions: std::sync::atomic::AtomicU64::new(0),
                 ws_tx,
             });
 
@@ -4807,6 +4810,7 @@ mod hot_swap_tests {
                                             let _ = ws.send(Message::Text(ack.to_string().into())).await;
                                         }
                                         "post" => {
+                                            state.dispatched_actions.fetch_add(1, Ordering::SeqCst);
                                             let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
                                             let action = val.pointer("/request/payload/action").cloned().unwrap_or(Value::Null);
                                             let action_type = action.get("type").and_then(Value::as_str).unwrap_or("");
@@ -5090,6 +5094,103 @@ mod hot_swap_tests {
                 panic!("expected AccountConnection");
             };
             assert!(conn.connected);
+
+            if mode == SlowNukeFailureMode::CorruptNukeTasksRead {
+                // Verify account starts unpaused.
+                let Reply::CommandResult { result, .. } =
+                    send_ipc_cmd(&endpoint, "query risk").await
+                else {
+                    panic!("expected query risk ok");
+                };
+                let Some(ExchangeResult::RiskStatus(initial_risk)) = result.exchange else {
+                    panic!("expected RiskStatus");
+                };
+                assert!(!initial_risk.paused, "account must start unpaused");
+
+                // 1. Insert a corrupt-state row into `nuke_tasks` while `account_risk_settings`
+                //    and `order_intents` remain writable.
+                {
+                    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                    conn.execute(
+                        "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json)
+                         VALUES ('nuke-corrupt-row', 'HYPERLIQUID-001', 'corrupt_unreadable_state', 0, 1700000000000, 1700000000000, NULL)",
+                        [],
+                    )
+                    .expect("insert corrupt nuke_tasks row");
+                }
+
+                // 2. Send `nuke --all` over IPC -> MUST fail closed with `nuke_persist_failed`.
+                let Reply::CommandError { error: nuke_err } =
+                    send_ipc_cmd(&endpoint, "nuke --all").await
+                else {
+                    panic!("nuke --all must fail closed with nuke_persist_failed on corrupt nuke_tasks");
+                };
+                assert_eq!(nuke_err.code, "nuke_persist_failed", "{nuke_err}");
+
+                // 3. `query risk` MUST now report `paused == true` AND SQLite
+                //    `account_risk_settings.paused == 1`.
+                let Reply::CommandResult { result, .. } =
+                    send_ipc_cmd(&endpoint, "query risk").await
+                else {
+                    panic!("expected query risk ok after failed nuke");
+                };
+                let Some(ExchangeResult::RiskStatus(after_risk)) = result.exchange else {
+                    panic!("expected RiskStatus after failed nuke");
+                };
+                assert!(
+                    after_risk.paused,
+                    "failed nuke preflight must leave account strictly paused"
+                );
+                let (db_paused, nuke_row_count, sole_task_id): (i64, i64, String) = {
+                    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                    let paused: i64 = conn
+                        .query_row(
+                            "SELECT paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .expect("account_risk_settings row must exist");
+                    let count: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM nuke_tasks", [], |r| r.get(0))
+                        .unwrap();
+                    let tid: String = conn
+                        .query_row("SELECT task_id FROM nuke_tasks LIMIT 1", [], |r| r.get(0))
+                        .unwrap();
+                    (paused, count, tid)
+                };
+                assert_eq!(
+                    db_paused, 1,
+                    "SQLite account_risk_settings.paused must be 1"
+                );
+
+                // 4. Subsequent opening order MUST be rejected with `risk_paused`.
+                let Reply::CommandError { error: open_err } =
+                    send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await
+                else {
+                    panic!("opening order must be rejected after failed nuke paused the account");
+                };
+                assert_eq!(open_err.code, "risk_paused", "{open_err}");
+
+                // 5. ZERO new `nuke_tasks` rows written AND ZERO venue actions dispatched!
+                assert_eq!(nuke_row_count, 1, "must write ZERO new nuke_tasks rows");
+                assert_eq!(sole_task_id, "nuke-corrupt-row");
+                assert_eq!(
+                    venue_state.dispatched_actions.load(Ordering::SeqCst),
+                    0,
+                    "must dispatch ZERO venue order/cancel actions"
+                );
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+                http_task.abort();
+                ws_task.abort();
+                return;
+            }
 
             // Hold clearinghouseState during nuke so the sweep exceeds `nuke_inline_wait` (300ms)
             // while staying strictly below `NUKE_CLI_TIMEOUT` (70s).
@@ -5548,6 +5649,7 @@ mod hot_swap_tests {
                         );
                     };
                 }
+                SlowNukeFailureMode::CorruptNukeTasksRead => unreachable!(),
             }
 
             send_shutdown(&endpoint).await;
@@ -5580,6 +5682,14 @@ mod hot_swap_tests {
         run_slow_nuke_ipc_scenario(
             "slow-nuke-scoped-block",
             SlowNukeFailureMode::ReducingWriteScopedNuke,
+        );
+    }
+
+    #[test]
+    fn hot_swap_nuke_pauses_account_fail_closed_when_nuke_tasks_read_fails() {
+        run_slow_nuke_ipc_scenario(
+            "nuke-corrupt-read-pause",
+            SlowNukeFailureMode::CorruptNukeTasksRead,
         );
     }
 }
