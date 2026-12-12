@@ -62,6 +62,7 @@ pub(crate) fn evaluate_compiled(
                 && matches!(
                     target.as_str(),
                     "orders"
+                        | "algos"
                         | "positions"
                         | "balance"
                         | "balances"

@@ -151,6 +151,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 environment,
                 jobs: jobs.clone(),
             }));
+            let smart_orders = Rc::new(SmartOrderManager::new());
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let input_command = |path: &Path| {
                 format!(
@@ -179,6 +180,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 let reports_ref = &reports;
                 let backend_ref = &backend;
                 let supervisor_ref = &supervisor;
+                let smart_orders_ref = &smart_orders;
                 let permits_ref = &dispatch_permits;
                 let info_ref = &dispatch_info;
                 async move {
@@ -188,6 +190,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                         environment,
                         backend_ref,
                         supervisor_ref,
+                        smart_orders_ref,
                         permits_ref,
                         info_ref,
                         reports_ref,
@@ -261,6 +264,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 ws_action_inflight: None,
                 db_health: None,
             });
+            let smart_orders = Rc::new(SmartOrderManager::new());
             let command_permits = Semaphore::new(MAX_CONNECTIONS);
             let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
             let mut stop_client = stop_client.unwrap();
@@ -273,6 +277,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 &backend,
                 &reports,
                 &supervisor,
+                &smart_orders,
                 &test_info,
                 &command_permits,
                 ipc_shutdown_tx.clone(),
@@ -308,6 +313,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 &backend,
                 &reports,
                 &supervisor,
+                &smart_orders,
                 &test_info,
                 &command_permits,
                 ipc_shutdown_tx,
@@ -953,6 +959,7 @@ mod hot_swap_tests {
                     let supervisor = Rc::new(VeloStrategySupervisor::new(
                         SupervisorBackend::OfflineUnavailable(env),
                     ));
+                    let smart_orders = Rc::new(SmartOrderManager::new());
                     for expr in ["connect", "disconnect"] {
                         let err = dispatch_request(
                             replay_request(expr),
@@ -960,6 +967,7 @@ mod hot_swap_tests {
                             env,
                             &backend,
                             &supervisor,
+                            &smart_orders,
                             &permits,
                             &info,
                             &reports,
@@ -1307,12 +1315,14 @@ mod hot_swap_tests {
                     .insert_test_run_for_hot_swap("run-active", active_state)
                     .await;
                 let _permit = permits.try_acquire().unwrap();
+                let smart_orders = Rc::new(SmartOrderManager::new());
                 let err = dispatch_request(
                     replay_request("connect"),
                     None,
                     Environment::Testnet,
                     &backend,
                     &supervisor,
+                    &smart_orders,
                     &permits,
                     &info,
                     &reports,
@@ -3653,6 +3663,186 @@ mod hot_swap_tests {
                     .unwrap();
                 hot_swap.shutdown_active_host().await.unwrap();
             }
+        }));
+    }
+
+    #[test]
+    fn hot_swap_disconnect_rejects_active_algos_and_succeeds_after_cancel_algo() {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("velo-testnet-active-algos.sqlite3");
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let controls = Arc::new(TestFactoryControls::default());
+            let presets = LiveConnectionPresets {
+                max_order_notional: None,
+                max_market_exposure: None,
+                ..default_presets()
+            };
+            let factory = Box::new(TestLiveHostFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                controls: Arc::clone(&controls),
+            });
+
+            let initial_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                })
+                .unwrap();
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (initial_ctx, mut initial_hosted) =
+                initial_host.spawn_hosted(Some(exit_tx.clone()));
+            initial_hosted
+                .wait_until_ready(&initial_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            initial_hosted.arm_unexpected_exit();
+
+            let shared_state =
+                new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                initial_hosted,
+                Some(exit_tx),
+            ));
+            let endpoint = Endpoint::with_namespace(
+                Environment::Testnet,
+                &next_ns("disconnect-active-algos"),
+            )
+            .unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+            let server = tokio::task::spawn_local({
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Read-only mode MUST block `query algos` and `cancel algo <id>` fail-closed.
+            for expr in ["query algos", "cancel algo ALGO-1"] {
+                let Reply::CommandError { error } = send_ipc_cmd(&endpoint, expr).await else {
+                    panic!("expected read-only error for {expr}");
+                };
+                assert_eq!(error.code, "testnet_account_not_configured", "{expr}");
+            }
+
+            // 2. Connect live execution, wait for fixture quote, and submit a passive Chase below bid.
+            let connect_reply = send_ipc_cmd(&endpoint, "connect").await;
+            let Reply::CommandResult { .. } = connect_reply else {
+                panic!("expected connect ok, got {connect_reply:?}");
+            };
+            let btc_id = nautilus_model::identifiers::InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let has_quote = {
+                        let st = shared_state.borrow();
+                        matches!(&*st, LiveSlotState::Ready(slot) if slot.ctx.cache.borrow().quote(&btc_id).is_some())
+                    };
+                    if has_quote {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Chase buy 0.010 to 40000 rests passively at 40000 (below fixture ask ~50000) so it stays active!
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, "chase buy 0.010 to 40000 for BTC").await
+            else {
+                panic!("expected chase submit ok");
+            };
+            let Some(ExchangeResult::SmartOrder(summary)) = result.exchange else {
+                panic!("expected SmartOrder summary");
+            };
+            assert_eq!(summary.status, "active");
+            let parent_id = summary.parent_id.clone();
+
+            // 3. `query algos` returns the active smart order.
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, "query algos for BTC").await
+            else {
+                panic!("expected query algos ok");
+            };
+            let Some(ExchangeResult::SmartOrders(algos)) = result.exchange else {
+                panic!("expected SmartOrders list");
+            };
+            assert_eq!(algos.len(), 1);
+            assert_eq!(algos[0].parent_id, parent_id);
+            assert_eq!(algos[0].status, "active");
+
+            // 4. `disconnect` MUST be rejected with `active_algos_present`!
+            let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "disconnect").await else {
+                panic!("expected disconnect to reject while active smart order exists");
+            };
+            assert_eq!(error.code, "active_algos_present", "{error}");
+
+            // 5. `cancel algo <parent-id>` cancels cleanly and then `disconnect` succeeds!
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, &format!("cancel algo {parent_id}")).await
+            else {
+                panic!("expected cancel algo ok");
+            };
+            let Some(ExchangeResult::SmartOrder(canceled)) = result.exchange else {
+                panic!("expected SmartOrder cancel summary");
+            };
+            assert_eq!(canceled.status, "canceled");
+
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, "disconnect").await
+            else {
+                panic!("expected disconnect to succeed after cancel algo");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection status");
+            };
+            assert!(!conn.connected);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
         }));
     }
 }

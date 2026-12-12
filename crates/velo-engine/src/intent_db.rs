@@ -75,7 +75,10 @@ const CHECKPOINT_COMMIT_THRESHOLD: u64 = 256;
 pub const PRE_MIGRATION_BACKUP_RETENTION: usize = 10;
 
 /// Current SQLite intent database schema version supported by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+
+/// Alias for [`CURRENT_SCHEMA_VERSION`].
+pub const LATEST_SCHEMA_VERSION: u32 = CURRENT_SCHEMA_VERSION;
 
 /// Declarative SQLite schema migration step with a deterministic SHA-256 checksum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +147,29 @@ CREATE TABLE IF NOT EXISTS nuke_tasks (
     report_json TEXT
 );";
 
+const V3_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS smart_order_parents (
+    parent_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    instrument_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    side TEXT NOT NULL,
+    reduce_only INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    total_qty TEXT NOT NULL,
+    filled_qty TEXT NOT NULL,
+    remaining_qty TEXT NOT NULL,
+    price_bound TEXT,
+    deadline_ms INTEGER,
+    owner_epoch INTEGER NOT NULL,
+    run_epoch INTEGER NOT NULL,
+    seed INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_smart_order_parents_account_status_updated
+    ON smart_order_parents (account_id, status, updated_at_ms);";
+
 /// Ordered schema migrations from `v1` baseline through [`CURRENT_SCHEMA_VERSION`].
 pub const MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
@@ -155,6 +181,11 @@ pub const MIGRATIONS: &[MigrationStep] = &[
         version: 2,
         name: "v2_migrations_meta_and_nuke_tasks",
         sql: V2_SCHEMA_SQL,
+    },
+    MigrationStep {
+        version: 3,
+        name: "v3_smart_order_parents",
+        sql: V3_SCHEMA_SQL,
     },
 ];
 
@@ -477,6 +508,29 @@ impl PersistedNukeTask {
     }
 }
 
+/// Persisted local smart-order parent row (`smart_order_parents`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedSmartOrderParent {
+    pub parent_id: String,
+    pub account_id: String,
+    pub instrument_id: String,
+    pub kind: String,
+    pub side: String,
+    pub reduce_only: bool,
+    pub status: String,
+    pub total_qty: String,
+    pub filled_qty: String,
+    pub remaining_qty: String,
+    pub price_bound: Option<String>,
+    pub deadline_ms: Option<u64>,
+    pub owner_epoch: u64,
+    pub run_epoch: u64,
+    pub seed: u64,
+    pub state_json: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
 enum DbCommand {
     // Async non-blocking hot-path mutations (batched in strict FIFO order)
     AddOrder {
@@ -537,6 +591,11 @@ enum DbCommand {
         task: PersistedNukeTask,
         reply: SyncSender<anyhow::Result<()>>,
     },
+    UpsertSmartOrderParent {
+        seq: u64,
+        row: PersistedSmartOrderParent,
+        reply: SyncSender<anyhow::Result<()>>,
+    },
     // FIFO-ordered reads (automatically flush all prior writes before reading)
     ListOrderIntents {
         reply: SyncSender<anyhow::Result<Vec<PersistedOrderIntent>>>,
@@ -569,6 +628,13 @@ enum DbCommand {
     },
     LoadLatestNukeTask {
         reply: SyncSender<anyhow::Result<Option<PersistedNukeTask>>>,
+    },
+    LoadActiveSmartOrderParents {
+        reply: SyncSender<anyhow::Result<Vec<PersistedSmartOrderParent>>>,
+    },
+    LoadSmartOrderParents {
+        limit: usize,
+        reply: SyncSender<anyhow::Result<Vec<PersistedSmartOrderParent>>>,
     },
     Shutdown,
 }
@@ -1942,6 +2008,55 @@ impl VeloIntentDatabase {
     pub fn load_latest_nuke_task(&self) -> anyhow::Result<Option<PersistedNukeTask>> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(DbCommand::LoadLatestNukeTask { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Durably inserts or updates a local smart-order parent row (`smart_order_parents`) through
+    /// the FIFO writer thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite upsert fails or the writer thread has stopped.
+    pub fn upsert_smart_order_parent(&self, row: &PersistedSmartOrderParent) -> anyhow::Result<()> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::UpsertSmartOrderParent {
+            seq,
+            row: row.clone(),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Loads all active (non-terminal: `active`, `paused`, `canceling`) `smart_order_parents` rows
+    /// for this account in creation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails or the writer thread has stopped.
+    pub fn load_active_smart_order_parents(
+        &self,
+    ) -> anyhow::Result<Vec<PersistedSmartOrderParent>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadActiveSmartOrderParents { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Loads up to `limit` most recently updated `smart_order_parents` rows for this account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails or the writer thread has stopped.
+    pub fn load_smart_order_parents(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<PersistedSmartOrderParent>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::LoadSmartOrderParents { limit, reply })?;
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
@@ -4480,6 +4595,79 @@ fn execute_single_cmd(
             }
             let _ = reply.send(res);
         }
+        DbCommand::UpsertSmartOrderParent { seq, row, reply } => {
+            let deadline_ms = row
+                .deadline_ms
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+            let owner_epoch = i64::try_from(row.owner_epoch).unwrap_or(i64::MAX);
+            let run_epoch = i64::try_from(row.run_epoch).unwrap_or(i64::MAX);
+            let seed = row.seed as i64;
+            let created_ms = i64::try_from(row.created_at_ms).unwrap_or(i64::MAX);
+            let updated_ms = i64::try_from(row.updated_at_ms).unwrap_or(i64::MAX);
+            let res = conn
+                .execute(
+                    "INSERT INTO smart_order_parents (
+                        parent_id, account_id, instrument_id, kind, side, reduce_only, status,
+                        total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
+                        owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     ON CONFLICT(parent_id) DO UPDATE SET
+                        account_id = excluded.account_id,
+                        instrument_id = excluded.instrument_id,
+                        kind = excluded.kind,
+                        side = excluded.side,
+                        reduce_only = excluded.reduce_only,
+                        status = excluded.status,
+                        total_qty = excluded.total_qty,
+                        filled_qty = excluded.filled_qty,
+                        remaining_qty = excluded.remaining_qty,
+                        price_bound = excluded.price_bound,
+                        deadline_ms = excluded.deadline_ms,
+                        owner_epoch = excluded.owner_epoch,
+                        run_epoch = excluded.run_epoch,
+                        seed = excluded.seed,
+                        state_json = excluded.state_json,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        row.parent_id,
+                        account_id.as_str(),
+                        row.instrument_id,
+                        row.kind,
+                        row.side,
+                        i64::from(row.reduce_only),
+                        row.status,
+                        row.total_qty,
+                        row.filled_qty,
+                        row.remaining_qty,
+                        row.price_bound,
+                        deadline_ms,
+                        owner_epoch,
+                        run_epoch,
+                        seed,
+                        row.state_json,
+                        created_ms,
+                        updated_ms,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            match &res {
+                Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
+            }
+            let _ = reply.send(res);
+        }
         DbCommand::ListOrderIntents { reply } => {
             let res = query_order_intents(conn, account_id);
             let _ = reply.send(res);
@@ -4521,6 +4709,14 @@ fn execute_single_cmd(
         }
         DbCommand::LoadLatestNukeTask { reply } => {
             let res = query_load_latest_nuke_task(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadActiveSmartOrderParents { reply } => {
+            let res = query_load_active_smart_order_parents(conn, account_id);
+            let _ = reply.send(res);
+        }
+        DbCommand::LoadSmartOrderParents { limit, reply } => {
+            let res = query_load_smart_order_parents(conn, account_id, limit);
             let _ = reply.send(res);
         }
         DbCommand::AddOrder { .. }
@@ -4828,6 +5024,84 @@ fn query_load_active_nuke_task(
 ) -> anyhow::Result<Option<PersistedNukeTask>> {
     let latest = query_load_latest_nuke_task(conn, account_id)?;
     Ok(latest.filter(|task| task.state.is_in_progress()))
+}
+
+fn map_smart_order_parent_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PersistedSmartOrderParent> {
+    let reduce_only: i64 = row.get(5)?;
+    let deadline_ms: Option<i64> = row.get(11)?;
+    let owner_epoch: i64 = row.get(12)?;
+    let run_epoch: i64 = row.get(13)?;
+    let seed: i64 = row.get(14)?;
+    let created_at_ms: i64 = row.get(16)?;
+    let updated_at_ms: i64 = row.get(17)?;
+    Ok(PersistedSmartOrderParent {
+        parent_id: row.get(0)?,
+        account_id: row.get(1)?,
+        instrument_id: row.get(2)?,
+        kind: row.get(3)?,
+        side: row.get(4)?,
+        reduce_only: reduce_only != 0,
+        status: row.get(6)?,
+        total_qty: row.get(7)?,
+        filled_qty: row.get(8)?,
+        remaining_qty: row.get(9)?,
+        price_bound: row.get(10)?,
+        deadline_ms: deadline_ms.and_then(|v| u64::try_from(v).ok()),
+        owner_epoch: u64::try_from(owner_epoch).unwrap_or(1),
+        run_epoch: u64::try_from(run_epoch).unwrap_or(1),
+        seed: seed as u64,
+        state_json: row.get(15)?,
+        created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
+        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
+    })
+}
+
+fn query_load_active_smart_order_parents(
+    conn: &Connection,
+    account_id: AccountId,
+) -> anyhow::Result<Vec<PersistedSmartOrderParent>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT parent_id, account_id, instrument_id, kind, side, reduce_only, status,
+                total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
+                owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
+         FROM smart_order_parents
+         WHERE account_id = ?1 AND status IN ('active', 'paused', 'canceling')
+         ORDER BY created_at_ms ASC, parent_id ASC",
+    )?;
+    let rows = stmt.query_map(params![account_id.as_str()], map_smart_order_parent_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn query_load_smart_order_parents(
+    conn: &Connection,
+    account_id: AccountId,
+    limit: usize,
+) -> anyhow::Result<Vec<PersistedSmartOrderParent>> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT parent_id, account_id, instrument_id, kind, side, reduce_only, status,
+                total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
+                owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
+         FROM smart_order_parents
+         WHERE account_id = ?1
+         ORDER BY updated_at_ms DESC, parent_id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(
+        params![account_id.as_str(), limit_i64],
+        map_smart_order_parent_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn is_velo_pre_submission_intent(order: &OrderAny) -> bool {
@@ -6478,5 +6752,132 @@ mod tests {
         // CompletedLatched relies on `account_risk_settings.paused` rather than forcing re-latch.
         assert!(!base(NukeTaskState::CompletedLatched, latched_json).requires_startup_latch());
         assert!(!base(NukeTaskState::CompletedLatched, unlatched_json).requires_startup_latch());
+    }
+
+    #[test]
+    fn v2_to_v3_migration_creates_pre_migration_backup_preserves_v2_tables_and_supports_smart_orders_crud()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state").join("velo-v2.sqlite3");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let backup_dir = dir.path().join("backups");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        // 1. Seed a genuine v2 database using only MIGRATIONS[..2] and populate all v2 tables.
+        {
+            let v2_db = VeloIntentDatabase::open_with_migrations_for_test(
+                &db_path,
+                account_id,
+                Some(&backup_dir),
+                &MIGRATIONS[..2],
+            )
+            .unwrap();
+            assert_eq!(v2_db.health_snapshot().schema_version, 2);
+            v2_db
+                .configure_risk_limits(Some(Decimal::from(1_500)), Some(Decimal::from(5_000)))
+                .unwrap();
+            let seq = v2_db
+                .record_native_attempt(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    "twap buy 0.01 over 10",
+                )
+                .unwrap();
+            assert!(seq > 0);
+            v2_db
+                .upsert_nuke_task(&PersistedNukeTask {
+                    task_id: "nuke-v2-row".into(),
+                    account_id: account_id.to_string(),
+                    state: NukeTaskState::CompletedLatched,
+                    force_close_all: false,
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_100,
+                    report_json: None,
+                })
+                .unwrap();
+        }
+
+        // 2. Reopen with full v3 binary migrations -> must create verified pre-migration online
+        //    backup in `backup_dir` and upgrade cleanly to v3 while preserving all v2 rows.
+        let v3_db =
+            VeloIntentDatabase::open_with_backup_dir(&db_path, account_id, &backup_dir).unwrap();
+        let health = v3_db.health_snapshot();
+        assert_eq!(health.schema_version, 3);
+        assert_eq!(health.expected_schema_version, 3);
+        assert!(health.integrity_ok);
+        assert!(health.last_backup_ms.is_some());
+
+        let backups: Vec<_> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.contains("pre-v3") && name.ends_with(".sqlite3")
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "expected exactly one pre-v3 pre-migration backup in backup_dir"
+        );
+        // Verify pre-migration backup is a valid self-contained v2 SQLite DB.
+        let backup_conn = Connection::open_with_flags(
+            backups[0].path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        verify_integrity_check(&backup_conn, &backups[0].path()).unwrap();
+        let backup_ver = inspect_connection_schema_version(&backup_conn, &MIGRATIONS[..2]).unwrap();
+        assert_eq!(backup_ver, 2);
+
+        // Verify all v2 tables & rows survived migration untouched.
+        let risk = v3_db.load_risk_settings().unwrap();
+        assert_eq!(risk.max_order_notional, Some(Decimal::from(1_500)));
+        assert_eq!(risk.max_market_exposure, Some(Decimal::from(5_000)));
+        assert_eq!(v3_db.pending_native_attempts().unwrap().len(), 1);
+        assert_eq!(
+            v3_db.load_latest_nuke_task().unwrap().unwrap().task_id,
+            "nuke-v2-row"
+        );
+
+        // 3. Exercise smart_order_parents CRUD including full 64-bit seed round-trip.
+        let active_row = PersistedSmartOrderParent {
+            parent_id: "ALGO-TEST-1".into(),
+            account_id: account_id.to_string(),
+            instrument_id: "BTC-USD-PERP.HYPERLIQUID".into(),
+            kind: "local_twap".into(),
+            side: "BUY".into(),
+            reduce_only: false,
+            status: "active".into(),
+            total_qty: "0.010".into(),
+            filled_qty: "0.004".into(),
+            remaining_qty: "0.006".into(),
+            price_bound: Some("50000".into()),
+            deadline_ms: Some(1_700_000_060_000),
+            owner_epoch: health.owner_epoch,
+            run_epoch: 1,
+            seed: u64::MAX - 42,
+            state_json: r#"{"parent_id":"ALGO-TEST-1"}"#.into(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_010_000,
+        };
+        let completed_row = PersistedSmartOrderParent {
+            parent_id: "ALGO-TEST-2".into(),
+            status: "completed".into(),
+            filled_qty: "0.010".into(),
+            remaining_qty: "0".into(),
+            updated_at_ms: 1_700_000_020_000,
+            ..active_row.clone()
+        };
+        v3_db.upsert_smart_order_parent(&active_row).unwrap();
+        v3_db.upsert_smart_order_parent(&completed_row).unwrap();
+
+        let active = v3_db.load_active_smart_order_parents().unwrap();
+        assert_eq!(active, vec![active_row.clone()]);
+
+        let all = v3_db.load_smart_order_parents(10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].parent_id, "ALGO-TEST-2");
+        assert_eq!(all[1].parent_id, "ALGO-TEST-1");
+        assert_eq!(all[1].seed, u64::MAX - 42);
     }
 }

@@ -27,6 +27,7 @@ nautilus-trading.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smart-orders.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "signal", "macros", "sync", "time", "process"] }
 ustr.workspace = true

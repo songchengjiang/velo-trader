@@ -239,8 +239,8 @@ fn scenario_1_legacy_v1_auto_migrates_to_v2_with_pre_migration_backup() {
 
     let upgraded = VeloIntentDatabase::open(&legacy_path, account_id).unwrap();
     let health = upgraded.health_snapshot();
-    assert_eq!(health.schema_version, 2);
-    assert_eq!(health.expected_schema_version, 2);
+    assert_eq!(health.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(health.expected_schema_version, CURRENT_SCHEMA_VERSION);
     assert!(health.integrity_ok);
     assert!(health.writable);
     assert_eq!(health.owner_epoch, 1);
@@ -284,6 +284,7 @@ fn scenario_1_legacy_v1_auto_migrates_to_v2_with_pre_migration_backup() {
         vec![
             (1, migration_checksum(MIGRATIONS[0].sql)),
             (2, migration_checksum(MIGRATIONS[1].sql)),
+            (3, migration_checksum(MIGRATIONS[2].sql)),
         ]
     );
     let (epoch, restored, last_ms, last_path): (i64, i64, Option<i64>, Option<String>) = raw
@@ -354,7 +355,7 @@ fn scenario_2_downgrade_refusal_fails_closed_with_zero_writes() {
     let msg = err.to_string();
     assert!(msg.contains("db_schema_version_too_new"), "{msg}");
     assert!(msg.contains("99"), "{msg}");
-    assert!(msg.contains('2'), "{msg}");
+    assert!(msg.contains(&format!("v{CURRENT_SCHEMA_VERSION}")), "{msg}");
 
     let bytes_after = fs::read(&db_path).unwrap();
     assert_eq!(
@@ -465,10 +466,13 @@ fn scenario_4_corrupt_db_refusal_and_failed_migration_atomic_rollback() {
         assert_eq!(intent_count, 1);
     }
 
-    // Normal open after rollback upgrades cleanly to v2.
+    // Normal open after rollback upgrades cleanly to CURRENT_SCHEMA_VERSION.
     let recovered = VeloIntentDatabase::open_with_backup_dir(&v1_path, account_id, &ok_backup_dir)
         .expect("normal open after rolled-back migration must succeed");
-    assert_eq!(recovered.health_snapshot().schema_version, 2);
+    assert_eq!(
+        recovered.health_snapshot().schema_version,
+        CURRENT_SCHEMA_VERSION
+    );
     assert_eq!(recovered.list_order_intents().unwrap().len(), 1);
 }
 
@@ -715,7 +719,7 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
     let live_db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
     let backup_receipt = live_db.backup_to(&backup_path).unwrap();
     let live_health = live_db.health_snapshot();
-    assert_eq!(live_health.schema_version, 2);
+    assert_eq!(live_health.schema_version, CURRENT_SCHEMA_VERSION);
     assert_eq!(live_health.owner_epoch, 2);
     assert!(live_health.restored_requires_reconcile);
     assert_eq!(
@@ -781,7 +785,10 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                     });
                     let wire_json = serde_json::to_value(&status_exchange).unwrap();
                     assert_eq!(wire_json["kind"], "recovery_status");
-                    assert_eq!(wire_json["data"]["db"]["schema_version"], 2);
+                    assert_eq!(
+                        wire_json["data"]["db"]["schema_version"],
+                        CURRENT_SCHEMA_VERSION
+                    );
                     assert_eq!(wire_json["data"]["db"]["owner_epoch"], 2);
                     let reply = Reply::CommandResult {
                         simulated: false,
@@ -821,7 +828,8 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
         String::from_utf8_lossy(&status_out.stderr)
     );
     let status_text = String::from_utf8_lossy(&status_out.stdout);
-    assert!(status_text.contains("v2/v2"), "{status_text}");
+    let expected_schema_tag = format!("v{CURRENT_SCHEMA_VERSION}/v{CURRENT_SCHEMA_VERSION}");
+    assert!(status_text.contains(&expected_schema_tag), "{status_text}");
     assert!(status_text.contains("DB Owner Epoch"), "{status_text}");
     assert!(status_text.contains("DB Integrity"), "{status_text}");
     assert!(status_text.contains("DB Writable"), "{status_text}");
@@ -861,7 +869,7 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
     );
     assert!(query_text.contains("Account Configured"), "{query_text}");
     assert!(query_text.contains("Execution Connected"), "{query_text}");
-    assert!(query_text.contains("v2/v2"), "{query_text}");
+    assert!(query_text.contains(&expected_schema_tag), "{query_text}");
     assert!(query_text.contains("DB Owner Epoch"), "{query_text}");
 
     server.await.unwrap();
@@ -1064,8 +1072,8 @@ fn scenario_8_crashed_wal_v1_without_shm_recovers_migrates_and_backs_up_cleanly(
     //    (c) Schema upgraded cleanly to v2.
     let upgraded = VeloIntentDatabase::open(&crashed_path, account_id).unwrap();
     let health = upgraded.health_snapshot();
-    assert_eq!(health.schema_version, 2);
-    assert_eq!(health.expected_schema_version, 2);
+    assert_eq!(health.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(health.expected_schema_version, CURRENT_SCHEMA_VERSION);
     assert!(health.integrity_ok);
     assert!(health.writable);
     assert!(health.last_backup_ms.is_some());
@@ -1097,7 +1105,7 @@ fn scenario_8_crashed_wal_v1_without_shm_recovers_migrates_and_backs_up_cleanly(
             r.get(0)
         })
         .unwrap();
-    assert_eq!(max_ver, 2);
+    assert_eq!(max_ver, CURRENT_SCHEMA_VERSION);
     drop(raw);
 
     let backup_path = PathBuf::from(backup_path_str);

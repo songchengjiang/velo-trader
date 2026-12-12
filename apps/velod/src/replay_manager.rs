@@ -712,6 +712,7 @@ impl ReplayJobManager {
                             | "balances"
                             | "positions"
                             | "orders"
+                            | "algos"
                             | "history"
                             | "order"
                             | "fills"
@@ -778,6 +779,9 @@ impl ReplayJobManager {
                             })
                             .collect();
                         result.exchange = Some(ExchangeResult::Orders(open));
+                    }
+                    "algos" => {
+                        result.exchange = Some(ExchangeResult::SmartOrders(snap.smart_orders));
                     }
                     "history" => {
                         result.exchange = Some(ExchangeResult::OrderHistory(snap.orders));

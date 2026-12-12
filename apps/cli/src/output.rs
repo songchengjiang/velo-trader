@@ -11,7 +11,8 @@ use velo_command::{
         CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
         DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, NukeReport,
         NukeStatusSummary, NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState,
-        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
+        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, SmartOrderSummary,
+        TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -505,6 +506,8 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             [[receipt.twap_id.to_string(), "CANCELED".into()]],
             "",
         ),
+        ExchangeResult::SmartOrder(summary) => write_smart_order(output, summary),
+        ExchangeResult::SmartOrders(summaries) => write_smart_orders(output, summaries),
         ExchangeResult::TrailingStopPlaced(receipt) => {
             let retracement = receipt.retracement_percent.map_or_else(
                 || optional(receipt.retracement_price),
@@ -717,6 +720,65 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::OrderStatus(Some(status)) => write_order(output, "Order Status", status),
         ExchangeResult::OrderStatus(None) => writeln!(output, "  Order Status\n  Order not found"),
     }
+}
+
+fn write_smart_order(output: &mut impl Write, summary: &SmartOrderSummary) -> io::Result<()> {
+    let slices = match summary.total_slices {
+        Some(total) => format!("{}/{total}", summary.slice_index),
+        None => summary.slice_index.to_string(),
+    };
+    let mut rows = vec![
+        field("Parent ID", &summary.parent_id),
+        field("Kind", &summary.kind),
+        field("Instrument", &summary.instrument_id),
+        field("Side", summary.side),
+        field("Status", &summary.status),
+        field("Total Qty", summary.total_qty),
+        field("Filled Qty", summary.filled_qty),
+        field("Remaining Qty", summary.remaining_qty),
+        field("Slices", slices),
+        field("Price Bound", optional(summary.price_bound)),
+        field("Deadline (ms)", optional(summary.deadline_ms)),
+        field("Active Child", optional(summary.active_child_id.as_deref())),
+        field("Reduce Only", summary.reduce_only),
+        field("Seed", summary.seed),
+    ];
+    if let Some(error) = &summary.last_error {
+        rows.push(field("Last Error", error));
+    }
+    table(output, "Smart Order", ["Field", "Value"], rows, "")
+}
+
+fn write_smart_orders(output: &mut impl Write, summaries: &[SmartOrderSummary]) -> io::Result<()> {
+    table(
+        output,
+        "Smart Orders",
+        [
+            "Parent ID",
+            "Kind",
+            "Instrument",
+            "Side",
+            "Status",
+            "Filled / Total",
+            "Remaining",
+            "Price Bound",
+            "Active Child",
+        ],
+        summaries.iter().map(|s| {
+            [
+                s.parent_id.clone(),
+                s.kind.clone(),
+                s.instrument_id.clone(),
+                s.side.to_string(),
+                s.status.clone(),
+                format!("{} / {}", s.filled_qty, s.total_qty),
+                s.remaining_qty.to_string(),
+                optional(s.price_bound),
+                optional(s.active_child_id.as_deref()),
+            ]
+        }),
+        "No smart orders",
+    )
 }
 
 fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::Result<()> {

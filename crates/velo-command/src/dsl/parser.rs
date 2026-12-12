@@ -158,6 +158,10 @@ impl<'a> Parser<'a> {
                     })?;
                 Action::CancelTwap { twap_id }
             }
+            ActionKind::Cancel if self.accept("algo") => {
+                let parent_id = self.identifier("a smart-order parent ID")?.to_owned();
+                Action::CancelAlgo { parent_id }
+            }
             ActionKind::Cancel => Action::Cancel {
                 order_id: self.order_id()?,
             },
@@ -268,12 +272,18 @@ impl<'a> Parser<'a> {
                 let side = self.side()?;
                 let (amount, risk, stop) = self.sized_order()?;
                 self.expect("to")?;
+                let target = self.price(true)?;
+                let deadline = self
+                    .accept("deadline")
+                    .then(|| self.typed(Unit::Scalar))
+                    .transpose()?;
                 Action::Chase {
                     side,
                     amount,
                     risk,
                     stop,
-                    target: self.price(true)?,
+                    target,
+                    deadline,
                 }
             }
             ActionKind::Scale => {
@@ -297,11 +307,46 @@ impl<'a> Parser<'a> {
             }
             ActionKind::Swarm => {
                 let (side, amount, slices) = self.sliced()?;
+                let mut irregular = false;
+                let mut seed = None;
+                let mut duration = None;
+                let mut limit_price = None;
+                while let Some(token) = self.peek() {
+                    if token.is("irregular") && !irregular {
+                        self.advance();
+                        irregular = true;
+                    } else if token.is("seed") && seed.is_none() {
+                        self.advance();
+                        let val_tok = self.next("a nonnegative 64-bit integer seed")?;
+                        let parsed = (val_tok.kind == Kind::Number(Unit::Scalar))
+                            .then(|| val_tok.text.parse::<u64>().ok())
+                            .flatten()
+                            .ok_or_else(|| {
+                                DslError::new(
+                                    "invalid_argument",
+                                    val_tok.start,
+                                    "Expected a nonnegative 64-bit integer seed",
+                                )
+                            })?;
+                        seed = Some(parsed);
+                    } else if token.is("over") && duration.is_none() {
+                        self.advance();
+                        duration = Some(self.typed(Unit::Scalar)?);
+                    } else if token.is("limit") && limit_price.is_none() {
+                        self.advance();
+                        limit_price = Some(self.price(false)?);
+                    } else {
+                        break;
+                    }
+                }
                 Action::Swarm {
                     side,
                     amount,
                     slices,
-                    irregular: self.accept("irregular"),
+                    irregular,
+                    seed,
+                    duration,
+                    limit_price,
                 }
             }
             ActionKind::Twap => self.twap()?,
@@ -594,7 +639,8 @@ impl<'a> Parser<'a> {
             .is_some_and(|token| !token.is("if") && !token.is("--edge"));
         let mut instrument = match target.as_str() {
             "instrument" if has_argument => Some(self.venue_symbol()?.to_owned()),
-            "balance" | "balances" | "positions" | "orders" | "history" | "fills" | "order"
+            "balance" | "balances" | "positions" | "orders" | "algos" | "history" | "fills"
+            | "order"
                 if self.accept("for") =>
             {
                 Some(self.venue_symbol()?.to_owned())
@@ -1357,15 +1403,25 @@ impl<'a> Parser<'a> {
         let amount = self.amount(false)?;
         if self.accept("into") {
             let slices = self.typed(Unit::Scalar)?;
-            let duration = self
-                .accept("over")
-                .then(|| self.typed(Unit::Scalar))
-                .transpose()?;
+            let mut duration = None;
+            let mut limit_price = None;
+            while let Some(token) = self.peek() {
+                if token.is("over") && duration.is_none() {
+                    self.advance();
+                    duration = Some(self.typed(Unit::Scalar)?);
+                } else if token.is("limit") && limit_price.is_none() {
+                    self.advance();
+                    limit_price = Some(self.price(false)?);
+                } else {
+                    break;
+                }
+            }
             return Ok(Action::Twap {
                 side,
                 amount,
                 slices,
                 duration,
+                limit_price,
             });
         }
 

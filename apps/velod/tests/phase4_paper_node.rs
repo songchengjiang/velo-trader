@@ -20,9 +20,7 @@ use nautilus_model::{
 };
 use tokio::{sync::mpsc, time::timeout};
 use velo_command::{
-    dsl::compile as parse_command,
-    protocol::ExchangeResult,
-    strategy::StrategyExecutionEvent,
+    dsl::compile as parse_command, protocol::ExchangeResult, strategy::StrategyExecutionEvent,
 };
 use velo_venues::VenueRegistry;
 use velod::{
@@ -128,7 +126,10 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         None,
                         BridgeTelemetry::default(),
                     );
-                    ctx.controller.borrow().create_strategy(bridge, true).unwrap();
+                    ctx.controller
+                        .borrow()
+                        .create_strategy(bridge, true)
+                        .unwrap();
                     assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 2);
 
                     // Strategy receives live fixture quote stream
@@ -136,7 +137,9 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         .await
                         .unwrap()
                         .unwrap();
-                    assert!(matches!(q, BridgeMarketEvent::Quote(qt) if qt.instrument_id == btc_id));
+                    assert!(
+                        matches!(q, BridgeMarketEvent::Quote(qt) if qt.instrument_id == btc_id)
+                    );
 
                     // Strategy submits market buy -> fills via SimulatedExchange with isolated PositionId!
                     let order = OrderAny::Market(MarketOrder::new(
@@ -161,10 +164,14 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         None,
                     ));
                     let ack_rx = {
-                        let mut b = try_get_actor_unchecked::<VeloStrategyBridge>(&sid.inner()).unwrap();
+                        let mut b =
+                            try_get_actor_unchecked::<VeloStrategyBridge>(&sid.inner()).unwrap();
                         b.submit_strategy_order(order, None, None, None).unwrap()
                     };
-                    let _ = timeout(Duration::from_secs(3), ack_rx).await.unwrap().unwrap();
+                    let _ = timeout(Duration::from_secs(3), ack_rx)
+                        .await
+                        .unwrap()
+                        .unwrap();
 
                     // Confirm PositionOpened delivered directly from native Strategy callback
                     let mut opened = false;
@@ -253,7 +260,10 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
         tif: Some(StrategyTimeInForce::Gtc),
         reduce_only: false,
     });
-    let receipt = ctx.execute_strategy_batch(batch_id, &legs, &eth).await.unwrap();
+    let receipt = ctx
+        .execute_strategy_batch(batch_id, &legs, &eth)
+        .await
+        .unwrap();
     assert_eq!(receipt.accepted, 2, "{receipt:?}");
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
     let first_id = ClientOrderId::from(receipt.orders[0].client_order_id.as_str());
@@ -291,7 +301,9 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
         ts_init: (quote.ts_init.as_u64() + 1).into(),
         ..quote
     };
-    ctx.data_engine.borrow_mut().process_data(Data::Quote(cross));
+    ctx.data_engine
+        .borrow_mut()
+        .process_data(Data::Quote(cross));
     timeout(Duration::from_secs(3), async {
         loop {
             if ctx.cache.borrow().order(&first_id).unwrap().status() == OrderStatus::Filled {
@@ -430,7 +442,10 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         None,
                         BridgeTelemetry::default(),
                     );
-                    ctx.controller.borrow().create_strategy(bridge, true).unwrap();
+                    ctx.controller
+                        .borrow()
+                        .create_strategy(bridge, true)
+                        .unwrap();
                     let btc = ctx.resolve_instrument("BTC").unwrap();
                     let batch = ctx
                         .execute_strategy_batch(
@@ -446,11 +461,20 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         )
                         .await
                         .expect("Paper IOC batch should return OrderBatchResult");
-                    assert_eq!(batch.filled, 0, "partial IOC must NOT count as filled: {batch:?}");
-                    assert_eq!(batch.canceled, 1, "partial IOC remainder cancel must count as canceled: {batch:?}");
+                    assert_eq!(
+                        batch.filled, 0,
+                        "partial IOC must NOT count as filled: {batch:?}"
+                    );
+                    assert_eq!(
+                        batch.canceled, 1,
+                        "partial IOC remainder cancel must count as canceled: {batch:?}"
+                    );
                     match &batch.orders[0].outcome {
                         OrderBatchOutcome::Canceled(rep) => {
-                            assert_eq!(rep.order_status, nautilus_model::enums::OrderStatus::Canceled);
+                            assert_eq!(
+                                rep.order_status,
+                                nautilus_model::enums::OrderStatus::Canceled
+                            );
                             assert!(
                                 rep.filled_qty.as_decimal() > Decimal::ZERO
                                     && rep.filled_qty.as_decimal() < rep.quantity.as_decimal(),
@@ -579,7 +603,8 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     );
                     let order = read_order().await;
                     assert_eq!(
-                        report.order_status, OrderStatus::Canceled,
+                        report.order_status,
+                        OrderStatus::Canceled,
                         "IOC receipt: {report:?}; resting order: {order:?}"
                     );
                     assert!(report.filled_qty.is_zero(), "{report:?}");

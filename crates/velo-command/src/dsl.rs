@@ -75,6 +75,9 @@ pub enum Action {
     CancelTwap {
         twap_id: u64,
     },
+    CancelAlgo {
+        parent_id: String,
+    },
     ResolveTwap {
         attempt_seq: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +173,8 @@ pub enum Action {
         risk: bool,
         stop: Option<Expr>,
         target: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<Expr>,
     },
     Scale {
         side: OrderSide,
@@ -184,12 +189,20 @@ pub enum Action {
         amount: Expr,
         slices: Expr,
         irregular: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_price: Option<Expr>,
     },
     Twap {
         side: OrderSide,
         amount: Expr,
         slices: Expr,
         duration: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_price: Option<Expr>,
     },
     NativeTwap {
         side: OrderSide,
@@ -417,7 +430,10 @@ impl Action {
     pub const fn kind(&self) -> ActionKind {
         match self {
             Self::Limit { .. } => ActionKind::Limit,
-            Self::Cancel { .. } | Self::CancelAll | Self::CancelTwap { .. } => ActionKind::Cancel,
+            Self::Cancel { .. }
+            | Self::CancelAll
+            | Self::CancelTwap { .. }
+            | Self::CancelAlgo { .. } => ActionKind::Cancel,
             Self::ResolveTwap { .. } => ActionKind::Resolve,
             Self::Halt => ActionKind::Halt,
             Self::Resume => ActionKind::Resume,

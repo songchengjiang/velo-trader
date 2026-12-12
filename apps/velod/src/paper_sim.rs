@@ -24,8 +24,7 @@ use std::{
 
 use async_trait::async_trait;
 use nautilus_backtest::{
-    config::SimulatedVenueConfig as NautilusSimulatedVenueConfig,
-    exchange::SimulatedExchange,
+    config::SimulatedVenueConfig as NautilusSimulatedVenueConfig, exchange::SimulatedExchange,
     execution_client::BacktestExecutionClient,
 };
 use nautilus_common::{
@@ -352,7 +351,10 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        let now = Self::advance_clock(&self.virtual_clock, get_atomic_clock_realtime().get_time_ns());
+        let now = Self::advance_clock(
+            &self.virtual_clock,
+            get_atomic_clock_realtime().get_time_ns(),
+        );
         // Sync all venue instruments currently in Cache into SimulatedExchange
         let insts: Vec<InstrumentAny> = {
             let cache = self.cache.borrow();
@@ -643,9 +645,17 @@ impl DataClient for FixtureDataClient {
             let _ = sender.send(DataEvent::Data(Data::Instrument(Box::new(inst))));
             // Publish an initial fresh quote so manual market orders work immediately in offline paper
             let (bid, ask, sz) = if id.symbol.as_str().starts_with("ETH") {
-                (Price::from("3000.00"), Price::from("3001.00"), Quantity::from("5.0000"))
+                (
+                    Price::from("3000.00"),
+                    Price::from("3001.00"),
+                    Quantity::from("5.0000"),
+                )
             } else {
-                (Price::from("50000.0"), Price::from("50001.0"), Quantity::from("2.00000"))
+                (
+                    Price::from("50000.0"),
+                    Price::from("50001.0"),
+                    Quantity::from("2.00000"),
+                )
             };
             let _ = sender.send(DataEvent::Data(Data::Quote(QuoteTick::new(
                 id, bid, ask, sz, sz, now, now,
