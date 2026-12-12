@@ -725,10 +725,13 @@ fn check_bounds_and_enum(
     Ok(())
 }
 
+/// A validated strategy parameter schema and its default values.
+type ValidatedParamSchema = (BTreeMap<String, StrategyParamSpec>, BTreeMap<String, Value>);
+
 /// Validates and canonicalizes a strategy parameter schema and its default values.
 pub fn validate_param_schema(
     raw: BTreeMap<String, StrategyParamSpec>,
-) -> Result<(BTreeMap<String, StrategyParamSpec>, BTreeMap<String, Value>), String> {
+) -> Result<ValidatedParamSchema, String> {
     let mut validated_schema = BTreeMap::new();
     let mut defaults = BTreeMap::new();
 

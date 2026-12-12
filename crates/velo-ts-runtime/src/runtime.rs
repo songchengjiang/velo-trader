@@ -2711,7 +2711,7 @@ mod tests {
                 .concat(),
         )
         .unwrap();
-        assert_eq!(q_log, normalize(serde_json::to_value(&quote).unwrap()));
+        assert_eq!(q_log, normalize(serde_json::to_value(quote).unwrap()));
 
         let t_log: Value = serde_json::from_str(
             &runtime
@@ -2721,7 +2721,7 @@ mod tests {
                 .concat(),
         )
         .unwrap();
-        assert_eq!(t_log, normalize(serde_json::to_value(&trade).unwrap()));
+        assert_eq!(t_log, normalize(serde_json::to_value(trade).unwrap()));
 
         let b_log: Value = serde_json::from_str(
             &runtime
@@ -2741,7 +2741,7 @@ mod tests {
                 .concat(),
         )
         .unwrap();
-        assert_eq!(bar_log, normalize(serde_json::to_value(&bar).unwrap()));
+        assert_eq!(bar_log, normalize(serde_json::to_value(bar).unwrap()));
     }
 
     #[tokio::test]

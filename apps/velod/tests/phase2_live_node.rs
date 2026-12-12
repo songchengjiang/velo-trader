@@ -2951,9 +2951,9 @@ fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
                 vec!["50050", "51000", "50250", "49900", "48000"],
                 "Each market leg must derive its outbound IOC limit price from its own slippage_bps cap"
             );
-            for idx in 0..4 {
+            for (idx, order) in wire_orders.iter().take(4).enumerate() {
                 assert_eq!(
-                    wire_orders[idx]["t"]["limit"]["tif"].as_str(),
+                    order["t"]["limit"]["tif"].as_str(),
                     Some("Ioc"),
                     "Market leg {idx} must be IOC"
                 );

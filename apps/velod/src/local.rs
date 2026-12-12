@@ -964,7 +964,7 @@ async fn serve(
                 error: frame_error(error),
             };
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-            reports.send(Report::Command(reply));
+            reports.send(Report::Command(Box::new(reply)));
             return;
         }
         Ok(Ok(None)) | Err(_) => return,
@@ -987,7 +987,7 @@ async fn serve(
         };
         let reply = Reply::CommandError { error };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-        reports.send(Report::Command(reply));
+        reports.send(Report::Command(Box::new(reply)));
         return;
     };
 
@@ -1014,7 +1014,7 @@ async fn serve(
     }
 
     let sent = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-    reports.send(Report::Command(reply));
+    reports.send(Report::Command(Box::new(reply)));
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
         let reply = Reply::CommandError {
             error: CommandError::new(
@@ -1465,7 +1465,7 @@ async fn dispatch_readonly_live(
             let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
                 .await?;
-            return Ok((false, res));
+            Ok((false, res))
         }
         Action::Query { target, .. }
             if matches!(target.as_str(), "instrument" | "instruments" | "quote") =>
@@ -1476,26 +1476,19 @@ async fn dispatch_readonly_live(
             let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
                 .await?;
-            return Ok((false, res));
+            Ok((false, res))
         }
-        Action::Query { .. } => {
-            return Err(crate::command::unconfigured_account(
-                environment,
-                "query account or execution state",
-            ));
-        }
-        Action::Halt | Action::Resume => {
-            return Err(crate::command::unconfigured_account(
-                environment,
-                "manage account trading risk",
-            ));
-        }
-        Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. } => {
-            return Err(crate::command::unconfigured_account(
-                environment,
-                "change margin settings",
-            ));
-        }
+        Action::Query { .. } => Err(crate::command::unconfigured_account(
+            environment,
+            "query account or execution state",
+        )),
+        Action::Halt | Action::Resume => Err(crate::command::unconfigured_account(
+            environment,
+            "manage account trading risk",
+        )),
+        Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. } => Err(
+            crate::command::unconfigured_account(environment, "change margin settings"),
+        ),
         Action::Cancel { .. }
         | Action::CancelAll
         | Action::CancelTwap { .. }
@@ -1505,12 +1498,10 @@ async fn dispatch_readonly_live(
         | Action::Protect { .. }
         | Action::Close { .. }
         | Action::CloseAll
-        | Action::Nuke { .. } => {
-            return Err(crate::command::unconfigured_account(
-                environment,
-                "manage live orders or positions",
-            ));
-        }
+        | Action::Nuke { .. } => Err(crate::command::unconfigured_account(
+            environment,
+            "manage live orders or positions",
+        )),
         Action::Limit { .. } | Action::Market { .. } => {
             let plain = result.command.condition.is_none()
                 && !result.command.reduce_only
@@ -1532,17 +1523,15 @@ async fn dispatch_readonly_live(
                 // so the CLI renders `ok (simulated)` rather than `velo: ok`.
                 return Ok((true, evaluated));
             }
-            return Err(crate::command::unconfigured_account(
+            Err(crate::command::unconfigured_account(
                 environment,
                 "submit live orders",
-            ));
+            ))
         }
-        _ => {
-            return Err(crate::command::unconfigured_account(
-                environment,
-                "submit live orders",
-            ));
-        }
+        _ => Err(crate::command::unconfigured_account(
+            environment,
+            "submit live orders",
+        )),
     }
 }
 

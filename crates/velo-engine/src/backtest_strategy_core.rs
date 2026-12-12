@@ -822,7 +822,7 @@ pub fn answer_backtest_query(
                                 0.into(),
                                 None,
                                 Some(p.id),
-                                Some(Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO)),
+                                Some(p.avg_px_open),
                             )
                         })
                         .collect()

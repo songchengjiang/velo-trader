@@ -2650,7 +2650,7 @@ impl LiveNodeContext {
                     ts_now,
                     None,
                     Some(p.id),
-                    Some(Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO)),
+                    Some(p.avg_px_open),
                 )
             })
             .collect()
@@ -3891,7 +3891,7 @@ impl LiveNodeContext {
             // simultaneously so no concurrent `resolve twap` promotion can escape handover.
             let mut remaining_accepted = Vec::new();
             let mut has_newly_promoted = false;
-            for ((sid, twap_id), _) in self.strategy_native_twaps.borrow().iter() {
+            for (sid, twap_id) in self.strategy_native_twaps.borrow().keys() {
                 if *sid == strategy_id {
                     if !attempted_twaps.contains(twap_id) {
                         has_newly_promoted = true;
@@ -4558,10 +4558,9 @@ impl LiveNodeContext {
                 .positions_open(None, Some(&inst_id), None, None, None)
                 .into_iter()
                 .find(|p| !p.quantity.is_zero())
-                && let Ok(px) = Decimal::try_from(pos.avg_px_open)
-                && px > Decimal::ZERO
+                && pos.avg_px_open > Decimal::ZERO
             {
-                return px;
+                return pos.avg_px_open;
             }
         }
         let inst_opt = self.cache.borrow().instrument(&inst_id).cloned();

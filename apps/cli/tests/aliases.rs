@@ -312,7 +312,8 @@ mod windows_ctrl_c {
         // Wait briefly before emitting JSON and exiting so we also verify `velo` waits for child
         // teardown instead of exiting early when Ctrl+C arrives.
         thread::sleep(Duration::from_millis(150));
-        println!(r#"{{"status":"failed","summary":{{"frames":4096}}}}"#);
+        // Serial libtest leaves its test name on an unfinished stdout line.
+        println!("\n{{\"status\":\"failed\",\"summary\":{{\"frames\":4096}}}}");
         let _ = io::stdout().flush();
         std::process::exit(expected_exit);
     }
@@ -506,7 +507,8 @@ mod unix_sigint {
         }
 
         thread::sleep(Duration::from_millis(150));
-        println!(r#"{{"status":"failed","summary":{{"frames":4096}}}}"#);
+        // Serial libtest leaves its test name on an unfinished stdout line.
+        println!("\n{{\"status\":\"failed\",\"summary\":{{\"frames\":4096}}}}");
         let _ = io::stdout().flush();
         std::process::exit(expected_exit);
     }

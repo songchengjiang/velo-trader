@@ -957,7 +957,7 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
     impl Drop for SubprocessWireStepHandler {
         fn drop(&mut self) {
             if let Some(mut child) = self.child.take() {
-                let _ = self.runtime.block_on(async {
+                self.runtime.block_on(async {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                 });
@@ -1030,7 +1030,7 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
                 s.recent_logs = logs_snapshot;
             });
             if let Some(mut child) = self.child.take() {
-                let _ = self.runtime.block_on(async {
+                self.runtime.block_on(async {
                     let _ = timeout(Duration::from_secs(2), child.wait()).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;

@@ -243,7 +243,10 @@ impl CredentialsStore {
 }
 
 fn validate_evm_private_key(name: &str, value: &str) -> Result<(), String> {
-    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "Invalid {name}: expected a 32-byte hex private key"
@@ -253,12 +256,18 @@ fn validate_evm_private_key(name: &str, value: &str) -> Result<(), String> {
 }
 
 fn validate_evm_address(name: &str, value: &str) -> Result<(), String> {
-    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"));
     let Some(hex) = hex else {
-        return Err(format!("Invalid {name}: expected a 0x-prefixed 20-byte hex address"));
+        return Err(format!(
+            "Invalid {name}: expected a 0x-prefixed 20-byte hex address"
+        ));
     };
     if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("Invalid {name}: expected a 0x-prefixed 20-byte hex address"));
+        return Err(format!(
+            "Invalid {name}: expected a 0x-prefixed 20-byte hex address"
+        ));
     }
     Ok(())
 }

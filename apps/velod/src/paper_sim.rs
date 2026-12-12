@@ -24,8 +24,7 @@ use std::{
 
 use async_trait::async_trait;
 use nautilus_backtest::{
-    config::SimulatedVenueConfig as NautilusSimulatedVenueConfig,
-    exchange::SimulatedExchange,
+    config::SimulatedVenueConfig as NautilusSimulatedVenueConfig, exchange::SimulatedExchange,
     execution_client::BacktestExecutionClient,
 };
 use nautilus_common::{
@@ -352,7 +351,10 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        let now = Self::advance_clock(&self.virtual_clock, get_atomic_clock_realtime().get_time_ns());
+        let now = Self::advance_clock(
+            &self.virtual_clock,
+            get_atomic_clock_realtime().get_time_ns(),
+        );
         // Sync all venue instruments currently in Cache into SimulatedExchange
         let insts: Vec<InstrumentAny> = {
             let cache = self.cache.borrow();
@@ -402,10 +404,10 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                     inner.drain_queued_events();
                     {
                         let mut ex = exchange.borrow_mut();
-                        if let Some(inst) = inst_opt {
-                            if registered.borrow_mut().insert(inst.id()) {
-                                let _ = ex.add_instrument(inst);
-                            }
+                        if let Some(inst) = inst_opt
+                            && registered.borrow_mut().insert(inst.id())
+                        {
+                            let _ = ex.add_instrument(inst);
                         }
                         let _ = Self::update_quote(&mut ex, &mut last_quotes.borrow_mut(), q);
                         ex.process(ts);
@@ -643,9 +645,17 @@ impl DataClient for FixtureDataClient {
             let _ = sender.send(DataEvent::Data(Data::Instrument(Box::new(inst))));
             // Publish an initial fresh quote so manual market orders work immediately in offline paper
             let (bid, ask, sz) = if id.symbol.as_str().starts_with("ETH") {
-                (Price::from("3000.00"), Price::from("3001.00"), Quantity::from("5.0000"))
+                (
+                    Price::from("3000.00"),
+                    Price::from("3001.00"),
+                    Quantity::from("5.0000"),
+                )
             } else {
-                (Price::from("50000.0"), Price::from("50001.0"), Quantity::from("2.00000"))
+                (
+                    Price::from("50000.0"),
+                    Price::from("50001.0"),
+                    Quantity::from("2.00000"),
+                )
             };
             let _ = sender.send(DataEvent::Data(Data::Quote(QuoteTick::new(
                 id, bid, ask, sz, sz, now, now,
@@ -718,101 +728,6 @@ impl DataClient for FixtureDataClient {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_fresh_quote_for_the_instrument_replaces_its_liquidity() {
-        let venue = Venue::from("HYPERLIQUID");
-        let config = NautilusSimulatedVenueConfig::builder()
-            .venue(venue)
-            .oms_type(OmsType::Hedging)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L2_MBP)
-            .liquidity_consumption(true)
-            .starting_balances(vec![Money::from("100000 USDC")])
-            .fee_model(FeeModelHandle::new(MakerTakerFeeModel::new(
-                Decimal::ZERO,
-                Decimal::ZERO,
-            )))
-            .build()
-            .unwrap();
-        let mut exchange = SimulatedExchange::new(
-            config,
-            Rc::new(RefCell::new(Cache::default())),
-            Rc::new(RefCell::new(VirtualClock::new())),
-        )
-        .unwrap();
-        for instrument in FixtureDataClient::default_instruments(venue) {
-            exchange.add_instrument(instrument).unwrap();
-        }
-        let eth = QuoteTick::new(
-            InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
-            Price::from("3000.00"),
-            Price::from("3001.00"),
-            Quantity::from("5.0000"),
-            Quantity::from("5.0000"),
-            2.into(),
-            2.into(),
-        );
-        let btc = QuoteTick::new(
-            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            Price::from("50000.0"),
-            Price::from("50001.0"),
-            Quantity::from("2.00000"),
-            Quantity::from("2.00000"),
-            3.into(),
-            3.into(),
-        );
-        let mut quotes = HashMap::new();
-        LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, eth).unwrap();
-        let updates = exchange.get_book(eth.instrument_id).unwrap().update_count;
-        for ignored in [
-            eth,
-            QuoteTick {
-                ts_init: 4.into(),
-                ..eth
-            },
-            QuoteTick {
-                ts_event: 1.into(),
-                ts_init: 3.into(),
-                ..eth
-            },
-            btc,
-        ] {
-            LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, ignored).unwrap();
-            assert_eq!(
-                exchange.get_book(eth.instrument_id).unwrap().update_count,
-                updates
-            );
-        }
-        assert!(exchange.get_book(btc.instrument_id).unwrap().update_count > 0);
-        let repriced = QuoteTick {
-            ask_price: Price::from("3001.01"),
-            ts_init: 5.into(),
-            ..eth
-        };
-        let resized = QuoteTick {
-            ask_size: Quantity::from("4.0000"),
-            ts_init: 6.into(),
-            ..repriced
-        };
-        let fresh = QuoteTick {
-            ts_event: 3.into(),
-            ts_init: 7.into(),
-            ..resized
-        };
-        let mut updates = updates;
-        for accepted in [repriced, resized, fresh] {
-            LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, accepted).unwrap();
-            let count = exchange.get_book(eth.instrument_id).unwrap().update_count;
-            assert!(count > updates, "{accepted:?}");
-            updates = count;
-        }
     }
 }
 
@@ -966,4 +881,99 @@ pub fn offline_paper_fixture_ticks(
         }
     }
     trace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_fresh_quote_for_the_instrument_replaces_its_liquidity() {
+        let venue = Venue::from("HYPERLIQUID");
+        let config = NautilusSimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Hedging)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L2_MBP)
+            .liquidity_consumption(true)
+            .starting_balances(vec![Money::from("100000 USDC")])
+            .fee_model(FeeModelHandle::new(MakerTakerFeeModel::new(
+                Decimal::ZERO,
+                Decimal::ZERO,
+            )))
+            .build()
+            .unwrap();
+        let mut exchange = SimulatedExchange::new(
+            config,
+            Rc::new(RefCell::new(Cache::default())),
+            Rc::new(RefCell::new(VirtualClock::new())),
+        )
+        .unwrap();
+        for instrument in FixtureDataClient::default_instruments(venue) {
+            exchange.add_instrument(instrument).unwrap();
+        }
+        let eth = QuoteTick::new(
+            InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+            Price::from("3000.00"),
+            Price::from("3001.00"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            2.into(),
+            2.into(),
+        );
+        let btc = QuoteTick::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Price::from("50000.0"),
+            Price::from("50001.0"),
+            Quantity::from("2.00000"),
+            Quantity::from("2.00000"),
+            3.into(),
+            3.into(),
+        );
+        let mut quotes = HashMap::new();
+        LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, eth).unwrap();
+        let updates = exchange.get_book(eth.instrument_id).unwrap().update_count;
+        for ignored in [
+            eth,
+            QuoteTick {
+                ts_init: 4.into(),
+                ..eth
+            },
+            QuoteTick {
+                ts_event: 1.into(),
+                ts_init: 3.into(),
+                ..eth
+            },
+            btc,
+        ] {
+            LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, ignored).unwrap();
+            assert_eq!(
+                exchange.get_book(eth.instrument_id).unwrap().update_count,
+                updates
+            );
+        }
+        assert!(exchange.get_book(btc.instrument_id).unwrap().update_count > 0);
+        let repriced = QuoteTick {
+            ask_price: Price::from("3001.01"),
+            ts_init: 5.into(),
+            ..eth
+        };
+        let resized = QuoteTick {
+            ask_size: Quantity::from("4.0000"),
+            ts_init: 6.into(),
+            ..repriced
+        };
+        let fresh = QuoteTick {
+            ts_event: 3.into(),
+            ts_init: 7.into(),
+            ..resized
+        };
+        let mut updates = updates;
+        for accepted in [repriced, resized, fresh] {
+            LiveSimulatedPaperClient::update_quote(&mut exchange, &mut quotes, accepted).unwrap();
+            let count = exchange.get_book(eth.instrument_id).unwrap().update_count;
+            assert!(count > updates, "{accepted:?}");
+            updates = count;
+        }
+    }
 }

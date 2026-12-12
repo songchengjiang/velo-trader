@@ -81,6 +81,7 @@ pub mod velo;
 pub mod websocket;
 
 mod book;
+mod ci_network;
 
 #[cfg(feature = "python")]
 pub mod python;

@@ -189,7 +189,6 @@ pub struct InProcessBacktestStepHandlerFactory {
 }
 
 impl InProcessBacktestStepHandlerFactory {
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         staged: StagedStrategy,
         strategy_id: StrategyId,
