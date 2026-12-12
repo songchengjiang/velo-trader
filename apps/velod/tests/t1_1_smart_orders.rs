@@ -3719,3 +3719,603 @@ fn live_background_tick_retries_terminal_persist_and_releases_budget_without_can
         ws_srv.abort();
     });
 }
+
+#[test]
+fn mock_live_recovery_cancels_open_child_on_same_startup_when_halted_by_pause_or_epoch() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir
+            .path()
+            .join("mock-live-same-startup-halt-cancel.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let host = LiveNodeHost::build(
+            &registry,
+            LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-MOCK-SAME-HALT"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    base_url_http: Some(format!("http://{http_addr}")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..VenueLiveOptions::default()
+                },
+                credentials: Some(test_credentials()),
+                intent_db_path: Some(db_path),
+                preopened_intent_db: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                defer_risk_limit_commit: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            },
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open");
+
+            let db = ctx.intent_db.as_ref().unwrap().clone();
+
+            // --- Case A: Active Chase with open child halted on startup by `account_paused` ---
+            let mgr1 = Rc::new(SmartOrderManager::new());
+            mgr1.attach_context(&ctx);
+
+            let cmd1 = parse_command("chase buy 0.010 to 40000 for BTC").unwrap();
+            let res1 = ctx
+                .execute_manual_command(&cmd1, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(s1)) = res1.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let pid1 = s1.parent_id.clone();
+
+            timeout(Duration::from_secs(5), async {
+                while state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("Case A child did not rest on mock venue");
+
+            // Detach while parent is STILL `active` in SQLite and child is open on venue/Cache.
+            mgr1.detach_context();
+            ctx.risk_gate
+                .set_paused(true, Some(&ctx.risk_engine))
+                .unwrap();
+
+            let mgr2 = Rc::new(SmartOrderManager::new());
+            mgr2.attach_context(&ctx);
+            mgr2.recover_from_db().await.unwrap();
+
+            // On THAT SAME startup, recovery MUST halt `pid1`, dispatch `CancelChild`, close the
+            // open venue order, and persist `active_child_id = None` to SQLite!
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let venue_empty = state.open_orders.lock().unwrap().is_empty();
+                    let db_clean = db.load_active_smart_order_parents().unwrap().is_empty();
+                    if venue_empty && db_clean {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("Case A: paused startup recovery did not cancel open child on same startup");
+
+            let row1 = db
+                .load_smart_order_parents(10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == pid1)
+                .unwrap();
+            assert_eq!(row1.status, "halted");
+            let p1: smart_orders::SmartOrderParent =
+                serde_json::from_str(&row1.state_json).unwrap();
+            assert!(p1.active_child_id.is_none());
+
+            // --- Case B: Active Chase with open child halted on startup by `owner_epoch` bump ---
+            ctx.risk_gate
+                .set_paused(false, Some(&ctx.risk_engine))
+                .unwrap();
+
+            let cmd2 = parse_command("chase buy 0.010 to 40000 for BTC").unwrap();
+            let res2 = ctx
+                .execute_manual_command(&cmd2, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(s2)) = res2.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let pid2 = s2.parent_id.clone();
+
+            timeout(Duration::from_secs(5), async {
+                while state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("Case B child did not rest on mock venue");
+
+            // Detach and rewind persisted `owner_epoch` to simulate an epoch bump across restart.
+            mgr2.detach_context();
+            {
+                let row = db
+                    .load_active_smart_order_parents()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.parent_id == pid2)
+                    .unwrap();
+                let mut parent: smart_orders::SmartOrderParent =
+                    serde_json::from_str(&row.state_json).unwrap();
+                assert_eq!(parent.status, smart_orders::SmartOrderStatus::Active);
+                assert!(parent.active_child_id.is_some());
+                parent.owner_epoch = ctx.owner_epoch().saturating_sub(1);
+                db.upsert_smart_order_parent(
+                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
+                )
+                .unwrap();
+            }
+
+            let mgr3 = Rc::new(SmartOrderManager::new());
+            mgr3.attach_context(&ctx);
+            mgr3.recover_from_db().await.unwrap();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let venue_empty = state.open_orders.lock().unwrap().is_empty();
+                    let db_clean = db.load_active_smart_order_parents().unwrap().is_empty();
+                    if venue_empty && db_clean {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect(
+                "Case B: owner_epoch startup recovery did not cancel open child on same startup",
+            );
+
+            let row2 = db
+                .load_smart_order_parents(10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == pid2)
+                .unwrap();
+            assert_eq!(row2.status, "halted");
+            let p2: smart_orders::SmartOrderParent =
+                serde_json::from_str(&row2.state_json).unwrap();
+            assert!(p2.active_child_id.is_none());
+            assert!(
+                p2.last_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("owner_epoch"),
+                "expected owner_epoch halt reason, got {:?}",
+                p2.last_error
+            );
+
+            mgr3.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    });
+}
+
+#[test]
+fn live_continuous_10ms_quote_stream_does_not_starve_terminal_persist_retry() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("quote-starvation-retry.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let host = LiveNodeHost::build_offline_live_for_test(
+            &registry,
+            TraderId::from("TRADER-QUOTE-RETRY"),
+            venue,
+            account_id,
+            true,
+            Some(&db_path),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let db_path_inner = db_path.clone();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().quote(&btc_id).is_none() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.set_test_clock_ms(Some(100_000));
+            mgr.attach_context(&ctx);
+
+            // Submit a passive Chase (clamped at 40000) so BTC quote stream stays subscribed and
+            // actively triggers `handle_bus_event(BusEvent::Quote)` on every quote tick!
+            let chase_cmd = parse_command("chase buy 0.002 to 40000 for BTC").unwrap();
+            let chase_res = ctx
+                .execute_manual_command(&chase_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(chase)) = chase_res.exchange else {
+                panic!("expected SmartOrder for chase");
+            };
+            let chase_id = chase.parent_id.clone();
+
+            // Submit a 2-slice LocalTwap (0.010 over 2s -> slice 0 fills, $250 stays reserved).
+            let twap_cmd = parse_command("twap buy 0.010 into 2 over 2 for BTC").unwrap();
+            let twap_res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(twap)) = twap_res.exchange else {
+                panic!("expected SmartOrder for twap");
+            };
+            let twap_id = twap.parent_id.clone();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == twap_id)
+                        .unwrap();
+                    if p.filled_qty == dec("0.005") && p.active_child_id.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("slice 0 did not fill");
+
+            // Fail terminal `expired` persistence in SQLite, then expire the LocalTwap!
+            let raw_conn = rusqlite::Connection::open(&db_path_inner).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER inject_starve_expired_fail
+                     BEFORE UPDATE ON smart_order_parents
+                     WHEN NEW.status = 'expired'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_starve_expired_fail');
+                     END;",
+                )
+                .unwrap();
+
+            mgr.set_test_clock_ms(Some(102_500));
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == twap_id)
+                        .unwrap();
+                    if p.status == "expired" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("LocalTwap did not expire");
+
+            let reserved_with_pending = ctx
+                .risk_gate
+                .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id);
+            assert!(reserved_with_pending > Decimal::ZERO);
+
+            // Start a continuous 5ms quote flood (5x faster than the 25ms retry interval!) that
+            // NEVER quiets down until after recovery is verified!
+            let stop_flood = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let quotes_sent = Arc::new(AtomicU64::new(0));
+            let stop_flag = Arc::clone(&stop_flood);
+            let sent_counter = Arc::clone(&quotes_sent);
+            let flood_handle = tokio::task::spawn_local(async move {
+                let mut tick = 0u64;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    tick += 1;
+                    let q = QuoteTick::new(
+                        btc_id,
+                        Price::from("50000.0"),
+                        Price::from("50002.0"),
+                        Quantity::from("5.0000"),
+                        Quantity::from("5.0000"),
+                        UnixNanos::from(1_700_000_000_000_000_000u64 + tick * 5_000_000),
+                        UnixNanos::from(1_700_000_000_000_000_000u64 + tick * 5_000_000),
+                    );
+                    msgbus::publish_quote(get_quotes_topic(btc_id), &q);
+                    sent_counter.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+
+            // Wait for 10+ quotes (>50ms) to saturate the driver loop BEFORE restoring SQLite so
+            // any initial `wake_driver` retry has already run and failed; ONLY the periodic retry
+            // deadline can recover after we drop the trigger!
+            timeout(Duration::from_secs(2), async {
+                while quotes_sent.load(Ordering::Relaxed) < 12 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Restore SQLite writability WHILE the 5ms quote flood keeps firing continuously!
+            raw_conn
+                .execute_batch("DROP TRIGGER inject_starve_expired_fail;")
+                .unwrap();
+
+            let db = ctx.intent_db.as_ref().unwrap();
+            let quotes_before_restore = quotes_sent.load(Ordering::Relaxed);
+            timeout(Duration::from_millis(500), async {
+                loop {
+                    let db_status = db
+                        .load_smart_order_parents(10)
+                        .unwrap()
+                        .into_iter()
+                        .find(|r| r.parent_id == twap_id)
+                        .map(|r| r.status);
+                    let reserved_now = ctx
+                        .risk_gate
+                        .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id);
+                    if db_status.as_deref() == Some("expired")
+                        && reserved_now < reserved_with_pending
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("continuous quote stream starved terminal SQLite persistence retry");
+
+            // Confirm quotes were actively flowing the entire time recovery occurred!
+            assert!(
+                quotes_sent.load(Ordering::Relaxed) > quotes_before_restore,
+                "quote stream must remain continuously active during retry"
+            );
+
+            stop_flood.store(true, Ordering::Relaxed);
+            let _ = flood_handle.await;
+
+            let _ = mgr.cancel_parent(&chase_id).await.unwrap();
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                Decimal::ZERO
+            );
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn live_nuke_freeze_holds_budget_on_sqlite_failure_and_recovers_via_background_retry() {
+    use velod::nuke_manager::EmergencyStopParticipant;
+
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("nuke-freeze-persist-fail.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let host = LiveNodeHost::build_offline_live_for_test(
+            &registry,
+            TraderId::from("TRADER-NUKE-PERSIST"),
+            venue,
+            account_id,
+            true,
+            Some(&db_path),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let db_path_inner = db_path.clone();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().quote(&btc_id).is_none() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.set_test_clock_ms(Some(100_000));
+            mgr.attach_context(&ctx);
+
+            // Submit a 4-slice LocalTwap and wait until between slices (slice 0 filled, no active child).
+            let twap_cmd = parse_command("twap buy 0.010 into 4 over 40 for BTC").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(twap)) = res.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let twap_id = twap.parent_id.clone();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == twap_id)
+                        .unwrap();
+                    if p.filled_qty == dec("0.0025") && p.active_child_id.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("slice 0 did not fill");
+
+            let reserved_before = ctx
+                .risk_gate
+                .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id);
+            assert!(reserved_before > Decimal::ZERO);
+
+            // Fail `halted` persistence in SQLite when `nuke` calls `freeze_and_cancel_pending`!
+            let raw_conn = rusqlite::Connection::open(&db_path_inner).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER inject_nuke_halted_persist_fail
+                     BEFORE UPDATE ON smart_order_parents
+                     WHEN NEW.status = 'halted'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_nuke_halted_persist_fail');
+                     END;",
+                )
+                .unwrap();
+
+            let freeze_summary = mgr.as_ref().freeze_and_cancel_pending().await;
+            assert_eq!(freeze_summary.frozen_count, 1);
+            assert_eq!(freeze_summary.frozen_ids, vec![twap_id.clone()]);
+            assert!(
+                freeze_summary
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("Failed to persist halted state")),
+                "EmergencyFreezeSummary must record the SQLite failure: {:?}",
+                freeze_summary.errors
+            );
+
+            // Budget MUST stay pinned while SQLite still holds `active`!
+            let db = ctx.intent_db.as_ref().unwrap();
+            let db_row_during_fault = db
+                .load_smart_order_parents(10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == twap_id)
+                .unwrap();
+            assert_eq!(db_row_during_fault.status, "active");
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                reserved_before,
+                "freeze_and_cancel_pending must NOT release parent budget when SQLite persist fails"
+            );
+            assert!(mgr.has_active_parents());
+
+            // Restore SQLite writability -> background retry driver automatically persists `halted`
+            // and releases the parent reservation!
+            raw_conn
+                .execute_batch("DROP TRIGGER inject_nuke_halted_persist_fail;")
+                .unwrap();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let reserved = ctx
+                        .risk_gate
+                        .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id);
+                    let db_status = db
+                        .load_smart_order_parents(10)
+                        .unwrap()
+                        .into_iter()
+                        .find(|r| r.parent_id == twap_id)
+                        .map(|r| r.status);
+                    if reserved.is_zero()
+                        && db_status.as_deref() == Some("halted")
+                        && !mgr.has_active_parents()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("background retry driver did not repair failed nuke halt persistence");
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
