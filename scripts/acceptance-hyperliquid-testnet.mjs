@@ -131,7 +131,7 @@ function processExit(code, signal) {
   }
 }
 
-class Session {
+export class Session {
   constructor(bin, cwd, env, network, instrument = market) {
     this.bin = bin;
     this.cwd = cwd;
@@ -140,6 +140,7 @@ class Session {
     this.instrument = instrument;
     this.cliEnv = { ...env };
     for (const key of credentialKeys) delete this.cliEnv[key];
+    this.startupArgs = [];
     this.records = [];
     this.stdoutLines = 0;
     this.waiters = new Set();
@@ -149,15 +150,16 @@ class Session {
     return join(this.bin, process.platform === "win32" ? `${name}.exe` : name);
   }
 
-  async start(extraArgs = []) {
+  async start(extraArgs) {
+    if (extraArgs !== undefined) this.startupArgs = [...extraArgs];
     this.records = [];
     this.stdoutLines = 0;
     this.stderr = "";
-    this.exit = null;
     this.child = spawn(this.binary("velod"), [
       "--environment", this.network.name, "--shutdown-on-stdin-eof",
-      ...extraArgs,
+      ...this.startupArgs,
     ], { cwd: this.cwd, env: this.env, windowsHide: true });
+    this.exit = null;
     this.child.stdin.on("error", () => {});
     this.child.stderr.setEncoding("utf8").on("data", (part) => {
       this.stderr = (this.stderr + part).slice(-2500);
@@ -172,15 +174,20 @@ class Session {
       try { this.records.push(nativeJson(line)); } catch { return; }
       this.notify();
     });
-    await this.wait(0, (row) => row.event === "process_ready",
-      75_000, `${this.network.name} read-only startup`);
-    const connectStart = this.records.length;
-    const { result, exitCode } = await this.command("connect", false, 45_000);
-    assert.equal(exitCode, 0, `${this.network.name} connect: CLI reported failure`);
-    assert.equal(result.exchange?.kind, "account_connection", `${this.network.name} connect: unexpected response`);
-    assert.equal(result.exchange?.data?.connected, true, `${this.network.name} connect: execution did not activate`);
-    await this.wait(connectStart, (row) => row.event === `${this.network.name}_execution_ready`,
-      75_000, `${this.network.name} execution activation`);
+    try {
+      await this.wait(0, (row) => row.event === "process_ready",
+        75_000, `${this.network.name} read-only startup`);
+      const connectStart = this.records.length;
+      const { result, exitCode } = await this.command("connect", false, 45_000);
+      assert.equal(exitCode, 0, `${this.network.name} connect: CLI reported failure`);
+      assert.equal(result.exchange?.kind, "account_connection", `${this.network.name} connect: unexpected response`);
+      assert.equal(result.exchange?.data?.connected, true, `${this.network.name} connect: execution did not activate`);
+      await this.wait(connectStart, (row) => row.event === `${this.network.name}_execution_ready`,
+        75_000, `${this.network.name} execution activation`);
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
   }
 
   notify() {
@@ -211,6 +218,7 @@ class Session {
   }
 
   async command(expression, selected = true, timeoutMs = 38_000) {
+    assert(this.child && !this.exit, "Managed velod session is not running");
     const start = this.records.length;
     let output;
     let exitCode = 0;
@@ -786,20 +794,7 @@ async function main() {
         error = failure;
       }
 
-      try {
-        // A dropped CLI reply may still have a client_order_id + CLOID in this run's isolated SQLite v3 intent DB.
-        const terminalRequired = new Set();
-        const cloidToClientId = new Map();
-        for (const intent of await recordedIntents()) {
-          if (intent.cloid && intent.client_order_id) {
-            cloidToClientId.set(String(intent.cloid).toLowerCase(), String(intent.client_order_id));
-          }
-          if (!own.has(intent.cloid)) remember(intent.cloid);
-          if (mainnet || name === "risk") terminalRequired.add(intent.cloid);
-        }
-        if ((mainnet || name === "risk") && (own.size || twapId || twapAttempt) && session.exit) {
-          await session.start();
-        }
+      const prepareCancellation = async () => {
         if (!twapId && twapAttempt) {
           const side = String(twapAttempt.side ?? "buy").toLowerCase();
           const candidates = (await twaps()).filter((row) => {
@@ -841,12 +836,19 @@ async function main() {
             }
           }
         }
+        return dormantProtection;
+      };
+
+      try {
         const { ownedVenueIds, ownedBuys, unconfirmed, neverActivated, errors: cleanupErrors } =
-          await recoverAndCancelOwnedOrders({
+          await recoverCaseOwnedOrders({
+            mainnet,
+            caseName: name,
+            recordedIntents,
             own,
-            cloidToClientId,
-            terminalRequired,
-            dormantProtection,
+            twapId,
+            twapAttempt,
+            prepareCancellation,
             byId,
             session,
             network,
@@ -855,7 +857,11 @@ async function main() {
             env,
           });
         buySize = Math.max(buySize, Array.from(ownedBuys.values()).reduce((total, fill) => total + fill, 0));
-        let settled = await snapshot();
+        const cleanupSnapshot = async () => {
+          if (!session.child || session.exit) await session.start();
+          return snapshot();
+        };
+        let settled = await cleanupSnapshot();
         assert.equal(settled.active.length, 0, "An open BTC order remains after exact-ID cancellation");
         assert(latestTwaps(settled.twap).every((row) => twapTerminal.test(row.status)),
           "An unclear or active BTC TWAP remains");
@@ -913,7 +919,7 @@ async function main() {
             ownedVenueIds.add(oid);
           }
           await sleep(500);
-          settled = await snapshot();
+          settled = await cleanupSnapshot();
         }
         assert(flat(settled), "Final BTC state is not flat");
         assert.equal(unconfirmed.length, 0, `Unconfirmed terminal state for ${unconfirmed.join(", ")}`);
@@ -1170,6 +1176,42 @@ async function resolveCancelCandidatesWithOpenOrders({
   return candidates;
 }
 
+export async function recoverCaseOwnedOrders({
+  mainnet,
+  caseName,
+  recordedIntents,
+  own,
+  twapId,
+  twapAttempt,
+  prepareCancellation,
+  byId,
+  session,
+  network,
+  user,
+  coin,
+  env,
+}) {
+  // A dropped CLI reply may still leave an order intent in this run's isolated SQLite v3 journal.
+  const cloidToClientId = new Map();
+  const terminalRequired = new Set();
+  for (const intent of await recordedIntents()) {
+    const id = identifier(intent.cloid);
+    if (!id) continue;
+    if (intent.client_order_id) {
+      cloidToClientId.set(id.toLowerCase(), String(intent.client_order_id));
+    }
+    if (!own.has(id)) own.set(id, "unknown");
+    if (mainnet || caseName === "risk") terminalRequired.add(id);
+  }
+  if ((own.size || twapId || twapAttempt) && (!session.child || session.exit)) {
+    await session.start();
+  }
+  const dormantProtection = await prepareCancellation?.();
+  return recoverAndCancelOwnedOrders({
+    own, cloidToClientId, terminalRequired, dormantProtection, byId, session, network, user, coin, env,
+  });
+}
+
 export async function recoverAndCancelOwnedOrders({
   own,
   cloidToClientId = new Map(),
@@ -1291,7 +1333,7 @@ export async function recoverAndCancelMarketOrder({
   const clientOrderId = intent?.client_order_id ? String(intent.client_order_id) : null;
   const id = notes.oid ?? notes.cloid;
   if (!id) return;
-  if (session.exit) await session.start();
+  if (!session.child || session.exit) await session.start();
   const seen = await byId(id).catch(() => null);
   let cancelError;
   if (!seen || !closedStatuses.test(seen.status)) {

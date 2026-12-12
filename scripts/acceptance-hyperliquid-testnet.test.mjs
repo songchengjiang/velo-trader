@@ -8,11 +8,13 @@ import test from "node:test";
 
 import { verifyPositionOrderEvidence } from "./acceptance-hyperliquid-position.mjs";
 import {
+  Session,
   confirmMainnetCleanupOrder,
   networks,
   queryVenueOrderStatus,
   recoverAndCancelMarketOrder,
   recoverAndCancelOwnedOrders,
+  recoverCaseOwnedOrders,
   resolveCancelTargets,
   resolveVenueInfoUrl,
 } from "./acceptance-hyperliquid-testnet.mjs";
@@ -333,12 +335,17 @@ test("Case B: dropped-receipt recovery (main + acceptMarket) never sends raw 0x 
         return { order_id: target };
       };
       const session = {
+        child: {},
         exit: null,
+        async start() {
+          this.child = {};
+        },
         async command(expr) {
           const data = executeCancel(expr);
           return { exitCode: 0, result: { exchange: { kind: "cancel", data } } };
         },
         async query(expr, kind) {
+          assert(this.child);
           assert.equal(kind, "cancel");
           return executeCancel(expr);
         },
@@ -374,6 +381,7 @@ test("Case B: dropped-receipt recovery (main + acceptMarket) never sends raw 0x 
 
       // 2. `acceptMarket`-style dropped-receipt recovery (`recoverAndCancelMarketOrder`):
       //    notes has NO oid (dropped receipt); recovery reads v3 `order_intents` (`client_order_id` + `cloid`).
+      session.child = null;
       const before = { openOrders: [], activeTwaps: 0, exposure: { positions: [] } };
       const notes = { before };
       await recoverAndCancelMarketOrder({
@@ -561,6 +569,86 @@ test("Case D: HTTP 429 on order 1 still cancels order 1 via persisted client_ord
       assert(res.errors[0].error.includes("HTTP 429"), res.errors[0].error);
       assert(res.ownedVenueIds.has(oid2));
       assert.equal((await byId(cloid2))?.status, "canceled");
+    });
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("Case E: ordinary testnet cleanup restarts an exited session before canceling a lost-receipt order", async () => {
+  const cloid = "0x8182838485868788898a8b8c8d8e8f90";
+  const clientOrderId = "VELO-LMT-TESTNET-LOST-RECEIPT";
+  const oid = 666303;
+  const order = { oid, cloid, coin: "BTC", side: "B", origSz: "0.01", sz: "0.01" };
+  let status = "open";
+  const calls = [];
+  const db = createV3IntentDb([{ client_order_id: clientOrderId, cloid }]);
+  try {
+    const realSession = new Session(db.dir, db.dir, {}, networks.testnet);
+    realSession.binary = () => assert.fail("The CLI binary must not be resolved after the daemon exits");
+    const guardError = { code: "ERR_ASSERTION", message: "Managed velod session is not running" };
+    realSession.child = {};
+    realSession.exit = "exit 1";
+    await assert.rejects(realSession.command(`cancel ${oid}`), guardError);
+    realSession.child = null;
+    realSession.exit = null;
+    await assert.rejects(realSession.command(`cancel ${oid}`), guardError);
+
+    await withMockHyperliquidInfoServer((req) => {
+      if (req.type === "openOrders") return status === "open" ? [order] : [];
+      if (req.type === "orderStatus" && req.oid === cloid) {
+        calls.push(`orderStatus ${status}`);
+        return { status: "order", order: { status, order } };
+      }
+      return { status: "unknownOid" };
+    }, async ({ baseUrl, requests }) => {
+      const env = { VELO_TESTNET_HTTP_URL: baseUrl };
+      const session = {
+        child: {},
+        exit: "exit 1",
+        async start() {
+          calls.push("start");
+          this.exit = null;
+          this.child = {};
+        },
+        async command(expression) {
+          calls.push(expression);
+          assert(this.child && !this.exit, "Cancellation requires a restarted managed daemon");
+          assert.equal(expression, `cancel ${oid}`);
+          status = "canceled";
+          return { exitCode: 0, result: { exchange: { kind: "cancel", data: { order_id: String(oid) } } } };
+        },
+      };
+      const options = {
+        mainnet: false,
+        caseName: "lifecycle",
+        recordedIntents: db.recordedIntents,
+        own: new Map(),
+        byId: (id) => queryVenueOrderStatus({
+          network: networks.testnet, user: TEST_USER, expectedCoin: "BTC", id, env,
+        }),
+        session,
+        network: networks.testnet,
+        user: TEST_USER,
+        coin: "BTC",
+        env,
+      };
+
+      const restartError = new Error("Managed daemon failed to restart");
+      await assert.rejects(recoverCaseOwnedOrders({
+        ...options,
+        own: new Map(),
+        session: { ...session, async start() { throw restartError; } },
+      }), restartError);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(requests, []);
+
+      const result = await recoverCaseOwnedOrders(options);
+      assert.deepEqual(calls, ["start", "orderStatus open", `cancel ${oid}`, "orderStatus canceled"]);
+      assert.deepEqual(requests.map(({ url }) => url), ["/info", "/info"]);
+      assert(result.ownedVenueIds.has(String(oid)));
+      assert.deepEqual(result.unconfirmed, []);
+      assert.deepEqual(result.errors, []);
     });
   } finally {
     db.cleanup();
