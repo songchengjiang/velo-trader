@@ -210,6 +210,10 @@ pub enum IntentDbError {
     OwnerEpochExhausted {
         floor: u64,
     },
+    InvalidPath {
+        path: PathBuf,
+        detail: String,
+    },
     DatabaseInUse {
         path: PathBuf,
         detail: String,
@@ -244,6 +248,7 @@ impl IntentDbError {
             Self::RestoreFailed { .. } => "db_restore_failed",
             Self::RestoreTargetUnreadable { .. } => "db_restore_target_unreadable",
             Self::OwnerEpochExhausted { .. } => "db_owner_epoch_exhausted",
+            Self::InvalidPath { .. } => "db_invalid_path",
             Self::DatabaseInUse { .. } => "db_locked",
             Self::WalRequired { .. } => "db_wal_required",
             Self::WriterStopped { .. } => "db_writer_stopped",
@@ -334,6 +339,12 @@ impl fmt::Display for IntentDbError {
                 "{}: owner_epoch floor {floor} has reached SQLite signed 64-bit INTEGER limit ({}); cannot increment safely",
                 self.code(),
                 i64::MAX
+            ),
+            Self::InvalidPath { path, detail } => write!(
+                f,
+                "{}: invalid SQLite database path '{}': {detail}",
+                self.code(),
+                path.display()
             ),
             Self::DatabaseInUse { path, detail } => write!(
                 f,
@@ -620,6 +631,7 @@ impl DbHealthState {
 
 struct IntentDbInner {
     path: PathBuf,
+    resolved_path: Option<ResolvedDbPath>,
     account_id: AccountId,
     tx: Mutex<Option<Sender<DbCommand>>>,
     staged_lists: Mutex<AHashMap<nautilus_model::identifiers::OrderListId, StagedOrderList>>,
@@ -749,54 +761,53 @@ impl VeloIntentDatabase {
             .max()
             .unwrap_or(CURRENT_SCHEMA_VERSION);
 
-        // 0. For all file-backed databases, acquire the shared exclusive ownership lock
-        //    (`<path>.velo.lock` + in-process path registry) BEFORE inspecting/opening SQLite,
-        //    creating pre-migration backups, migrating, or spawning background threads.
-        let db_lock = if is_memory {
-            None
+        // 0. For all file-backed databases, validate and resolve ONE canonical path (rejecting
+        //    ambiguous Windows filename aliases and symlinks before following anything), then
+        //    acquire the shared exclusive ownership lock (`<canonical>.velo.lock` + in-process
+        //    registry) BEFORE inspecting/opening SQLite, backing up, migrating, or spawning threads.
+        let (resolved_path, db_lock) = if is_memory {
+            (None, None)
         } else {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(IntentDbError::IntegrityCheckFailed {
-                        path: path.to_path_buf(),
-                        detail: "refusing to open symlink as SQLite intent database".into(),
-                    });
-                }
-                Ok(meta) if !meta.is_file() => {
-                    return Err(IntentDbError::IntegrityCheckFailed {
-                        path: path.to_path_buf(),
-                        detail: "database path is not a regular file".into(),
-                    });
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(IntentDbError::Io {
-                        context: format!("failed to inspect database path '{}'", path.display()),
-                        source,
-                    });
-                }
-            }
-            Some(
-                DbFileLock::try_acquire_exclusive(path).map_err(|err| match err {
-                    DbLockError::InUse(detail) => IntentDbError::DatabaseInUse {
-                        path: path.to_path_buf(),
-                        detail,
-                    },
-                    DbLockError::InvalidLockFile(detail) => IntentDbError::IntegrityCheckFailed {
-                        path: path.to_path_buf(),
-                        detail,
-                    },
-                    DbLockError::Io(source) => IntentDbError::Io {
-                        context: format!(
-                            "failed to acquire exclusive lock for '{}'",
-                            path.display()
-                        ),
-                        source,
-                    },
-                })?,
-            )
+            let resolved = resolve_canonical_db_path(path, false).map_err(|err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: path.to_path_buf(),
+                    detail,
+                },
+                DbPathError::Symlink(_) => IntentDbError::IntegrityCheckFailed {
+                    path: path.to_path_buf(),
+                    detail: "refusing to open symlink as SQLite intent database".into(),
+                },
+                DbPathError::NotRegularFile(_) => IntentDbError::IntegrityCheckFailed {
+                    path: path.to_path_buf(),
+                    detail: "database path is not a regular file".into(),
+                },
+                DbPathError::Io(source) => IntentDbError::Io {
+                    context: format!("failed to inspect database path '{}'", path.display()),
+                    source,
+                },
+            })?;
+            let lock = DbFileLock::try_acquire_exclusive(&resolved).map_err(|err| match err {
+                DbLockError::InUse(detail) => IntentDbError::DatabaseInUse {
+                    path: resolved.canonical_path.clone(),
+                    detail,
+                },
+                DbLockError::InvalidLockFile(detail) => IntentDbError::IntegrityCheckFailed {
+                    path: resolved.canonical_path.clone(),
+                    detail,
+                },
+                DbLockError::Io(source) => IntentDbError::Io {
+                    context: format!(
+                        "failed to acquire exclusive lock for '{}'",
+                        resolved.canonical_path.display()
+                    ),
+                    source,
+                },
+            })?;
+            (Some(resolved), Some(lock))
         };
+        let effective_path: &Path = resolved_path
+            .as_ref()
+            .map_or(path, |r| r.canonical_path.as_path());
 
         // 1. Fail-closed read-only inspection on existing non-empty database files BEFORE any
         //    write-capable open or WAL PRAGMA mutation so downgrade/tamper/corrupt files stay
@@ -804,28 +815,34 @@ impl VeloIntentDatabase {
         let detected_version = if is_memory {
             0
         } else {
-            inspect_existing_db_readonly(path, migrations, target_version)?
+            inspect_existing_db_readonly(effective_path, migrations, target_version)?
         };
 
         // 2. Automatic fail-closed pre-migration online backup for existing databases that need
         //    schema upgrade (fresh/empty DBs do not produce spurious backups).
-        let pre_migration_backup =
-            if !is_memory && detected_version > 0 && detected_version < target_version {
-                let backup_dir = explicit_backup_dir
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| default_backup_dir_for_db(path));
-                let receipt = create_pre_migration_backup(path, &backup_dir, target_version)?;
-                Some(receipt)
-            } else {
-                None
-            };
+        let pre_migration_backup = if let Some(src_resolved) = resolved_path.as_ref()
+            && detected_version > 0
+            && detected_version < target_version
+        {
+            let backup_dir = explicit_backup_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_backup_dir_for_db(path));
+            let receipt = create_pre_migration_backup(src_resolved, &backup_dir, target_version)?;
+            Some(receipt)
+        } else {
+            None
+        };
 
         // 3. Open read-write and apply pending migrations atomically in one BEGIN IMMEDIATE tx
         //    before enabling WAL mode so a rolled-back migration leaves the source file clean.
-        let mut conn = Connection::open(path).map_err(|source| IntentDbError::Sqlite {
-            context: format!("failed to open SQLite database '{}'", path.display()),
-            source,
-        })?;
+        let mut conn =
+            Connection::open(effective_path).map_err(|source| IntentDbError::Sqlite {
+                context: format!(
+                    "failed to open SQLite database '{}'",
+                    effective_path.display()
+                ),
+                source,
+            })?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|source| IntentDbError::Sqlite {
                 context: "failed to configure SQLite busy_timeout".into(),
@@ -834,7 +851,7 @@ impl VeloIntentDatabase {
 
         let meta = apply_migrations_and_load_meta(
             &mut conn,
-            path,
+            effective_path,
             account_id,
             detected_version,
             target_version,
@@ -885,19 +902,20 @@ impl VeloIntentDatabase {
             owner_epoch: AtomicU64::new(meta.owner_epoch),
             restored_requires_reconcile: AtomicBool::new(meta.restored_requires_reconcile),
             last_backup_ms: Mutex::new(meta.last_backup_ms),
-            db_path: path.to_string_lossy().into_owned(),
+            db_path: effective_path.to_string_lossy().into_owned(),
         });
 
         let (checkpoint_notifier, checkpoint_thread) = if is_memory {
             (None, None)
         } else {
-            let ckpt_conn = Connection::open(path).map_err(|source| IntentDbError::Sqlite {
-                context: format!(
-                    "failed to open SQLite checkpointer for '{}'",
-                    path.display()
-                ),
-                source,
-            })?;
+            let ckpt_conn =
+                Connection::open(effective_path).map_err(|source| IntentDbError::Sqlite {
+                    context: format!(
+                        "failed to open SQLite checkpointer for '{}'",
+                        effective_path.display()
+                    ),
+                    source,
+                })?;
             ckpt_conn
                 .busy_timeout(Duration::from_secs(5))
                 .map_err(|source| IntentDbError::Sqlite {
@@ -955,9 +973,11 @@ impl VeloIntentDatabase {
             }
         };
 
+        let stored_path = effective_path.to_path_buf();
         Ok(Self {
             inner: Arc::new(IntentDbInner {
-                path: path.to_path_buf(),
+                path: stored_path,
+                resolved_path,
                 account_id,
                 tx: Mutex::new(Some(cmd_tx)),
                 staged_lists: Mutex::new(AHashMap::new()),
@@ -1089,13 +1109,33 @@ impl VeloIntentDatabase {
         F: FnOnce(&Path) -> Result<(), String>,
         B: FnOnce(&Path) -> Result<(), String>,
     {
-        if self.inner.path.to_string_lossy() == ":memory:" {
+        let Some(src_resolved) = self.inner.resolved_path.as_ref() else {
             return Err(IntentDbError::BackupFailed {
                 dest_path: dest_path.to_path_buf(),
                 detail: "cannot create file backup of an in-memory SQLite database".into(),
             });
-        }
-        if same_db_path(&self.inner.path, dest_path) {
+        };
+        let dest_resolved =
+            resolve_canonical_db_path(dest_path, true).map_err(|err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: dest_path.to_path_buf(),
+                    detail,
+                },
+                DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
+                    IntentDbError::BackupFailed {
+                        dest_path: dest_path.to_path_buf(),
+                        detail,
+                    }
+                }
+                DbPathError::Io(e) => IntentDbError::BackupFailed {
+                    dest_path: dest_path.to_path_buf(),
+                    detail: format!(
+                        "cannot prepare backup destination '{}': {e}",
+                        dest_path.display()
+                    ),
+                },
+            })?;
+        if same_resolved_db_path(src_resolved, &dest_resolved) {
             return Err(IntentDbError::BackupFailed {
                 dest_path: dest_path.to_path_buf(),
                 detail: "refusing to back up database onto its own live path".into(),
@@ -1110,8 +1150,8 @@ impl VeloIntentDatabase {
 
         let schema_version = self.inner.health.schema_version;
         let bytes = online_backup_file_to_dest(
-            &self.inner.path,
-            dest_path,
+            src_resolved,
+            &dest_resolved,
             Some((schema_version, MIGRATIONS)),
             false,
             post_copy_hook,
@@ -1119,7 +1159,7 @@ impl VeloIntentDatabase {
         )
         .map_err(|err| match err {
             BackupOpError::InUse(detail) => IntentDbError::DatabaseInUse {
-                path: dest_path.to_path_buf(),
+                path: dest_resolved.canonical_path.clone(),
                 detail,
             },
             BackupOpError::Failed(detail) => IntentDbError::BackupFailed {
@@ -1236,8 +1276,31 @@ impl VeloIntentDatabase {
             detail,
         };
 
-        // 1. Validate backup_path exists and is a regular non-symlink file.
-        let backup_meta = fs::symlink_metadata(backup_path)
+        // 0. Validate both filename paths BEFORE touching the filesystem (rejecting Windows
+        //    path aliases like trailing `.`, trailing `' '`, or `:` without creating dirs).
+        validate_db_file_path(backup_path).map_err(|detail| IntentDbError::InvalidPath {
+            path: backup_path.to_path_buf(),
+            detail,
+        })?;
+        validate_db_file_path(target_path).map_err(|detail| IntentDbError::InvalidPath {
+            path: target_path.to_path_buf(),
+            detail,
+        })?;
+
+        // 1. Resolve canonical backup_path and validate it exists as a non-empty regular file.
+        let backup_resolved =
+            resolve_canonical_db_path(backup_path, false).map_err(|err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: backup_path.to_path_buf(),
+                    detail,
+                },
+                DbPathError::Symlink(_) | DbPathError::NotRegularFile(_) => {
+                    restore_err("backup path must be a regular non-symlink file".into())
+                }
+                DbPathError::Io(e) => restore_err(format!("cannot inspect backup file: {e}")),
+            })?;
+        let backup_canonical = backup_resolved.canonical_path.as_path();
+        let backup_meta = fs::symlink_metadata(backup_canonical)
             .map_err(|e| restore_err(format!("cannot inspect backup file: {e}")))?;
         if backup_meta.file_type().is_symlink() || !backup_meta.is_file() {
             return Err(restore_err(
@@ -1250,7 +1313,7 @@ impl VeloIntentDatabase {
 
         // Fail-closed read-only integrity + schema version + checksum validation on backup_path.
         let backup_version =
-            inspect_existing_db_readonly(backup_path, MIGRATIONS, CURRENT_SCHEMA_VERSION)
+            inspect_existing_db_readonly(backup_canonical, MIGRATIONS, CURRENT_SCHEMA_VERSION)
                 .map_err(|e| restore_err(e.to_string()))?;
         if backup_version == 0 {
             return Err(restore_err(
@@ -1258,53 +1321,54 @@ impl VeloIntentDatabase {
             ));
         }
 
-        // Validate target_path is not a symlink or directory.
-        match fs::symlink_metadata(target_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(restore_err("refusing to restore over a symlink".into()));
+        // Resolve canonical target_path (refusing symlinks/directories, preparing target dir).
+        let target_resolved =
+            resolve_canonical_db_path(target_path, true).map_err(|err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: target_path.to_path_buf(),
+                    detail,
+                },
+                DbPathError::Symlink(_) => restore_err("refusing to restore over a symlink".into()),
+                DbPathError::NotRegularFile(_) => {
+                    restore_err("refusing to restore over a directory".into())
                 }
-                if meta.is_dir() {
-                    return Err(restore_err("refusing to restore over a directory".into()));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(restore_err(format!("cannot inspect target path: {e}"))),
+                DbPathError::Io(e) => restore_err(format!("cannot prepare target path: {e}")),
+            })?;
+        if same_resolved_db_path(&backup_resolved, &target_resolved) {
+            return Err(restore_err(
+                "refusing to restore database onto its own backup path".into(),
+            ));
         }
+        let target_canonical = target_resolved.canonical_path.as_path();
+        let target_parent = db_parent_dir(target_canonical);
 
-        let target_parent = target_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure_private_dir(target_parent)
-            .map_err(|e| restore_err(format!("cannot prepare target directory: {e}")))?;
-
-        // 2. Acquire the shared exclusive ownership lock on target_path (`<target_path>.velo.lock`
+        // 2. Acquire the shared exclusive ownership lock on target_path (`<canonical>.velo.lock`
         //    + in-process registry) BEFORE inspecting target_path, consolidating sidecars, or
         //    publishing. Fails closed with `db_locked` if any live `VeloIntentDatabase` handle or
         //    concurrent maintenance operation holds it.
-        let _op_lock = DbFileLock::try_acquire_exclusive(target_path).map_err(|err| match err {
-            DbLockError::InUse(detail) => IntentDbError::DatabaseInUse {
-                path: target_path.to_path_buf(),
-                detail,
-            },
-            DbLockError::InvalidLockFile(detail) => restore_err(detail),
-            DbLockError::Io(e) => restore_err(format!("failed to acquire exclusive lock: {e}")),
-        })?;
+        let _op_lock =
+            DbFileLock::try_acquire_exclusive(&target_resolved).map_err(|err| match err {
+                DbLockError::InUse(detail) => IntentDbError::DatabaseInUse {
+                    path: target_resolved.canonical_path.clone(),
+                    detail,
+                },
+                DbLockError::InvalidLockFile(detail) => restore_err(detail),
+                DbLockError::Io(e) => restore_err(format!("failed to acquire exclusive lock: {e}")),
+            })?;
 
         // Establish strict target owner_epoch floor (stages hot -journal/-wal in a private temp
         // dir so SQLite recovers the true committed epoch without mutating live files; fails
         // closed on corrupt/unreadable existing targets instead of guessing 0).
-        let target_existing_epoch = read_target_owner_epoch_strict(target_path)?;
+        let target_existing_epoch = read_target_owner_epoch_strict(target_canonical)?;
 
         // 3. Stage clean copy of backup_path into a unique temp file in target_parent.
-        let staged_path = unique_temp_path(target_parent, target_path, "restore");
+        let staged_path = unique_temp_path(target_parent, target_canonical, "restore");
         let mut guard = TempFileGuard::new(staged_path.clone());
         ensure_private_file(&staged_path)
             .map_err(|e| restore_err(format!("cannot create staged restore file: {e}")))?;
 
         let (previous_owner_epoch, new_owner_epoch) = {
-            let src = open_source_db_for_readonly_or_staged_recovery(backup_path, true)
+            let src = open_source_db_for_readonly_or_staged_recovery(backup_canonical, true)
                 .map_err(|e| restore_err(format!("cannot open backup read-only: {e}")))?;
 
             let mut staged_conn = Connection::open(&staged_path)
@@ -1381,24 +1445,24 @@ impl VeloIntentDatabase {
 
         // 4. Crash-safe pre-publication transition: pre-flight check sidecars, consolidate any
         //    existing target WAL/journal into self-contained `DELETE` mode in place and `fsync`
-        //    it so ZERO live sidecars remain BEFORE renaming `staged_path -> target_path`.
-        //    - Crash before consolidation: original `target_path` + sidecars recover 100% of WAL.
-        //    - Crash after consolidation, before rename: `target_path` ALREADY holds 100% of
+        //    it so ZERO live sidecars remain BEFORE renaming `staged_path -> target_canonical`.
+        //    - Crash before consolidation: original `target_canonical` + sidecars recover 100% of WAL.
+        //    - Crash after consolidation, before rename: `target_canonical` ALREADY holds 100% of
         //      committed WAL writes durably in self-contained `DELETE` mode with zero sidecars.
         //    - Crash after rename: ZERO live sidecars exist, so new restored DB opens cleanly.
-        consolidate_dest_and_clear_sidecars(target_path).map_err(restore_err)?;
+        consolidate_dest_and_clear_sidecars(target_canonical).map_err(restore_err)?;
 
         if let Some(hook) = before_publish_hook {
-            hook(target_path).map_err(restore_err)?;
+            hook(target_canonical).map_err(restore_err)?;
         }
 
-        fs::rename(&staged_path, target_path)
+        fs::rename(&staged_path, target_canonical)
             .map_err(|e| restore_err(format!("atomic replace of target DB failed: {e}")))?;
         guard.disarm();
         sync_dir_best_effort(target_parent);
 
         if let Some(hook) = after_publish_hook {
-            hook(target_path);
+            hook(target_canonical);
         }
 
         Ok(DbRestoreReceipt {
@@ -1925,49 +1989,315 @@ enum BackupOpError {
     Failed(String),
 }
 
-fn db_lock_path(db_path: &Path) -> PathBuf {
-    sqlite_sidecar_path(db_path, ".velo.lock")
+/// Validated, canonically resolved file-backed SQLite database path.
+///
+/// All ownership locking (`.velo.lock` + `ACTIVE_DB_LOCKS`), path equality checks, SQLite
+/// opens, and sidecar derivations (`-wal`, `-shm`, `-journal`) operate strictly on a single
+/// [`ResolvedDbPath`] so Windows filename aliases (trailing `.`, trailing `' '`, `:`, case
+/// variants, 8.3 short names, `\\?\` prefixes) can never bypass exclusive ownership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedDbPath {
+    canonical_path: PathBuf,
+    lock_key: PathBuf,
 }
 
-fn normalize_db_lock_key(path: &Path) -> PathBuf {
-    let parent = path
-        .parent()
+#[derive(Debug)]
+enum DbPathError {
+    InvalidPath(String),
+    Symlink(String),
+    NotRegularFile(String),
+    Io(io::Error),
+}
+
+fn db_parent_dir(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| {
-        if parent.is_absolute() {
-            parent.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(parent))
-                .unwrap_or_else(|_| parent.to_path_buf())
-        }
-    });
-    let joined = match path.file_name() {
-        Some(name) => canonical_parent.join(name),
-        None => canonical_parent,
-    };
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn validate_windows_db_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("invalid database file name '{name}'"));
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(format!(
+            "invalid Windows database file name '{name}': trailing '.' or ASCII space aliases another path"
+        ));
+    }
+    if name.contains(':') {
+        return Err(format!(
+            "invalid Windows database file name '{name}': ':' is disallowed (NTFS alternate data stream / drive alias)"
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Err(format!(
+            "invalid Windows database file name '{name}': contains disallowed control or path characters"
+        ));
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    if is_windows_reserved_device_name(stem) {
+        return Err(format!(
+            "invalid Windows database file name '{name}': reserved Windows device name"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_db_file_path(path: &Path) -> Result<&OsStr, String> {
+    if path.as_os_str().is_empty() {
+        return Err("database path cannot be empty".into());
+    }
+
+    // Inspect the raw OsStr BEFORE `Path::components()` normalizes away trailing `/` or `/.`.
     #[cfg(windows)]
     {
-        PathBuf::from(joined.to_string_lossy().to_lowercase())
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(format!(
+                "database path '{}' contains an embedded NUL character",
+                path.display()
+            ));
+        }
+        if matches!(
+            wide.last().copied(),
+            Some(c) if c == u16::from(b'/') || c == u16::from(b'\\')
+        ) {
+            return Err(format!(
+                "database path '{}' must name a file, not a directory",
+                path.display()
+            ));
+        }
+        let tail_start = wide
+            .iter()
+            .rposition(|&c| c == u16::from(b'/') || c == u16::from(b'\\'))
+            .map_or(0, |idx| idx + 1);
+        let tail = &wide[tail_start..];
+        if tail == [u16::from(b'.')] || tail == [u16::from(b'.'), u16::from(b'.')] {
+            return Err(format!(
+                "database path '{}' must end with a regular file name",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.contains(&0) {
+            return Err(format!(
+                "database path '{}' contains an embedded NUL byte",
+                path.display()
+            ));
+        }
+        if bytes.last() == Some(&b'/') {
+            return Err(format!(
+                "database path '{}' must name a file, not a directory",
+                path.display()
+            ));
+        }
+        let tail_start = bytes
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(0, |idx| idx + 1);
+        let tail = &bytes[tail_start..];
+        if tail == b"." || tail == b".." {
+            return Err(format!(
+                "database path '{}' must end with a regular file name",
+                path.display()
+            ));
+        }
+    }
+
+    let Some(std::path::Component::Normal(file_name)) = path.components().next_back() else {
+        return Err(format!(
+            "database path '{}' must end with a regular file name",
+            path.display()
+        ));
+    };
+    if file_name.is_empty() {
+        return Err(format!(
+            "database path '{}' has an empty file name",
+            path.display()
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        let name_str = file_name.to_str().ok_or_else(|| {
+            format!(
+                "database file name in '{}' is not valid Unicode",
+                path.display()
+            )
+        })?;
+        validate_windows_db_file_name(name_str)?;
+    }
+
+    Ok(file_name)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_drive_prefix(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // Matches `\\?\X:\...` where X is an ASCII drive letter.
+    if wide.len() >= 7
+        && wide[0] == u16::from(b'\\')
+        && wide[1] == u16::from(b'\\')
+        && wide[2] == u16::from(b'?')
+        && wide[3] == u16::from(b'\\')
+        && wide[4] <= 0x7f
+        && (wide[4] as u8).is_ascii_alphabetic()
+        && wide[5] == u16::from(b':')
+        && wide[6] == u16::from(b'\\')
+    {
+        return Some(PathBuf::from(std::ffi::OsString::from_wide(&wide[4..])));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn normalize_resolved_canonical_path(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    if let Some(stripped) = strip_windows_verbatim_drive_prefix(&path) {
+        // Keep `\\?\` when near Win32 MAX_PATH (260 UTF-16 units) so sidecar/temp paths
+        // (`.velo.lock`, `-journal`, `.tmp`) never exceed MAX_PATH. Because this runs on the
+        // final assembled canonical path, existing and non-existing paths always normalize identically.
+        if stripped.as_os_str().encode_wide().count() <= 200 {
+            return stripped;
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn normalize_resolved_canonical_path(path: PathBuf) -> PathBuf {
+    path
+}
+
+fn db_lock_key_from_canonical(canonical: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let normalized = strip_windows_verbatim_drive_prefix(canonical)
+            .unwrap_or_else(|| canonical.to_path_buf());
+        PathBuf::from(normalized.to_string_lossy().to_lowercase())
     }
     #[cfg(not(windows))]
     {
-        joined
+        canonical.to_path_buf()
     }
 }
 
-fn same_db_path(a: &Path, b: &Path) -> bool {
-    normalize_db_lock_key(a) == normalize_db_lock_key(b)
+fn resolve_canonical_db_path(
+    path: &Path,
+    create_parent: bool,
+) -> Result<ResolvedDbPath, DbPathError> {
+    let file_name = validate_db_file_path(path).map_err(DbPathError::InvalidPath)?;
+
+    // Check `symlink_metadata` FIRST so symlinks and directories/special files are refused
+    // before `fs::canonicalize` ever follows a symlink.
+    let target_exists = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DbPathError::Symlink(format!(
+                    "refusing to use symlink '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(DbPathError::NotRegularFile(format!(
+                    "database path '{}' is not a regular file",
+                    path.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(DbPathError::Io(err)),
+    };
+
+    let parent = db_parent_dir(path);
+    if create_parent {
+        ensure_private_dir(parent).map_err(DbPathError::Io)?;
+    }
+
+    let raw_canonical = if target_exists {
+        fs::canonicalize(path).map_err(DbPathError::Io)?
+    } else {
+        let canonical_parent = fs::canonicalize(parent).map_err(DbPathError::Io)?;
+        if !fs::metadata(&canonical_parent)
+            .map_err(DbPathError::Io)?
+            .is_dir()
+        {
+            return Err(DbPathError::Io(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!(
+                    "database parent path '{}' is not a directory",
+                    parent.display()
+                ),
+            )));
+        }
+        canonical_parent.join(file_name)
+    };
+
+    let canonical_path = normalize_resolved_canonical_path(raw_canonical);
+    let lock_key = db_lock_key_from_canonical(&canonical_path);
+
+    Ok(ResolvedDbPath {
+        canonical_path,
+        lock_key,
+    })
+}
+
+fn db_lock_path(canonical_db_path: &Path) -> PathBuf {
+    sqlite_sidecar_path(canonical_db_path, ".velo.lock")
+}
+
+fn same_resolved_db_path(a: &ResolvedDbPath, b: &ResolvedDbPath) -> bool {
+    a.lock_key == b.lock_key
 }
 
 /// Shared exclusive database ownership lock guarding a SQLite file path across BOTH:
-/// - In-process handles (`ACTIVE_DB_LOCKS`, keyed on normalized parent + filename), and
-/// - Cross-process OS exclusive locks (`std::fs::File::try_lock` on `<db_path>.velo.lock`, using
-///   `flock` on Unix and `LockFileEx` on Windows).
+/// - In-process handles (`ACTIVE_DB_LOCKS`, keyed on canonical normalized path), and
+/// - Cross-process OS exclusive locks (`std::fs::File::try_lock` on `<canonical_path>.velo.lock`,
+///   using `flock` on Unix and `LockFileEx` on Windows).
 ///
-/// The `<db_path>.velo.lock` file is intentionally kept on disk across drop to avoid Unix `flock`
-/// unlink-inode races, and backup retention ignores `.velo.lock`.
+/// The `<canonical_path>.velo.lock` file is intentionally kept on disk across drop to avoid Unix
+/// `flock` unlink-inode races, and backup retention ignores `.velo.lock`.
 struct DbFileLock {
     key: PathBuf,
     file: Option<fs::File>,
@@ -1985,8 +2315,8 @@ impl Drop for InProcessKeyGuard {
 }
 
 impl DbFileLock {
-    fn try_acquire_exclusive(db_path: &Path) -> Result<Self, DbLockError> {
-        let lock_path = db_lock_path(db_path);
+    fn try_acquire_exclusive(resolved: &ResolvedDbPath) -> Result<Self, DbLockError> {
+        let lock_path = db_lock_path(&resolved.canonical_path);
         match fs::symlink_metadata(&lock_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
@@ -2000,13 +2330,13 @@ impl DbFileLock {
             Err(err) => return Err(DbLockError::Io(err)),
         }
 
-        let key = normalize_db_lock_key(db_path);
+        let key = resolved.lock_key.clone();
         {
             let mut active = ACTIVE_DB_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
             if !active.insert(key.clone()) {
                 return Err(DbLockError::InUse(format!(
                     "database path '{}' is already held by an active handle or maintenance operation in this process",
-                    db_path.display()
+                    resolved.canonical_path.display()
                 )));
             }
         }
@@ -2697,8 +3027,8 @@ fn read_target_owner_epoch_strict(path: &Path) -> Result<u64, IntentDbError> {
 }
 
 fn online_backup_file_to_dest<F, B>(
-    src_path: &Path,
-    dest_path: &Path,
+    src_resolved: &ResolvedDbPath,
+    dest_resolved: &ResolvedDbPath,
     expected_schema: Option<(u32, &[MigrationStep])>,
     allow_staged_wal: bool,
     post_copy_hook: Option<F>,
@@ -2708,50 +3038,19 @@ where
     F: FnOnce(&Path) -> Result<(), String>,
     B: FnOnce(&Path) -> Result<(), String>,
 {
-    if same_db_path(src_path, dest_path) {
+    if same_resolved_db_path(src_resolved, dest_resolved) {
         return Err(BackupOpError::Failed(
             "refusing to back up database onto its own path".into(),
         ));
     }
 
-    match fs::symlink_metadata(dest_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(BackupOpError::Failed(format!(
-                    "refusing to overwrite symlink '{}'",
-                    dest_path.display()
-                )));
-            }
-            if meta.is_dir() {
-                return Err(BackupOpError::Failed(format!(
-                    "backup destination '{}' is a directory",
-                    dest_path.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(BackupOpError::Failed(format!(
-                "cannot inspect destination '{}': {e}",
-                dest_path.display()
-            )));
-        }
-    }
+    let src_path = src_resolved.canonical_path.as_path();
+    let dest_path = dest_resolved.canonical_path.as_path();
+    let parent = db_parent_dir(dest_path);
 
-    let parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(parent).map_err(|e| {
-        BackupOpError::Failed(format!(
-            "failed to prepare backup directory '{}': {e}",
-            parent.display()
-        ))
-    })?;
-
-    // Acquire the shared exclusive ownership lock on `dest_path` BEFORE inspecting `dest_path`,
+    // Acquire the shared exclusive ownership lock on `dest_resolved` BEFORE inspecting `dest_path`,
     // staging/consolidating sidecars, or publishing.
-    let _dest_lock = DbFileLock::try_acquire_exclusive(dest_path).map_err(|err| match err {
+    let _dest_lock = DbFileLock::try_acquire_exclusive(dest_resolved).map_err(|err| match err {
         DbLockError::InUse(detail) => BackupOpError::InUse(detail),
         DbLockError::InvalidLockFile(detail) => BackupOpError::Failed(detail),
         DbLockError::Io(e) => {
@@ -2869,10 +3168,11 @@ fn inspect_connection_schema_version(
 }
 
 fn create_pre_migration_backup(
-    src_path: &Path,
+    src_resolved: &ResolvedDbPath,
     backup_dir: &Path,
     target_version: u32,
 ) -> Result<PreMigrationBackupInfo, IntentDbError> {
+    let src_path = src_resolved.canonical_path.as_path();
     ensure_private_dir(backup_dir).map_err(|err| IntentDbError::PreMigrationBackupFailed {
         source_path: src_path.to_path_buf(),
         backup_path: Some(backup_dir.to_path_buf()),
@@ -2897,10 +3197,24 @@ fn create_pre_migration_backup(
         }
         ts_ms = ts_ms.saturating_add(1);
     };
+    let dest_resolved = resolve_canonical_db_path(&dest_path, true).map_err(|err| match err {
+        DbPathError::InvalidPath(detail)
+        | DbPathError::Symlink(detail)
+        | DbPathError::NotRegularFile(detail) => IntentDbError::PreMigrationBackupFailed {
+            source_path: src_path.to_path_buf(),
+            backup_path: Some(dest_path.clone()),
+            detail,
+        },
+        DbPathError::Io(e) => IntentDbError::PreMigrationBackupFailed {
+            source_path: src_path.to_path_buf(),
+            backup_path: Some(dest_path.clone()),
+            detail: format!("failed to resolve pre-migration backup path: {e}"),
+        },
+    })?;
 
     online_backup_file_to_dest(
-        src_path,
-        &dest_path,
+        src_resolved,
+        &dest_resolved,
         None,
         true,
         None::<fn(&Path) -> Result<(), String>>,
@@ -2908,7 +3222,7 @@ fn create_pre_migration_backup(
     )
     .map_err(|err| match err {
         BackupOpError::InUse(detail) => IntentDbError::DatabaseInUse {
-            path: dest_path.clone(),
+            path: dest_resolved.canonical_path.clone(),
             detail,
         },
         BackupOpError::Failed(detail) => IntentDbError::PreMigrationBackupFailed {
@@ -5207,6 +5521,181 @@ mod tests {
             let dropped =
                 pre_migration_backup_filename_for_stem(stem, 2, 1_700_000_000_000 + dropped_i);
             assert!(!kept.contains(&dropped), "expected {dropped} to be pruned");
+        }
+    }
+
+    #[test]
+    fn windows_db_filename_validation_rejects_aliases_and_preserves_valid_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "state.sqlite3.",
+            "state.sqlite3..",
+            "state.sqlite3 ",
+            "state.sqlite3 . ",
+            "state.sqlite3:ads",
+            "state.sqlite3::$DATA",
+            "state\0.sqlite3",
+            "state\x07.sqlite3",
+            "state<1>.sqlite3",
+            "NUL",
+            "nul.sqlite3",
+            "CON.sqlite3",
+            "COM1.db",
+            "lpt9.sqlite3",
+        ] {
+            assert!(
+                validate_windows_db_file_name(bad).is_err(),
+                "expected invalid Windows filename {bad:?} to be rejected"
+            );
+        }
+
+        for good in [
+            "state.sqlite3",
+            "STATE.SQLITE3",
+            ".velo-testnet.sqlite3",
+            "velo-testnet.0123456789abcdef.pre-v2-1700000000001.sqlite3",
+            "my state.sqlite3",
+        ] {
+            assert!(
+                validate_windows_db_file_name(good).is_ok(),
+                "expected valid filename {good:?} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_canonical_db_path_unifies_missing_existing_and_platform_aliases() {
+        let dir = TempDir::new().unwrap();
+
+        // Non-filename paths are rejected on all platforms.
+        assert!(matches!(
+            resolve_canonical_db_path(Path::new(""), false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(Path::new("."), false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(Path::new(".."), false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(&dir.path().join("."), false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(&dir.path().join(".."), false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(dir.path(), false),
+            Err(DbPathError::NotRegularFile(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(Path::new(&format!("{}/", dir.path().display())), false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+
+        // Fresh path (before creation) and existing path (after creation) must produce the exact
+        // same canonical path and lock key.
+        let db_path = dir.path().join("state.sqlite3");
+        let before_create = resolve_canonical_db_path(&db_path, false).unwrap();
+        fs::write(&db_path, b"").unwrap();
+        let after_create = resolve_canonical_db_path(&db_path, false).unwrap();
+        assert_eq!(before_create, after_create);
+        assert_eq!(
+            db_lock_path(&before_create.canonical_path),
+            db_lock_path(&after_create.canonical_path)
+        );
+
+        #[cfg(windows)]
+        {
+            // Ambiguous Windows aliases are rejected before touching locks or SQLite.
+            for alias in [
+                "state.sqlite3.",
+                "state.sqlite3 ",
+                "state.sqlite3::$DATA",
+                "state.sqlite3:stream",
+                "NUL.sqlite3",
+            ] {
+                let alias_path = dir.path().join(alias);
+                assert!(
+                    matches!(
+                        resolve_canonical_db_path(&alias_path, false),
+                        Err(DbPathError::InvalidPath(_))
+                    ),
+                    "expected Windows alias {} to be rejected",
+                    alias_path.display()
+                );
+            }
+            assert!(matches!(
+                resolve_canonical_db_path(Path::new(&format!("{}\\", db_path.display())), false),
+                Err(DbPathError::InvalidPath(_))
+            ));
+
+            // Case variant of existing file resolves to the exact on-disk canonical path & lock key.
+            let upper_path = dir.path().join("STATE.SQLITE3");
+            let upper_resolved = resolve_canonical_db_path(&upper_path, false).unwrap();
+            assert_eq!(upper_resolved, after_create);
+            assert_eq!(
+                db_lock_path(&upper_resolved.canonical_path),
+                db_lock_path(&after_create.canonical_path)
+            );
+
+            // Extended-length `\\?\` prefix resolves identically to normal path.
+            let verbatim_path =
+                PathBuf::from(format!(r"\\?\{}", after_create.canonical_path.display()));
+            let verbatim_resolved = resolve_canonical_db_path(&verbatim_path, false).unwrap();
+            assert_eq!(verbatim_resolved, after_create);
+
+            // Case-variant paths racing BEFORE file creation share the exact same in-process lock key.
+            let fresh_lower =
+                resolve_canonical_db_path(&dir.path().join("race.sqlite3"), false).unwrap();
+            let fresh_upper =
+                resolve_canonical_db_path(&dir.path().join("RACE.SQLITE3"), false).unwrap();
+            assert!(same_resolved_db_path(&fresh_lower, &fresh_upper));
+
+            // Near/over-200-char path consistently retains `\\?\` before and after creation and
+            // opens cleanly with SQLite WAL + DbFileLock.
+            let mut deep = dir.path().to_path_buf();
+            for i in 0..8 {
+                deep.push(format!("segment_{i:02}_0123456789abcdef"));
+            }
+            fs::create_dir_all(&deep).unwrap();
+            let long_db = deep.join("long_state.sqlite3");
+            let long_before = resolve_canonical_db_path(&long_db, false).unwrap();
+            let long_handle =
+                VeloIntentDatabase::open(&long_db, AccountId::from("HYPERLIQUID-001")).unwrap();
+            let long_after = resolve_canonical_db_path(&long_db, false).unwrap();
+            assert_eq!(long_before, long_after);
+            assert!(
+                long_after
+                    .canonical_path
+                    .to_string_lossy()
+                    .starts_with(r"\\?\"),
+                "expected long Windows canonical path to retain \\\\?\\ prefix: {}",
+                long_after.canonical_path.display()
+            );
+            let long_upper = deep.join("LONG_STATE.SQLITE3");
+            let long_err =
+                VeloIntentDatabase::open(&long_upper, AccountId::from("HYPERLIQUID-001"))
+                    .expect_err("case variant of long live path must fail with db_locked");
+            assert_eq!(long_err.code(), "db_locked");
+            drop(long_handle);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.path().join("symlink.sqlite3");
+            symlink(&db_path, &link_path).unwrap();
+            assert!(matches!(
+                resolve_canonical_db_path(&link_path, false),
+                Err(DbPathError::Symlink(_))
+            ));
         }
     }
 }

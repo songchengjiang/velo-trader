@@ -1945,3 +1945,286 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     let os_unlocked_db = VeloIntentDatabase::open(&os_locked_target, account_id).unwrap();
     assert_eq!(os_unlocked_db.owner_epoch(), 2);
 }
+
+fn list_velo_lock_files(dir: &Path) -> Vec<String> {
+    let mut locks: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".velo.lock"))
+        .collect();
+    locks.sort();
+    locks
+}
+
+#[test]
+fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // 1. Fresh DB creation (file does not exist yet on open #1 -> second open after creation
+    //    resolves the exact same canonical path, lock key, and single `.velo.lock` file).
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state_path = state_dir.join("state.sqlite3");
+    assert!(!state_path.exists());
+
+    let live_state = VeloIntentDatabase::open(&state_path, account_id).unwrap();
+    live_state
+        .add_order(&sample_limit_order("VELO-ALIAS-LIVE-ORDER"), None)
+        .unwrap();
+    live_state.flush_writes().unwrap();
+    assert_eq!(
+        list_velo_lock_files(&state_dir),
+        vec!["state.sqlite3.velo.lock".to_owned()]
+    );
+
+    let second_open = VeloIntentDatabase::open(&state_path, account_id)
+        .expect_err("second open after fresh creation must fail with db_locked");
+    assert_eq!(second_open.code(), "db_locked");
+
+    // Non-filename paths are rejected cleanly on all platforms without creating lock files.
+    for invalid in [
+        PathBuf::from(""),
+        PathBuf::from("."),
+        PathBuf::from(".."),
+        state_dir.join("."),
+        state_dir.join(".."),
+        PathBuf::from(format!("{}/", state_path.display())),
+    ] {
+        let err = VeloIntentDatabase::open(&invalid, account_id)
+            .expect_err("non-filename path must fail validation");
+        assert_eq!(err.code(), "db_invalid_path", "path={}", invalid.display());
+    }
+    assert_eq!(
+        list_velo_lock_files(&state_dir),
+        vec!["state.sqlite3.velo.lock".to_owned()]
+    );
+
+    // Prepare a separate live DB and a valid backup in another directory for backup/restore checks.
+    let other_dir = scratch.path().join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_path = other_dir.join("other.sqlite3");
+    let valid_backup = other_dir.join("valid-backup.sqlite3");
+    let other_live = VeloIntentDatabase::open(&other_path, account_id).unwrap();
+    other_live
+        .add_order(&sample_limit_order("VELO-OTHER-ORDER"), None)
+        .unwrap();
+    other_live.backup_to(&valid_backup).unwrap();
+
+    // Symlink refusal remains intact before following symlinks (best-effort on Windows if
+    // unprivileged symlink creation is disallowed by OS policy).
+    let symlink_path = state_dir.join("state-link.sqlite3");
+    let symlink_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&state_path, &symlink_path).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&state_path, &symlink_path).is_ok()
+        }
+    };
+    if symlink_created {
+        let sym_open_err = VeloIntentDatabase::open(&symlink_path, account_id)
+            .expect_err("opening a symlink must fail closed");
+        assert_eq!(sym_open_err.code(), "db_integrity_check_failed");
+        let sym_backup_err = other_live
+            .backup_to(&symlink_path)
+            .expect_err("backup_to over symlink must fail closed");
+        assert_eq!(sym_backup_err.code(), "db_backup_failed");
+        let sym_restore_err = VeloIntentDatabase::restore_from_backup(&valid_backup, &symlink_path)
+            .expect_err("restore_from_backup over symlink must fail closed");
+        assert_eq!(sym_restore_err.code(), "db_restore_failed");
+        assert_eq!(
+            list_velo_lock_files(&state_dir),
+            vec!["state.sqlite3.velo.lock".to_owned()]
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        let trailing_dot = state_dir.join("state.sqlite3.");
+        let trailing_space = state_dir.join("state.sqlite3 ");
+        let ads_default = state_dir.join("state.sqlite3::$DATA");
+        let ads_named = state_dir.join("state.sqlite3:stream");
+        let upper_case = state_dir.join("STATE.SQLITE3");
+        let verbatim_exact = PathBuf::from(format!(
+            r"\\?\{}",
+            fs::canonicalize(&state_path)
+                .unwrap()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+        ));
+        let verbatim_upper = PathBuf::from(format!(
+            r"\\?\{}",
+            fs::canonicalize(&state_dir)
+                .unwrap()
+                .join("STATE.SQLITE3")
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+        ));
+
+        // 2. While `state.sqlite3` is live, opening trailing-dot, trailing-space, and colon/ADS
+        //    aliases MUST fail with `db_invalid_path`, and case-variant / `\\?\` forms MUST fail
+        //    with `db_locked`, without spawning a second handle or creating a second `.velo.lock`.
+        for alias in [&trailing_dot, &trailing_space, &ads_default, &ads_named] {
+            let err = VeloIntentDatabase::open(alias, account_id)
+                .expect_err("Windows path alias open must fail closed");
+            assert_eq!(
+                err.code(),
+                "db_invalid_path",
+                "unexpected code for open({})",
+                alias.display()
+            );
+        }
+        for canonical_alias in [&upper_case, &verbatim_exact, &verbatim_upper] {
+            let err = VeloIntentDatabase::open(canonical_alias, account_id)
+                .expect_err("case/verbatim variant of live DB must fail with db_locked");
+            assert_eq!(
+                err.code(),
+                "db_locked",
+                "unexpected code for open({})",
+                canonical_alias.display()
+            );
+        }
+        assert_eq!(
+            list_velo_lock_files(&state_dir),
+            vec!["state.sqlite3.velo.lock".to_owned()],
+            "alias open attempts must never create a second .velo.lock file"
+        );
+
+        // 3. `backup_to` rejects alias spellings, refuses self-overwrite via case variant,
+        //    and refuses active-target overwrite via case variant with `db_locked`.
+        let self_case_backup_err = live_state
+            .backup_to(&upper_case)
+            .expect_err("backup_to onto own case-variant path must refuse self-overwrite");
+        assert_eq!(self_case_backup_err.code(), "db_backup_failed");
+
+        for alias in [&trailing_dot, &trailing_space, &ads_default, &ads_named] {
+            assert_eq!(
+                live_state
+                    .backup_to(alias)
+                    .expect_err("live_state.backup_to alias must fail")
+                    .code(),
+                "db_invalid_path"
+            );
+            assert_eq!(
+                other_live
+                    .backup_to(alias)
+                    .expect_err("other_live.backup_to alias must fail")
+                    .code(),
+                "db_invalid_path"
+            );
+        }
+        let active_case_backup_err = other_live
+            .backup_to(&upper_case)
+            .expect_err("backup_to over live DB via case variant must fail with db_locked");
+        assert_eq!(active_case_backup_err.code(), "db_locked");
+
+        // 4. `restore_from_backup` rejects alias spellings for both target and backup paths,
+        //    refuses self-overwrite via case variant, and refuses active-target overwrite via
+        //    case variant with `db_locked`.
+        for alias in [&trailing_dot, &trailing_space, &ads_default, &ads_named] {
+            assert_eq!(
+                VeloIntentDatabase::restore_from_backup(&valid_backup, alias)
+                    .expect_err("restore onto Windows alias target must fail")
+                    .code(),
+                "db_invalid_path"
+            );
+        }
+        for backup_alias in [
+            other_dir.join("valid-backup.sqlite3."),
+            other_dir.join("valid-backup.sqlite3 "),
+            other_dir.join("valid-backup.sqlite3::$DATA"),
+        ] {
+            assert_eq!(
+                VeloIntentDatabase::restore_from_backup(
+                    &backup_alias,
+                    &state_dir.join("fresh.sqlite3")
+                )
+                .expect_err("restore from Windows alias backup path must fail")
+                .code(),
+                "db_invalid_path"
+            );
+        }
+        let active_case_restore_err =
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &upper_case)
+                .expect_err("restore over live DB via case variant must fail with db_locked");
+        assert_eq!(active_case_restore_err.code(), "db_locked");
+
+        let upper_valid_backup = other_dir.join("VALID-BACKUP.SQLITE3");
+        let self_case_restore_err =
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &upper_valid_backup)
+                .expect_err("restore onto own backup path via case variant must fail");
+        assert_eq!(self_case_restore_err.code(), "db_restore_failed");
+
+        // Original live handle and data remain 100% intact with a single `.velo.lock` file.
+        let intents = live_state.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].client_order_id,
+            ClientOrderId::from("VELO-ALIAS-LIVE-ORDER")
+        );
+        assert_eq!(
+            list_velo_lock_files(&state_dir),
+            vec!["state.sqlite3.velo.lock".to_owned()]
+        );
+
+        // 5. Cross-process OS lock contention proof: drop `live_state` (releasing in-process key),
+        //    hold an OS exclusive lock directly on `state.sqlite3.velo.lock`, and confirm `open`,
+        //    `backup_to`, and `restore_from_backup` via `STATE.SQLITE3` ALL resolve to the same
+        //    canonical `.velo.lock` file and fail with `db_locked`.
+        drop(live_state);
+        let os_lock_path = state_dir.join("state.sqlite3.velo.lock");
+        let os_lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&os_lock_path)
+            .unwrap();
+        os_lock_file.try_lock().unwrap();
+
+        assert_eq!(
+            VeloIntentDatabase::open(&upper_case, account_id)
+                .expect_err("OS-locked open via case variant must fail with db_locked")
+                .code(),
+            "db_locked"
+        );
+        assert_eq!(
+            other_live
+                .backup_to(&upper_case)
+                .expect_err("OS-locked backup_to via case variant must fail with db_locked")
+                .code(),
+            "db_locked"
+        );
+        assert_eq!(
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &upper_case)
+                .expect_err("OS-locked restore via case variant must fail with db_locked")
+                .code(),
+            "db_locked"
+        );
+        assert_eq!(
+            list_velo_lock_files(&state_dir),
+            vec!["state.sqlite3.velo.lock".to_owned()]
+        );
+
+        os_lock_file.unlock().unwrap();
+        drop(os_lock_file);
+
+        // After lock release, reopening via case variant succeeds cleanly and keeps the single
+        // canonical lock file + original intent data intact.
+        let reopened = VeloIntentDatabase::open(&upper_case, account_id).unwrap();
+        let reopened_intents = reopened.list_order_intents().unwrap();
+        assert_eq!(reopened_intents.len(), 1);
+        assert_eq!(
+            reopened_intents[0].client_order_id,
+            ClientOrderId::from("VELO-ALIAS-LIVE-ORDER")
+        );
+        assert_eq!(
+            list_velo_lock_files(&state_dir),
+            vec!["state.sqlite3.velo.lock".to_owned()]
+        );
+        drop(reopened);
+    }
+}
