@@ -2772,4 +2772,106 @@ mod hot_swap_tests {
             }));
         }
     }
+
+    #[test]
+    fn offline_live_daemon_rejects_stale_live_guarded_commands_and_preserves_ro_and_unguarded_previews()
+     {
+        for env in [Environment::Mainnet, Environment::Testnet] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local = LocalSet::new();
+            rt.block_on(local.run_until(async {
+                let endpoint = Endpoint::with_namespace(env, &next_ns("offline-guard")).unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(env, &default_presets());
+
+                let server = tokio::task::spawn_local(async move {
+                    run(
+                        &mut listener,
+                        env,
+                        std::future::pending(),
+                        LocalBackend::OfflineUnavailable,
+                        reports,
+                        daemon_info,
+                    )
+                    .await
+                });
+
+                // 1. Stale `:LIVE` guarded commands (`expected_execute_mode = Some(true)`)
+                //    MUST fail closed with `mode_changed_to_readonly` (never fall through to
+                //    offline evaluation returning `CommandResult { simulated: true }`).
+                for expr in [
+                    "halt",
+                    "resume",
+                    "cancel all",
+                    "nuke",
+                    "limit buy 0.01 at 50000 for BTC",
+                    "strat start fake for BTC",
+                ] {
+                    let reply = send_ipc_cmd_with_mode(&endpoint, expr, Some(true)).await;
+                    let Reply::CommandError { error } = reply else {
+                        panic!(
+                            "{env}: offline daemon must reject stale LIVE `{expr}` with mode_changed_to_readonly, got {reply:?}"
+                        );
+                    };
+                    assert_eq!(
+                        error.code, "mode_changed_to_readonly",
+                        "{env}: unexpected error for stale LIVE `{expr}`: {error}"
+                    );
+                }
+
+                // 2. Exempt read-only query still works cleanly even with expected_execute_mode=true.
+                let query_reply =
+                    send_ipc_cmd_with_mode(&endpoint, "query instruments", Some(true)).await;
+                let Reply::CommandResult { .. } = query_reply else {
+                    panic!("{env}: expected query instruments to succeed, got {query_reply:?}");
+                };
+
+                // 3. Guarded read-only (`expected_execute_mode = Some(false)`) preserves
+                //    intentional offline preview behavior.
+                let ro_preview = send_ipc_cmd_with_mode(
+                    &endpoint,
+                    "limit buy 0.01 at 50000 for BTC",
+                    Some(false),
+                )
+                .await;
+                let Reply::CommandResult { simulated, result } = ro_preview else {
+                    panic!(
+                        "{env}: expected guarded RO offline limit preview to succeed, got {ro_preview:?}"
+                    );
+                };
+                assert!(simulated, "{env}: offline limit preview must be simulated");
+                assert!(
+                    result.limit.is_some(),
+                    "{env}: offline limit preview must include LimitResult"
+                );
+
+                // 4. Unguarded (`IpcRequest::Command`, `expected_execute_mode = None`) preserves
+                //    intentional offline preview behavior.
+                let unguarded_preview =
+                    send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await;
+                let Reply::CommandResult { simulated, result } = unguarded_preview else {
+                    panic!(
+                        "{env}: expected unguarded offline limit preview to succeed, got {unguarded_preview:?}"
+                    );
+                };
+                assert!(simulated, "{env}: offline limit preview must be simulated");
+                assert!(
+                    result.limit.is_some(),
+                    "{env}: offline limit preview must include LimitResult"
+                );
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }));
+        }
+    }
 }

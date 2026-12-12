@@ -971,14 +971,23 @@ fn check_stale_execute_mode(
     {
         return Ok(());
     }
-    if let LocalBackend::Live { state, .. } = backend
-        && let LiveSlotState::Ready(slot) = &*state.borrow()
-    {
-        if !expected_live && slot.execute_enabled {
-            return Err(mode_changed_to_live_error());
+    match backend {
+        LocalBackend::Live { state, .. } => {
+            if let LiveSlotState::Ready(slot) = &*state.borrow() {
+                if !expected_live && slot.execute_enabled {
+                    return Err(mode_changed_to_live_error());
+                }
+                if expected_live && !slot.execute_enabled {
+                    return Err(mode_changed_to_readonly_error());
+                }
+            }
         }
-        if expected_live && !slot.execute_enabled {
-            return Err(mode_changed_to_readonly_error());
+        LocalBackend::OfflineUnavailable
+        | LocalBackend::OfflinePaperFixture
+        | LocalBackend::Historical(_) => {
+            if expected_live {
+                return Err(mode_changed_to_readonly_error());
+            }
         }
     }
     Ok(())
@@ -1162,7 +1171,7 @@ async fn dispatch_request(
         return Ok((false, result));
     }
 
-    // 2. Fail-closed stale-RO prompt guard before dispatching live-mutating commands.
+    // 2. Fail-closed stale-mode prompt guard before dispatching live-mutating commands.
     check_stale_execute_mode(
         expected_execute_mode,
         environment,
@@ -1306,6 +1315,12 @@ async fn dispatch_request(
             Ok((simulated, res))
         }
         LocalBackend::OfflinePaperFixture | LocalBackend::OfflineUnavailable => {
+            if expected_execute_mode == Some(true)
+                && matches!(environment, Environment::Testnet | Environment::Mainnet)
+                && !is_mode_guard_exempt_action(&result.command.action)
+            {
+                return Err(mode_changed_to_readonly_error());
+            }
             let res = dispatch_offline(result, environment, explicit_or_session)?;
             Ok((true, res))
         }
