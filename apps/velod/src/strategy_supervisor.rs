@@ -104,6 +104,13 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(23);
 const FIXTURE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_FINISHED_RUNS: usize = 32;
+/// Default bounded capacity for high-frequency live market events (quotes, trades, L2 deltas)
+/// per strategy. Non-blocking `try_send` keeps slow TS strategies from blocking `LiveNode`.
+const LIVE_MARKET_CHANNEL_CAPACITY: usize = 4_096;
+/// Default bounded capacity for closed candle (`Bar`) events per strategy. Isolated from the
+/// high-frequency market queue so L2/quote storms cannot displace closed candles while still
+/// bounding memory under a stalled consumer.
+const LIVE_BAR_CHANNEL_CAPACITY: usize = 4_096;
 
 static NEXT_HOST_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -347,9 +354,25 @@ struct ManagedRun {
     workdir: Option<PathBuf>,
     epoch_gate: Arc<AtomicU64>,
     status: watch::Receiver<StrategyStatus>,
+    telemetry: Option<BridgeTelemetry>,
     commands: mpsc::Sender<Control>,
     shutdown: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<()>>,
+}
+
+impl ManagedRun {
+    fn status_snapshot(&self) -> StrategyStatus {
+        let mut snapshot = self.status.borrow().clone();
+        if let Some(telemetry) = &self.telemetry {
+            apply_bridge_drops(&mut snapshot, telemetry);
+        }
+        snapshot
+    }
+}
+
+fn apply_bridge_drops(status: &mut StrategyStatus, telemetry: &BridgeTelemetry) {
+    status.market_events_dropped = telemetry.market_events_dropped.load(Ordering::Relaxed);
+    status.bars_dropped = telemetry.bars_dropped.load(Ordering::Relaxed);
 }
 
 enum Control {
@@ -450,6 +473,8 @@ impl VeloStrategySupervisor {
             trades_processed: 0,
             book_updates_processed: 0,
             bars_processed: 0,
+            market_events_dropped: 0,
+            bars_dropped: 0,
             last_error: None,
             recent_logs: Vec::new(),
             params: BTreeMap::new(),
@@ -471,6 +496,7 @@ impl VeloStrategySupervisor {
             workdir: None,
             epoch_gate: Arc::new(AtomicU64::new(1)),
             status: status_rx,
+            telemetry: None,
             commands: cmd_tx,
             shutdown: None,
             supervisor: None,
@@ -536,17 +562,19 @@ impl VeloStrategySupervisor {
                         .iter()
                         .find(|run| run.status.borrow().run_id == *target)
                 {
-                    return Ok(vec![run.status.borrow().clone()]);
+                    return Ok(vec![run.status_snapshot()]);
                 }
                 let statuses = runs
                     .entries
                     .iter()
                     .filter_map(|run| {
-                        let status = run.status.borrow();
-                        target
-                            .as_deref()
-                            .is_none_or(|target| matches_target(&status, target))
-                            .then(|| status.clone())
+                        let matches = {
+                            let status = run.status.borrow();
+                            target
+                                .as_deref()
+                                .is_none_or(|target| matches_target(&status, target))
+                        };
+                        matches.then(|| run.status_snapshot())
                     })
                     .chain(runs.stopped.iter().filter_map(|run| {
                         let status = run.historical_status.as_ref()?;
@@ -1662,6 +1690,8 @@ impl VeloStrategySupervisor {
             trades_processed: 0,
             book_updates_processed: 0,
             bars_processed: 0,
+            market_events_dropped: 0,
+            bars_dropped: 0,
             candle_interval: candle_interval.map(str::to_owned),
             recent_logs: Vec::new(),
             last_error: None,
@@ -1733,6 +1763,8 @@ impl VeloStrategySupervisor {
                 let backend = self.backend.clone();
                 let runs_weak = Rc::downgrade(&self.runs);
                 let epoch_gate_run = Arc::clone(&epoch_gate);
+                let telemetry = BridgeTelemetry::default();
+                let supervisor_telemetry = telemetry.clone();
 
                 let supervisor = tokio::task::spawn_local(async move {
                     let outcome = supervise_async(
@@ -1744,12 +1776,16 @@ impl VeloStrategySupervisor {
                         run_id,
                         run_epoch,
                         epoch_gate_run,
+                        supervisor_telemetry.clone(),
                         pre_handshake,
                         &status_tx,
                         cmd_rx,
                         shutdown_rx,
                     )
                     .await;
+                    status_tx.send_modify(|current| {
+                        apply_bridge_drops(current, &supervisor_telemetry);
+                    });
                     finish_run(runs_weak, started, status_tx, outcome, false).await;
                 });
 
@@ -1759,6 +1795,7 @@ impl VeloStrategySupervisor {
                     workdir: resolved_workdir,
                     epoch_gate,
                     status: status_rx,
+                    telemetry: Some(telemetry),
                     commands,
                     shutdown: Some(shutdown_tx),
                     supervisor: Some(supervisor),
@@ -2232,6 +2269,7 @@ impl VeloStrategySupervisor {
             workdir: resolved_workdir,
             epoch_gate,
             status: status_rx,
+            telemetry: None,
             commands,
             shutdown: Some(shutdown_tx),
             supervisor: Some(supervisor),
@@ -2357,6 +2395,7 @@ async fn supervise_async(
     run_id: String,
     run_epoch: u64,
     epoch_gate: Arc<AtomicU64>,
+    telemetry: BridgeTelemetry,
     pre_handshake: Option<WireHostHandshake>,
     status: &watch::Sender<StrategyStatus>,
     mut commands: mpsc::Receiver<Control>,
@@ -2461,7 +2500,13 @@ async fn supervise_async(
                         }
                     };
                     let ctx = slot.ctx;
-                    let (market_tx, market_rx) = mpsc::channel(256);
+                    let (market_tx, market_rx) = mpsc::channel(LIVE_MARKET_CHANNEL_CAPACITY);
+                    let (bar_tx, bar_rx) = if all_bars.is_empty() {
+                        (None, None)
+                    } else {
+                        let (tx, rx) = mpsc::channel(LIVE_BAR_CHANNEL_CAPACITY);
+                        (Some(tx), Some(rx))
+                    };
                     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
                     let subs = BridgeSubscriptions {
                         instrument_id,
@@ -2470,7 +2515,7 @@ async fn supervise_async(
                         book_deltas: subscribed.book_deltas,
                         bar_types: all_bars,
                     };
-                    let bridge = VeloStrategyBridge::new_live(
+                    let mut bridge = VeloStrategyBridge::new_live(
                         strategy_id,
                         subs,
                         market_tx,
@@ -2478,8 +2523,11 @@ async fn supervise_async(
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate(),
                         ctx.intent_db(),
-                        BridgeTelemetry::default(),
+                        telemetry.clone(),
                     );
+                    if let Some(tx) = bar_tx {
+                        bridge = bridge.with_live_bar_sender(tx);
+                    }
                     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
                         let _ = host.terminate().await;
                         return Ok(StartupOutcome::Stop(None));
@@ -2490,7 +2538,11 @@ async fn supervise_async(
                     }
                     attached_live_strategy = true;
                     (
-                        MarketFeedStream::Live { market_rx },
+                        MarketFeedStream::Live {
+                            market_rx,
+                            market_closed: false,
+                            bar_rx,
+                        },
                         execution_callbacks.then_some(exec_rx),
                     )
                 }
@@ -2630,7 +2682,10 @@ async fn supervise_async(
                                     continue;
                                 }
                             };
-                            status.send_modify(|current| current.state = next);
+                            status.send_modify(|current| {
+                                current.state = next;
+                                apply_bridge_drops(current, &telemetry);
+                            });
                             let _ = reply.send(Ok(status.borrow().clone()));
                         }
                         Control::FreezeForHandover { new_epoch, reply } => {
@@ -2640,7 +2695,10 @@ async fn supervise_async(
                                     pending.trade = Err(stale_run_epoch_error(host.run_epoch, new_epoch));
                                 }
                             }
-                            status.send_modify(|current| current.state = StrategyState::Paused);
+                            status.send_modify(|current| {
+                                current.state = StrategyState::Paused;
+                                apply_bridge_drops(current, &telemetry);
+                            });
                             // Drain any already-rejected pending trades and in-flight tasks before
                             // confirming freeze so late intents settle deterministically with `stale_run_epoch`.
                             while let Some(idx) = host.rejected_trade() {
@@ -2675,6 +2733,7 @@ async fn supervise_async(
                                     publish_strategy_status(status, &mut logs, param_logs, |current| {
                                         current.param_version = version;
                                         current.params = params;
+                                        apply_bridge_drops(current, &telemetry);
                                     });
                                     let _ = reply.send(Ok(status.borrow().clone()));
                                 }
@@ -2813,6 +2872,7 @@ async fn supervise_async(
                             BridgeMarketEvent::BookDeltas(_) => current.book_updates_processed += 1,
                             BridgeMarketEvent::Bar(_) => current.bars_processed += 1,
                         }
+                        apply_bridge_drops(current, &telemetry);
                     });
                 }
             }
@@ -2831,7 +2891,9 @@ async fn supervise_async(
 
     let (stop_logs, stopped) = host.stop(strategy_id, in_flight).await;
     detach_live(&backend, attached_live_strategy, strategy_id);
-    publish_strategy_status(status, &mut logs, stop_logs, |_| {});
+    publish_strategy_status(status, &mut logs, stop_logs, |current| {
+        apply_bridge_drops(current, &telemetry);
+    });
     stop_outcome(reply, stopped)
 }
 
@@ -2854,6 +2916,8 @@ enum StartupOutcome {
 enum MarketFeedStream {
     Live {
         market_rx: mpsc::Receiver<BridgeMarketEvent>,
+        market_closed: bool,
+        bar_rx: Option<mpsc::Receiver<nautilus_model::data::Bar>>,
     },
     Fixture {
         events: VecDeque<BridgeMarketEvent>,
@@ -2872,7 +2936,42 @@ impl MarketFeedStream {
 
     async fn next_market(&mut self) -> Option<BridgeMarketEvent> {
         match self {
-            Self::Live { market_rx, .. } => market_rx.recv().await,
+            Self::Live {
+                market_rx,
+                market_closed,
+                bar_rx,
+            } => loop {
+                match (bar_rx.as_mut(), *market_closed) {
+                    (Some(bars), false) => {
+                        tokio::select! {
+                            biased;
+                            bar = bars.recv() => match bar {
+                                Some(bar) => return Some(BridgeMarketEvent::Bar(bar)),
+                                None => *bar_rx = None,
+                            },
+                            ev = market_rx.recv() => match ev {
+                                Some(ev) => return Some(ev),
+                                None => *market_closed = true,
+                            },
+                        }
+                    }
+                    (Some(bars), true) => match bars.recv().await {
+                        Some(bar) => return Some(BridgeMarketEvent::Bar(bar)),
+                        None => {
+                            *bar_rx = None;
+                            return None;
+                        }
+                    },
+                    (None, false) => match market_rx.recv().await {
+                        Some(ev) => return Some(ev),
+                        None => {
+                            *market_closed = true;
+                            return None;
+                        }
+                    },
+                    (None, true) => return None,
+                }
+            },
             Self::Fixture {
                 events,
                 group_size,
@@ -5782,6 +5881,8 @@ mod tests {
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -6003,6 +6104,8 @@ mod tests {
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -6152,6 +6255,8 @@ mod tests {
                     trades_processed: 0,
                     book_updates_processed: 0,
                     bars_processed: 0,
+                    market_events_dropped: 0,
+                    bars_dropped: 0,
                     candle_interval: None,
                     recent_logs: Vec::new(),
                     last_error: None,
@@ -6293,6 +6398,8 @@ export default VeloStrategy({ on_quote() {} });
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -6321,6 +6428,7 @@ export default VeloStrategy({ on_quote() {} });
                     workdir: Some(workdir.path().to_path_buf()),
                     epoch_gate: Arc::clone(&epoch_gate),
                     status: status_rx,
+                    telemetry: None,
                     commands: cmd_tx,
                     shutdown: None,
                     supervisor: None,
@@ -6532,6 +6640,8 @@ export default VeloStrategy({ on_quote() {} });
                     trades_processed: 0,
                     book_updates_processed: 0,
                     bars_processed: 0,
+                    market_events_dropped: 0,
+                    bars_dropped: 0,
                     candle_interval: None,
                     recent_logs: Vec::new(),
                     last_error: None,
@@ -6575,6 +6685,7 @@ export default VeloStrategy({ on_quote() {} });
                         workdir: Some(wd_path.clone()),
                         epoch_gate: Arc::clone(&epoch_gate),
                         status: status_rx,
+                        telemetry: None,
                         commands: cmd_tx,
                         shutdown: None,
                         supervisor: Some(supervisor_task),
@@ -6705,6 +6816,8 @@ export default VeloStrategy({
                     trades_processed: 0,
                     book_updates_processed: 0,
                     bars_processed: 0,
+                    market_events_dropped: 0,
+                    bars_dropped: 0,
                     candle_interval: None,
                     recent_logs: Vec::new(),
                     last_error: None,
@@ -6744,6 +6857,7 @@ export default VeloStrategy({
                         workdir: Some(wd_path.clone()),
                         epoch_gate: Arc::clone(&epoch_gate),
                         status: status_rx,
+                        telemetry: None,
                         commands: cmd_tx,
                         shutdown: None,
                         supervisor: Some(supervisor_task),
@@ -6859,6 +6973,8 @@ export default VeloStrategy({ on_quote() {} });
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -6878,6 +6994,7 @@ export default VeloStrategy({ on_quote() {} });
                     workdir: Some(workdir.path().to_path_buf()),
                     epoch_gate: Arc::clone(&epoch_gate),
                     status: status_rx,
+                    telemetry: None,
                     commands: cmd_tx,
                     shutdown: None,
                     supervisor: None,
@@ -7080,6 +7197,8 @@ export default VeloStrategy({ on_quote() {} });
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -7219,6 +7338,8 @@ export default VeloStrategy({ on_quote() {} });
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -7238,6 +7359,7 @@ export default VeloStrategy({ on_quote() {} });
                     workdir: Some(workdir.path().to_path_buf()),
                     epoch_gate: Arc::clone(&epoch_gate),
                     status: status_rx,
+                    telemetry: None,
                     commands: cmd_tx,
                     shutdown: None,
                     supervisor: None,
@@ -7694,6 +7816,8 @@ export default VeloStrategy({ on_quote() {} });
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: Some("replay target threw during immediate startup frame".into()),
@@ -7798,6 +7922,8 @@ export default VeloStrategy({
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -7837,6 +7963,7 @@ export default VeloStrategy({
                     workdir: Some(workdir.path().to_path_buf()),
                     epoch_gate: Arc::new(AtomicU64::new(1)),
                     status: status_rx,
+                    telemetry: None,
                     commands: cmd_tx,
                     shutdown: None,
                     supervisor: Some(sup_task),
@@ -8410,6 +8537,8 @@ export default VeloStrategy({
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -8516,6 +8645,8 @@ export default VeloStrategy({
                 trades_processed: 0,
                 book_updates_processed: 0,
                 bars_processed: 0,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
                 last_error: None,
@@ -8555,6 +8686,7 @@ export default VeloStrategy({
                     workdir: Some(workdir.path().to_path_buf()),
                     epoch_gate: Arc::new(AtomicU64::new(1)),
                     status: src_status_rx,
+                    telemetry: None,
                     commands: src_cmd_tx,
                     shutdown: None,
                     supervisor: Some(src_sup_task),

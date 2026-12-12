@@ -796,8 +796,14 @@ fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::
             "Books",
             "Bars",
             "Candle Interval",
+            "Dropped",
         ],
         runs.iter().map(|run| {
+            let dropped = if run.bars_dropped > 0 {
+                format!("{} ({} bars)", run.market_events_dropped, run.bars_dropped)
+            } else {
+                run.market_events_dropped.to_string()
+            };
             [
                 run.name.clone(),
                 optional(run.instrument_id),
@@ -809,6 +815,7 @@ fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::
                 run.book_updates_processed.to_string(),
                 run.bars_processed.to_string(),
                 optional(run.candle_interval.as_deref()),
+                dropped,
             ]
         }),
         "No strategy runs",
@@ -822,6 +829,25 @@ fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::
                 run.run_id.clone(),
                 "Last Error".into(),
                 error.clone(),
+            ]);
+        }
+        if run.market_events_dropped > 0 {
+            let detail = if run.bars_dropped > 0 {
+                format!(
+                    "Dropped {} market events ({} closed bars) due to strategy backpressure",
+                    run.market_events_dropped, run.bars_dropped
+                )
+            } else {
+                format!(
+                    "Dropped {} market events due to strategy backpressure",
+                    run.market_events_dropped
+                )
+            };
+            messages.push([
+                run.name.clone(),
+                run.run_id.clone(),
+                "Warning".into(),
+                detail,
             ]);
         }
         messages.extend(run.recent_logs.iter().map(|log| {
@@ -1607,6 +1633,8 @@ mod tests {
                 trades_processed: 2,
                 book_updates_processed: 5,
                 bars_processed: 1,
+                market_events_dropped: 0,
+                bars_dropped: 0,
                 candle_interval: Some("5m".into()),
                 recent_logs: vec!["received\nquote".into()],
                 last_error: Some("on_quote failed".into()),
@@ -1632,6 +1660,7 @@ mod tests {
                 "5",
                 "1",
                 "5m",
+                "0",
             ],
         ));
         assert!(has_row(
@@ -1641,6 +1670,62 @@ mod tests {
         assert!(has_row(
             &rendered,
             &["observe_btc", "run-1", "Log", "received quote"],
+        ));
+    }
+
+    #[test]
+    fn shows_strategy_drop_counts_and_backpressure_warning() {
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::StrategyRuns(vec![StrategyStatus {
+                instrument_id: Some(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")),
+                name: "candle_perf".into(),
+                run_id: "run-2".into(),
+                version: "v1".into(),
+                state: StrategyState::Running,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 343,
+                market_events_dropped: 12,
+                bars_dropped: 7,
+                candle_interval: Some("1m".into()),
+                recent_logs: Vec::new(),
+                last_error: None,
+                param_version: 1,
+                params: std::collections::BTreeMap::new(),
+                param_schema: std::collections::BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 1,
+            }]),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "candle_perf",
+                "BTC-USD-PERP.HYPERLIQUID",
+                "run-2",
+                "v1",
+                "running",
+                "0",
+                "0",
+                "0",
+                "343",
+                "1m",
+                "12 (7 bars)",
+            ],
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "candle_perf",
+                "run-2",
+                "Warning",
+                "Dropped 12 market events (7 closed bars) due to strategy backpressure",
+            ],
         ));
     }
 

@@ -921,6 +921,10 @@ pub struct StrategyStatus {
     pub book_updates_processed: u64,
     #[serde(default)]
     pub bars_processed: u64,
+    #[serde(default)]
+    pub market_events_dropped: u64,
+    #[serde(default)]
+    pub bars_dropped: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candle_interval: Option<String>,
     pub recent_logs: Vec<String>,
@@ -1047,5 +1051,31 @@ mod tests {
             serde_json::from_value::<StrategyTrade>(wire).unwrap(),
             trade
         );
+    }
+
+    #[test]
+    fn strategy_status_defaults_drop_counters_for_backward_compat() {
+        let legacy = json!({
+            "name": "candle_perf",
+            "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+            "run_id": "1-1",
+            "version": "v1",
+            "state": "running",
+            "quotes_processed": 0,
+            "trades_processed": 0,
+            "book_updates_processed": 0,
+            "bars_processed": 42,
+            "candle_interval": "1m",
+            "recent_logs": [],
+            "last_error": null
+        });
+        let status: StrategyStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(status.bars_processed, 42);
+        assert_eq!(status.market_events_dropped, 0);
+        assert_eq!(status.bars_dropped, 0);
+
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["market_events_dropped"], 0);
+        assert_eq!(wire["bars_dropped"], 0);
     }
 }

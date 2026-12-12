@@ -373,10 +373,7 @@ pub struct BacktestSnapshot {
 }
 
 /// Control request sent to an active [`BacktestHostHandle`].
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep backtest control commands source-compatible"
-)]
+#[allow(clippy::large_enum_variant)]
 pub enum BacktestControl {
     Pause {
         reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
