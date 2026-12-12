@@ -11,7 +11,10 @@
 //! - `CryptoPerpetual.info["maxLeverage"]` population and enforcement.
 //! - `VenueRegistry`, `CredentialsStore`, and `HyperliquidDataGates`.
 
-use std::{cell::RefCell, collections::HashSet, num::NonZeroU32, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell, collections::HashSet, env, num::NonZeroU32, process::Command, rc::Rc,
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
@@ -30,6 +33,7 @@ use nautilus_hyperliquid::{
     execution::HyperliquidExecutionClient,
     http::{
         client::{HyperliquidHttpClient, HyperliquidRawHttpClient},
+        error::Error as HyperliquidHttpError,
         models::{HyperliquidExchangeAction, PerpAsset, PerpMeta},
         parse::{create_instrument_from_def, parse_perp_instruments},
         query::{ExchangeAction, InfoRequest},
@@ -63,7 +67,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     time::timeout,
@@ -131,6 +135,120 @@ async fn ci_exchange_transports_reject_dns_hosts_before_connecting() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn exchange_http_redirect_and_proxy_policy() {
+    const ORIGIN: &str = "VELO_TEST_EXCHANGE_HTTP_ORIGIN";
+    if let Ok(origin) = env::var(ORIGIN) {
+        let fixture = if option_env!("VELO_CI_LOOPBACK_ONLY").is_some() {
+            "origin"
+        } else {
+            "proxy"
+        };
+        let proxy_url = env::var("HTTP_PROXY").unwrap();
+        for proxy in [None, Some(proxy_url)] {
+            let mut client =
+                HyperliquidRawHttpClient::new(HyperliquidEnvironment::Testnet, 2, proxy).unwrap();
+            client.set_base_info_url(format!("{origin}/info"));
+            let info = client
+                .send_info_request_raw(&InfoRequest::meta())
+                .await
+                .unwrap();
+            assert_eq!(info, json!({"fixture": fixture}));
+
+            client.set_base_info_url(format!("{origin}/redirect"));
+            let redirect = client
+                .send_info_request_raw(&InfoRequest::meta())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&redirect, HyperliquidHttpError::Http { status: 307, message }
+                    if message == "first redirect"),
+                "{redirect}"
+            );
+        }
+        return;
+    }
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_url = format!("http://{}", origin.local_addr().unwrap());
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let origin = tokio::spawn(serve_http_policy_fixture(origin, r#"{"fixture":"origin"}"#));
+    let proxy = tokio::spawn(serve_http_policy_fixture(proxy, r#"{"fixture":"proxy"}"#));
+
+    // Scope the proxy configuration to a fresh test process.
+    let mut child = Command::new(env::current_exe().unwrap());
+    child
+        .args(["--exact", "exchange_http_redirect_and_proxy_policy"])
+        .env(ORIGIN, origin_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env_remove("REQUEST_METHOD")
+        .env("NO_PROXY", "");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        child.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::task::spawn_blocking(move || child.output().unwrap())
+        .await
+        .unwrap();
+    origin.abort();
+    proxy.abort();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn serve_http_policy_fixture(listener: TcpListener, fixture_body: &str) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let target = line.split_whitespace().nth(1).unwrap();
+        let (status, location, body) = if target.ends_with("/redirect") {
+            (
+                "307 Temporary Redirect",
+                "Location: /followed\r\n",
+                "first redirect",
+            )
+        } else {
+            ("200 OK", "", fixture_body)
+        };
+
+        let mut content_length = 0;
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        stream
+            .read_exact(&mut vec![0; content_length])
+            .await
+            .unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\n{location}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
 }
 
 fn btc_perp_meta() -> PerpMeta {

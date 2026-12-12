@@ -448,6 +448,7 @@ impl HyperliquidRawHttpClient {
             .header_keys(vec![RETRY_AFTER_HEADER.to_string()])
             .rate_limiters(Vec::new())
             .timeout_secs(timeout_secs)
+            .use_system_proxy(!LOOPBACK_ONLY)
             .maybe_proxy_url(if LOOPBACK_ONLY { None } else { proxy_url })
             .build()
     }

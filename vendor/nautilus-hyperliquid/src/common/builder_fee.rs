@@ -50,7 +50,7 @@ use super::{
     enums::HyperliquidEnvironment,
 };
 use crate::{
-    ci_network::require_loopback,
+    ci_network::{LOOPBACK_ONLY, require_loopback},
     common::credential::EvmPrivateKey,
     http::{
         error::{Error, Result},
@@ -284,6 +284,7 @@ async fn submit_builder_fee_update(
 
     let client = HttpClient::builder()
         .redirect_policy(HttpRedirectPolicy::Reject)
+        .use_system_proxy(!LOOPBACK_ONLY)
         .rate_limiters(Vec::new())
         .timeout_secs(60)
         .build()
