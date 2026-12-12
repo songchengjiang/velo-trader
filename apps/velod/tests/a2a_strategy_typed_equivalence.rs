@@ -1,0 +1,1802 @@
+//! Post-Phase-1 PR A2a cross-mode equivalence and structured unsupported-operation tests.
+//!
+//! Verifies that removing TS strategy DSL formatting/re-parsing (`trade_expression` round-trip)
+//! produces equivalent order plans, exact decimal quantization, identical validation rejection
+//! codes, and identical `RiskAdmissionGate` outcomes across all 4 modes:
+//! - Live (loopback mock Hyperliquid HTTP + WS server)
+//! - Paper (`LiveNode` + `VeloPaperExecClientFactory`)
+//! - Replay (`velod --environment replay` + `velo-runner` subprocess)
+//! - Backtest (`velo-runner run` in-process V8 `BacktestEngine`)
+//!
+//! Also verifies that live-only operations (`ctx.trade.twap`, `ctx.trade.cancelTwap`,
+//! `ctx.query.funding`, `ctx.query.leverage`, `ctx.query.twap`) fail closed with explicit
+//! structured error codes across Paper, Replay, and Backtest without panicking.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self as std_mpsc, Receiver},
+    },
+    time::{Duration, Instant},
+};
+
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use futures_util::{SinkExt, StreamExt};
+use nautilus_model::{
+    data::QuoteTick,
+    enums::{OrderSide, OrderType, TimeInForce},
+    identifiers::{AccountId, InstrumentId, StrategyId, Symbol, TraderId, Venue},
+    instruments::{CryptoPerpetual, Instrument, InstrumentAny},
+    orders::Order,
+    types::{Currency, Money, Price, Quantity},
+};
+use parquet::arrow::ArrowWriter;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use velo_command::{
+    protocol::{Environment, ExchangeResult},
+    strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
+};
+use velo_engine::{
+    backtest_strategy_core::plan_backtest_trade, bridge::BufferedStrategyCommand,
+    risk_gate::RiskAdmissionGate,
+};
+use velo_venues::{
+    BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
+};
+use velod::{
+    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
+    live_host::{LiveNodeHost, LiveNodeHostConfig},
+};
+
+const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const WAIT: Duration = Duration::from_secs(20);
+static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
+static NODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanSignature {
+    order_type: OrderType,
+    side: OrderSide,
+    quantity: String,
+    price: Option<String>,
+    trigger_price: Option<String>,
+    tif: TimeInForce,
+    post_only: bool,
+    reduce_only: bool,
+}
+
+fn run_isolated_local_test<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let _guard = NODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, f());
+    })
+    .join()
+    .expect("isolated local test thread panicked");
+}
+
+fn velo_cli_bin() -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+    assert!(bin.is_file(), "build velo-cli before running tests");
+    bin
+}
+
+fn velo_runner_bin() -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
+    assert!(bin.is_file(), "build velo-runner before running tests");
+    bin
+}
+
+fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
+    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        rows.len() * 2,
+    )));
+    for &(_, bid, ask) in rows {
+        for px in [bid, ask] {
+            let sides = levels.values();
+            let level = sides.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(px);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("2.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+struct E2eDaemon {
+    child: Child,
+    namespace: String,
+    environment: Environment,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl E2eDaemon {
+    fn spawn(
+        environment: Environment,
+        extra_args: &[&str],
+        workdir: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> Self {
+        let id = NEXT_NS.fetch_add(1, Ordering::Relaxed);
+        let namespace = format!("a2a-{}-{id}", std::process::id());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velod"));
+        cmd.env("VELO_IPC_NAMESPACE", &namespace)
+            .args([
+                "--environment",
+                environment.as_str(),
+                "--shutdown-on-stdin-eof",
+            ])
+            .args(extra_args)
+            .env("VELO_RUNNER", velo_runner_bin())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = workdir {
+            cmd.current_dir(dir);
+            cmd.env("VELO_STRATEGY_DIR", dir.join("strategies"));
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn velod");
+        let stdout = Self::pump(child.stdout.take().unwrap());
+        let stderr = Self::pump(child.stderr.take().unwrap());
+        let daemon = Self {
+            child,
+            namespace,
+            environment,
+            stdout,
+            stderr,
+        };
+        let ready = daemon.event("process_ready");
+        assert_eq!(ready["environment"], environment.as_str());
+        assert_eq!(ready["kernel_initialized"], true);
+        daemon
+    }
+
+    fn pump<R: std::io::Read + Send + 'static>(reader: R) -> Receiver<String> {
+        let (tx, rx) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        rx
+    }
+
+    fn event(&self, expected: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.stdout.recv_timeout(remaining) {
+                Ok(line) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line)
+                        && v["event"] == expected
+                    {
+                        return v;
+                    }
+                    seen.push(line);
+                }
+                Err(err) => {
+                    let stderr: Vec<_> = self.stderr.try_iter().collect();
+                    panic!(
+                        "timed out waiting for `{expected}` ({err}); stdout={seen:?}; stderr={stderr:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn cli(&self, expression: &str) -> Value {
+        let out = Command::new(velo_cli_bin())
+            .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env(
+                "VELO_ALIASES_FILE",
+                std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
+            )
+            .args(["--environment", self.environment.as_str(), expression])
+            .output()
+            .expect("spawn velo cli");
+        assert!(
+            out.status.success(),
+            "CLI `{expression}` failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        self.event("command_result")
+    }
+
+    fn stop(mut self) {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for E2eDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_headless_backtest_json(args: &[&str]) -> Value {
+    let out = Command::new(velo_runner_bin())
+        .arg("run")
+        .args(args)
+        .arg("--json")
+        .output()
+        .expect("spawn velo-runner run");
+    assert!(
+        out.status.success(),
+        "velo-runner run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON from velo-runner run --json")
+}
+
+struct MockLiveState {
+    next_oid: AtomicU64,
+}
+
+async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(0);
+                let body_bytes = &buf[end..buf.len().min(end + content_len)];
+                let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                let resp_json = match req_type {
+                    "allPerpMetas" => json!([{
+                        "universe": [{
+                            "name": "BTC",
+                            "szDecimals": 5,
+                            "maxLeverage": 50,
+                            "onlyIsolated": false
+                        }]
+                    }]),
+                    "meta" => json!({
+                        "universe": [{
+                            "name": "BTC",
+                            "szDecimals": 5,
+                            "maxLeverage": 50,
+                            "onlyIsolated": false
+                        }]
+                    }),
+                    "metaAndAssetCtxs" => json!([
+                        {
+                            "universe": [{
+                                "name": "BTC",
+                                "szDecimals": 5,
+                                "maxLeverage": 50,
+                                "onlyIsolated": false
+                            }]
+                        },
+                        [{
+                            "funding": "0.0001",
+                            "openInterest": "1000.0",
+                            "prevDayPx": "50000.0",
+                            "dayNtlVlm": "10000000.0",
+                            "premium": "0.0001",
+                            "oraclePx": "50000.0",
+                            "markPx": "50000.0",
+                            "midPx": "50000.0",
+                            "impactPxs": ["49999.0", "50000.0"]
+                        }]
+                    ]),
+                    "spotMeta" => json!({
+                        "tokens": [
+                            {
+                                "name": "USDC",
+                                "szDecimals": 8,
+                                "weiDecimals": 8,
+                                "index": 0,
+                                "tokenId": "0x00000000000000000000000000000000",
+                                "isCanonical": true
+                            }
+                        ],
+                        "universe": []
+                    }),
+                    "spotMetaAndAssetCtxs" => json!([{ "universe": [], "tokens": [] }, []]),
+                    "perpDexs" => json!([null]),
+                    "clearinghouseState" => json!({
+                        "assetPositions": [],
+                        "crossMaintenanceMarginUsed": "0.0",
+                        "crossMarginSummary": {
+                            "accountValue": "100000.0",
+                            "totalMarginUsed": "0.0",
+                            "totalNtlPos": "0.0",
+                            "totalRawUsd": "100000.0"
+                        },
+                        "marginSummary": {
+                            "accountValue": "100000.0",
+                            "totalMarginUsed": "0.0",
+                            "totalNtlPos": "0.0",
+                            "totalRawUsd": "100000.0"
+                        },
+                        "time": 1_700_000_000_000u64,
+                        "withdrawable": "100000.0"
+                    }),
+                    "activeAssetData" => json!({
+                        "user": "0x0000000000000000000000000000000000000001",
+                        "coin": "BTC",
+                        "leverage": { "type": "cross", "value": 5 },
+                        "maxTradeSzs": ["10.0", "10.0"],
+                        "availableToTrade": ["100000.0", "100000.0"],
+                        "markPx": "50000.0"
+                    }),
+                    "l2Book" => json!({
+                        "coin": "BTC",
+                        "time": 1_700_000_000_000u64,
+                        "levels": [
+                            [{"px": "49999.0", "sz": "5.00000", "n": 1}],
+                            [{"px": "50000.0", "sz": "5.00000", "n": 1}]
+                        ]
+                    }),
+                    "spotClearinghouseState" => json!({ "balances": [] }),
+                    "userAbstraction" => json!("disabled"),
+                    "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
+                    | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
+                    _ => json!({}),
+                };
+                let body = serde_json::to_vec(&resp_json).unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_minimal_mock_ws(
+    state: Arc<MockLiveState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else {
+                        if let Message::Ping(p) = msg {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                        "ping" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"channel": "pong"}).to_string().into()))
+                                .await;
+                        }
+                        "subscribe" => {
+                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                            let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
+                            let ack = json!({
+                                "channel": "subscriptionResponse",
+                                "data": { "method": "subscribe", "subscription": sub }
+                            });
+                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                            if sub_type == "allDexsClearinghouseState" {
+                                let user = sub
+                                    .get("user")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x0000000000000000000000000000000000000001");
+                                let snap = json!({
+                                    "channel": "allDexsClearinghouseState",
+                                    "data": {
+                                        "user": user,
+                                        "clearinghouseStates": [["", {
+                                            "assetPositions": [],
+                                            "crossMaintenanceMarginUsed": "0.0",
+                                            "crossMarginSummary": {
+                                                "accountValue": "100000.0",
+                                                "totalMarginUsed": "0.0",
+                                                "totalNtlPos": "0.0",
+                                                "totalRawUsd": "100000.0"
+                                            },
+                                            "marginSummary": {
+                                                "accountValue": "100000.0",
+                                                "totalMarginUsed": "0.0",
+                                                "totalNtlPos": "0.0",
+                                                "totalRawUsd": "100000.0"
+                                            },
+                                            "time": 1_700_000_000_000u64,
+                                            "withdrawable": "100000.0"
+                                        }]]
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(snap.to_string().into())).await;
+                            }
+                        }
+                        "post" => {
+                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                            let action = val
+                                .pointer("/request/payload/action")
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let action_type =
+                                action.get("type").and_then(Value::as_str).unwrap_or("");
+                            let mut updates = Vec::new();
+                            let mut ws_pushes = Vec::new();
+                            let response_payload = match action_type {
+                                "order" => {
+                                    let orders = action
+                                        .get("orders")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut statuses = Vec::with_capacity(orders.len());
+                                    for o in &orders {
+                                        let oid = state.next_oid.fetch_add(1, Ordering::Relaxed);
+                                        let cloid = o
+                                            .get("c")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        let side_str = if o
+                                            .get("b")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true)
+                                        {
+                                            "B"
+                                        } else {
+                                            "A"
+                                        };
+                                        let limit_px = o
+                                            .get("p")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("50000.0")
+                                            .to_owned();
+                                        let sz = o
+                                            .get("s")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("0.01")
+                                            .to_owned();
+                                        let is_ioc =
+                                            o.pointer("/t/limit/tif").and_then(Value::as_str)
+                                                == Some("Ioc");
+                                        if is_ioc {
+                                            let mut filled = json!({
+                                                "totalSz": sz,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+                                            let mut order_obj = json!({
+                                                "coin": "BTC",
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": "0.0",
+                                                "oid": oid,
+                                                "timestamp": 1_700_000_000_000u64,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": order_obj,
+                                                "status": "filled",
+                                                "statusTimestamp": 1_700_000_000_000u64,
+                                            }));
+                                            let mut fill_obj = json!({
+                                                "coin": "BTC",
+                                                "px": limit_px,
+                                                "sz": sz,
+                                                "side": side_str,
+                                                "time": 1_700_000_000_000u64,
+                                                "startPosition": "0.0",
+                                                "dir": "Open Long",
+                                                "closedPnl": "0.0",
+                                                "hash": "0x01",
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": oid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                            continue;
+                                        }
+                                        let mut resting = json!({ "oid": oid });
+                                        if let Some(ref c) = cloid {
+                                            resting["cloid"] = json!(c);
+                                        }
+                                        statuses.push(json!({ "resting": resting }));
+                                        let mut order_obj = json!({
+                                            "coin": "BTC",
+                                            "side": side_str,
+                                            "limitPx": limit_px,
+                                            "sz": sz,
+                                            "oid": oid,
+                                            "timestamp": 1_700_000_000_000u64,
+                                            "origSz": sz,
+                                        });
+                                        if let Some(ref c) = cloid {
+                                            order_obj["cloid"] = json!(c);
+                                        }
+                                        updates.push(json!({
+                                            "order": order_obj,
+                                            "status": "open",
+                                            "statusTimestamp": 1_700_000_000_000u64,
+                                        }));
+                                    }
+                                    json!({
+                                        "type": "order",
+                                        "data": { "statuses": statuses }
+                                    })
+                                }
+                                _ => json!({ "type": "default" }),
+                            };
+                            let post_reply = json!({
+                                "channel": "post",
+                                "data": {
+                                    "id": req_id,
+                                    "response": {
+                                        "type": "action",
+                                        "payload": {
+                                            "status": "ok",
+                                            "response": response_payload
+                                        }
+                                    }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(post_reply.to_string().into())).await;
+                            if !updates.is_empty() {
+                                let upd = json!({
+                                    "channel": "orderUpdates",
+                                    "data": updates
+                                });
+                                let _ = ws.send(Message::Text(upd.to_string().into())).await;
+                            }
+                            for push in ws_pushes {
+                                let _ = ws.send(Message::Text(push.to_string().into())).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
+    vec![
+        (
+            "zero_qty",
+            StrategyTrade::Market {
+                side: OrderSide::Buy,
+                amount: "0".into(),
+                slippage_bps: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            "invalid_input",
+        ),
+        (
+            "dsl_injection",
+            StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01; cancel all".into(),
+                price: "49000".into(),
+                tif: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            "invalid_input",
+        ),
+        (
+            "price_dollar_suffix",
+            StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                price: "49000$".into(),
+                tif: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            "invalid_input",
+        ),
+        (
+            "bad_slippage",
+            StrategyTrade::Market {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                slippage_bps: Some(10_001),
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            "invalid_slippage",
+        ),
+        (
+            "bad_slices",
+            StrategyTrade::Scale {
+                side: OrderSide::Buy,
+                amount: "0.05".into(),
+                slices: 1,
+                from: "48000".into(),
+                to: "49000".into(),
+                cubic: None,
+                reduce_only: false,
+            },
+            "invalid_input",
+        ),
+        (
+            "empty_batch",
+            StrategyTrade::Batch { orders: vec![] },
+            "invalid_input",
+        ),
+        (
+            "empty_amend",
+            StrategyTrade::Amend {
+                order_id: "VELO-LMT-1".into(),
+                price: None,
+                amount: None,
+            },
+            "invalid_argument",
+        ),
+        (
+            "bad_cancel_id",
+            StrategyTrade::Cancel {
+                order_id: "bad id".into(),
+            },
+            "invalid_argument",
+        ),
+    ]
+}
+
+fn valid_equivalence_trades() -> Vec<StrategyTrade> {
+    vec![
+        // 1. High-precision ALO limit order (tests exact Decimal quantization, post_only, TIF)
+        StrategyTrade::Limit {
+            side: OrderSide::Buy,
+            amount: "0.01234999".into(),
+            price: "49123.456789".into(),
+            tif: Some(StrategyTimeInForce::Alo),
+            sl: None,
+            tp: None,
+            reduce_only: false,
+        },
+        // 2. High-precision Stop-Limit order (tests trigger + limit quantization)
+        StrategyTrade::Stop {
+            side: OrderSide::Buy,
+            amount: Some("0.010009".into()),
+            trigger: "51123.4567".into(),
+            limit_price: Some("51150.1234".into()),
+            reduce_only: false,
+        },
+        // 3. Batch order with high-precision Limit + Stop legs
+        StrategyTrade::Batch {
+            orders: vec![
+                StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.011119".into(),
+                    price: "48500.5678".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                },
+                StrategyBatchOrder::Stop {
+                    side: OrderSide::Buy,
+                    amount: "0.010009".into(),
+                    trigger: "52500.4321".into(),
+                    limit_price: Some("52600.9876".into()),
+                    reduce_only: false,
+                },
+            ],
+        },
+    ]
+}
+
+fn signature_from_report(r: &nautilus_model::reports::OrderStatusReport) -> PlanSignature {
+    PlanSignature {
+        order_type: r.order_type,
+        side: r.order_side.expect("order report side"),
+        quantity: r.quantity.to_string(),
+        price: r.price.map(|p| p.to_string()),
+        trigger_price: r.trigger_price.map(|p| p.to_string()),
+        tif: r.time_in_force,
+        post_only: r.post_only,
+        reduce_only: r.reduce_only,
+    }
+}
+
+fn signature_from_order(o: &nautilus_model::orders::OrderAny) -> PlanSignature {
+    PlanSignature {
+        order_type: o.order_type(),
+        side: o.order_side(),
+        quantity: o.quantity().to_string(),
+        price: o.price().map(|p| p.to_string()),
+        trigger_price: o.trigger_price().map(|p| p.to_string()),
+        tif: o.time_in_force(),
+        post_only: o.is_post_only(),
+        reduce_only: o.is_reduce_only(),
+    }
+}
+
+#[test]
+fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
+    let max_order_notional = Some(Decimal::from(2_500));
+    let max_market_exposure = Some(Decimal::from(3_000));
+
+    // ---- Mode 1: Live Mock (loopback Hyperliquid HTTP + WS) ----
+    let live_signatures = Arc::new(Mutex::new(Vec::<PlanSignature>::new()));
+    let live_invalid_codes = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    let live_risk_codes = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    {
+        let live_signatures = Arc::clone(&live_signatures);
+        let live_invalid_codes = Arc::clone(&live_invalid_codes);
+        let live_risk_codes = Arc::clone(&live_risk_codes);
+        run_isolated_local_test(move || async move {
+            let state = Arc::new(MockLiveState {
+                next_oid: AtomicU64::new(90_000),
+            });
+            let (http_addr, http_task) = spawn_minimal_mock_http().await;
+            let (ws_addr, ws_task) = spawn_minimal_mock_ws(Arc::clone(&state)).await;
+            let dir = TempDir::new().unwrap();
+            let registry = VenueRegistry::with_defaults();
+            let venue = Venue::from("HYPERLIQUID");
+
+            let host = LiveNodeHost::build(
+                &registry,
+                LiveNodeHostConfig {
+                    trader_id: TraderId::from("TRADER-A2A-LIVE"),
+                    venue,
+                    venue_env: VenueEnvironment::Testnet,
+                    account_id: AccountId::from("HYPERLIQUID-001"),
+                    live_options: VenueLiveOptions {
+                        environment: VenueEnvironment::Testnet,
+                        connect_execution: true,
+                        account_id: Some(AccountId::from("HYPERLIQUID-001")),
+                        book_feed: BookFeedMode::Snapshot,
+                        normalize_prices: true,
+                        include_builder_attribution: false,
+                        ws_post_timeout_secs: 5,
+                        base_url_http: Some(format!("http://{http_addr}/info")),
+                        base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                        ..VenueLiveOptions::default()
+                    },
+                    credentials: Some(VenueCredentials {
+                        api_secret: TEST_PRIVATE_KEY.to_owned(),
+                        api_key: None,
+                        account_address: None,
+                        vault_address: None,
+                    }),
+                    intent_db_path: Some(dir.path().join("live.sqlite3")),
+                    preopened_intent_db: None,
+                    max_order_notional,
+                    max_market_exposure,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: None,
+                    max_order_modify_rate: None,
+                },
+            )
+            .unwrap();
+
+            host.run_hosted(move |ctx| async move {
+                timeout(Duration::from_secs(10), async {
+                    while !ctx.is_running() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("LiveNode did not reach Running + Ready");
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+                let quote = QuoteTick::new(
+                    btc.id(),
+                    Price::from("49999.0"),
+                    Price::from("50000.0"),
+                    Quantity::from("5.00000"),
+                    Quantity::from("5.00000"),
+                    1_700_000_000_000_000_000u64.into(),
+                    1_700_000_000_000_000_000u64.into(),
+                );
+                let _ = ctx.cache.borrow_mut().add_quote(quote);
+
+                let sid = StrategyId::from("VELO-A2A-LIVE");
+                let (mkt_tx, _mkt_rx) = mpsc::channel(16);
+                let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+                ctx.attach_strategy(VeloStrategyBridge::new_live(
+                    sid,
+                    BridgeSubscriptions {
+                        instrument_id: btc.id(),
+                        quotes: false,
+                        trades: false,
+                        book_deltas: false,
+                        bar_types: vec![],
+                    },
+                    mkt_tx,
+                    exec_tx,
+                    BridgeLiveWaiters::new(),
+                    ctx.risk_gate(),
+                    ctx.intent_db(),
+                    BridgeTelemetry::default(),
+                ))
+                .unwrap();
+
+                for trade in valid_equivalence_trades() {
+                    let exec = ctx.execute_strategy_trade(sid, &trade, &btc).await.unwrap();
+                    match exec.exchange {
+                        Some(ExchangeResult::Order(r)) => {
+                            live_signatures
+                                .lock()
+                                .unwrap()
+                                .push(signature_from_report(&r));
+                        }
+                        Some(ExchangeResult::OrderBatch(b)) => {
+                            for item in b.orders {
+                                if let velo_command::protocol::OrderBatchOutcome::Accepted(r) =
+                                    item.outcome
+                                {
+                                    live_signatures
+                                        .lock()
+                                        .unwrap()
+                                        .push(signature_from_report(&r));
+                                } else {
+                                    panic!("unexpected batch outcome: {item:?}");
+                                }
+                            }
+                        }
+                        other => panic!("unexpected live exchange result: {other:?}"),
+                    }
+                }
+
+                for (name, bad_trade, _) in invalid_trade_suite() {
+                    let err = ctx
+                        .execute_strategy_trade(sid, &bad_trade, &btc)
+                        .await
+                        .expect_err(&format!("live must reject {name}"));
+                    live_invalid_codes.lock().unwrap().push((name, err.code));
+                }
+
+                // Risk admission: max_order_notional ($4,900 > $2,500)
+                let big_order = StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.10000".into(),
+                    price: "49000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                };
+                let err = ctx
+                    .execute_strategy_trade(sid, &big_order, &btc)
+                    .await
+                    .unwrap_err();
+                live_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("max_order_notional", err.code));
+
+                // Risk admission: max_market_exposure (existing ~$1,146 + $2,400 = $3,546 > $3,000)
+                let exposure_order = StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.04800".into(),
+                    price: "50000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                };
+                let err = ctx
+                    .execute_strategy_trade(sid, &exposure_order, &btc)
+                    .await
+                    .unwrap_err();
+                live_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("max_market_exposure", err.code));
+
+                // Open a small 0.01 BTC long position in Live mock so `reduce_only` SELL is valid
+                // under Nautilus `TradingState::Reducing`.
+                ctx.execute_strategy_trade(
+                    sid,
+                    &StrategyTrade::Market {
+                        side: OrderSide::Buy,
+                        amount: "0.01000".into(),
+                        slippage_bps: None,
+                        sl: None,
+                        tp: None,
+                        reduce_only: false,
+                    },
+                    &btc,
+                )
+                .await
+                .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while ctx
+                        .cache
+                        .borrow()
+                        .positions_open(None, Some(&btc.id()), Some(&sid), None, None)
+                        .is_empty()
+                    {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("live mock fill did not open strategy position");
+
+                // Risk admission: paused blocks opening, allows reduce_only!
+                ctx.risk_gate
+                    .set_paused(true, Some(&ctx.risk_engine))
+                    .unwrap();
+                let open_while_paused = StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01000".into(),
+                    price: "48000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                };
+                let err = ctx
+                    .execute_strategy_trade(sid, &open_while_paused, &btc)
+                    .await
+                    .unwrap_err();
+                live_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("paused_open", err.code));
+
+                let reduce_while_paused = StrategyTrade::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01000".into(),
+                    price: "52000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: true,
+                };
+                ctx.execute_strategy_trade(sid, &reduce_while_paused, &btc)
+                    .await
+                    .expect("reduce_only must remain allowed while paused");
+                live_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("paused_reduce_only", "ok".to_owned()));
+
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            http_task.abort();
+            ws_task.abort();
+        });
+    }
+
+    // ---- Mode 2: Paper (LiveNode + VeloPaperExecClientFactory) ----
+    let paper_signatures = Arc::new(Mutex::new(Vec::<PlanSignature>::new()));
+    let paper_invalid_codes = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    let paper_risk_codes = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    {
+        let paper_signatures = Arc::clone(&paper_signatures);
+        let paper_invalid_codes = Arc::clone(&paper_invalid_codes);
+        let paper_risk_codes = Arc::clone(&paper_risk_codes);
+        run_isolated_local_test(move || async move {
+            let registry = VenueRegistry::with_defaults();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-A2A-PAPER"),
+                Venue::from("HYPERLIQUID"),
+                Money::new(100_000.0, Currency::USDC()),
+                true,
+                None,
+                max_order_notional,
+                max_market_exposure,
+            )
+            .unwrap();
+
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+                timeout(Duration::from_secs(3), async {
+                    while ctx.cache.borrow().quote(&btc_id).is_none() {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("paper fixture quote");
+                let btc = ctx.resolve_instrument("BTC").unwrap();
+
+                let sid = StrategyId::from("VELO-A2A-PAPER");
+                let (mkt_tx, _mkt_rx) = mpsc::channel(16);
+                let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+                ctx.attach_strategy(VeloStrategyBridge::new_live(
+                    sid,
+                    BridgeSubscriptions {
+                        instrument_id: btc.id(),
+                        quotes: false,
+                        trades: false,
+                        book_deltas: false,
+                        bar_types: vec![],
+                    },
+                    mkt_tx,
+                    exec_tx,
+                    BridgeLiveWaiters::new(),
+                    ctx.risk_gate(),
+                    None,
+                    BridgeTelemetry::default(),
+                ))
+                .unwrap();
+
+                for trade in valid_equivalence_trades() {
+                    let exec = ctx.execute_strategy_trade(sid, &trade, &btc).await.unwrap();
+                    match exec.exchange {
+                        Some(ExchangeResult::Order(r)) => {
+                            paper_signatures
+                                .lock()
+                                .unwrap()
+                                .push(signature_from_report(&r));
+                        }
+                        Some(ExchangeResult::OrderBatch(b)) => {
+                            for item in b.orders {
+                                if let velo_command::protocol::OrderBatchOutcome::Accepted(r) =
+                                    item.outcome
+                                {
+                                    paper_signatures
+                                        .lock()
+                                        .unwrap()
+                                        .push(signature_from_report(&r));
+                                } else {
+                                    panic!("unexpected paper batch outcome: {item:?}");
+                                }
+                            }
+                        }
+                        other => panic!("unexpected paper exchange result: {other:?}"),
+                    }
+                }
+
+                for (name, bad_trade, _) in invalid_trade_suite() {
+                    let err = ctx
+                        .execute_strategy_trade(sid, &bad_trade, &btc)
+                        .await
+                        .expect_err(&format!("paper must reject {name}"));
+                    paper_invalid_codes.lock().unwrap().push((name, err.code));
+                }
+
+                // Risk admission parity
+                let big_order = StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.10000".into(),
+                    price: "49000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                };
+                let err = ctx
+                    .execute_strategy_trade(sid, &big_order, &btc)
+                    .await
+                    .unwrap_err();
+                paper_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("max_order_notional", err.code));
+
+                let exposure_order = StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.04800".into(),
+                    price: "50000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                };
+                let err = ctx
+                    .execute_strategy_trade(sid, &exposure_order, &btc)
+                    .await
+                    .unwrap_err();
+                paper_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("max_market_exposure", err.code));
+
+                // Open a small 0.01 BTC long position in Paper so `reduce_only` SELL is valid under
+                // SimulatedExchange and Nautilus `TradingState::Reducing`.
+                ctx.execute_strategy_trade(
+                    sid,
+                    &StrategyTrade::Market {
+                        side: OrderSide::Buy,
+                        amount: "0.01000".into(),
+                        slippage_bps: None,
+                        sl: None,
+                        tp: None,
+                        reduce_only: false,
+                    },
+                    &btc,
+                )
+                .await
+                .unwrap();
+
+                ctx.risk_gate
+                    .set_paused(true, Some(&ctx.risk_engine))
+                    .unwrap();
+                let open_while_paused = StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01000".into(),
+                    price: "48000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                };
+                let err = ctx
+                    .execute_strategy_trade(sid, &open_while_paused, &btc)
+                    .await
+                    .unwrap_err();
+                paper_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("paused_open", err.code));
+
+                let reduce_while_paused = StrategyTrade::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.01000".into(),
+                    price: "52000.0".into(),
+                    tif: Some(StrategyTimeInForce::Gtc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: true,
+                };
+                ctx.execute_strategy_trade(sid, &reduce_while_paused, &btc)
+                    .await
+                    .expect("paper reduce_only must remain allowed while paused");
+                paper_risk_codes
+                    .lock()
+                    .unwrap()
+                    .push(("paused_reduce_only", "ok".to_owned()));
+
+                // Paper direct API also rejects native TWAP with structured `unsupported_in_mode`.
+                let twap_err = ctx
+                    .execute_strategy_trade(
+                        sid,
+                        &StrategyTrade::Twap {
+                            side: OrderSide::Buy,
+                            amount: "0.01".into(),
+                            minutes: 10,
+                            randomize: false,
+                            reduce_only: false,
+                        },
+                        &btc,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(twap_err.code, "unsupported_in_mode");
+
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    // ---- Historical Core (shared by Replay & Backtest) direct plan + RiskAdmissionGate check ----
+    let btc_hist = InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+            .raw_symbol(Symbol::from("BTC"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(1)
+            .size_precision(5)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.00001"))
+            .margin_init(Decimal::ONE)
+            .ts_event(0.into())
+            .ts_init(0.into())
+            .build()
+            .unwrap(),
+    );
+    let hist_cache = nautilus_common::cache::Cache::default();
+    let hist_risk = RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure);
+    let hist_sid = StrategyId::from("VELO-A2A-HIST");
+
+    let mut hist_signatures = Vec::new();
+    for trade in valid_equivalence_trades() {
+        let cmd = plan_backtest_trade(hist_sid, &btc_hist, trade, Some(&hist_cache), 100).unwrap();
+        match cmd {
+            BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
+                hist_risk
+                    .admit_with_leg_count(&hist_cache, &risk, 1)
+                    .unwrap();
+                hist_signatures.push(signature_from_order(&order));
+            }
+            BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
+                hist_risk
+                    .admit_with_leg_count(&hist_cache, &risk, orders.len())
+                    .unwrap();
+                for o in &orders {
+                    hist_signatures.push(signature_from_order(o));
+                }
+            }
+            other => panic!("unexpected historical command: {other:?}"),
+        }
+    }
+
+    let mut hist_invalid_codes = Vec::new();
+    for (name, bad_trade, _) in invalid_trade_suite() {
+        let err = plan_backtest_trade(hist_sid, &btc_hist, bad_trade, Some(&hist_cache), 100)
+            .expect_err(&format!("historical planner must reject {name}"));
+        hist_invalid_codes.push((name, err.code));
+    }
+
+    let mut hist_risk_codes = Vec::new();
+    {
+        let BufferedStrategyCommand::SubmitOrder { risk, .. } = plan_backtest_trade(
+            hist_sid,
+            &btc_hist,
+            StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.10000".into(),
+                price: "49000.0".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            Some(&hist_cache),
+            100,
+        )
+        .unwrap() else {
+            panic!("expected SubmitOrder");
+        };
+        let err = hist_risk
+            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .unwrap_err();
+        hist_risk_codes.push(("max_order_notional", err.code));
+    }
+    {
+        let BufferedStrategyCommand::SubmitOrder { risk, .. } = plan_backtest_trade(
+            hist_sid,
+            &btc_hist,
+            StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.04800".into(),
+                price: "50000.0".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            Some(&hist_cache),
+            100,
+        )
+        .unwrap() else {
+            panic!("expected SubmitOrder");
+        };
+        let err = hist_risk
+            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .unwrap_err();
+        hist_risk_codes.push(("max_market_exposure", err.code));
+    }
+    hist_risk.set_paused(true, None).unwrap();
+    {
+        let BufferedStrategyCommand::SubmitOrder { risk, .. } = plan_backtest_trade(
+            hist_sid,
+            &btc_hist,
+            StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01000".into(),
+                price: "48000.0".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            Some(&hist_cache),
+            100,
+        )
+        .unwrap() else {
+            panic!("expected SubmitOrder");
+        };
+        let err = hist_risk
+            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .unwrap_err();
+        hist_risk_codes.push(("paused_open", err.code));
+    }
+    {
+        let BufferedStrategyCommand::SubmitOrder { risk, .. } = plan_backtest_trade(
+            hist_sid,
+            &btc_hist,
+            StrategyTrade::Limit {
+                side: OrderSide::Sell,
+                amount: "0.01000".into(),
+                price: "52000.0".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                sl: None,
+                tp: None,
+                reduce_only: true,
+            },
+            Some(&hist_cache),
+            100,
+        )
+        .unwrap() else {
+            panic!("expected SubmitOrder");
+        };
+        hist_risk
+            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .expect("historical reduce_only must remain allowed while paused");
+        hist_risk_codes.push(("paused_reduce_only", "ok".to_owned()));
+    }
+
+    // Assert 100% equivalence across Live Mock, Paper, and Historical (Replay/Backtest) core!
+    let live_sigs = live_signatures.lock().unwrap().clone();
+    let paper_sigs = paper_signatures.lock().unwrap().clone();
+    assert_eq!(
+        live_sigs, paper_sigs,
+        "Live vs Paper plan signatures diverged"
+    );
+    assert_eq!(
+        live_sigs, hist_signatures,
+        "Live vs Historical (Replay/Backtest) plan signatures diverged"
+    );
+    assert_eq!(live_sigs.len(), 4);
+    assert_eq!(live_sigs[0].quantity, "0.01234");
+    assert_eq!(live_sigs[0].price.as_deref(), Some("49123.5"));
+    assert!(live_sigs[0].post_only);
+    assert_eq!(live_sigs[1].order_type, OrderType::StopLimit);
+    assert_eq!(live_sigs[1].trigger_price.as_deref(), Some("51123.5"));
+    assert_eq!(live_sigs[1].price.as_deref(), Some("51150.1"));
+
+    let live_inv = live_invalid_codes.lock().unwrap().clone();
+    let paper_inv = paper_invalid_codes.lock().unwrap().clone();
+    let expected_inv: Vec<(&'static str, String)> = invalid_trade_suite()
+        .into_iter()
+        .map(|(n, _, c)| (n, c.to_owned()))
+        .collect();
+    assert_eq!(live_inv, expected_inv, "Live invalid codes");
+    assert_eq!(paper_inv, expected_inv, "Paper invalid codes");
+    assert_eq!(hist_invalid_codes, expected_inv, "Historical invalid codes");
+
+    let live_risk = live_risk_codes.lock().unwrap().clone();
+    let paper_risk = paper_risk_codes.lock().unwrap().clone();
+    let expected_risk = vec![
+        ("max_order_notional", "risk_order_limit".to_owned()),
+        ("max_market_exposure", "risk_market_limit".to_owned()),
+        ("paused_open", "risk_paused".to_owned()),
+        ("paused_reduce_only", "ok".to_owned()),
+    ];
+    assert_eq!(live_risk, expected_risk, "Live risk outcomes");
+    assert_eq!(paper_risk, expected_risk, "Paper risk outcomes");
+    assert_eq!(hist_risk_codes, expected_risk, "Historical risk outcomes");
+
+    // ---- End-to-End Mode 3 (Replay subprocess) vs Mode 4 (Backtest in-process V8) ----
+    let dir = TempDir::new().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+    fs::create_dir_all(dir.path().join("indicators")).unwrap();
+
+    let strat_path = strat_dir.join("a2a_equiv.ts");
+    fs::write(
+        &strat_path,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (ran) return;
+    ran = true;
+
+    void ctx.trade.limit({
+      side: "BUY",
+      amount: "0.01234999",
+      price: "49123.456789",
+      tif: "alo",
+    }).then(() => ctx.log("ok:limit_alo")).catch((e) => ctx.log("err:limit_alo:" + e.code));
+
+    void ctx.trade.batch({
+      orders: [
+        { kind: "limit", side: "BUY", amount: "0.011119", price: "48500.5678", tif: "gtc" },
+        { kind: "stop", side: "BUY", amount: "0.010009", trigger: "52500.4321", limit_price: "52600.9876" },
+      ],
+    }).then((res) => {
+      const batch = res.exchange?.data;
+      const summary = (batch?.orders ?? []).map((o) => {
+        const rep = o.outcome?.data;
+        return `${rep?.order_type}:${rep?.quantity}:${rep?.price}:${rep?.trigger_price ?? "none"}`;
+      }).join("|");
+      ctx.log("ok:batch:" + summary);
+    }).catch((e) => ctx.log("err:batch:" + e.code));
+
+    void ctx.trade.limit({ side: "BUY", amount: "0.01; cancel all", price: "49000" })
+      .catch((e) => ctx.log("inv:inject:" + e.code));
+    void ctx.trade.limit({ side: "BUY", amount: "0.01", price: "49000$" })
+      .catch((e) => ctx.log("inv:price_suffix:" + e.code));
+    void ctx.trade.market({ side: "BUY", amount: "0.01", slippage_bps: 10001 })
+      .catch((e) => ctx.log("inv:slippage:" + e.code));
+    void ctx.trade.amend({ order_id: "VELO-LMT-1" })
+      .catch((e) => ctx.log("inv:amend:" + e.code));
+
+    void ctx.trade.limit({ side: "BUY", amount: "0.10000", price: "49000.0", tif: "gtc" })
+      .catch((e) => ctx.log("risk:order:" + e.code));
+    void ctx.trade.limit({ side: "BUY", amount: "0.04800", price: "50000.0", tif: "gtc" })
+      .catch((e) => ctx.log("risk:market:" + e.code));
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let parquet = dir.path().join("a2a_equiv.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[
+            (1_000, "49999.0", "50000.0"),
+            (2_000, "49999.0", "50000.0"),
+            (3_000, "49999.0", "50000.0"),
+        ],
+    );
+
+    // Mode 4: Headless Backtest (`velo-runner run`)
+    let bt_json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        "1000",
+        "--to",
+        "3000",
+        "--max-order-notional",
+        "2500",
+        "--max-market-exposure",
+        "3000",
+        "--strategy",
+        strat_path.to_str().unwrap(),
+    ]);
+    assert_eq!(bt_json["status"], "completed", "backtest json: {bt_json}");
+    let bt_logs = bt_json["strategies"][0]["recent_logs"].clone();
+
+    // Mode 3: Replay (`velod --environment replay`)
+    let replay_daemon = E2eDaemon::spawn(
+        Environment::Replay,
+        &[
+            "--max-order-notional",
+            "2500",
+            "--max-market-exposure",
+            "3000",
+        ],
+        Some(dir.path()),
+        &[],
+    );
+    let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
+    replay_daemon.cli(&format!(
+        "replay input \"{quoted_pq}\" from 1000 to 3000 speed 10000"
+    ));
+    replay_daemon.cli("strat start a2a_equiv for btc");
+    replay_daemon.cli("replay start");
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = replay_daemon.cli("replay status");
+        if status["result"]["exchange"]["data"]["state"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replay did not complete: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let replay_strat = replay_daemon.cli("strat status a2a_equiv");
+    let replay_logs = replay_strat["result"]["exchange"]["data"][0]["recent_logs"].clone();
+    replay_daemon.stop();
+
+    assert_eq!(
+        replay_logs, bt_logs,
+        "Replay and Backtest logs must be 100% identical!\nreplay={replay_logs}\nbacktest={bt_logs}"
+    );
+    let log_strings: Vec<&str> = bt_logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(log_strings.contains(&"ok:limit_alo"), "{log_strings:?}");
+    assert!(
+        log_strings
+            .contains(&"ok:batch:LIMIT:0.01111:48500.6:none|STOP_LIMIT:0.01000:52601.0:52500.4"),
+        "{log_strings:?}"
+    );
+    assert!(
+        log_strings.contains(&"inv:inject:invalid_input"),
+        "{log_strings:?}"
+    );
+    assert!(
+        log_strings.contains(&"inv:price_suffix:invalid_input"),
+        "{log_strings:?}"
+    );
+    assert!(
+        log_strings.contains(&"inv:slippage:invalid_slippage"),
+        "{log_strings:?}"
+    );
+    assert!(
+        log_strings.contains(&"inv:amend:invalid_argument"),
+        "{log_strings:?}"
+    );
+    assert!(
+        log_strings.contains(&"risk:order:risk_order_limit"),
+        "{log_strings:?}"
+    );
+    assert!(
+        log_strings.contains(&"risk:market:risk_market_limit"),
+        "{log_strings:?}"
+    );
+}
+
+#[test]
+fn structured_unsupported_live_only_operations_fail_closed_across_paper_replay_backtest() {
+    let dir = TempDir::new().unwrap();
+    let strat_dir = dir.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+    fs::create_dir_all(dir.path().join("indicators")).unwrap();
+
+    let strat_path = strat_dir.join("live_only_ops.ts");
+    fs::write(
+        &strat_path,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+let ran = false;
+
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (ran) return;
+    ran = true;
+
+    void ctx.trade.twap({ side: "BUY", amount: "0.01", minutes: 10 })
+      .then(() => ctx.log("UNEXPECTED_TWAP_OK"))
+      .catch((e) => ctx.log("twap:" + e.code));
+
+    void ctx.trade.cancelTwap({ twap_id: "42" })
+      .then(() => ctx.log("UNEXPECTED_CANCEL_TWAP_OK"))
+      .catch((e) => ctx.log("cancel_twap:" + e.code));
+
+    for (const [label, fn] of [
+      ["funding", () => ctx.query.funding({})],
+      ["leverage", () => ctx.query.leverage()],
+      ["twap_query", () => ctx.query.twap()],
+    ] as const) {
+      try {
+        fn();
+        ctx.log("UNEXPECTED_" + label);
+      } catch (e: any) {
+        ctx.log(label + ":" + e.code);
+      }
+    }
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let expected_entries = [
+        "funding:unsupported_query",
+        "leverage:unsupported_query",
+        "twap_query:unsupported_query",
+        "twap:unsupported_in_mode",
+        "cancel_twap:unsupported_in_mode",
+    ];
+
+    let parquet = dir.path().join("live_only.parquet");
+    write_l2_parquet(
+        &parquet,
+        &[(1_000, "49999.0", "50000.0"), (2_000, "49999.0", "50000.0")],
+    );
+
+    // 1. Backtest (`velo-runner run`)
+    let bt_json = run_headless_backtest_json(&[
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--from",
+        "1000",
+        "--to",
+        "2000",
+        "--strategy",
+        strat_path.to_str().unwrap(),
+    ]);
+    assert_eq!(bt_json["status"], "completed", "backtest: {bt_json}");
+    let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for entry in expected_entries {
+        assert!(
+            bt_logs.contains(&entry),
+            "backtest missing {entry}: {bt_logs:?}"
+        );
+    }
+
+    // 2. Replay (`velod --environment replay`)
+    let replay_daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(dir.path()), &[]);
+    let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
+    replay_daemon.cli(&format!(
+        "replay input \"{quoted_pq}\" from 1000 to 2000 speed 10000"
+    ));
+    replay_daemon.cli("strat start live_only_ops for btc");
+    replay_daemon.cli("replay start");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = replay_daemon.cli("replay status");
+        if status["result"]["exchange"]["data"]["state"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replay did not complete: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let replay_strat = replay_daemon.cli("strat status live_only_ops");
+    let replay_logs: Vec<String> = replay_strat["result"]["exchange"]["data"][0]["recent_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    replay_daemon.stop();
+    for entry in expected_entries {
+        assert!(
+            replay_logs.iter().any(|l| l == entry),
+            "replay missing {entry}: {replay_logs:?}"
+        );
+    }
+
+    // 3. Paper (`velod --environment paper --offline`)
+    let paper_daemon = E2eDaemon::spawn(Environment::Paper, &["--offline"], Some(dir.path()), &[]);
+    paper_daemon.cli("strat start live_only_ops for btc");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let st = paper_daemon.cli("strat status live_only_ops");
+        let paper_logs: Vec<String> = st["result"]["exchange"]["data"][0]["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        if expected_entries
+            .iter()
+            .all(|e| paper_logs.iter().any(|l| l == e))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "paper did not log all structured unsupported errors: {paper_logs:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    paper_daemon.stop();
+}

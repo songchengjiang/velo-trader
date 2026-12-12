@@ -75,7 +75,7 @@ use velo_engine::{
     backtest_strategy_core::{
         BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
         confirmed_trade, instrument_to_info, normalize_strategy_data, order_to_status_report,
-        publish_strategy_status, trade_expression, validate_order_id, validate_query_range,
+        publish_strategy_status, validate_order_id, validate_query_range,
     },
     strategy_staging::{StagedStrategy, resolve_start_workdir, stage_source},
 };
@@ -87,7 +87,7 @@ use velod::{
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
         BufferedStrategyCommand, VeloStrategyBridge,
     },
-    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
+    order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
     paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type},
 };
 
@@ -5002,7 +5002,17 @@ async fn execute_strategy_query(
     };
 
     let result = match backend {
-        SupervisorBackend::Live { .. } => {
+        SupervisorBackend::Live { environment, .. } => {
+            if *environment == Environment::Paper
+                && matches!(target, "funding" | "leverage" | "twap")
+            {
+                return Err(error(
+                    "unsupported_query",
+                    format!(
+                        "Query {target:?} is only supported in live mode and is unavailable in paper mode"
+                    ),
+                ));
+            }
             let slot = backend.live_slot()?;
             slot.ctx
                 .execute_manual_command(&compiled, instrument.as_deref())
@@ -5114,6 +5124,14 @@ fn evaluate_offline_paper_query(
                 },
             ));
         }
+        "funding" | "leverage" | "twap" => {
+            return Err(error(
+                "unsupported_query",
+                format!(
+                    "Query {target:?} is only supported in live mode and is unavailable in paper mode"
+                ),
+            ));
+        }
         _ => {
             return Err(crate::command::unconfigured_account(
                 Environment::Paper,
@@ -5148,36 +5166,68 @@ async fn execute_strategy_trade(
     epoch_gate: &AtomicU64,
 ) -> Result<(Value, bool), CommandError> {
     check_run_epoch(intent_epoch, epoch_gate)?;
-    if let StrategyTrade::Batch { orders } = trade {
-        let (simulated, batch) = match backend {
-            SupervisorBackend::Live { environment, .. } => {
-                let slot = backend.live_slot()?;
-                if *environment != Environment::Paper && !slot.execute_enabled {
-                    return Err(crate::command::unconfigured_account(*environment, "trade"));
-                }
-                let batch = slot
-                    .ctx
-                    .execute_strategy_batch(strategy_id, &orders, bound)
-                    .await?;
-                (*environment == Environment::Paper, batch)
+
+    let (simulated, exchange, limit, market_estimate) = match backend {
+        SupervisorBackend::Live { environment, .. } => {
+            let slot = backend.live_slot()?;
+            if *environment != Environment::Paper && !slot.execute_enabled {
+                return Err(crate::command::unconfigured_account(*environment, "trade"));
             }
-            SupervisorBackend::OfflinePaperFixture => {
-                let quote =
-                    last_quote.or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
-                let planned = OrderPlanner::plan_batch(
-                    &orders,
-                    &PlanContext {
-                        trader_id: TraderId::from("TRADER-PAPER"),
-                        strategy_id,
-                        instrument: bound,
-                        quote,
-                        mark_price: None,
-                        available_quote_balance: None,
-                        open_position_qty: None,
-                        ts_init: 0.into(),
-                    },
-                )?;
-                let PlannedSubmission::List { orders, .. } = planned else {
+            if *environment == Environment::Paper
+                && matches!(
+                    trade,
+                    StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
+                )
+            {
+                return Err(error(
+                    "unsupported_in_mode",
+                    "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
+                ));
+            }
+            let exec = slot
+                .ctx
+                .execute_strategy_trade(strategy_id, &trade, bound)
+                .await?;
+            (
+                *environment == Environment::Paper,
+                exec.exchange,
+                exec.limit,
+                exec.market_estimate,
+            )
+        }
+        SupervisorBackend::OfflinePaperFixture => {
+            if matches!(
+                trade,
+                StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
+            ) {
+                return Err(error(
+                    "unsupported_in_mode",
+                    "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
+                ));
+            }
+            let quote =
+                last_quote.or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
+            let planned = OrderPlanner::plan_strategy_trade(
+                &trade,
+                &PlanContext {
+                    trader_id: TraderId::from("TRADER-PAPER"),
+                    strategy_id,
+                    instrument: bound,
+                    quote,
+                    mark_price: None,
+                    available_quote_balance: None,
+                    open_position_qty: None,
+                    ts_init: 0.into(),
+                },
+            )?;
+            if matches!(trade, StrategyTrade::Batch { .. }) {
+                let PlannedStrategyTrade::Submit(sub) = planned else {
+                    return Err(error(
+                        "internal",
+                        "Batch planner produced unexpected single submission",
+                    ));
+                };
+                let PlannedSubmission::List { orders, .. } = *sub else {
                     return Err(error(
                         "internal",
                         "Batch planner produced unexpected single submission",
@@ -5199,7 +5249,7 @@ async fn execute_strategy_trade(
                 let accepted = items.len();
                 (
                     true,
-                    OrderBatchResult {
+                    Some(ExchangeResult::OrderBatch(OrderBatchResult {
                         instrument: bound.id(),
                         accepted,
                         filled: 0,
@@ -5208,86 +5258,50 @@ async fn execute_strategy_trade(
                         rejected: 0,
                         unknown: 0,
                         orders: items,
-                    },
+                    })),
+                    None,
+                    None,
                 )
+            } else {
+                let limit = if matches!(trade, StrategyTrade::Limit { .. }) {
+                    let entry_order = match &planned {
+                        PlannedStrategyTrade::Submit(sub) => match sub.as_ref() {
+                            PlannedSubmission::Single { order, .. } => Some(order),
+                            PlannedSubmission::List { orders, .. } => orders.first(),
+                        },
+                        _ => None,
+                    };
+                    entry_order.and_then(|o| {
+                        let limit_price = o.price()?;
+                        let quantity = o.quantity();
+                        let notional = bound
+                            .try_calculate_notional_value(quantity, limit_price, None)
+                            .ok()?;
+                        Some(LimitResult {
+                            instrument: bound.id(),
+                            quantity,
+                            limit_price,
+                            notional,
+                        })
+                    })
+                } else {
+                    None
+                };
+                (true, None, limit, None)
             }
-            SupervisorBackend::Backtest { .. } => {
-                return Err(error(
-                    "unsupported_command",
-                    "Use SubprocessBacktestStepHandler for historical batch execution",
-                ));
-            }
-            SupervisorBackend::OfflineUnavailable(env) => {
-                return Err(crate::command::unconfigured_account(*env, "trade"));
-            }
-        };
-        let exchange = ExchangeResult::OrderBatch(batch);
-        // Never allow `simulated || ...` to mask partial/full batch rejections in Paper LiveNode!
-        let dependency_succeeded = confirmed_trade(&exchange);
-
-        #[derive(serde::Serialize)]
-        struct TradeResultPayload {
-            simulated: bool,
-            exchange: Option<ExchangeResult>,
-            limit: Option<LimitResult>,
-            market_estimate: Option<MarketEstimate>,
         }
-
-        let mut data = serde_json::to_value(TradeResultPayload {
-            simulated,
-            exchange: Some(exchange),
-            limit: None,
-            market_estimate: None,
-        })
-        .map_err(|e| error("strategy_trade_serialization_failed", e.to_string()))?;
-        normalize_strategy_data(&mut data, None);
-        return Ok((data, dependency_succeeded));
-    }
-
-    let (kind, expression) = trade_expression(trade)?;
-    let compiled_result = crate::command::compile_result(&expression)?;
-    if compiled_result.command.action.kind() != kind
-        || compiled_result.command.condition.is_some()
-        || !compiled_result.command.dependencies.is_empty()
-        || compiled_result.command.edge
-        || compiled_result.command.instrument.is_some()
-    {
-        return Err(error("invalid_argument", "Invalid strategy trade intent"));
-    }
-
-    let (simulated, result) = match backend {
-        SupervisorBackend::OfflinePaperFixture => {
-            let evaluated = crate::command::evaluate_compiled(
-                compiled_result,
-                Environment::Paper,
-                bound,
-                None,
-            )?;
-            (true, evaluated)
-        }
-        SupervisorBackend::Live { environment, .. } => {
-            let slot = backend.live_slot()?;
-            if *environment != Environment::Paper && !slot.execute_enabled {
-                return Err(crate::command::unconfigured_account(*environment, "trade"));
-            }
-            let res = slot
-                .ctx
-                .execute_strategy_command(strategy_id, &compiled_result.command, bound)
-                .await?;
-            (*environment == Environment::Paper, res)
-        }
-        SupervisorBackend::Backtest { jobs, .. } => {
-            let res = jobs
-                .execute_command(&compiled_result.command, Some(bound.raw_symbol().as_str()))
-                .await?;
-            (true, res)
+        SupervisorBackend::Backtest { .. } => {
+            return Err(error(
+                "unsupported_in_mode",
+                "Use SubprocessBacktestStepHandler for historical strategy trade execution",
+            ));
         }
         SupervisorBackend::OfflineUnavailable(env) => {
             return Err(crate::command::unconfigured_account(*env, "trade"));
         }
     };
 
-    let dependency_succeeded = match result.exchange.as_ref() {
+    let dependency_succeeded = match exchange.as_ref() {
         Some(exchange) => confirmed_trade(exchange),
         None => simulated,
     };
@@ -5302,9 +5316,9 @@ async fn execute_strategy_trade(
 
     let mut data = serde_json::to_value(TradeResultPayload {
         simulated,
-        exchange: result.exchange,
-        limit: result.limit,
-        market_estimate: result.market_estimate,
+        exchange,
+        limit,
+        market_estimate,
     })
     .map_err(|e| error("strategy_trade_serialization_failed", e.to_string()))?;
     normalize_strategy_data(&mut data, None);
@@ -6617,11 +6631,17 @@ export default VeloStrategy({ on_quote() {} });
                 let strat_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
 
                 // Submit two active strategy native TWAPs whose cancellations exceed the budget.
-                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
-                ctx.execute_strategy_command(strat_id, &cmd, &inst)
+                let trade = StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    minutes: 5,
+                    randomize: false,
+                    reduce_only: false,
+                };
+                ctx.execute_strategy_trade(strat_id, &trade, &inst)
                     .await
                     .unwrap();
-                ctx.execute_strategy_command(strat_id, &cmd, &inst)
+                ctx.execute_strategy_trade(strat_id, &trade, &inst)
                     .await
                     .unwrap();
 
