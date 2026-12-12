@@ -1101,6 +1101,7 @@ impl LiveNodeContext {
                         "Post-restore reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
                     ));
                 }
+                self.nuke_manager().record_explicit_resume().await?;
                 let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
                 self.nuke_state.sync_latched_flag(false);
                 result.exchange = Some(ExchangeResult::RiskStatus(status));

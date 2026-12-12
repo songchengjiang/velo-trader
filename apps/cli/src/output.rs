@@ -2371,6 +2371,7 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_500,
             verified_at_ms: None,
+            instrument_scope: None,
             attributed_instruments: vec![],
             frozen_participants: vec![NukeParticipantSummary {
                 participant: "strategy_supervisor".into(),

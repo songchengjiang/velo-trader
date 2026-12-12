@@ -254,12 +254,8 @@ impl RiskAdmissionGate {
         if let Some(task) = db.load_latest_nuke_task()? {
             if task.state.is_in_progress() {
                 nuke_in_progress = true;
-                if !settings.paused {
-                    settings = db.set_risk_paused(true)?;
-                }
-            } else if task.state == velo_command::protocol::NukeTaskState::HaltedForManualReview
-                && !settings.paused
-            {
+            }
+            if task.requires_startup_latch() && !settings.paused {
                 settings = db.set_risk_paused(true)?;
             }
         }

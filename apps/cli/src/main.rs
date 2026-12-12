@@ -37,6 +37,8 @@ const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
 const EXCHANGE_CLOSE_ALL_TIMEOUT: Duration = Duration::from_secs(40);
+const NUKE_CLI_TIMEOUT: Duration =
+    Duration::from_secs(STRATEGY_STOP_TIMEOUT.as_secs() + EXCHANGE_CLOSE_ALL_TIMEOUT.as_secs());
 const INCOMPLETE_INPUT: &str = "incomplete_input";
 const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
 const ALIAS_SAVE_HELP: &str = "  alias <name> <command>  Save a local command alias";
@@ -1004,6 +1006,9 @@ fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
 fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut command = expression.split_whitespace();
     match command.next() {
+        Some(word) if word.eq_ignore_ascii_case("nuke") => {
+            return NUKE_CLI_TIMEOUT;
+        }
         Some(word) if word.eq_ignore_ascii_case("handover") => {
             return HANDOVER_CLI_TIMEOUT;
         }
@@ -1020,6 +1025,7 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     }
     if let Ok(compiled) = compile(expression) {
         match compiled.action {
+            Action::Nuke { .. } => return NUKE_CLI_TIMEOUT,
             Action::CancelAll => return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5),
             Action::CustomStrategyCommand { .. }
             | Action::Strategy {
@@ -1472,5 +1478,33 @@ mod tests {
             command_timeout(Environment::Paper, "query quote for btc"),
             PAPER_COMMAND_TIMEOUT
         );
+    }
+
+    #[test]
+    fn nuke_uses_dedicated_cli_timeout_across_all_environments() {
+        assert!(
+            NUKE_CLI_TIMEOUT >= Duration::from_secs(60),
+            "NUKE_CLI_TIMEOUT must cover strategy stop + cancel + close confirmation windows"
+        );
+        for environment in [
+            Environment::Paper,
+            Environment::Replay,
+            Environment::Testnet,
+            Environment::Mainnet,
+        ] {
+            for expression in [
+                "nuke",
+                "nuke --all",
+                "nuke --all --force-close-all",
+                "nuke --force-close-all",
+                "NUKE --all",
+            ] {
+                assert_eq!(
+                    command_timeout(environment, expression),
+                    NUKE_CLI_TIMEOUT,
+                    "unexpected timeout for {expression:?} in {environment:?}"
+                );
+            }
+        }
     }
 }

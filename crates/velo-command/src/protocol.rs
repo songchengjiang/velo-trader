@@ -581,6 +581,8 @@ pub struct NukeReport {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributed_instruments: Vec<String>,
     #[serde(default)]
@@ -1368,6 +1370,7 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_500,
             verified_at_ms: None,
+            instrument_scope: None,
             attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
             frozen_participants: vec![NukeParticipantSummary {
                 participant: "strategy_supervisor".into(),
