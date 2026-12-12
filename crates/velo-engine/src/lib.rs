@@ -11,3 +11,8 @@ pub mod manual_desk;
 pub mod order_planner;
 pub mod risk_gate;
 pub mod strategy_staging;
+
+pub use intent_db::{
+    CURRENT_SCHEMA_VERSION, DbBackupReceipt, DbHealthSummary, DbRestoreReceipt, IntentDbError,
+    MIGRATIONS, MigrationStep, VeloIntentDatabase, migration_checksum,
+};

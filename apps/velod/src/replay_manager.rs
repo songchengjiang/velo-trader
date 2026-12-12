@@ -813,6 +813,7 @@ impl ReplayJobManager {
                             account_configured: true,
                             execution_connected: true,
                             last_error: None,
+                            db: None,
                         }));
                     }
                     "pending" => {

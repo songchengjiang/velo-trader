@@ -1592,6 +1592,7 @@ async fn paper_cli_shorthand_waits_past_5s_without_premature_timeout() {
                         max_order_submit_rate: None,
                         max_order_modify_rate: None,
                         ws_action_inflight: None,
+                        db_health: None,
                     };
                     write_frame(&mut conn, &Reply::DaemonInfo { info })
                         .await

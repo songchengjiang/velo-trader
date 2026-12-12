@@ -230,6 +230,7 @@ fn effective_daemon_info(base: &DaemonInfo, backend: &LocalBackend) -> DaemonInf
         let settings = ctx.risk_gate.settings();
         info.max_order_notional = settings.max_order_notional;
         info.max_market_exposure = settings.max_market_exposure;
+        info.db_health = ctx.db_health();
     }
     info
 }

@@ -225,6 +225,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 max_order_submit_rate: None,
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
+                db_health: None,
             };
             let command_permits = Semaphore::new(MAX_CONNECTIONS);
             let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
@@ -384,6 +385,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                 max_order_submit_rate: Some("100/00:00:01".into()),
                 max_order_modify_rate: Some("100/00:00:01".into()),
                 ws_action_inflight: None,
+                db_health: None,
             };
 
             let server = tokio::task::spawn_local({
@@ -542,6 +544,7 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
         max_order_submit_rate: Some("100/00:00:01".into()),
         max_order_modify_rate: Some("100/00:00:01".into()),
         ws_action_inflight: None,
+        db_health: None,
     };
     let effective = effective_daemon_info(
         &base,
@@ -552,4 +555,5 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     );
     assert_eq!(effective.max_order_notional, Some(Decimal::from(2500)));
     assert_eq!(effective.max_market_exposure, Some(Decimal::from(10_000)));
+    assert_eq!(effective.db_health, None);
 }

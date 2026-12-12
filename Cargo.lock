@@ -7095,6 +7095,7 @@ dependencies = [
  "velo-command",
  "velo-replay",
  "velo-venues",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

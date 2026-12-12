@@ -84,6 +84,19 @@ pub enum IpcRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DbHealthSummary {
+    pub schema_version: u32,
+    pub expected_schema_version: u32,
+    pub integrity_ok: bool,
+    pub writable: bool,
+    pub owner_epoch: u64,
+    pub restored_requires_reconcile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_ms: Option<u64>,
+    pub db_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonInfo {
     pub pid: u32,
     pub environment: Environment,
@@ -102,6 +115,8 @@ pub struct DaemonInfo {
     pub max_order_modify_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_action_inflight: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_health: Option<DbHealthSummary>,
 }
 
 /// Encodes a local OS path into lossy UTF-8 for [`DaemonInfo::log_path`] so non-UTF-8 paths
@@ -405,6 +420,8 @@ pub struct RecoveryStatus {
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<DbHealthSummary>,
 }
 
 /// Account admission settings. Limits use each instrument's quote currency.
@@ -864,6 +881,7 @@ mod tests {
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
+            db_health: None,
         };
         let reply = Reply::DaemonInfo { info: info.clone() };
         let reply_json = serde_json::to_value(&reply).unwrap();
@@ -1024,11 +1042,92 @@ mod tests {
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
+            db_health: None,
         };
         let wire = serde_json::to_string(&Reply::DaemonInfo { info: info.clone() }).unwrap();
         let Reply::DaemonInfo { info: decoded } = serde_json::from_str(&wire).unwrap() else {
             panic!("expected daemon_info reply");
         };
         assert_eq!(decoded, info);
+    }
+
+    #[test]
+    fn daemon_info_and_service_status_db_health_are_backward_compatible() {
+        let legacy_info = serde_json::json!({
+            "pid": 123,
+            "environment": "testnet",
+            "execute_enabled": true,
+            "offline": false,
+            "book_feed": "l2Book"
+        });
+        let decoded: DaemonInfo = serde_json::from_value(legacy_info).unwrap();
+        assert_eq!(decoded.db_health, None);
+
+        let health = DbHealthSummary {
+            schema_version: 2,
+            expected_schema_version: 2,
+            integrity_ok: true,
+            writable: true,
+            owner_epoch: 3,
+            restored_requires_reconcile: true,
+            last_backup_ms: Some(1_700_000_000_500),
+            db_path: "/tmp/velo-testnet.sqlite3".into(),
+        };
+        let mut with_health = decoded;
+        with_health.db_health = Some(health.clone());
+        let encoded = serde_json::to_value(&with_health).unwrap();
+        assert_eq!(encoded["db_health"]["schema_version"], 2);
+        assert_eq!(encoded["db_health"]["owner_epoch"], 3);
+        assert_eq!(encoded["db_health"]["restored_requires_reconcile"], true);
+        let round_trip: DaemonInfo = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_trip, with_health);
+
+        let status = ExchangeResult::RecoveryStatus(RecoveryStatus {
+            state: RecoveryState::Ready,
+            pending_count: 1,
+            native_unconfirmed_count: 0,
+            account_configured: true,
+            execution_connected: true,
+            last_error: None,
+            db: Some(health.clone()),
+        });
+        let status_json = serde_json::to_value(&status).unwrap();
+        assert_eq!(status_json["kind"], "recovery_status");
+        assert_eq!(status_json["data"]["state"], "ready");
+        assert_eq!(status_json["data"]["pending_count"], 1);
+        assert_eq!(status_json["data"]["account_configured"], true);
+        assert_eq!(status_json["data"]["execution_connected"], true);
+        assert_eq!(status_json["data"]["db"]["schema_version"], 2);
+        assert_eq!(status_json["data"]["db"]["owner_epoch"], 3);
+        let ExchangeResult::RecoveryStatus(decoded_status) =
+            serde_json::from_value(status_json).unwrap()
+        else {
+            panic!("expected RecoveryStatus");
+        };
+        assert_eq!(decoded_status.pending_count, 1);
+        assert_eq!(decoded_status.db, Some(health));
+
+        let without_db = ExchangeResult::RecoveryStatus(RecoveryStatus::default());
+        let without_db_json = serde_json::to_value(&without_db).unwrap();
+        assert_eq!(without_db_json["kind"], "recovery_status");
+        assert!(without_db_json["data"].get("db").is_none());
+
+        // Legacy RecoveryStatus JSON without `"db"` deserializes cleanly with `db: None`.
+        let legacy_status = serde_json::json!({
+            "kind": "recovery_status",
+            "data": {
+                "state": "ready",
+                "pending_count": 0,
+                "native_unconfirmed_count": 0,
+                "account_configured": true,
+                "execution_connected": true
+            }
+        });
+        let ExchangeResult::RecoveryStatus(legacy_decoded) =
+            serde_json::from_value(legacy_status).unwrap()
+        else {
+            panic!("expected legacy RecoveryStatus");
+        };
+        assert_eq!(legacy_decoded.db, None);
     }
 }

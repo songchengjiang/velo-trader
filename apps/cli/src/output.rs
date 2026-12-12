@@ -8,9 +8,9 @@ use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
         AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
-        CloseBatchResult, CommandResult, DaemonInfo, ExchangeResult, InstrumentInfo, MarketProduct,
-        ProtectedEntryResult, ProtectionKind, RecoveryState, ReplayStatus, ScaleOrderOutcome,
-        ScaleResult, TwapHistoryRow,
+        CloseBatchResult, CommandResult, DaemonInfo, DbHealthSummary, ExchangeResult,
+        InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind, RecoveryState,
+        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -107,7 +107,57 @@ pub(crate) fn write_daemon_status(output: &mut impl Write, info: &DaemonInfo) ->
     if let Some(limit) = info.max_market_exposure {
         rows.push(field("Max Market Exposure", limit));
     }
+    if let Some(db) = &info.db_health {
+        push_db_health_rows(&mut rows, db);
+    }
     table(output, "Daemon Status", ["Field", "Value"], rows, "")
+}
+
+fn push_db_health_rows(rows: &mut Vec<[String; 2]>, db: &DbHealthSummary) {
+    rows.push(field(
+        "DB Schema",
+        format!("v{}/v{}", db.schema_version, db.expected_schema_version),
+    ));
+    rows.push(field("DB Owner Epoch", db.owner_epoch));
+    rows.push(field(
+        "DB Integrity",
+        if db.integrity_ok { "ok" } else { "failed" },
+    ));
+    rows.push(field("DB Writable", db.writable));
+    if db.restored_requires_reconcile {
+        rows.push(field("DB Restored Reconcile", "required"));
+    }
+    if let Some(ts) = db.last_backup_ms {
+        rows.push(field("DB Last Backup (ms)", ts));
+    }
+}
+
+fn write_service_status(
+    output: &mut impl Write,
+    status: &RecoveryStatus,
+    db: Option<&DbHealthSummary>,
+) -> io::Result<()> {
+    let state = match status.state {
+        RecoveryState::Disabled => "Disabled",
+        RecoveryState::Initializing => "Initializing",
+        RecoveryState::Ready => "Ready",
+        RecoveryState::WaitingForReconciliation => "Waiting for reconciliation",
+    };
+    let mut rows = vec![
+        field("Recovery State", state),
+        field("Account Configured", status.account_configured),
+        field("Execution Connected", status.execution_connected),
+        field("Unconfirmed Orders", status.pending_count),
+        field("Unconfirmed Native Orders", status.native_unconfirmed_count),
+        field(
+            "Last Recovery Error",
+            optional(status.last_error.as_deref()),
+        ),
+    ];
+    if let Some(db) = db {
+        push_db_health_rows(&mut rows, db);
+    }
+    table(output, "Service Status", ["Field", "Value"], rows, "")
 }
 
 pub(crate) fn write_replay_status(
@@ -158,29 +208,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             write_instruments(output, &title, &page.instruments)
         }
         ExchangeResult::RecoveryStatus(status) => {
-            let state = match status.state {
-                RecoveryState::Disabled => "Disabled",
-                RecoveryState::Initializing => "Initializing",
-                RecoveryState::Ready => "Ready",
-                RecoveryState::WaitingForReconciliation => "Waiting for reconciliation",
-            };
-            table(
-                output,
-                "Service Status",
-                ["Field", "Value"],
-                [
-                    field("Recovery State", state),
-                    field("Account Configured", status.account_configured),
-                    field("Execution Connected", status.execution_connected),
-                    field("Unconfirmed Orders", status.pending_count),
-                    field("Unconfirmed Native Orders", status.native_unconfirmed_count),
-                    field(
-                        "Last Recovery Error",
-                        optional(status.last_error.as_deref()),
-                    ),
-                ],
-                "",
-            )
+            write_service_status(output, status, status.db.as_ref())
         }
         ExchangeResult::RiskStatus(status) => table(
             output,
@@ -1258,6 +1286,7 @@ mod tests {
                 account_configured: true,
                 execution_connected: false,
                 last_error: Some("Venue unavailable".into()),
+                db: None,
             }),
         )
         .unwrap();
@@ -1980,6 +2009,72 @@ mod tests {
         assert!(has_row(&rendered, &["Status", "CANCELED"]));
         assert!(has_row(&rendered, &["Quantity", "0.01000"]));
         assert!(has_row(&rendered, &["Remaining Quantity", "0.00600"]));
+    }
+
+    #[test]
+    fn daemon_and_service_status_render_db_health_rows_when_present() {
+        let db = DbHealthSummary {
+            schema_version: 2,
+            expected_schema_version: 2,
+            integrity_ok: true,
+            writable: true,
+            owner_epoch: 4,
+            restored_requires_reconcile: true,
+            last_backup_ms: Some(1_700_000_000_789),
+            db_path: "/tmp/velo-testnet.sqlite3".into(),
+        };
+        let info = DaemonInfo {
+            pid: 999,
+            environment: velo_command::protocol::Environment::Testnet,
+            execute_enabled: true,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: Some("/tmp/velod-testnet.log".into()),
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+            ws_action_inflight: None,
+            db_health: Some(db.clone()),
+        };
+        let mut daemon_out = Vec::new();
+        write_daemon_status(&mut daemon_out, &info).unwrap();
+        let daemon_rendered = String::from_utf8(daemon_out).unwrap();
+        assert!(has_row(&daemon_rendered, &["DB Schema", "v2/v2"]));
+        assert!(has_row(&daemon_rendered, &["DB Owner Epoch", "4"]));
+        assert!(has_row(&daemon_rendered, &["DB Integrity", "ok"]));
+        assert!(has_row(&daemon_rendered, &["DB Writable", "true"]));
+        assert!(has_row(
+            &daemon_rendered,
+            &["DB Restored Reconcile", "required"],
+        ));
+        assert!(has_row(
+            &daemon_rendered,
+            &["DB Last Backup (ms)", "1700000000789"],
+        ));
+
+        let mut service_out = Vec::new();
+        write_exchange(
+            &mut service_out,
+            &ExchangeResult::RecoveryStatus(RecoveryStatus {
+                state: RecoveryState::Ready,
+                pending_count: 0,
+                native_unconfirmed_count: 0,
+                account_configured: true,
+                execution_connected: true,
+                last_error: None,
+                db: Some(db),
+            }),
+        )
+        .unwrap();
+        let service_rendered = String::from_utf8(service_out).unwrap();
+        assert!(has_row(&service_rendered, &["Recovery State", "Ready"]));
+        assert!(has_row(&service_rendered, &["DB Schema", "v2/v2"]));
+        assert!(has_row(&service_rendered, &["DB Owner Epoch", "4"]));
+        assert!(has_row(
+            &service_rendered,
+            &["DB Restored Reconcile", "required"],
+        ));
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

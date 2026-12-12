@@ -54,11 +54,11 @@ use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
-        CancelResult, CloseBatchResult, CommandError, CommandResult, ExchangeResult,
-        FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment, MarginSettings,
-        MarginSettingsChange, OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrder,
-        PendingOrders, PositionDetails, RecoveryState, RecoveryStatus, TwapCancelResult,
-        TwapHistoryRow, TwapPlacedResult,
+        CancelResult, CloseBatchResult, CommandError, CommandResult, DbHealthSummary,
+        ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment,
+        MarginSettings, MarginSettingsChange, OrderBatchItem, OrderBatchOutcome, OrderBatchResult,
+        PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
+        TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
     },
     strategy::StrategyBatchOrder,
 };
@@ -141,6 +141,8 @@ pub struct LiveNodeContext {
     /// Pending strategy-submitted native TWAP attempts (`attempt_seq -> (strategy_id, instrument_id)`),
     /// preserving ownership across `OutcomeUnknown` until `resolve twap` binds or dismisses them.
     strategy_pending_native_twaps: Rc<RefCell<HashMap<i64, (StrategyId, InstrumentId)>>>,
+    reconcile_lock: Rc<tokio::sync::Mutex<()>>,
+    last_reconcile_error: Rc<RefCell<Option<String>>>,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -339,6 +341,8 @@ impl LiveNodeHost {
             paper_manual_quotes: false,
             strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
+            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+            last_reconcile_error: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
@@ -528,6 +532,8 @@ impl LiveNodeHost {
             paper_manual_quotes: true,
             strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
+            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+            last_reconcile_error: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
@@ -601,14 +607,60 @@ impl LiveNodeHost {
                                 let cancelled = tokio::select! {
                                     biased;
                                     _ = &mut ready_cancel_rx => true,
-                                    () = ready_ctx.reconcile_startup_native_twaps(&instrument_ids) => false,
+                                    _ = ready_ctx.reconcile_account_recovery() => false,
                                 };
                                 if cancelled {
                                     break;
                                 }
                             }
+                            // Baseline connection and ordinary Nautilus startup reconciliation are
+                            // complete (and startup watcher was not cancelled): open the shared
+                            // venue `recovery_gate` so `reduce_only` standard orders and
+                            // `reduce_only` native TWAPs can reach venue dispatch even while a
+                            // restore-specific reconcile latch keeps opening exposure blocked via
+                            // `RiskAdmissionGate` + `opening_gate` +
+                            // `RiskEngine::TradingState::Reducing`.
                             if let Some(gate) = &ready_ctx.recovery_gate {
                                 gate.open(gate.state().generation);
+                            }
+                            if ready_ctx.live_execution_enabled {
+                                // If restore reconciliation failed initially, stay alive with
+                                // bounded backoff so the account self-recovers once the venue
+                                // recovers (without requiring an exposure limit or active TWAPs).
+                                let mut retry_backoff = Duration::from_millis(200);
+                                while ready_ctx.risk_gate.restored_reconcile_required() {
+                                    if matches!(
+                                        ready_ctx.node_handle.state(),
+                                        NodeState::ShuttingDown | NodeState::Stopped
+                                    ) {
+                                        break;
+                                    }
+                                    let sleep_cancelled = tokio::select! {
+                                        biased;
+                                        _ = &mut ready_cancel_rx => true,
+                                        () = tokio::time::sleep(retry_backoff) => false,
+                                    };
+                                    if sleep_cancelled
+                                        || matches!(
+                                            ready_ctx.node_handle.state(),
+                                            NodeState::ShuttingDown | NodeState::Stopped
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    let attempt = tokio::select! {
+                                        biased;
+                                        _ = &mut ready_cancel_rx => None,
+                                        res = ready_ctx.reconcile_account_recovery_if_needed() => Some(res),
+                                    };
+                                    match attempt {
+                                        None | Some(Ok(())) => break,
+                                        Some(Err(_)) => {
+                                            retry_backoff =
+                                                (retry_backoff * 2).min(Duration::from_secs(2));
+                                        }
+                                    }
+                                }
                             }
                             break;
                         }
@@ -681,6 +733,21 @@ impl LiveNodeContext {
         self.intent_db.clone()
     }
 
+    /// Returns the persisted monotonic `owner_epoch` recorded for this node host.
+    #[must_use]
+    pub fn owner_epoch(&self) -> u64 {
+        self.risk_gate.owner_epoch()
+    }
+
+    /// Returns a pure in-memory [`DbHealthSummary`] snapshot for live DB-backed environments,
+    /// or `None` for in-memory environments (`paper` / `replay`).
+    #[must_use]
+    pub fn db_health(&self) -> Option<DbHealthSummary> {
+        self.intent_db
+            .as_ref()
+            .map(VeloIntentDatabase::health_snapshot)
+    }
+
     /// Dynamically creates and starts a [`crate::bridge::VeloStrategyBridge`] on this `LiveNode`
     /// via Nautilus `Controller::create_strategy(bridge, true)`.
     pub fn attach_strategy(
@@ -727,7 +794,7 @@ impl LiveNodeContext {
             NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
             NodeState::Running => {
                 let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
-                if rec_ready {
+                if rec_ready && !self.risk_gate.restored_reconcile_required() {
                     RecoveryState::Ready
                 } else {
                     RecoveryState::WaitingForReconciliation
@@ -755,7 +822,8 @@ impl LiveNodeContext {
             native_unconfirmed_count,
             account_configured: self.connection_gate.is_some(),
             execution_connected,
-            last_error: None,
+            last_error: self.last_reconcile_error.borrow().clone(),
+            db: self.db_health(),
         }
     }
 
@@ -953,6 +1021,12 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::Resume => {
+                if self.live_execution_enabled
+                    && self.is_running()
+                    && self.risk_gate.restored_reconcile_required()
+                {
+                    let _ = self.try_complete_restored_reconciliation().await;
+                }
                 let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
@@ -1176,6 +1250,11 @@ impl LiveNodeContext {
                         self.prune_terminal_strategy_native_twaps(&rows);
                         if self.risk_gate.has_position_sync_targets(inst.id()) {
                             self.sync_terminal_twap_positions(&inst).await;
+                        }
+                        if self.live_execution_enabled
+                            && self.risk_gate.restored_reconcile_required()
+                        {
+                            let _ = self.try_complete_restored_reconciliation().await;
                         }
                         result.exchange = Some(ExchangeResult::TwapHistory(
                             rows.into_iter()
@@ -3088,6 +3167,17 @@ impl LiveNodeContext {
         match first_attempt {
             Ok(()) => Ok(()),
             Err(err)
+                if err.code == "reconciliation_required"
+                    && risk.iter().any(|r| !r.reduce_only)
+                    && self.live_execution_enabled =>
+            {
+                // Reachable on-demand account-wide recovery retry independent of exposure limits
+                // or active TWAP state (serialized by `reconcile_lock`).
+                let _ = self.try_complete_restored_reconciliation().await;
+                let cache = self.cache.borrow();
+                self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
+            }
+            Err(err)
                 if err.code == "risk_market_limit"
                     && risk.iter().any(|r| !r.reduce_only)
                     && self.risk_gate.has_active_native_twaps(inst.id()) =>
@@ -3096,7 +3186,7 @@ impl LiveNodeContext {
                     // Account-wide recovery failure MUST be resolved by a full account-wide
                     // `twapHistory` reconciliation across ALL venue instruments before
                     // clearing the account-level block.
-                    self.reconcile_account_native_twaps_all_instruments().await;
+                    let _ = self.reconcile_account_recovery_if_needed().await;
                 } else {
                     self.reconcile_active_native_twaps(inst).await;
                 }
@@ -3107,7 +3197,44 @@ impl LiveNodeContext {
         }
     }
 
-    async fn reconcile_account_native_twaps_all_instruments(&self) {
+    /// Attempts to complete account-wide post-restore reconciliation across all primary-venue
+    /// instruments and clearinghouses (handling zero active TWAPs and missing exposure limits).
+    ///
+    /// Returns `true` if `restored_requires_reconcile` is now cleared (both in memory and durably
+    /// in SQLite `db_meta`), or `false` if reconciliation still fails closed.
+    pub async fn try_complete_restored_reconciliation(&self) -> bool {
+        if !self.risk_gate.restored_reconcile_required() {
+            return true;
+        }
+        if !self.live_execution_enabled {
+            return false;
+        }
+        let _ = self.reconcile_account_recovery_if_needed().await;
+        !self.risk_gate.restored_reconcile_required()
+    }
+
+    /// Runs a single-flight account-wide startup/restore reconciliation across all venue
+    /// instruments and clearinghouses. Only clears `restored_requires_reconcile` (in memory and
+    /// durably in SQLite `db_meta`) on explicit full success.
+    pub async fn reconcile_account_recovery(&self) -> Result<(), String> {
+        let _guard = self.reconcile_lock.lock().await;
+        self.run_account_recovery_locked().await
+    }
+
+    async fn reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
+        let _guard = self.reconcile_lock.lock().await;
+        if !self.risk_gate.restored_reconcile_required()
+            && !self.risk_gate.needs_account_twap_reconcile()
+        {
+            return Ok(());
+        }
+        self.run_account_recovery_locked().await
+    }
+
+    async fn run_account_recovery_locked(&self) -> Result<(), String> {
+        if !self.live_execution_enabled {
+            return Ok(());
+        }
         let all_instrument_ids: Vec<InstrumentId> = {
             let cache = self.cache.borrow();
             cache
@@ -3116,8 +3243,34 @@ impl LiveNodeContext {
                 .map(Instrument::id)
                 .collect()
         };
-        self.reconcile_startup_native_twaps(&all_instrument_ids)
-            .await;
+        match self
+            .reconcile_startup_native_twaps(&all_instrument_ids)
+            .await
+        {
+            Ok(()) => {
+                if self.risk_gate.restored_reconcile_required() {
+                    if self.risk_gate.needs_account_twap_reconcile() {
+                        let msg = "account TWAP reconciliation is still required".to_owned();
+                        *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    if let Err(err) = self.risk_gate.complete_restored_reconcile() {
+                        let msg = format!("failed to clear restored_requires_reconcile: {err}");
+                        eprintln!("velod live_host: {msg}");
+                        *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    self.risk_gate
+                        .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
+                }
+                *self.last_reconcile_error.borrow_mut() = None;
+                Ok(())
+            }
+            Err(err) => {
+                *self.last_reconcile_error.borrow_mut() = Some(err.clone());
+                Err(err)
+            }
+        }
     }
 
     async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
@@ -3185,20 +3338,34 @@ impl LiveNodeContext {
     /// across all venue clearinghouses (default perpetuals + HIP-3) from `twapHistory`, loading
     /// unconfirmed `OutcomeUnknown` SQLite attempts conservatively (NEVER heuristically claiming
     /// them), and verifying a complete post-`twapHistory` authoritative position snapshot across
-    /// ALL supported clearinghouses BEFORE clearing `twap_reconcile_required` or opening
-    /// `recovery_gate`.
-    async fn reconcile_startup_native_twaps(&self, instrument_ids: &[InstrumentId]) {
+    /// ALL supported clearinghouses BEFORE returning `Ok(())`.
+    ///
+    /// Returns an explicit `Err` on ANY DB read failure, missing extension, `twapHistory` timeout
+    /// or error, position snapshot failure, incomplete clearinghouse coverage, or cache drift —
+    /// regardless of whether `max_market_exposure` is configured.
+    async fn reconcile_startup_native_twaps(
+        &self,
+        instrument_ids: &[InstrumentId],
+    ) -> Result<(), String> {
         if !self.live_execution_enabled {
-            return;
+            return Ok(());
         }
         let has_exposure_limit = self.risk_gate.settings().max_market_exposure.is_some();
-        let pending_attempts = self
-            .intent_db
-            .as_ref()
-            .and_then(|db| db.pending_native_attempts().ok())
-            .unwrap_or_default();
-        if !has_exposure_limit && pending_attempts.is_empty() {
-            return;
+        let restored_required = self.risk_gate.restored_reconcile_required();
+        let pending_attempts = match &self.intent_db {
+            Some(db) => match db.pending_native_attempts() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    if has_exposure_limit {
+                        self.risk_gate.set_twap_reconcile_required(true);
+                    }
+                    return Err(format!("Failed to read pending native attempts: {err}"));
+                }
+            },
+            None => Vec::new(),
+        };
+        if !has_exposure_limit && pending_attempts.is_empty() && !restored_required {
+            return Ok(());
         }
 
         // 1. Load any unconfirmed `OutcomeUnknown` opening TWAP attempts from SQLite fail-closed.
@@ -3232,22 +3399,38 @@ impl LiveNodeContext {
         };
 
         // 2. Fetch account-wide `twapHistory` across ALL supported clearinghouses (default + HIP-3).
-        let Ok(ext) = self.require_extension(self.primary_venue) else {
-            if has_exposure_limit {
-                self.risk_gate.set_twap_reconcile_required(true);
+        let ext = match self.require_extension(self.primary_venue) {
+            Ok(ext) => ext,
+            Err(err) => {
+                if has_exposure_limit {
+                    self.risk_gate.set_twap_reconcile_required(true);
+                }
+                return Err(format!(
+                    "Venue extension unavailable during reconciliation: {err}"
+                ));
             }
-            return;
         };
-        let Ok(Ok(rows)) = timeout(
+        let rows = match timeout(
             VENUE_QUERY_TIMEOUT,
             ext.query_all_twap_history(&instruments),
         )
         .await
-        else {
-            if has_exposure_limit {
-                self.risk_gate.set_twap_reconcile_required(true);
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(err)) => {
+                if has_exposure_limit {
+                    self.risk_gate.set_twap_reconcile_required(true);
+                }
+                return Err(format!(
+                    "Venue twapHistory query failed during reconciliation: {err}"
+                ));
             }
-            return;
+            Err(_) => {
+                if has_exposure_limit {
+                    self.risk_gate.set_twap_reconcile_required(true);
+                }
+                return Err("Venue twapHistory query timed out during reconciliation".to_owned());
+            }
         };
 
         let mut terminal_ids = std::collections::HashSet::new();
@@ -3288,10 +3471,10 @@ impl LiveNodeContext {
             }
         }
 
-        if !has_exposure_limit {
+        if !has_exposure_limit && !restored_required {
             self.risk_gate
                 .complete_account_twap_reconciliation_without_limit(&restored, &rows);
-            return;
+            return Ok(());
         }
 
         // Stage active TWAPs & terminal transitions BEFORE capturing position-sync targets so
@@ -3313,14 +3496,29 @@ impl LiveNodeContext {
                 }
             }
 
-            let Ok(Ok(snapshot)) = timeout(
+            let snapshot = match timeout(
                 VENUE_QUERY_TIMEOUT,
                 ext.query_all_position_snapshots(&instruments),
             )
             .await
-            else {
-                self.risk_gate.set_twap_reconcile_required(true);
-                return;
+            {
+                Ok(Ok(snapshot)) => snapshot,
+                Ok(Err(err)) => {
+                    if has_exposure_limit {
+                        self.risk_gate.set_twap_reconcile_required(true);
+                    }
+                    return Err(format!(
+                        "Venue position snapshot failed during reconciliation: {err}"
+                    ));
+                }
+                Err(_) => {
+                    if has_exposure_limit {
+                        self.risk_gate.set_twap_reconcile_required(true);
+                    }
+                    return Err(
+                        "Venue position snapshot timed out during reconciliation".to_owned()
+                    );
+                }
             };
 
             let mut venue_by_inst: HashMap<InstrumentId, (Decimal, Option<Decimal>)> =
@@ -3402,14 +3600,23 @@ impl LiveNodeContext {
                 if !complete_coverage {
                     // Partial/incomplete clearinghouse coverage: keep account-level reconciliation
                     // required fail-closed while retaining any lags discovered above.
-                    self.risk_gate.set_twap_reconcile_required(true);
+                    if has_exposure_limit {
+                        self.risk_gate.set_twap_reconcile_required(true);
+                    }
+                    return Err(
+                        "Incomplete clearinghouse position snapshot coverage during reconciliation"
+                            .to_owned(),
+                    );
                 }
-                return;
+                return Ok(());
             }
         }
 
         // If `Cache` kept drifting across both attempts, remain fail-closed until next retry.
-        self.risk_gate.set_twap_reconcile_required(true);
+        if has_exposure_limit {
+            self.risk_gate.set_twap_reconcile_required(true);
+        }
+        Err("Local position cache drifted during reconciliation snapshot".to_owned())
     }
 
     async fn resolve_twap_startup_ref_px(
