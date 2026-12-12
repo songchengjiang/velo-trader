@@ -114,7 +114,7 @@ fn try_backtest_passthrough(
     match args.next() {
         Some(sub) if sub == "run" => {
             let runner = resolve_velo_runner()?;
-            let _ctrl_c_guard = backtest_ctrl_c_guard::Guard::install();
+            let ctrl_c_guard = backtest_ctrl_c_guard::Guard::install();
             let mut child = Command::new(&runner)
                 .arg("run")
                 .args(args)
@@ -128,12 +128,14 @@ fn try_backtest_passthrough(
                         format!("failed to execute {}: {err}", runner.display()),
                     )
                 })?;
+            ctrl_c_guard.set_child_pid(child.id());
             let status = child.wait().map_err(|err| {
                 io::Error::new(
                     err.kind(),
                     format!("failed waiting for {}: {err}", runner.display()),
                 )
             })?;
+            ctrl_c_guard.clear_child_pid();
             Ok(Some(child_exit_code(status)))
         }
         Some(sub) if sub == "-h" || sub == "--help" => {
@@ -189,6 +191,10 @@ mod backtest_ctrl_c_guard {
             let installed = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) } != 0;
             Self { installed }
         }
+
+        pub(super) fn set_child_pid(&self, _pid: u32) {}
+
+        pub(super) fn clear_child_pid(&self) {}
     }
 
     impl Drop for Guard {
@@ -203,9 +209,31 @@ mod backtest_ctrl_c_guard {
 
 #[cfg(unix)]
 mod backtest_ctrl_c_guard {
-    use std::{mem::MaybeUninit, ptr};
+    use std::{
+        mem::MaybeUninit,
+        ptr,
+        sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    };
 
-    extern "C" fn ignore_sigint(_: libc::c_int) {}
+    static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+    static PENDING_SIGINT: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn forward_sigint(_: libc::c_int) {
+        let pid = CHILD_PID.load(Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: `kill(2)` is async-signal-safe per POSIX `signal-safety(7)`, and `pid > 0`
+            // targets only the tracked `velo-runner` child process.
+            unsafe { libc::kill(pid.into(), libc::SIGINT) };
+            return;
+        }
+        PENDING_SIGINT.store(true, Ordering::SeqCst);
+        let pid_after = CHILD_PID.load(Ordering::SeqCst);
+        if pid_after > 0 && PENDING_SIGINT.swap(false, Ordering::SeqCst) {
+            // SAFETY: `kill(2)` is async-signal-safe and `pid_after > 0` targets only the
+            // tracked `velo-runner` child process.
+            unsafe { libc::kill(pid_after.into(), libc::SIGINT) };
+        }
+    }
 
     pub(super) struct Guard {
         previous: Option<libc::sigaction>,
@@ -213,6 +241,9 @@ mod backtest_ctrl_c_guard {
 
     impl Guard {
         pub(super) fn install() -> Self {
+            CHILD_PID.store(0, Ordering::SeqCst);
+            PENDING_SIGINT.store(false, Ordering::SeqCst);
+
             let mut previous = MaybeUninit::<libc::sigaction>::uninit();
             // SAFETY: `previous` points to writable `sigaction` storage.
             if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), previous.as_mut_ptr()) } != 0 {
@@ -230,11 +261,11 @@ mod backtest_ctrl_c_guard {
             // SAFETY: `action.sa_mask` points to valid `sigset_t` storage.
             unsafe { libc::sigemptyset(&mut action.sa_mask) };
             action.sa_flags = libc::SA_RESTART;
-            action.sa_sigaction = ignore_sigint as *const () as libc::sighandler_t;
+            action.sa_sigaction = forward_sigint as *const () as libc::sighandler_t;
 
             // SAFETY: Unlike `SIG_IGN`, a caught signal handler is reset to `SIG_DFL` on
             // `execve`, so `velo-runner` still receives `SIGINT` normally while `velo`
-            // remains alive to wait for and propagate `velo-runner`'s exit status.
+            // remains alive to forward PID-directed `SIGINT` and propagate its exit status.
             if unsafe { libc::sigaction(libc::SIGINT, &action, ptr::null_mut()) } != 0 {
                 return Self { previous: None };
             }
@@ -242,10 +273,33 @@ mod backtest_ctrl_c_guard {
                 previous: Some(previous),
             }
         }
+
+        pub(super) fn set_child_pid(&self, pid: u32) {
+            if self.previous.is_none() {
+                return;
+            }
+            let Ok(pid) = i32::try_from(pid) else {
+                return;
+            };
+            if pid <= 0 {
+                return;
+            }
+            CHILD_PID.store(pid, Ordering::SeqCst);
+            if PENDING_SIGINT.swap(false, Ordering::SeqCst) {
+                // SAFETY: `pid > 0` is the live spawned `velo-runner` child process.
+                unsafe { libc::kill(pid.into(), libc::SIGINT) };
+            }
+        }
+
+        pub(super) fn clear_child_pid(&self) {
+            CHILD_PID.store(0, Ordering::SeqCst);
+            PENDING_SIGINT.store(false, Ordering::SeqCst);
+        }
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
+            self.clear_child_pid();
             if let Some(previous) = self.previous {
                 // SAFETY: `previous` was retrieved from `sigaction(SIGINT, ...)` in `install`.
                 unsafe { libc::sigaction(libc::SIGINT, &previous, ptr::null_mut()) };
@@ -262,6 +316,10 @@ mod backtest_ctrl_c_guard {
         pub(super) fn install() -> Self {
             Self
         }
+
+        pub(super) fn set_child_pid(&self, _pid: u32) {}
+
+        pub(super) fn clear_child_pid(&self) {}
     }
 }
 

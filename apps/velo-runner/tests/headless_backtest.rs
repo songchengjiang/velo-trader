@@ -2320,10 +2320,26 @@ export default VeloStrategy({{
         let stderr_file = PathBuf::from(env::var_os("VELO_CTRLC_STDERR").unwrap());
         let exit_file = PathBuf::from(env::var_os("VELO_CTRLC_EXIT").unwrap());
 
+        // Clear any inherited `SetConsoleCtrlHandler(None, 1)` ignore attribute (which Windows
+        // inherits even across `CREATE_NEW_CONSOLE`) before installing our non-inherited custom
+        // handler and spawning descendants.
+        let cleared = unsafe { SetConsoleCtrlHandler(None, 0) };
+        assert_ne!(
+            cleared,
+            0,
+            "SetConsoleCtrlHandler(None, 0) failed: {}",
+            io::Error::last_os_error()
+        );
+
         // Custom handler keeps this driver alive during GenerateConsoleCtrlEvent without being
         // inherited by the spawned child process.
         let installed = unsafe { SetConsoleCtrlHandler(Some(driver_ignore_ctrl_c), 1) };
-        assert_ne!(installed, 0, "SetConsoleCtrlHandler failed");
+        assert_ne!(
+            installed,
+            0,
+            "SetConsoleCtrlHandler failed: {}",
+            io::Error::last_os_error()
+        );
 
         let mut cmd = match mode.as_str() {
             "runner" => {
