@@ -11,7 +11,7 @@ cargo build --locked --workspace --bins
 ./target/debug/velo start --environment paper --offline
 ```
 
-看到 `velo>` 提示符后，逐行输入以下交互命令。离线模式提供 BTC 永续的示例品种，无需联网或配置交易账户。限价单只显示预览，`500$` 表示 500 USDC 的名义金额。
+看到 `velo[paper]>` 提示符后，逐行输入以下交互命令。离线模式可用 BTC 永续品种，无需联网或配置交易账户。限价单只显示预览，`500$` 表示 500 USDC 的名义金额。
 
 ```text
 query instruments
