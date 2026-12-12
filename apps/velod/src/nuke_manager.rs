@@ -368,6 +368,46 @@ impl<'a> NukeManager<'a> {
         }
     }
 
+    fn ensure_no_unresolved_recovery(&self) -> Result<(), CommandError> {
+        let detached = self.ctx.nuke_state.detached_failure();
+        if let Some(db) = &self.ctx.intent_db {
+            match db.load_latest_nuke_task() {
+                Ok(Some(existing)) if existing.state.is_in_progress() => {
+                    let detail = detached
+                        .as_deref()
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    return Err(CommandError::new(
+                        "nuke_recovery_required",
+                        format!(
+                            "Cannot start a new nuke while unresolved emergency nuke task {} remains at durable checkpoint {:?}{detail}; restart velod to recover or inspect manually.",
+                            existing.task_id, existing.state
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(CommandError::new("nuke_persist_failed", err.to_string()));
+                }
+            }
+        }
+        if let Some(reason) = detached {
+            let task_label = self
+                .ctx
+                .nuke_state
+                .latest_report()
+                .map(|r| r.task_id)
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Err(CommandError::new(
+                "nuke_recovery_required",
+                format!(
+                    "Cannot start a new nuke while emergency nuke task {task_label} stopped before completion ({reason}); restart velod to recover or inspect manually."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Executes a fresh `nuke [--all] [--force-close-all]` state machine, awaiting completion
     /// inline for up to `inline_wait` before returning the durable in-progress [`NukeReport`]
     /// while continuing execution in the background on the current `LocalSet`.
@@ -380,6 +420,7 @@ impl<'a> NukeManager<'a> {
     /// # Errors
     ///
     /// Returns [`CommandError`] if another nuke task is already running (`nuke_in_progress`),
+    /// if an unresolved durable checkpoint or detached failure exists (`nuke_recovery_required`),
     /// if persisting the fail-closed latch fails, or if the task is aborted before completion.
     pub async fn execute_nuke_bounded(
         &self,
@@ -394,14 +435,15 @@ impl<'a> NukeManager<'a> {
         let Ok(owned_lock) = Arc::clone(&self.ctx.nuke_state.run_lock).try_lock_owned() else {
             return Err(self.nuke_in_progress_error());
         };
+        self.ensure_no_unresolved_recovery()?;
         let in_progress = OwnedInProgressGuard::enter(self.ctx.clone());
-        self.ctx.nuke_state.clear_detached_failure();
 
         self.ctx
             .risk_gate
             .set_paused(true, Some(&self.ctx.risk_engine))?;
         let mut report = self.build_initial_report(force_close_all, instrument_scope);
         self.persist_report(&mut report)?;
+        self.ctx.nuke_state.clear_detached_failure();
         self.ctx.nuke_state.set_latest_report(report.clone());
 
         let (done_tx, done_rx) = oneshot::channel::<Result<NukeReport, CommandError>>();
@@ -451,9 +493,14 @@ impl<'a> NukeManager<'a> {
         instrument_scope: Option<InstrumentId>,
     ) -> Result<NukeReport, CommandError> {
         let _lock = self.ctx.nuke_state.run_lock.lock().await;
+        self.ensure_no_unresolved_recovery()?;
         let _in_progress = InProgressGuard::enter(self.ctx);
+        self.ctx
+            .risk_gate
+            .set_paused(true, Some(&self.ctx.risk_engine))?;
+        let mut report = self.build_initial_report(force_close_all, instrument_scope);
+        self.persist_report(&mut report)?;
         self.ctx.nuke_state.clear_detached_failure();
-        let report = self.build_initial_report(force_close_all, instrument_scope);
         self.run_task(report, instrument_scope, false).await
     }
 
@@ -611,13 +658,21 @@ impl<'a> NukeManager<'a> {
             report.latched = true;
             let parsed_scope = validate_report_scope(&report);
             match parsed_scope {
-                Ok(scope) => match self.run_task(report, scope, true).await {
-                    Ok(final_report) => Some(final_report),
-                    Err(err) => {
-                        eprintln!("velod nuke_manager: crash-recovery resume failed: {err}");
-                        self.ctx.nuke_state.latest_report()
+                Ok(scope) => {
+                    self.ctx.nuke_state.set_latest_report(report.clone());
+                    match self.run_task(report, scope, true).await {
+                        Ok(final_report) => Some(final_report),
+                        Err(err) => {
+                            eprintln!("velod nuke_manager: crash-recovery resume failed: {err}");
+                            let _ = self
+                                .ctx
+                                .risk_gate
+                                .set_paused(true, Some(&self.ctx.risk_engine));
+                            self.ctx.nuke_state.record_detached_failure(&err);
+                            self.ctx.nuke_state.latest_report()
+                        }
                     }
-                },
+                }
                 Err(reason) => {
                     // Fail closed into HaltedForManualReview rather than expanding a corrupted
                     // single-instrument scope to the entire account.

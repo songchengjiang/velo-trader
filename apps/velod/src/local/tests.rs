@@ -850,6 +850,27 @@ mod hot_swap_tests {
         send_ipc_cmd_with_mode(endpoint, expr, None).await
     }
 
+    async fn send_ipc_cmd_with_instrument(
+        endpoint: &Endpoint,
+        expr: &str,
+        instrument: Option<&str>,
+    ) -> Reply {
+        let mut client = connect(endpoint).await.unwrap();
+        let req = Request {
+            expression: expr.to_owned(),
+            instrument: instrument.map(ToOwned::to_owned),
+            workdir: None,
+        };
+        write_frame(&mut client, &IpcRequest::Command(req))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), read_frame(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
     async fn query_info(endpoint: &Endpoint) -> DaemonInfo {
         let mut client = connect(endpoint).await.unwrap();
         write_frame(
@@ -4495,7 +4516,14 @@ mod hot_swap_tests {
         );
     }
 
-    fn run_slow_nuke_ipc_scenario(ns_prefix: &str, inject_terminal_sqlite_failure: bool) {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum SlowNukeFailureMode {
+        None,
+        TerminalWriteWithRestart,
+        ReducingWriteScopedNuke,
+    }
+
+    fn run_slow_nuke_ipc_scenario(ns_prefix: &str, mode: SlowNukeFailureMode) {
         use futures_util::{SinkExt, StreamExt};
         use rust_decimal::Decimal;
         use serde_json::{Value, json};
@@ -4583,21 +4611,37 @@ mod hot_swap_tests {
                         let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
                         let resp = match req_type {
                             "allPerpMetas" => json!([{
-                                "universe": [{
-                                    "name": "BTC",
-                                    "szDecimals": 4,
-                                    "maxLeverage": 50,
-                                    "onlyIsolated": false
-                                }]
+                                "universe": [
+                                    {
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    },
+                                    {
+                                        "name": "ETH",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }
+                                ]
                             }]),
                             "perpDexs" => json!([null]),
                             "meta" => json!({
-                                "universe": [{
-                                    "name": "BTC",
-                                    "szDecimals": 4,
-                                    "maxLeverage": 50,
-                                    "onlyIsolated": false
-                                }]
+                                "universe": [
+                                    {
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    },
+                                    {
+                                        "name": "ETH",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }
+                                ]
                             }),
                             "spotMeta" => json!({
                                 "tokens": [{
@@ -4612,33 +4656,62 @@ mod hot_swap_tests {
                             }),
                             "metaAndAssetCtxs" => json!([
                                 {
-                                    "universe": [{
-                                        "name": "BTC",
-                                        "szDecimals": 4,
-                                        "maxLeverage": 50,
-                                        "onlyIsolated": false
-                                    }]
+                                    "universe": [
+                                        {
+                                            "name": "BTC",
+                                            "szDecimals": 4,
+                                            "maxLeverage": 50,
+                                            "onlyIsolated": false
+                                        },
+                                        {
+                                            "name": "ETH",
+                                            "szDecimals": 4,
+                                            "maxLeverage": 50,
+                                            "onlyIsolated": false
+                                        }
+                                    ]
                                 },
-                                [{
-                                    "funding": "0.0001",
-                                    "openInterest": "100.0",
-                                    "prevDayPx": "50000.0",
-                                    "dayNtlVlm": "1000000.0",
-                                    "premium": "0.0",
-                                    "oraclePx": "50000.0",
-                                    "markPx": "50000.0",
-                                    "midPx": "50000.0",
-                                    "impactPxs": ["49999.0", "50001.0"]
-                                }]
-                            ]),
-                            "l2Book" => json!({
-                                "coin": "BTC",
-                                "time": 1_700_000_000_000u64,
-                                "levels": [
-                                    [{"px": "50000.0", "sz": "2.0", "n": 1}],
-                                    [{"px": "50001.0", "sz": "2.0", "n": 1}]
+                                [
+                                    {
+                                        "funding": "0.0001",
+                                        "openInterest": "100.0",
+                                        "prevDayPx": "50000.0",
+                                        "dayNtlVlm": "1000000.0",
+                                        "premium": "0.0",
+                                        "oraclePx": "50000.0",
+                                        "markPx": "50000.0",
+                                        "midPx": "50000.0",
+                                        "impactPxs": ["49999.0", "50001.0"]
+                                    },
+                                    {
+                                        "funding": "0.0001",
+                                        "openInterest": "100.0",
+                                        "prevDayPx": "3000.0",
+                                        "dayNtlVlm": "1000000.0",
+                                        "premium": "0.0",
+                                        "oraclePx": "3000.0",
+                                        "markPx": "3000.0",
+                                        "midPx": "3000.0",
+                                        "impactPxs": ["2999.0", "3001.0"]
+                                    }
                                 ]
-                            }),
+                            ]),
+                            "l2Book" => {
+                                let coin = req.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                                let (bid, ask) = if coin == "ETH" {
+                                    ("3000.0", "3001.0")
+                                } else {
+                                    ("50000.0", "50001.0")
+                                };
+                                json!({
+                                    "coin": coin,
+                                    "time": 1_700_000_000_000u64,
+                                    "levels": [
+                                        [{"px": bid, "sz": "2.0", "n": 1}],
+                                        [{"px": ask, "sz": "2.0", "n": 1}]
+                                    ]
+                                })
+                            }
                             "clearinghouseState" => {
                                 while state.hold_nuke_ch.load(Ordering::SeqCst) {
                                     state.ch_held_entered.notify_waiters();
@@ -5066,133 +5139,415 @@ mod hot_swap_tests {
                 dup_err.message
             );
 
-            if inject_terminal_sqlite_failure {
-                // Inject a SQLite trigger that rejects terminal `nuke_tasks` updates (matching
-                // `step_06.rs`'s regression 13 trigger) AFTER the caller has already detached!
-                {
-                    let conn = rusqlite::Connection::open(&db_path).expect("open nuke sqlite db");
-                    conn.execute_batch(
-                        "CREATE TRIGGER reject_detached_terminal_nuke
-                         BEFORE UPDATE ON nuke_tasks
-                         WHEN NEW.state IN ('completed_latched', 'halted_for_manual_review')
-                         BEGIN
-                             SELECT RAISE(ABORT, 'simulated detached terminal nuke_tasks write rejection');
-                         END;",
-                    )
-                    .expect("install detached terminal rejection trigger");
-                }
-
-                // 3. Release clearinghouseState -> background worker hits terminal write rejection,
-                //    exits, and MUST surface `HaltedForManualReview` + failure diagnostic in
-                //    `query status` while leaving the durable in-progress checkpoint untouched in
-                //    SQLite and rejecting `resume` with `nuke_recovery_required`!
-                venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
-                venue_state.ch_release.notify_waiters();
-
-                timeout(Duration::from_secs(10), async {
-                    loop {
-                        let Reply::CommandResult { result, .. } =
-                            send_ipc_cmd(&endpoint, "query status").await
-                        else {
-                            panic!("expected query status ok");
-                        };
-                        if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
-                            && let Some(nuke) = st.nuke_task
-                            && nuke.task_id == in_progress_report.task_id
-                            && nuke.state == NukeTaskState::HaltedForManualReview
-                        {
-                            assert!(nuke.latched, "account must remain latched: {nuke:?}");
-                            assert!(
-                                nuke.failure_reasons.iter().any(|r| {
-                                    r.contains("Background nuke task stopped with error")
-                                        && r.contains("restart velod to recover")
-                                }),
-                                "expected explicit detached failure diagnostic in query status: {:?}",
-                                nuke.failure_reasons
-                            );
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+            match mode {
+                SlowNukeFailureMode::TerminalWriteWithRestart => {
+                    // Inject a SQLite trigger that rejects terminal `nuke_tasks` updates (matching
+                    // `step_06.rs`'s regression 13 trigger) AFTER the caller has already detached!
+                    {
+                        let conn =
+                            rusqlite::Connection::open(&db_path).expect("open nuke sqlite db");
+                        conn.execute_batch(
+                            "CREATE TRIGGER reject_detached_terminal_nuke
+                             BEFORE UPDATE ON nuke_tasks
+                             WHEN NEW.state IN ('completed_latched', 'halted_for_manual_review')
+                             BEGIN
+                                 SELECT RAISE(ABORT, 'simulated detached terminal nuke_tasks write rejection');
+                             END;",
+                        )
+                        .expect("install detached terminal rejection trigger");
                     }
-                })
-                .await
-                .expect("detached background nuke failure did not surface HaltedForManualReview in query status");
 
-                // SQLite MUST still hold the untouched durable in-progress checkpoint!
-                let persisted_state: String = {
-                    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
-                    conn.query_row(
-                        "SELECT state FROM nuke_tasks WHERE task_id = ?1",
-                        [&in_progress_report.task_id],
-                        |row| row.get(0),
-                    )
-                    .expect("durable nuke_tasks row must exist")
-                };
-                assert!(
-                    !matches!(
-                        persisted_state.as_str(),
-                        "completed_latched" | "halted_for_manual_review"
-                    ),
-                    "SQLite checkpoint must stay at durable in-progress phase, got {persisted_state}"
-                );
+                    // 3. Release clearinghouseState -> background worker hits terminal write rejection,
+                    //    exits, and MUST surface `HaltedForManualReview` + failure diagnostic in
+                    //    `query status` while leaving the durable in-progress checkpoint untouched in
+                    //    SQLite and rejecting `resume` / new `nuke` with `nuke_recovery_required`!
+                    venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                    venue_state.ch_release.notify_waiters();
 
-                // `resume` MUST fail closed with `nuke_recovery_required` citing the stopped task
-                // and restart/manual-review guidance!
-                let Reply::CommandError { error: rec_err } =
-                    send_ipc_cmd(&endpoint, "resume").await
-                else {
-                    panic!("resume must fail closed with nuke_recovery_required after detached failure");
-                };
-                assert_eq!(rec_err.code, "nuke_recovery_required", "{rec_err}");
-                assert!(
-                    rec_err.message.contains(&in_progress_report.task_id),
-                    "nuke_recovery_required must cite task_id: {}",
-                    rec_err.message
-                );
-                assert!(
-                    rec_err.message.contains("restart velod to recover"),
-                    "nuke_recovery_required must instruct operator to restart/inspect: {}",
-                    rec_err.message
-                );
-            } else {
-                // 3. Release the slow clearinghouse sweep -> background nuke closes the BTC position
-                //    and `query status` surfaces the SAME `task_id` in `CompletedLatched`!
-                venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
-                venue_state.ch_release.notify_waiters();
-
-                timeout(Duration::from_secs(10), async {
-                    loop {
-                        let Reply::CommandResult { result, .. } =
-                            send_ipc_cmd(&endpoint, "query status").await
-                        else {
-                            panic!("expected query status ok");
-                        };
-                        if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
-                            && let Some(nuke) = st.nuke_task
-                            && nuke.task_id == in_progress_report.task_id
-                            && nuke.state == NukeTaskState::CompletedLatched
-                        {
-                            assert_eq!(st.state, RecoveryState::Ready);
-                            assert!(nuke.latched);
-                            break;
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint, "query status").await
+                            else {
+                                panic!("expected query status ok");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::HaltedForManualReview
+                            {
+                                assert!(nuke.latched, "account must remain latched: {nuke:?}");
+                                assert!(
+                                    nuke.failure_reasons.iter().any(|r| {
+                                        r.contains("Background nuke task stopped with error")
+                                            && r.contains("restart velod to recover")
+                                    }),
+                                    "expected explicit detached failure diagnostic in query status: {:?}",
+                                    nuke.failure_reasons
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                })
-                .await
-                .expect("background nuke did not reach CompletedLatched in query status");
+                    })
+                    .await
+                    .expect("detached background nuke failure did not surface HaltedForManualReview in query status");
 
-                assert!(
-                    venue_state.btc_szi.lock().unwrap().is_zero(),
-                    "background force-close-all nuke must close the venue BTC position"
-                );
-
-                // 4. Explicit `resume` now succeeds cleanly!
-                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "resume").await else {
-                    panic!(
-                        "explicit resume must succeed once background nuke reaches CompletedLatched"
+                    let persisted_state: String = {
+                        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                        conn.query_row(
+                            "SELECT state FROM nuke_tasks WHERE task_id = ?1",
+                            [&in_progress_report.task_id],
+                            |row| row.get(0),
+                        )
+                        .expect("durable nuke_tasks row must exist")
+                    };
+                    assert!(
+                        !matches!(
+                            persisted_state.as_str(),
+                            "completed_latched" | "halted_for_manual_review"
+                        ),
+                        "SQLite checkpoint must stay at durable in-progress phase, got {persisted_state}"
                     );
-                };
+
+                    let Reply::CommandError { error: rec_err } =
+                        send_ipc_cmd(&endpoint, "resume").await
+                    else {
+                        panic!("resume must fail closed with nuke_recovery_required after detached failure");
+                    };
+                    assert_eq!(rec_err.code, "nuke_recovery_required", "{rec_err}");
+                    assert!(
+                        rec_err.message.contains(&in_progress_report.task_id),
+                        "nuke_recovery_required must cite task_id: {}",
+                        rec_err.message
+                    );
+                    assert!(
+                        rec_err.message.contains("restart velod to recover"),
+                        "nuke_recovery_required must instruct operator to restart/inspect: {}",
+                        rec_err.message
+                    );
+
+                    // 4. Shut down first host cleanly, then restart a fresh LiveHotSwapController
+                    //    against the SAME `db_path` while the terminal-rejection trigger is STILL
+                    //    installed! `recover_on_startup()` MUST surface the exact same
+                    //    `HaltedForManualReview` + diagnostic in `query status`, preserve SQLite's
+                    //    in-progress checkpoint, and fail closed on BOTH `resume` and scoped `nuke`
+                    //    with `nuke_recovery_required` (NEVER `nuke_in_progress`)!
+                    send_shutdown(&endpoint).await;
+                    timeout(Duration::from_secs(5), server)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    hot_swap.shutdown_active_host().await.unwrap();
+
+                    let factory2: Box<dyn LiveHostFactory> = Box::new(SlowNukeMockFactory {
+                        registry: Arc::clone(&registry),
+                        db_path: db_path.clone(),
+                        http_url: format!("http://{http_addr}/info"),
+                        ws_url: format!("ws://{ws_addr}/ws"),
+                        nuke_inline_wait: Duration::from_millis(300),
+                    });
+                    let (exit_tx2, exit_rx2) = tokio::sync::mpsc::unbounded_channel();
+                    let ro_host2 = factory2
+                        .build_host(LiveHostBuildRequest {
+                            environment: Environment::Testnet,
+                            connect_execution: false,
+                            credentials: None,
+                            preopened_intent_db: None,
+                            ws_action_inflight: presets.ws_action_inflight,
+                            max_order_notional: None,
+                            max_market_exposure: None,
+                            clear_risk_limits: false,
+                            defer_risk_limit_commit: false,
+                            max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                            max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                            book_feed: presets.book_feed,
+                            startup_deadline: None,
+                        })
+                        .unwrap();
+                    let (ro_ctx2, mut ro_hosted2) = ro_host2.spawn_hosted(Some(exit_tx2.clone()));
+                    ro_hosted2
+                        .wait_until_ready(&ro_ctx2, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    ro_hosted2.arm_unexpected_exit();
+
+                    let shared_state2 = new_shared_live_state(ro_ctx2, false, None);
+                    let hot_swap2 = Rc::new(LiveHotSwapController::new(
+                        Environment::Testnet,
+                        presets.clone(),
+                        factory2,
+                        Rc::clone(&shared_state2),
+                        ro_hosted2,
+                        Some(exit_tx2),
+                    ));
+                    let ns2 = next_ns(&format!("{ns_prefix}-restart"));
+                    let endpoint2 = Endpoint::with_namespace(Environment::Testnet, &ns2).unwrap();
+                    let mut listener2 = LocalListener::bind(&endpoint2).unwrap();
+                    let reporter2 = Reporter::start().unwrap();
+                    let reports2 = reporter2.sender();
+                    let daemon_info2 = initial_daemon_info(Environment::Testnet, &presets);
+                    let server2 = tokio::task::spawn_local({
+                        let shared_state2 = Rc::clone(&shared_state2);
+                        let hot_swap2 = Rc::clone(&hot_swap2);
+                        let backend2 = LocalBackend::Live {
+                            state: Rc::clone(&shared_state2),
+                            hot_swap: Some(Rc::clone(&hot_swap2)),
+                        };
+                        async move {
+                            run_with_node_exit(
+                                &mut listener2,
+                                Environment::Testnet,
+                                std::future::pending(),
+                                backend2,
+                                reports2,
+                                daemon_info2,
+                                Some(exit_rx2),
+                            )
+                            .await
+                        }
+                    });
+
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint2, "connect").await
+                    else {
+                        panic!("expected connect on restarted host to succeed");
+                    };
+                    let Some(ExchangeResult::AccountConnection(conn2)) = result.exchange else {
+                        panic!("expected AccountConnection on restarted host");
+                    };
+                    assert!(conn2.connected);
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint2, "query status").await
+                            else {
+                                panic!("expected query status ok after restart");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::HaltedForManualReview
+                            {
+                                assert!(
+                                    nuke.latched,
+                                    "restarted host must keep account latched: {nuke:?}"
+                                );
+                                assert!(
+                                    nuke.failure_reasons.iter().any(|r| {
+                                        r.contains("Background nuke task stopped with error")
+                                            && r.contains("restart velod to recover")
+                                    }),
+                                    "restarted query status must surface startup recovery error: {:?}",
+                                    nuke.failure_reasons
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("restarted recover_on_startup failure did not surface HaltedForManualReview in query status");
+
+                    let persisted_after_restart: String = {
+                        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                        conn.query_row(
+                            "SELECT state FROM nuke_tasks WHERE task_id = ?1",
+                            [&in_progress_report.task_id],
+                            |row| row.get(0),
+                        )
+                        .expect("durable nuke_tasks row must remain after restart")
+                    };
+                    assert!(
+                        !matches!(
+                            persisted_after_restart.as_str(),
+                            "completed_latched" | "halted_for_manual_review"
+                        ),
+                        "SQLite checkpoint must remain in-progress after failed startup recovery, got {persisted_after_restart}"
+                    );
+
+                    let Reply::CommandError { error: restart_res_err } =
+                        send_ipc_cmd(&endpoint2, "resume").await
+                    else {
+                        panic!("resume after failed startup recovery must fail with nuke_recovery_required");
+                    };
+                    assert_eq!(
+                        restart_res_err.code, "nuke_recovery_required",
+                        "{restart_res_err}"
+                    );
+                    assert!(
+                        restart_res_err.message.contains(&in_progress_report.task_id),
+                        "restart resume error must cite original task_id: {}",
+                        restart_res_err.message
+                    );
+
+                    let Reply::CommandError { error: restart_scoped_err } =
+                        send_ipc_cmd_with_instrument(&endpoint2, "nuke", Some("ETH")).await
+                    else {
+                        panic!("scoped nuke after failed startup recovery must fail with nuke_recovery_required");
+                    };
+                    assert_eq!(
+                        restart_scoped_err.code, "nuke_recovery_required",
+                        "{restart_scoped_err}"
+                    );
+                    assert!(
+                        restart_scoped_err
+                            .message
+                            .contains(&in_progress_report.task_id),
+                        "restart scoped nuke error must cite original task_id: {}",
+                        restart_scoped_err.message
+                    );
+
+                    send_shutdown(&endpoint2).await;
+                    timeout(Duration::from_secs(5), server2)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    hot_swap2.shutdown_active_host().await.unwrap();
+                    http_task.abort();
+                    ws_task.abort();
+                    return;
+                }
+                SlowNukeFailureMode::ReducingWriteScopedNuke => {
+                    // Reject transitioning THIS specific account-wide `task_id` into `reducing`
+                    // so BTC stays open/unresolved and the original row remains in-progress.
+                    {
+                        let conn =
+                            rusqlite::Connection::open(&db_path).expect("open nuke sqlite db");
+                        let sql = format!(
+                            "CREATE TRIGGER reject_specific_reducing
+                             BEFORE UPDATE ON nuke_tasks
+                             WHEN NEW.task_id = '{}' AND NEW.state = 'reducing'
+                             BEGIN
+                                 SELECT RAISE(ABORT, 'simulated reducing checkpoint write rejection');
+                             END;",
+                            in_progress_report.task_id.replace('\'', "''")
+                        );
+                        conn.execute_batch(&sql)
+                            .expect("install task-specific reducing rejection trigger");
+                    }
+
+                    venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                    venue_state.ch_release.notify_waiters();
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint, "query status").await
+                            else {
+                                panic!("expected query status ok");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::HaltedForManualReview
+                            {
+                                assert!(nuke.latched, "account must remain latched: {nuke:?}");
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("detached reducing failure did not surface HaltedForManualReview");
+
+                    // 1. A clean scoped `nuke` on ETH MUST fail closed with `nuke_recovery_required`
+                    //    citing the original account-wide `task_id`, writing ZERO newer rows!
+                    let Reply::CommandError { error: scoped_err } =
+                        send_ipc_cmd_with_instrument(&endpoint, "nuke", Some("ETH")).await
+                    else {
+                        panic!("scoped ETH nuke must be refused while unresolved account-wide checkpoint exists");
+                    };
+                    assert_eq!(scoped_err.code, "nuke_recovery_required", "{scoped_err}");
+                    assert!(
+                        scoped_err.message.contains(&in_progress_report.task_id),
+                        "scoped nuke error must cite original task_id: {}",
+                        scoped_err.message
+                    );
+
+                    // Verify ZERO newer `nuke_tasks` rows were written and latest task is STILL the
+                    // original account-wide `task_id` (and BTC position is still unresolved).
+                    let (row_count, latest_id, latest_state): (i64, String, String) = {
+                        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                        let count: i64 = conn
+                            .query_row("SELECT COUNT(*) FROM nuke_tasks", [], |r| r.get(0))
+                            .unwrap();
+                        let (tid, st): (String, String) = conn
+                            .query_row(
+                                "SELECT task_id, state FROM nuke_tasks ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .unwrap();
+                        (count, tid, st)
+                    };
+                    assert_eq!(row_count, 1, "scoped nuke must write ZERO newer nuke_tasks rows");
+                    assert_eq!(latest_id, in_progress_report.task_id);
+                    assert_eq!(latest_state, "reconciling_fills");
+                    assert!(
+                        !venue_state.btc_szi.lock().unwrap().is_zero(),
+                        "BTC position should still be open/unresolved"
+                    );
+
+                    // 2. `resume` MUST still fail closed with `nuke_recovery_required` and opening
+                    //    orders MUST remain blocked!
+                    let Reply::CommandError { error: rec_err } =
+                        send_ipc_cmd(&endpoint, "resume").await
+                    else {
+                        panic!("resume must still fail closed with nuke_recovery_required");
+                    };
+                    assert_eq!(rec_err.code, "nuke_recovery_required", "{rec_err}");
+
+                    let Reply::CommandError { .. } =
+                        send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await
+                    else {
+                        panic!("opening orders must remain strictly blocked while unresolved checkpoint exists");
+                    };
+                }
+                SlowNukeFailureMode::None => {
+                    // 3. Release the slow clearinghouse sweep -> background nuke closes the BTC position
+                    //    and `query status` surfaces the SAME `task_id` in `CompletedLatched`!
+                    venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                    venue_state.ch_release.notify_waiters();
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint, "query status").await
+                            else {
+                                panic!("expected query status ok");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::CompletedLatched
+                            {
+                                assert_eq!(st.state, RecoveryState::Ready);
+                                assert!(nuke.latched);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("background nuke did not reach CompletedLatched in query status");
+
+                    assert!(
+                        venue_state.btc_szi.lock().unwrap().is_zero(),
+                        "background force-close-all nuke must close the venue BTC position"
+                    );
+
+                    // 4. Explicit `resume` now succeeds cleanly!
+                    let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "resume").await
+                    else {
+                        panic!(
+                            "explicit resume must succeed once background nuke reaches CompletedLatched"
+                        );
+                    };
+                }
             }
 
             send_shutdown(&endpoint).await;
@@ -5209,11 +5564,22 @@ mod hot_swap_tests {
 
     #[test]
     fn hot_swap_slow_nuke_returns_in_progress_report_over_ipc_and_completes_in_background() {
-        run_slow_nuke_ipc_scenario("slow-nuke-ipc", false);
+        run_slow_nuke_ipc_scenario("slow-nuke-ipc", SlowNukeFailureMode::None);
     }
 
     #[test]
     fn hot_swap_slow_nuke_detached_terminal_write_failure_surfaces_status_and_requires_recovery() {
-        run_slow_nuke_ipc_scenario("slow-nuke-detached-fail", true);
+        run_slow_nuke_ipc_scenario(
+            "slow-nuke-detached-fail",
+            SlowNukeFailureMode::TerminalWriteWithRestart,
+        );
+    }
+
+    #[test]
+    fn hot_swap_slow_nuke_blocks_scoped_nuke_and_resume_when_reducing_checkpoint_unresolved() {
+        run_slow_nuke_ipc_scenario(
+            "slow-nuke-scoped-block",
+            SlowNukeFailureMode::ReducingWriteScopedNuke,
+        );
     }
 }
