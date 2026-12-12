@@ -573,12 +573,15 @@ mod proc_guard {
         expected_tmp_dir: &str,
     ) -> Vec<u32> {
         let Ok(out) = Command::new("ps")
-            .args(["-o", "pid=,ppid="])
+            .args(["-A", "-o", "pid=,ppid="])
             .stdin(Stdio::null())
             .output()
         else {
             return Vec::new();
         };
+        if !out.status.success() {
+            return Vec::new();
+        }
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| {

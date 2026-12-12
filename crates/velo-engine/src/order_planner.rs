@@ -54,9 +54,13 @@ pub struct PlanContext<'a> {
 
 /// Output of [`OrderPlanner::plan`]: either a single order or an atomic order list.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep order planner output source-compatible"
+)]
 pub enum PlannedSubmission {
     Single {
-        order: Box<OrderAny>,
+        order: OrderAny,
         params: Option<Params>,
         risk: Vec<ProposedRiskOrder>,
     },
@@ -675,7 +679,7 @@ impl OrderPlanner {
             notional: Some(budget_notional),
         }];
         Ok(PlannedSubmission::Single {
-            order: Box::new(order),
+            order,
             params,
             risk,
         })
@@ -774,7 +778,7 @@ impl OrderPlanner {
             notional: Some(order_notional(qty, price)),
         }];
         Ok(PlannedSubmission::Single {
-            order: Box::new(order),
+            order,
             params: None,
             risk,
         })
@@ -1080,7 +1084,7 @@ impl OrderPlanner {
         }];
 
         Ok(PlannedSubmission::Single {
-            order: Box::new(order),
+            order,
             params,
             risk,
         })
@@ -1424,7 +1428,7 @@ impl OrderPlanner {
         }];
 
         Ok(PlannedSubmission::Single {
-            order: Box::new(order),
+            order,
             params,
             risk,
         })
@@ -1472,7 +1476,7 @@ impl OrderPlanner {
             None,
         ));
         Ok(PlannedSubmission::Single {
-            order: Box::new(order),
+            order,
             params: None,
             risk: Vec::new(),
         })

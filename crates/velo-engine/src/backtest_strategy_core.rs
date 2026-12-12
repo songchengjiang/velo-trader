@@ -442,7 +442,7 @@ impl BacktestStrategyCore {
                 Ok(cmd) => {
                     let tracked_orders = match &cmd {
                         BufferedStrategyCommand::SubmitOrder { order, .. } => {
-                            Some(vec![order.as_ref().clone()])
+                            Some(vec![order.clone()])
                         }
                         BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
                             if !is_batch

@@ -373,6 +373,10 @@ pub struct BacktestSnapshot {
 }
 
 /// Control request sent to an active [`BacktestHostHandle`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep backtest control commands source-compatible"
+)]
 pub enum BacktestControl {
     Pause {
         reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
@@ -401,7 +405,7 @@ pub enum BacktestControl {
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
     ManualCommand {
-        command: Box<CompiledCommand>,
+        command: CompiledCommand,
         instrument: Option<String>,
         reply: oneshot::Sender<Result<CommandResult, CommandError>>,
     },
@@ -684,7 +688,7 @@ impl BacktestHostHandle {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(BacktestControl::ManualCommand {
-                command: Box::new(command),
+                command,
                 instrument,
                 reply: tx,
             })
@@ -2546,7 +2550,7 @@ fn execute_backtest_manual_command(
                 )
             })?;
             drop(
-                desk.submit_manual_order(*order, None, None, params)
+                desk.submit_manual_order(order, None, None, params)
                     .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?,
             );
             drop(desk);

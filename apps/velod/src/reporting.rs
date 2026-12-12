@@ -17,7 +17,7 @@ const LOG_CAPACITY: usize = 128;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub enum Report {
-    Command(Reply),
+    Command(Box<Reply>),
     Replay(serde_json::Value),
     Event(serde_json::Value),
 }

@@ -2342,7 +2342,7 @@ impl LiveNodeContext {
                 risk,
             } => {
                 self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
-                let rx = self.submit_via_manual_desk(*order, params)?;
+                let rx = self.submit_via_manual_desk(order, params)?;
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
                     .await
                     .map_err(|_| {
@@ -2768,7 +2768,7 @@ impl LiveNodeContext {
                         CommandError::new("strategy_not_found", "Strategy bridge is not active")
                     })?;
                     bridge
-                        .submit_strategy_order(*order, pos_id, None, params)
+                        .submit_strategy_order(order, pos_id, None, params)
                         .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
                 };
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
@@ -4431,7 +4431,7 @@ impl LiveNodeContext {
                         });
                         continue;
                     }
-                    match self.submit_via_manual_desk(*order, params) {
+                    match self.submit_via_manual_desk(order, params) {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
                             Ok(Ok(
                                 ManualOrderAck::Accepted {
@@ -4447,7 +4447,7 @@ impl LiveNodeContext {
                                 items.push(velo_command::protocol::CloseBatchItem {
                                     instrument: inst.id(),
                                     outcome: velo_command::protocol::CloseBatchOutcome::Submitted(
-                                        Box::new(r),
+                                        r,
                                     ),
                                 });
                             }

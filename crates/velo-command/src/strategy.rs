@@ -726,7 +726,7 @@ fn check_bounds_and_enum(
 }
 
 /// A validated strategy parameter schema and its default values.
-pub type ValidatedParamSchema = (BTreeMap<String, StrategyParamSpec>, BTreeMap<String, Value>);
+type ValidatedParamSchema = (BTreeMap<String, StrategyParamSpec>, BTreeMap<String, Value>);
 
 /// Validates and canonicalizes a strategy parameter schema and its default values.
 pub fn validate_param_schema(

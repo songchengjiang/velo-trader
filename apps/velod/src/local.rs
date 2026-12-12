@@ -953,7 +953,7 @@ async fn serve(
                 error: frame_error(error),
             };
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-            reports.send(Report::Command(reply));
+            reports.send(Report::Command(Box::new(reply)));
             return;
         }
         Ok(Ok(None)) | Err(_) => return,
@@ -976,7 +976,7 @@ async fn serve(
         };
         let reply = Reply::CommandError { error };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-        reports.send(Report::Command(reply));
+        reports.send(Report::Command(Box::new(reply)));
         return;
     };
 
@@ -994,10 +994,7 @@ async fn serve(
     )
     .await
     {
-        Ok((simulated, result)) => Reply::CommandResult {
-            simulated,
-            result: Box::new(result),
-        },
+        Ok((simulated, result)) => Reply::CommandResult { simulated, result },
         Err(error) => Reply::CommandError { error },
     };
 
@@ -1006,7 +1003,7 @@ async fn serve(
     }
 
     let sent = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-    reports.send(Report::Command(reply));
+    reports.send(Report::Command(Box::new(reply)));
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
         let reply = Reply::CommandError {
             error: CommandError::new(
@@ -1110,12 +1107,17 @@ fn check_stale_execute_mode(
 }
 
 fn cancel_batch_mut(reply: &mut Reply) -> Option<&mut CancelBatchResult> {
-    if let Reply::CommandResult { result, .. } = reply
-        && let Some(ExchangeResult::CancelBatch(batch)) = &mut result.exchange
-    {
-        return Some(batch);
+    match reply {
+        Reply::CommandResult {
+            result:
+                CommandResult {
+                    exchange: Some(ExchangeResult::CancelBatch(batch)),
+                    ..
+                },
+            ..
+        } => Some(batch),
+        _ => None,
     }
-    None
 }
 
 fn limit_cancel_batch_reply(reply: &mut Reply) {
@@ -1671,7 +1673,7 @@ mod cancel_batch_tests {
             .collect();
         let mut reply = Reply::CommandResult {
             simulated: true,
-            result: Box::new(CommandResult {
+            result: CommandResult {
                 command: velo_command::dsl::compile("cancel all for BTC").unwrap(),
                 limit: None,
                 quote: None,
@@ -1684,7 +1686,7 @@ mod cancel_batch_tests {
                     omitted: 0,
                     items,
                 })),
-            }),
+            },
         };
 
         limit_cancel_batch_reply(&mut reply);

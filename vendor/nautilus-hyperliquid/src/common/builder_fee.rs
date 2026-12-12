@@ -50,6 +50,7 @@ use super::{
     enums::HyperliquidEnvironment,
 };
 use crate::{
+    ci_network::require_loopback,
     common::credential::EvmPrivateKey,
     http::{
         error::{Error, Result},
@@ -254,6 +255,14 @@ async fn submit_builder_fee_update(
     private_key: &str,
     is_testnet: bool,
 ) -> Result<BuilderFeeApprovalResult> {
+    let environment = if is_testnet {
+        HyperliquidEnvironment::Testnet
+    } else {
+        HyperliquidEnvironment::Mainnet
+    };
+    let url = exchange_url(environment);
+    require_loopback(url).map_err(Error::bad_request)?;
+
     let pk = EvmPrivateKey::new(private_key)?;
     let wallet_address = derive_address(&pk)?;
 
@@ -271,12 +280,6 @@ async fn submit_builder_fee_update(
         "signature": signature,
     });
 
-    let environment = if is_testnet {
-        HyperliquidEnvironment::Testnet
-    } else {
-        HyperliquidEnvironment::Mainnet
-    };
-    let url = exchange_url(environment);
     let limiter = shared_rest_limiter(environment, url, None);
 
     let client = HttpClient::builder()

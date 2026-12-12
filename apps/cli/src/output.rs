@@ -1837,7 +1837,7 @@ mod tests {
         let partial = ExchangeResult::CloseBatch(CloseBatchResult {
             items: vec![CloseBatchItem {
                 instrument: bitcoin,
-                outcome: CloseBatchOutcome::Submitted(Box::new(report.clone())),
+                outcome: CloseBatchOutcome::Submitted(report.clone()),
             }],
             omitted: 0,
         });
@@ -1847,7 +1847,7 @@ mod tests {
             items: vec![
                 CloseBatchItem {
                     instrument: bitcoin,
-                    outcome: CloseBatchOutcome::Submitted(Box::new(report)),
+                    outcome: CloseBatchOutcome::Submitted(report),
                 },
                 CloseBatchItem {
                     instrument: ether,
@@ -1939,11 +1939,7 @@ mod tests {
         let result = ExchangeResult::Scale(ScaleResult {
             instrument,
             orders: vec![
-                order(
-                    "40000",
-                    first_cloid,
-                    ScaleOrderOutcome::Accepted(Box::new(accepted)),
-                ),
+                order("40000", first_cloid, ScaleOrderOutcome::Accepted(accepted)),
                 order(
                     "41000",
                     second_cloid,

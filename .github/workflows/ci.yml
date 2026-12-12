@@ -22,6 +22,8 @@ jobs:
   gate:
     name: Rust gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      VELO_CI_LOOPBACK_ONLY: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +78,7 @@ jobs:
 
       - name: Run offline tests
         env:
+          RUST_TEST_THREADS: '1'
           HTTP_PROXY: http://127.0.0.1:1
           HTTPS_PROXY: http://127.0.0.1:1
           ALL_PROXY: http://127.0.0.1:1

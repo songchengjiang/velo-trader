@@ -1517,7 +1517,7 @@ impl<'a> NukeManager<'a> {
                     order,
                     params,
                     risk,
-                }) => (*order, params, risk),
+                }) => (order, params, risk),
                 Ok(_) => {
                     let msg = "Unexpected close plan shape".to_owned();
                     push_unique(&mut report.failure_reasons, format!("{}: {msg}", inst.id()));

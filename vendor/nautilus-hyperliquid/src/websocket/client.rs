@@ -66,6 +66,7 @@ use ustr::Ustr;
 
 use crate::{
     book::sync::BookSyncTracker,
+    ci_network::{LOOPBACK_ONLY, require_loopback},
     common::{
         consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, INFLIGHT_MAX, ws_url},
         enums::{HyperliquidBarInterval, HyperliquidEnvironment},
@@ -411,6 +412,7 @@ impl HyperliquidWebSocketClient {
     }
 
     async fn connect_locked(&mut self) -> anyhow::Result<()> {
+        require_loopback(self.url.expose()).map_err(anyhow::Error::msg)?;
         if self.is_active() {
             log::warn!("WebSocket already connected");
             return Ok(());
@@ -454,10 +456,13 @@ impl HyperliquidWebSocketClient {
             idle_timeout_ms: None,
             writer_capacity: None,
             backend: self.transport_backend,
-            proxy_url: self
-                .proxy_url
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
+            proxy_url: if LOOPBACK_ONLY {
+                None
+            } else {
+                self.proxy_url
+                    .as_ref()
+                    .map(|value| value.expose_secret().to_owned())
+            },
             max_message_size_bytes: None,
             max_frame_size_bytes: None,
         };

@@ -2473,7 +2473,8 @@ async fn supervise_async(
                     let bridge = VeloStrategyBridge::new_live(
                         strategy_id,
                         subs,
-                        (market_tx, exec_tx),
+                        market_tx,
+                        exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate(),
                         ctx.intent_db(),
@@ -7385,7 +7386,7 @@ export default VeloStrategy({ on_quote() {} });
                     nautilus_core::UnixNanos::from(1),
                 ));
                 BufferedStrategyCommand::SubmitOrder {
-                    order: Box::new(order),
+                    order,
                     position_id: None,
                     params: None,
                     risk: vec![ProposedRiskOrder {
@@ -7935,7 +7936,7 @@ export default VeloStrategy({
                     nautilus_core::UnixNanos::from(1),
                 ));
                 BufferedStrategyCommand::SubmitOrder {
-                    order: Box::new(order),
+                    order,
                     position_id: None,
                     params: None,
                     risk: vec![ProposedRiskOrder {
@@ -8255,7 +8256,7 @@ export default VeloStrategy({
                     nautilus_core::UnixNanos::from(1),
                 ));
                 vec![BufferedStrategyCommand::SubmitOrder {
-                    order: Box::new(order),
+                    order,
                     position_id: None,
                     params: None,
                     risk: vec![ProposedRiskOrder {

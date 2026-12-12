@@ -1609,7 +1609,7 @@ async fn paper_cli_shorthand_waits_past_5s_without_premature_timeout() {
                     let compiled = compile(&cmd_req.expression).unwrap();
                     let reply = Reply::CommandResult {
                         simulated: true,
-                        result: Box::new(CommandResult {
+                        result: CommandResult {
                             command: compiled,
                             limit: None,
                             quote: None,
@@ -1623,7 +1623,7 @@ async fn paper_cli_shorthand_waits_past_5s_without_premature_timeout() {
                                     logs: Vec::new(),
                                 },
                             )),
-                        }),
+                        },
                     };
                     write_frame(&mut conn, &reply).await.unwrap();
                     break;

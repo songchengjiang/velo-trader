@@ -256,10 +256,14 @@ pub struct Request {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep Reply payloads source-compatible"
+)]
 pub enum Reply {
     CommandResult {
         simulated: bool,
-        result: Box<CommandResult>,
+        result: CommandResult,
     },
     CommandError {
         error: CommandError,
@@ -275,7 +279,7 @@ impl From<Result<CommandResult, CommandError>> for Reply {
         match result {
             Ok(result) => Self::CommandResult {
                 simulated: true,
-                result: Box::new(result),
+                result,
             },
             Err(error) => Self::CommandError { error },
         }
@@ -837,8 +841,12 @@ pub struct ScaleOrderResult {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep scale order receipts source-compatible"
+)]
 pub enum ScaleOrderOutcome {
-    Accepted(Box<OrderStatusReport>),
+    Accepted(OrderStatusReport),
     Rejected(CommandError),
     Unknown(CommandError),
 }
@@ -966,9 +974,13 @@ pub struct CloseBatchItem {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep close batch receipts source-compatible"
+)]
 pub enum CloseBatchOutcome {
     Flat,
-    Submitted(Box<OrderStatusReport>),
+    Submitted(OrderStatusReport),
     Failed(CommandError),
     Unknown(CommandError),
 }

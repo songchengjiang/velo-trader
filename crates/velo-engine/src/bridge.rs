@@ -107,9 +107,13 @@ pub struct BacktestStepInput {
 /// Buffered command emitted by TS during frame `k`, scheduled for submission on frame `k+1`
 /// (or later when optional `latency_ms > 0`).
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep buffered strategy commands source-compatible"
+)]
 pub enum BufferedStrategyCommand {
     SubmitOrder {
-        order: Box<OrderAny>,
+        order: OrderAny,
         position_id: Option<PositionId>,
         params: Option<Params>,
         risk: Vec<ProposedRiskOrder>,
@@ -446,13 +450,15 @@ impl fmt::Debug for VeloStrategyBridge {
 impl VeloStrategyBridge {
     /// Creates a new live/paper `VeloStrategyBridge` ready for `Controller::create_strategy(bridge, true)`.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the public live bridge constructor source-compatible"
+    )]
     pub fn new_live(
         strategy_id: StrategyId,
         subscriptions: BridgeSubscriptions,
-        (market_tx, exec_tx): (
-            mpsc::Sender<BridgeMarketEvent>,
-            mpsc::UnboundedSender<StrategyExecutionEvent>,
-        ),
+        market_tx: mpsc::Sender<BridgeMarketEvent>,
+        exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
         risk_gate: RiskAdmissionGate,
         intent_db: Option<VeloIntentDatabase>,
@@ -839,8 +845,7 @@ impl VeloStrategyBridge {
                     ..
                 } => {
                     let cid = order.client_order_id();
-                    if let Err(err) =
-                        Strategy::submit_order(self, *order, position_id, None, params)
+                    if let Err(err) = Strategy::submit_order(self, order, position_id, None, params)
                     {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
                         self.risk_gate.release(&cid);

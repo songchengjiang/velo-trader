@@ -792,13 +792,13 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                     assert_eq!(wire_json["data"]["db"]["owner_epoch"], 2);
                     let reply = Reply::CommandResult {
                         simulated: false,
-                        result: Box::new(velo_command::protocol::CommandResult {
+                        result: velo_command::protocol::CommandResult {
                             command: compiled,
                             limit: None,
                             quote: None,
                             market_estimate: None,
                             exchange: Some(status_exchange),
-                        }),
+                        },
                     };
                     write_frame(&mut stream, &reply).await.unwrap();
                     served_query_status = true;
@@ -1435,10 +1435,16 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
         fs::copy(&target_path, &ro_target).unwrap();
         let ro_orig = fs::read(&ro_target).unwrap();
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let err = VeloIntentDatabase::restore_from_backup(&backup_path, &ro_target)
-            .expect_err("restore into read-only dir must fail closed");
-        assert_eq!(err.code(), "db_restore_failed");
+        // Privileged runners can ignore permission bits. A directory occupying the
+        // lock-file path blocks the same pre-publication operation under any UID.
+        match fs::File::create(ro_dir.join("write-probe")) {
+            Ok(_) => fs::create_dir(ro_dir.join("target.sqlite3.velo.lock")).unwrap(),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+        }
+        let result = VeloIntentDatabase::restore_from_backup(&backup_path, &ro_target);
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = result.expect_err("restore with a blocked lock file must fail closed");
+        assert_eq!(err.code(), "db_restore_failed");
         assert_eq!(fs::read(&ro_target).unwrap(), ro_orig);
     }
 }

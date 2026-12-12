@@ -29,15 +29,17 @@ use nautilus_hyperliquid::{
     config::HyperliquidExecutionClientConfig,
     execution::HyperliquidExecutionClient,
     http::{
-        client::HyperliquidHttpClient,
-        models::{PerpAsset, PerpMeta},
+        client::{HyperliquidHttpClient, HyperliquidRawHttpClient},
+        models::{HyperliquidExchangeAction, PerpAsset, PerpMeta},
         parse::{create_instrument_from_def, parse_perp_instruments},
+        query::{ExchangeAction, InfoRequest},
     },
     velo::{
         HyperliquidDataGates, HyperliquidDataHandleSlot, HyperliquidExecutionGates,
         HyperliquidExecutionHandleSlot, HyperliquidExecutionVeloConfig,
         parse_frontend_position_tpsl_orders,
     },
+    websocket::client::HyperliquidWebSocketClient,
 };
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
@@ -76,6 +78,60 @@ use velo_venues::{
 
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const TEST_ACCOUNT_ADDR: &str = "0x1111111111111111111111111111111111111111";
+
+#[tokio::test]
+async fn ci_exchange_transports_reject_dns_hosts_before_connecting() {
+    if option_env!("VELO_CI_LOOPBACK_ONLY").is_none() {
+        return;
+    }
+
+    // The rejected host resolves locally even if the guard regresses.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let expected = "CI exchange transport requires a loopback IP endpoint";
+    for environment in [
+        HyperliquidEnvironment::Mainnet,
+        HyperliquidEnvironment::Testnet,
+    ] {
+        let mut http = HyperliquidRawHttpClient::new(environment, 1, None).unwrap();
+        http.set_base_info_url(format!("http://localhost:{port}/info"));
+        http.set_base_exchange_url(format!("http://localhost:{port}/exchange"));
+        let info_error = http
+            .send_info_request_raw(&InfoRequest::meta())
+            .await
+            .unwrap_err();
+        assert!(info_error.to_string().contains(expected), "{info_error}");
+        let legacy_error = http
+            .post_action(&ExchangeAction::order(Vec::new(), None))
+            .await
+            .unwrap_err();
+        assert!(
+            legacy_error.to_string().contains(expected),
+            "{legacy_error}"
+        );
+        let action = HyperliquidExchangeAction::ScheduleCancel { time: None };
+        let typed_error = http.post_action_exec(&action).await.unwrap_err();
+        assert!(typed_error.to_string().contains(expected), "{typed_error}");
+
+        let mut ws = HyperliquidWebSocketClient::new(
+            Some(format!("ws://localhost:{port}/ws")),
+            environment,
+            None,
+            Default::default(),
+            None,
+        );
+        let error = timeout(Duration::from_secs(2), ws.connect())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
 
 fn btc_perp_meta() -> PerpMeta {
     PerpMeta {

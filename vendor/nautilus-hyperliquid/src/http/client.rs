@@ -63,6 +63,7 @@ use ustr::Ustr;
 
 use crate::{
     account::{normalize_account_address, resolve_execution_account_address},
+    ci_network::{LOOPBACK_ONLY, require_loopback},
     common::{
         consts::{
             ASSET_INDEX_INFO_KEY, HYPERLIQUID_REST_WEIGHT_PER_MINUTE, HYPERLIQUID_VENUE,
@@ -447,7 +448,7 @@ impl HyperliquidRawHttpClient {
             .header_keys(vec![RETRY_AFTER_HEADER.to_string()])
             .rate_limiters(Vec::new())
             .timeout_secs(timeout_secs)
-            .maybe_proxy_url(proxy_url)
+            .maybe_proxy_url(if LOOPBACK_ONLY { None } else { proxy_url })
             .build()
     }
 
@@ -667,6 +668,7 @@ impl HyperliquidRawHttpClient {
     }
 
     async fn send_info_request(&self, request: &InfoRequest) -> Result<Value> {
+        require_loopback(&self.base_info).map_err(Error::bad_request)?;
         let base_w = info_base_weight(request);
         let mut attempt = 0_u32;
 
@@ -751,6 +753,7 @@ impl HyperliquidRawHttpClient {
         &self,
         action: &ExchangeAction,
     ) -> Result<HyperliquidExchangeResponse> {
+        require_loopback(&self.base_exchange).map_err(Error::bad_request)?;
         let w = exchange_weight(action);
         self.exchange_limiter.acquire(w).await;
 
@@ -905,6 +908,7 @@ impl HyperliquidRawHttpClient {
         &self,
         action: &HyperliquidExchangeAction,
     ) -> Result<HyperliquidExchangeResponse> {
+        require_loopback(&self.base_exchange).map_err(Error::bad_request)?;
         let w = exec_action_weight(action);
         self.exchange_limiter.acquire(w).await;
 
