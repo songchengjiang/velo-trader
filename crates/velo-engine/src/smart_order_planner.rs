@@ -378,10 +378,14 @@ pub fn build_child_order(
                 })?;
             let budget_px = budget_price_for_market_or_limit(instrument, *side, ref_px, None);
             let params = if *side == OrderSide::Buy {
-                serde_json::from_value::<Params>(json!({
-                    PARAMS_ORDER_LIMIT_PRICE_CAP: budget_px.to_string(),
-                }))
-                .ok()
+                let mut cap_map = serde_json::Map::new();
+                cap_map.insert(cid.to_string(), json!(budget_px.normalize().to_string()));
+                let mut params_obj = serde_json::Map::new();
+                params_obj.insert(
+                    PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(),
+                    serde_json::Value::Object(cap_map),
+                );
+                serde_json::from_value::<Params>(serde_json::Value::Object(params_obj)).ok()
             } else {
                 None
             };
@@ -833,5 +837,54 @@ mod tests {
         )
         .unwrap();
         assert!(parent.total_qty > Decimal::ZERO);
+    }
+
+    #[test]
+    fn build_child_market_buy_emits_cid_keyed_limit_price_cap_object() {
+        let inst = btc_instrument();
+        let quote = QuoteTick::new(
+            inst.id(),
+            Price::from("50000.00"),
+            Price::from("50001.00"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            UnixNanos::from(10u64),
+            UnixNanos::from(10u64),
+        );
+        let action = SmartOrderAction::SubmitChild {
+            client_order_id: "VELO-ALGO-CAP-S0-A0".into(),
+            side: OrderSide::Buy,
+            qty: Decimal::from_str_exact("0.0100").unwrap(),
+            order_type: ChildOrderType::Market,
+            reduce_only: false,
+        };
+        let (order, params, notional) = build_child_order(
+            TraderId::from("TRADER-1"),
+            StrategyId::from("VELO-MANUAL-001"),
+            &inst,
+            &action,
+            Some(quote),
+            UnixNanos::from(10u64),
+        )
+        .unwrap();
+        let expected_cap =
+            budget_price_for_market_or_limit(&inst, OrderSide::Buy, quote.ask_price, None)
+                .normalize();
+        assert_eq!(
+            notional,
+            Decimal::from_str_exact("0.0100").unwrap() * expected_cap
+        );
+
+        let params = params.expect("market buy must carry Params with limit price cap");
+        let cap_obj = params
+            .get(PARAMS_ORDER_LIMIT_PRICE_CAP)
+            .and_then(|v| v.as_object())
+            .expect("PARAMS_ORDER_LIMIT_PRICE_CAP must be a CID-keyed JSON object");
+        let parsed = cap_obj
+            .get(nautilus_model::orders::Order::client_order_id(&order).as_str())
+            .and_then(|v| v.as_str())
+            .and_then(|s| Decimal::from_str_exact(s).ok())
+            .expect("CID entry must parse as exact positive Decimal");
+        assert_eq!(parsed, expected_cap);
     }
 }

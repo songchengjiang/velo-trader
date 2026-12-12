@@ -400,7 +400,10 @@ impl SmartOrderParent {
         if duration_ms == 0 {
             return Err(SmartOrderError::NonPositiveDuration);
         }
-        let qtys = plan_integer_step_slices(params.total_qty, params.size_increment, total_slices)?;
+        let max_distinct_slices = duration_ms.min(u64::from(u32::MAX)) as u32;
+        let effective_slices = total_slices.min(max_distinct_slices).max(1);
+        let qtys =
+            plan_integer_step_slices(params.total_qty, params.size_increment, effective_slices)?;
         let deadline_ms = params
             .deadline_ms
             .unwrap_or_else(|| params.now_ms.saturating_add(duration_ms));
@@ -409,7 +412,7 @@ impl SmartOrderParent {
             .enumerate()
             .map(|(idx, qty)| {
                 let offset =
-                    (u128::from(duration_ms) * (idx as u128) / u128::from(total_slices)) as u64;
+                    (u128::from(duration_ms) * (idx as u128) / u128::from(effective_slices)) as u64;
                 ScheduledSlice {
                     slice_index: idx as u32,
                     qty,
@@ -445,7 +448,7 @@ impl SmartOrderParent {
             awaiting_cancel_confirm: false,
             cancel_target_status: None,
             algo: SmartOrderAlgoState::LocalTwap {
-                total_slices,
+                total_slices: effective_slices,
                 duration_ms,
                 slices,
                 next_slice_at_ms,
@@ -709,6 +712,22 @@ impl SmartOrderParent {
         now_ms: u64,
         latest_quote: Option<MarketQuote>,
     ) -> Vec<SmartOrderAction> {
+        self.apply_child_event(event, now_ms, latest_quote, true)
+    }
+
+    /// Reconciles a historical child order execution event during startup recovery WITHOUT
+    /// scheduling or installing any follow-up child slice.
+    pub fn reconcile_recovered_child_event(&mut self, event: ChildOrderEvent, now_ms: u64) {
+        let _ = self.apply_child_event(event, now_ms, None, false);
+    }
+
+    fn apply_child_event(
+        &mut self,
+        event: ChildOrderEvent,
+        now_ms: u64,
+        latest_quote: Option<MarketQuote>,
+        schedule_next: bool,
+    ) -> Vec<SmartOrderAction> {
         let ev_cid = match &event {
             ChildOrderEvent::Filled {
                 client_order_id, ..
@@ -760,7 +779,9 @@ impl SmartOrderParent {
                             if let SmartOrderAlgoState::Chase { attempt, .. } = &mut self.algo {
                                 *attempt = 0;
                             }
-                            return self.on_tick(now_ms, latest_quote);
+                            if schedule_next {
+                                return self.on_tick(now_ms, latest_quote);
+                            }
                         }
                         SmartOrderKind::Swarm | SmartOrderKind::LocalTwap => {
                             if self.all_slices_dispatched() {
@@ -768,7 +789,9 @@ impl SmartOrderParent {
                                 self.clear_pending_schedule_on_terminal();
                                 return Vec::new();
                             }
-                            return self.on_tick(now_ms, latest_quote);
+                            if schedule_next {
+                                return self.on_tick(now_ms, latest_quote);
+                            }
                         }
                     }
                 }
@@ -807,7 +830,11 @@ impl SmartOrderParent {
                         if let SmartOrderAlgoState::Chase { attempt, .. } = &mut self.algo {
                             *attempt = 0;
                         }
-                        self.on_tick(now_ms, latest_quote)
+                        if schedule_next {
+                            self.on_tick(now_ms, latest_quote)
+                        } else {
+                            Vec::new()
+                        }
                     }
                     SmartOrderKind::Swarm | SmartOrderKind::LocalTwap => {
                         // IOC slice may cancel with 0 or partial fill; proceed to remaining slices.
@@ -820,7 +847,11 @@ impl SmartOrderParent {
                             self.clear_pending_schedule_on_terminal();
                             return Vec::new();
                         }
-                        self.on_tick(now_ms, latest_quote)
+                        if schedule_next {
+                            self.on_tick(now_ms, latest_quote)
+                        } else {
+                            Vec::new()
+                        }
                     }
                 }
             }
@@ -845,7 +876,11 @@ impl SmartOrderParent {
                 match self.kind {
                     SmartOrderKind::Chase => {
                         self.slice_index = self.slice_index.saturating_add(1);
-                        self.on_tick(now_ms, latest_quote)
+                        if schedule_next {
+                            self.on_tick(now_ms, latest_quote)
+                        } else {
+                            Vec::new()
+                        }
                     }
                     SmartOrderKind::Swarm | SmartOrderKind::LocalTwap => {
                         if self.all_slices_dispatched() {
@@ -857,7 +892,11 @@ impl SmartOrderParent {
                             self.clear_pending_schedule_on_terminal();
                             return Vec::new();
                         }
-                        self.on_tick(now_ms, latest_quote)
+                        if schedule_next {
+                            self.on_tick(now_ms, latest_quote)
+                        } else {
+                            Vec::new()
+                        }
                     }
                 }
             }
@@ -898,6 +937,9 @@ impl SmartOrderParent {
     }
 
     /// Requests cooperative cancellation of this parent order (`cancel algo <id>`).
+    ///
+    /// Always emits `CancelChild` when an active child exists (idempotent on venue) so a
+    /// persisted or interrupted cancel can be cleanly re-driven without stranding.
     pub fn request_cancel(&mut self, now_ms: u64) -> Vec<SmartOrderAction> {
         if self.status.is_terminal() {
             return Vec::new();
@@ -906,13 +948,10 @@ impl SmartOrderParent {
         if let Some(active_cid) = self.active_child_id.clone() {
             self.status = SmartOrderStatus::Canceling;
             self.cancel_target_status = Some(SmartOrderStatus::Canceled);
-            if !self.awaiting_cancel_confirm {
-                self.awaiting_cancel_confirm = true;
-                return vec![SmartOrderAction::CancelChild {
-                    client_order_id: active_cid,
-                }];
-            }
-            return Vec::new();
+            self.awaiting_cancel_confirm = true;
+            return vec![SmartOrderAction::CancelChild {
+                client_order_id: active_cid,
+            }];
         }
         self.status = SmartOrderStatus::Canceled;
         self.cancel_target_status = None;
@@ -1064,7 +1103,15 @@ impl SmartOrderParent {
             }
             _ => return,
         };
-        let target_slices = remaining_slice_budget.min(steps.min(u64::from(u32::MAX)) as u32);
+        let rem_duration_ms = deadline - restart_ms;
+        // Clamp slice count to `rem_duration_ms` so every scheduled slice gets a strictly
+        // distinct millisecond timestamp (`t_0 < t_1 < ... < deadline`), preventing same-ms
+        // bursts when less than 1 ms per slice remains.
+        let max_distinct_slices = rem_duration_ms.min(u64::from(u32::MAX)) as u32;
+        let target_slices = remaining_slice_budget
+            .min(steps.min(u64::from(u32::MAX)) as u32)
+            .min(max_distinct_slices)
+            .max(1);
         let Ok(qtys) =
             plan_integer_step_slices(undispatched_qty, self.size_increment, target_slices)
         else {
@@ -1074,7 +1121,6 @@ impl SmartOrderParent {
             return;
         };
 
-        let rem_duration_ms = deadline - restart_ms;
         let base_slice_index = self.slice_index;
         let mut new_slices = Vec::with_capacity(qtys.len());
         for (k, qty) in qtys.into_iter().enumerate() {

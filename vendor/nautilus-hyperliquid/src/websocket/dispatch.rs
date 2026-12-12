@@ -633,10 +633,16 @@ impl WsDispatchState {
         self.released_cancel_notify.notify_one();
     }
 
+    /// Drains any terminal order status reports released after held fills or cancels settled.
+    #[must_use]
+    pub fn drain_released_cancels(&self) -> Vec<OrderStatusReport> {
+        std::mem::take(&mut *self.released_cancels.lock())
+    }
+
     // Cancel safe: released cancels stay queued until a call returns them
     pub(crate) async fn recv_released_cancels(&self) -> Vec<OrderStatusReport> {
         loop {
-            let released = std::mem::take(&mut *self.released_cancels.lock());
+            let released = self.drain_released_cancels();
 
             if !released.is_empty() {
                 return released;
@@ -991,11 +997,13 @@ fn release_rejection_after_fill(client_order_id: ClientOrderId, state: &WsDispat
         return;
     }
 
-    let mut canceled = rejection.clone();
+    let mut terminal = rejection.clone();
     pending.remove(&client_order_id);
     drop(pending);
-    canceled.order_status = OrderStatus::Canceled;
-    state.release_cancel(&client_order_id, canceled);
+    if terminal.order_status != OrderStatus::Expired {
+        terminal.order_status = OrderStatus::Canceled;
+    }
+    state.release_cancel(&client_order_id, terminal);
 }
 
 fn handle_accepted(
@@ -1385,6 +1393,25 @@ fn handle_canceled(
         return DispatchOutcome::Skip;
     }
 
+    {
+        // Check and park atomically so a late partial/final fill cannot arrive after
+        // `OrderCanceled` is emitted and tracking context is removed.
+        let mut pending = state.pending_rejections.lock();
+        if !report.filled_qty.is_zero()
+            && filled_qty_for_venue(state, client_order_id, venue_order_id) < report.filled_qty
+        {
+            pending
+                .entry(client_order_id)
+                .and_modify(|pending| retain_rejection_report(pending, report))
+                .or_insert_with(|| report.clone());
+            return DispatchOutcome::Skip;
+        }
+        if let Some(existing) = pending.get_mut(&client_order_id) {
+            retain_rejection_report(existing, report);
+            return DispatchOutcome::Skip;
+        }
+    }
+
     if !claim_terminal_order(client_order_id, state, report.order_status) {
         return DispatchOutcome::Skip;
     }
@@ -1427,6 +1454,25 @@ fn handle_expired(
     emitter: &ExecutionEventEmitter,
     ts_init: UnixNanos,
 ) -> DispatchOutcome {
+    {
+        // Park expiration with reported fills until matching fill reports are dispatched.
+        let mut pending = state.pending_rejections.lock();
+        if !report.filled_qty.is_zero()
+            && filled_qty_for_venue(state, client_order_id, report.venue_order_id)
+                < report.filled_qty
+        {
+            pending
+                .entry(client_order_id)
+                .and_modify(|pending| retain_rejection_report(pending, report))
+                .or_insert_with(|| report.clone());
+            return DispatchOutcome::Skip;
+        }
+        if let Some(existing) = pending.get_mut(&client_order_id) {
+            retain_rejection_report(existing, report);
+            return DispatchOutcome::Skip;
+        }
+    }
+
     if !claim_terminal_order(client_order_id, state, report.order_status) {
         return DispatchOutcome::Skip;
     }
@@ -1494,7 +1540,8 @@ fn handle_rejected(
             return DispatchOutcome::Skip;
         }
 
-        if pending.contains_key(&client_order_id) {
+        if let Some(existing) = pending.get_mut(&client_order_id) {
+            retain_rejection_report(existing, report);
             return DispatchOutcome::Skip;
         }
     }
@@ -2260,5 +2307,141 @@ mod tests {
         assert!(held);
         assert_eq!(released_cancels(&state), vec![]);
         assert!(!state.has_pending_modify(&cid));
+    }
+
+    #[rstest]
+    #[case::canceled_single(OrderStatus::Canceled, &["0.00005"])]
+    #[case::expired_single(OrderStatus::Expired, &["0.00005"])]
+    #[case::canceled_multipart(OrderStatus::Canceled, &["0.00003", "0.00002"])]
+    #[case::expired_multipart(OrderStatus::Expired, &["0.00003", "0.00002"])]
+    fn test_terminal_status_with_reported_fills_waits_for_late_fills_before_closing(
+        #[case] terminal_status: OrderStatus,
+        #[case] fill_parts: &[&str],
+    ) {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-LATE-FILL-TERM");
+        let context = make_context(cid);
+        state.register_context(context);
+        state.insert_accepted(cid);
+
+        // Terminal update arrives BEFORE the single or multi-part fills totaling 0.00005.
+        let mut terminal = canceled_report(cid, "200");
+        terminal.order_status = terminal_status;
+        terminal.filled_qty = Quantity::from("0.00005");
+        assert_eq!(
+            dispatch_order_event(&terminal, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(released_cancels(&state).is_empty());
+        assert!(state.lookup_context(&cid).is_some());
+
+        for (idx, part) in fill_parts.iter().enumerate() {
+            let expected_qty = Quantity::from(*part);
+            let fill = FillReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                context.identity.instrument_id,
+                VenueOrderId::new("200"),
+                TradeId::new(format!("T-LATE-{}", idx + 1)),
+                OrderSide::Buy,
+                expected_qty,
+                Price::from("50000.0"),
+                Money::from("0.00 USD"),
+                LiquiditySide::Maker,
+                Some(cid),
+                None,
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            );
+            assert_eq!(
+                dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default()),
+                DispatchOutcome::Tracked
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Filled(f)) if f.last_qty == expected_qty
+            ));
+            if idx + 1 < fill_parts.len() {
+                assert!(
+                    released_cancels(&state).is_empty(),
+                    "terminal report must stay parked until cumulative fills reach filled_qty"
+                );
+            }
+        }
+
+        let released = released_cancels(&state);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].order_status, terminal_status);
+        assert_eq!(
+            dispatch_order_event(&released[0], &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked
+        );
+
+        let term_ev = rx.try_recv().unwrap();
+        match terminal_status {
+            OrderStatus::Canceled => {
+                assert!(matches!(
+                    term_ev,
+                    ExecutionEvent::Order(OrderEventAny::Canceled(c)) if c.client_order_id == cid
+                ));
+            }
+            OrderStatus::Expired => {
+                assert!(matches!(
+                    term_ev,
+                    ExecutionEvent::Order(OrderEventAny::Expired(e)) if e.client_order_id == cid
+                ));
+            }
+            other => panic!("unexpected status {other:?}"),
+        }
+        assert!(state.lookup_context(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_full_terminal_fill_clears_parked_canceled_report() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-PARKED-FULL-FILL");
+        let context = make_context(cid);
+        let full_qty = context.quantity;
+        state.register_context(context);
+        state.insert_accepted(cid);
+
+        let mut terminal = canceled_report(cid, "201");
+        terminal.filled_qty = full_qty;
+        assert_eq!(
+            dispatch_order_event(&terminal, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip
+        );
+        assert!(state.pending_rejections.lock().contains_key(&cid));
+
+        let full_fill = FillReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            context.identity.instrument_id,
+            VenueOrderId::new("201"),
+            TradeId::new("T-FULL-1"),
+            OrderSide::Buy,
+            full_qty,
+            Price::from("50000.0"),
+            Money::from("0.00 USD"),
+            LiquiditySide::Maker,
+            Some(cid),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        assert_eq!(
+            dispatch_order_fill(&full_fill, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(f)) if f.last_qty == full_qty
+        ));
+        assert!(released_cancels(&state).is_empty());
+        assert!(!state.pending_rejections.lock().contains_key(&cid));
+        assert!(state.lookup_context(&cid).is_none());
     }
 }

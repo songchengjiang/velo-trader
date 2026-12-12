@@ -841,7 +841,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
     let mut run_error: Option<anyhow::Error> = None;
-    let mut replay_smart_orders = ReplaySmartOrders::new();
+    let mut replay_smart_orders = ReplaySmartOrders::new(cfg.risk_gate.clone());
     let pending_algo_events: Rc<RefCell<VecDeque<OrderEventAny>>> =
         Rc::new(RefCell::new(VecDeque::new()));
     if matches!(cfg.mode, BacktestRunMode::Replay { .. }) {
@@ -1356,6 +1356,10 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
 
+    // Unconditionally release all smart-order parent/child reservations BEFORE publishing
+    // terminal status or replying to `stop` so subsequent Replay jobs never inherit leaked caps.
+    replay_smart_orders.release_all_reservations(&cfg.risk_gate);
+
     let final_state = if run_error.is_some() {
         ReplayState::Failed
     } else if was_stopped {
@@ -1705,14 +1709,37 @@ struct ReplaySmartOrders {
     parents: BTreeMap<String, SmartOrderParent>,
     children: HashMap<ClientOrderId, ReplayChildTrack>,
     next_seq: u64,
+    cleanup_gate: RiskAdmissionGate,
+}
+
+impl Drop for ReplaySmartOrders {
+    fn drop(&mut self) {
+        let gate = self.cleanup_gate.clone();
+        self.release_all_reservations(&gate);
+    }
 }
 
 impl ReplaySmartOrders {
-    fn new() -> Self {
+    fn new(cleanup_gate: RiskAdmissionGate) -> Self {
         Self {
             parents: BTreeMap::new(),
             children: HashMap::new(),
             next_seq: 1,
+            cleanup_gate,
+        }
+    }
+
+    fn release_all_reservations(&mut self, risk_gate: &RiskAdmissionGate) {
+        for (cid, track) in self.children.drain() {
+            risk_gate.settle_parent_child(
+                &track.parent_id,
+                &cid,
+                Decimal::ZERO,
+                track.allocated_notional,
+            );
+        }
+        for parent_id in self.parents.keys() {
+            risk_gate.release_parent_algo(parent_id);
         }
     }
 
@@ -1741,9 +1768,11 @@ impl ReplaySmartOrders {
         }
     }
 
-    fn resume_paused(&mut self, now_ms: u64) {
+    fn resume_paused(&mut self, now_ms: u64, risk_gate: &RiskAdmissionGate) {
         for parent in self.parents.values_mut() {
-            parent.resume(now_ms);
+            if parent.resume(now_ms) && parent.status.is_terminal() && !parent.reduce_only {
+                risk_gate.release_parent_algo(&parent.parent_id);
+            }
         }
     }
 
@@ -2219,7 +2248,7 @@ fn execute_backtest_manual_command(
         }
         Action::Resume => {
             let status = risk_gate.set_paused(false, Some(&engine.kernel().risk_engine))?;
-            replay_smart_orders.resume_paused(now_ms);
+            replay_smart_orders.resume_paused(now_ms, risk_gate);
             replay_smart_orders.drive_step(
                 engine,
                 instrument,

@@ -685,11 +685,35 @@ impl ReplayJobManager {
                 return Ok(result);
             }
             velo_command::dsl::Action::Halt => {
+                if let Ok(handle) = self.active_handle().await
+                    && matches!(
+                        handle.backtest_status().state,
+                        ReplayState::Running | ReplayState::Paused
+                    )
+                {
+                    match handle.execute_manual_command(command.clone(), None).await {
+                        Ok(res) => return Ok(res),
+                        Err(err) if err.code == "replay_not_active" => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 let status = self.risk_gate.set_paused(true, None)?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
             velo_command::dsl::Action::Resume => {
+                if let Ok(handle) = self.active_handle().await
+                    && matches!(
+                        handle.backtest_status().state,
+                        ReplayState::Running | ReplayState::Paused
+                    )
+                {
+                    match handle.execute_manual_command(command.clone(), None).await {
+                        Ok(res) => return Ok(res),
+                        Err(err) if err.code == "replay_not_active" => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 let status = self.risk_gate.set_paused(false, None)?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
@@ -884,5 +908,318 @@ fn to_instrument_info(inst: &InstrumentAny) -> InstrumentInfo {
         product,
         price_increment: inst.price_increment(),
         size_increment: inst.size_increment(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, time::Duration};
+
+    use arrow_array::{
+        Int64Array, RecordBatch,
+        builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+    };
+    use arrow_schema::{DataType, Field};
+    use parquet::arrow::ArrowWriter;
+    use tempfile::TempDir;
+    use tokio::{task::LocalSet, time::timeout};
+    use velo_command::dsl::compile as parse_command;
+
+    use crate::reporting::Reporter;
+
+    use super::*;
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str_exact(s).unwrap()
+    }
+
+    fn write_test_l2_parquet(path: &Path, frames: &[(i64, &str, &str)]) {
+        let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+            vec![
+                Field::new("px", DataType::Utf8, false),
+                Field::new("sz", DataType::Utf8, false),
+                Field::new("n", DataType::Int32, false),
+            ],
+            frames.len() * 2,
+        )));
+        let mut times = Vec::with_capacity(frames.len());
+        for &(ts, bid, ask) in frames {
+            times.push(ts);
+            for price in [bid, ask] {
+                let side = levels.values();
+                let level = side.values();
+                level
+                    .field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(price);
+                level
+                    .field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value("5.0000");
+                level
+                    .field_builder::<Int32Builder>(2)
+                    .unwrap()
+                    .append_value(1);
+                level.append(true);
+                side.append(true);
+            }
+            levels.append(true);
+        }
+        let batch = RecordBatch::try_from_iter([
+            ("time", Arc::new(Int64Array::from(times)) as _),
+            ("levels", Arc::new(levels.finish()) as _),
+        ])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn replay_manager_routes_halt_and_resume_through_active_replay_local_twap() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        local.block_on(&rt, async {
+            let dir = TempDir::new().unwrap();
+            let parquet = dir.path().join("halt_resume_twap.parquet");
+            // 10 frames spanning t=1_000..10_000ms (1s spacing).
+            write_test_l2_parquet(
+                &parquet,
+                &[
+                    (1_000, "50000.0", "50002.0"),
+                    (2_000, "50000.0", "50002.0"),
+                    (3_000, "50000.0", "50002.0"),
+                    (4_000, "50000.0", "50002.0"),
+                    (5_000, "50000.0", "50002.0"),
+                    (6_000, "50000.0", "50002.0"),
+                    (7_000, "50000.0", "50002.0"),
+                    (8_000, "50000.0", "50002.0"),
+                    (9_000, "50000.0", "50002.0"),
+                    (10_000, "50000.0", "50002.0"),
+                ],
+            );
+
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let writer = Reporter::start().unwrap();
+            let mgr = ReplayJobManager::new(registry, writer.sender(), None, None).unwrap();
+
+            mgr.handle_replay(&ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: parquet,
+                    from: 1_000,
+                    to: 11_000,
+                    speed: dec("20"),
+                },
+            })
+            .await
+            .unwrap();
+            mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
+
+            // Wait for frame 1 (t=1_000ms) so quote is loaded, then pause clock to submit cleanly.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let st = mgr.current_replay_status().await;
+                    if st.frames >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
+
+            // Submit 3-slice opening LocalTwap over 6s (slices at 1_000, 3_000, 5_000; deadline 7_000).
+            let twap_cmd = parse_command("twap buy 0.009 into 3 over 6 for BTC").unwrap();
+            let twap_res = mgr.execute_command(&twap_cmd, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::SmartOrder(twap)) = twap_res.exchange else {
+                panic!("expected SmartOrder for replay LocalTwap");
+            };
+            let parent_id = twap.parent_id.clone();
+
+            // Issue `halt` via ReplayJobManager::execute_command -> MUST route to the active job
+            // and pause the opening LocalTwap parent!
+            let halt_cmd = parse_command("halt").unwrap();
+            mgr.execute_command(&halt_cmd, None).await.unwrap();
+
+            let q_algos = parse_command("query algos for BTC").unwrap();
+            let paused_res = mgr.execute_command(&q_algos, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::SmartOrders(algos_paused)) = paused_res.exchange else {
+                panic!("expected SmartOrders");
+            };
+            let paused_twap = algos_paused
+                .iter()
+                .find(|a| a.parent_id == parent_id)
+                .unwrap();
+            assert_eq!(
+                paused_twap.status, "paused",
+                "ReplayJobManager `halt` must pause the active opening LocalTwap parent"
+            );
+            let filled_at_halt = paused_twap.filled_qty;
+
+            // Advance replay clock past slice 1's due time (t >= 4_000ms) while halted ->
+            // ZERO new slices may fill while halted!
+            mgr.handle_replay(&ReplayCommand::Resume).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let st = mgr.current_replay_status().await;
+                    if st.time_ms.unwrap_or(0) >= 4_000 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
+
+            let still_paused_res = mgr.execute_command(&q_algos, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::SmartOrders(algos_mid)) = still_paused_res.exchange else {
+                panic!("expected SmartOrders");
+            };
+            let mid_twap = algos_mid.iter().find(|a| a.parent_id == parent_id).unwrap();
+            assert_eq!(mid_twap.status, "paused");
+            assert_eq!(
+                mid_twap.filled_qty, filled_at_halt,
+                "halted LocalTwap must NOT emit slices while advancing past due slice time"
+            );
+
+            // Issue `resume` via ReplayJobManager::execute_command -> MUST route to the active job,
+            // resume the paused parent, and finish remaining slices as replay runs to completion!
+            let resume_cmd = parse_command("resume").unwrap();
+            mgr.execute_command(&resume_cmd, None).await.unwrap();
+            mgr.handle_replay(&ReplayCommand::Resume).await.unwrap();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let st = mgr.current_replay_status().await;
+                    if st.state == ReplayState::Completed {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("replay did not complete after resume");
+
+            let final_res = mgr.execute_command(&q_algos, Some("BTC")).await.unwrap();
+            let Some(ExchangeResult::SmartOrders(algos_final)) = final_res.exchange else {
+                panic!("expected SmartOrders");
+            };
+            let final_twap = algos_final
+                .iter()
+                .find(|a| a.parent_id == parent_id)
+                .unwrap();
+            assert_eq!(
+                final_twap.status, "completed",
+                "resumed LocalTwap must complete all remaining slices: {final_twap:?}"
+            );
+            assert_eq!(final_twap.filled_qty, dec("0.009"));
+            assert_eq!(final_twap.remaining_qty, Decimal::ZERO);
+
+            let _ = writer.finish(true);
+        });
+    }
+
+    #[test]
+    fn replay_manager_stop_releases_parent_algo_reservations_for_subsequent_job() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        local.block_on(&rt, async {
+            let dir = TempDir::new().unwrap();
+            let parquet = dir.path().join("stop_release_caps.parquet");
+            write_test_l2_parquet(
+                &parquet,
+                &[
+                    (1_000, "50000.0", "50002.0"),
+                    (2_000, "50000.0", "50002.0"),
+                    (3_000, "50000.0", "50002.0"),
+                    (4_000, "50000.0", "50002.0"),
+                ],
+            );
+
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let writer = Reporter::start().unwrap();
+            // Shared RiskAdmissionGate with tight $600 max_market_exposure!
+            let mgr =
+                ReplayJobManager::new(registry, writer.sender(), None, Some(Decimal::from(600)))
+                    .unwrap();
+            let inst_id = mgr.default_instrument.id();
+
+            mgr.handle_replay(&ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: parquet,
+                    from: 1_000,
+                    to: 5_000,
+                    speed: dec("10"),
+                },
+            })
+            .await
+            .unwrap();
+
+            // Job 1: submit a $490 passive Chase (0.0098 BTC @ 50000 = $490, clamped at 49000 ->
+            // 0.010 BTC @ 49000 = $490) under the $600 market exposure cap, then STOP the job!
+            mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while mgr.current_replay_status().await.frames < 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
+
+            let chase_490 = parse_command("chase buy 0.010 to 49000 for BTC").unwrap();
+            let res1 = mgr.execute_command(&chase_490, Some("BTC")).await.unwrap();
+            assert!(matches!(res1.exchange, Some(ExchangeResult::SmartOrder(_))));
+
+            // Stop job 1 while the passive Chase is still open/reserved!
+            let stop_st = mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
+            assert_eq!(stop_st.state, ReplayState::Stopped);
+
+            let empty_cache = nautilus_common::cache::Cache::default();
+            assert_eq!(
+                mgr.risk_gate
+                    .parent_algo_reserved_exposure(&empty_cache, inst_id),
+                Decimal::ZERO,
+                "stopping a Replay job must unconditionally release all parent algo reservations"
+            );
+
+            // Job 2: immediately start a new Replay job and reserve $200 (0.004 @ 50000 = $200).
+            // Before the fix, leaked $490 + $200 = $690 > $600 would fail with `risk_market_limit`!
+            mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while mgr.current_replay_status().await.frames < 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
+
+            let chase_200 = parse_command("chase buy 0.004 to 49000 for BTC").unwrap();
+            let res2 = mgr
+                .execute_command(&chase_200, Some("BTC"))
+                .await
+                .expect("new Replay job must be able to reserve $200 without risk_market_limit");
+            assert!(matches!(res2.exchange, Some(ExchangeResult::SmartOrder(_))));
+
+            let _ = mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
+            assert_eq!(
+                mgr.risk_gate
+                    .parent_algo_reserved_exposure(&empty_cache, inst_id),
+                Decimal::ZERO
+            );
+            let _ = writer.finish(true);
+        });
     }
 }

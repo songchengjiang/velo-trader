@@ -524,4 +524,162 @@ mod tests {
         assert_eq!(swarm.filled_qty, dec("0.010"));
         assert_eq!(swarm.remaining_qty, Decimal::ZERO);
     }
+
+    #[test]
+    fn reconcile_recovered_child_event_does_not_schedule_follow_up_slice() {
+        let mut twap = SmartOrderParent::new_local_twap(
+            base_params(
+                "ALGO-REC-PURE",
+                OrderSide::Buy,
+                "0.009",
+                None,
+                None,
+                11,
+                100_000,
+            ),
+            3,
+            30_000,
+        )
+        .unwrap();
+        // Dispatch slice 0 (0.003) at t=100_000.
+        let a0 = twap.on_tick(100_000, None);
+        let cid0 = match &a0[0] {
+            SmartOrderAction::SubmitChild {
+                client_order_id, ..
+            } => client_order_id.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(twap.active_child_id.as_deref(), Some(cid0.as_str()));
+
+        // Restart at t=115_000 (AFTER slice 1 was due at 110_000, BEFORE deadline 130_000) with
+        // slice 0 already Filled at the venue -> pure recovery reconciliation MUST NOT install
+        // a phantom slice 1 into `active_child_id`!
+        twap.reconcile_recovered_child_event(
+            ChildOrderEvent::Filled {
+                client_order_id: cid0,
+                cum_filled_qty: dec("0.003"),
+                is_closed: true,
+            },
+            115_000,
+        );
+        assert_eq!(twap.status, SmartOrderStatus::Active);
+        assert_eq!(twap.filled_qty, dec("0.003"));
+        assert_eq!(twap.remaining_qty, dec("0.006"));
+        assert!(
+            twap.active_child_id.is_none(),
+            "recovery reconciliation must NOT install an unsent follow-up child"
+        );
+
+        // Reschedule remaining 0.006 over [115_000, 130_000) -> next tick dispatches cleanly!
+        twap.reschedule_local_twap_on_restart(115_000);
+        let a1 = twap.on_tick(115_000, None);
+        assert_eq!(a1.len(), 1);
+        assert!(matches!(
+            &a1[0],
+            SmartOrderAction::SubmitChild { qty, .. } if *qty == dec("0.003")
+        ));
+    }
+
+    #[test]
+    fn local_twap_restart_with_1ms_remaining_coalesces_and_never_bursts_same_ms() {
+        // 4-slice LocalTwap over 40_000ms (deadline = 140_000ms). Slice 0 (0.003) fills at 100_000.
+        let mut twap = SmartOrderParent::new_local_twap(
+            base_params(
+                "ALGO-SUBMS",
+                OrderSide::Buy,
+                "0.010",
+                None,
+                None,
+                99,
+                100_000,
+            ),
+            4,
+            40_000,
+        )
+        .unwrap();
+        let a0 = twap.on_tick(100_000, None);
+        let cid0 = match &a0[0] {
+            SmartOrderAction::SubmitChild {
+                client_order_id, ..
+            } => client_order_id.clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            twap.on_child_event(
+                ChildOrderEvent::Filled {
+                    client_order_id: cid0,
+                    cum_filled_qty: dec("0.003"),
+                    is_closed: true,
+                },
+                100_010,
+                None,
+            )
+            .is_empty()
+        );
+
+        // Case A: Restart at deadline - 1ms (139_999ms) with 3 undispatched slices (0.007 left).
+        // Must coalesce to 1 slice at 139_999ms; filling it at 139_999ms emits ZERO burst slices!
+        let mut twap_1ms = twap.clone();
+        twap_1ms.reschedule_local_twap_on_restart(139_999);
+        let r0 = twap_1ms.on_tick(139_999, None);
+        assert_eq!(r0.len(), 1);
+        let (rcid, rqty) = match &r0[0] {
+            SmartOrderAction::SubmitChild {
+                client_order_id,
+                qty,
+                ..
+            } => (client_order_id.clone(), *qty),
+            _ => unreachable!(),
+        };
+        assert_eq!(rqty, dec("0.007"));
+        let follow = twap_1ms.on_child_event(
+            ChildOrderEvent::Filled {
+                client_order_id: rcid,
+                cum_filled_qty: dec("0.007"),
+                is_closed: true,
+            },
+            139_999,
+            None,
+        );
+        assert!(
+            follow.is_empty(),
+            "must NEVER burst a second slice at the same ms"
+        );
+        assert_eq!(twap_1ms.status, SmartOrderStatus::Completed);
+
+        // Case B: Restart at deadline - 2ms (139_998ms) with 3 undispatched slices (0.007 left).
+        // Must coalesce to 2 slices at strictly distinct timestamps [139_998, 139_999]!
+        let mut twap_2ms = twap;
+        twap_2ms.reschedule_local_twap_on_restart(139_998);
+        let b0 = twap_2ms.on_tick(139_998, None);
+        assert_eq!(b0.len(), 1);
+        let (bcid0, bqty0) = match &b0[0] {
+            SmartOrderAction::SubmitChild {
+                client_order_id,
+                qty,
+                ..
+            } => (client_order_id.clone(), *qty),
+            _ => unreachable!(),
+        };
+        assert_eq!(bqty0, dec("0.004"));
+        let same_ms = twap_2ms.on_child_event(
+            ChildOrderEvent::Filled {
+                client_order_id: bcid0,
+                cum_filled_qty: dec("0.004"),
+                is_closed: true,
+            },
+            139_998,
+            None,
+        );
+        assert!(
+            same_ms.is_empty(),
+            "filling slice 0 at 139_998ms must NOT immediately emit slice 1 at 139_998ms"
+        );
+        let b1 = twap_2ms.on_tick(139_999, None);
+        assert_eq!(b1.len(), 1);
+        assert!(matches!(
+            &b1[0],
+            SmartOrderAction::SubmitChild { qty, .. } if *qty == dec("0.003")
+        ));
+    }
 }

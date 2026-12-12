@@ -129,21 +129,44 @@ struct MockVenueState {
     open_orders: Mutex<Vec<MockOpenOrder>>,
     positions: Mutex<BTreeMap<String, Decimal>>,
     received_actions: Mutex<Vec<Value>>,
+    received_subscriptions: Mutex<Vec<Value>>,
     mid_cancel_partial_fill_qty: Mutex<Option<Decimal>>,
+    cancel_before_fill_delay_ms: Mutex<Option<u64>>,
     current_bid_ask: Mutex<(String, String)>,
+    bbo_tx: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl MockVenueState {
     fn new(bid: &str, ask: &str) -> Arc<Self> {
+        let (bbo_tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
             next_oid: AtomicU64::new(92_000),
             next_tid: AtomicU64::new(600_000),
             open_orders: Mutex::new(Vec::new()),
             positions: Mutex::new(BTreeMap::new()),
             received_actions: Mutex::new(Vec::new()),
+            received_subscriptions: Mutex::new(Vec::new()),
             mid_cancel_partial_fill_qty: Mutex::new(None),
+            cancel_before_fill_delay_ms: Mutex::new(None),
             current_bid_ask: Mutex::new((bid.to_owned(), ask.to_owned())),
+            bbo_tx,
         })
+    }
+
+    fn push_bbo(&self, coin: &str, bid: &str, ask: &str, time_ms: u64) {
+        *self.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
+        let msg = json!({
+            "channel": "bbo",
+            "data": {
+                "coin": coin,
+                "time": time_ms,
+                "bbo": [
+                    { "px": bid, "sz": "5.0", "n": 1 },
+                    { "px": ask, "sz": "5.0", "n": 1 }
+                ]
+            }
+        });
+        let _ = self.bbo_tx.send(msg);
     }
 
     fn apply_fill(&self, coin: &str, side: &str, qty: Decimal) {
@@ -372,7 +395,26 @@ async fn spawn_mock_ws_server(
                 let Ok(mut ws) = accept_async(stream).await else {
                     return;
                 };
-                while let Some(Ok(msg)) = ws.next().await {
+                let mut bbo_rx = state.bbo_tx.subscribe();
+                let mut subscribed_bbo = false;
+                let (delayed_tx, mut delayed_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+                loop {
+                    let msg = tokio::select! {
+                        incoming = ws.next() => {
+                            match incoming {
+                                Some(Ok(m)) => m,
+                                _ => break,
+                            }
+                        }
+                        Ok(bbo_msg) = bbo_rx.recv(), if subscribed_bbo => {
+                            let _ = ws.send(Message::Text(bbo_msg.to_string().into())).await;
+                            continue;
+                        }
+                        Some(delayed_msg) = delayed_rx.recv() => {
+                            let _ = ws.send(Message::Text(delayed_msg.to_string().into())).await;
+                            continue;
+                        }
+                    };
                     let Message::Text(text) = msg else {
                         if let Message::Ping(p) = msg {
                             let _ = ws.send(Message::Pong(p)).await;
@@ -391,6 +433,14 @@ async fn spawn_mock_ws_server(
                         }
                         "subscribe" => {
                             let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                            state
+                                .received_subscriptions
+                                .lock()
+                                .unwrap()
+                                .push(sub.clone());
+                            if sub.get("type").and_then(Value::as_str) == Some("bbo") {
+                                subscribed_bbo = true;
+                            }
                             let ack = json!({
                                 "channel": "subscriptionResponse",
                                 "data": {
@@ -411,6 +461,7 @@ async fn spawn_mock_ws_server(
                                 action.get("type").and_then(Value::as_str).unwrap_or("");
 
                             let mut ws_pushes: Vec<Value> = Vec::new();
+                            let mut delayed_pushes: Vec<(u64, Value)> = Vec::new();
                             let response_payload = match action_type {
                                 "order" => {
                                     let orders = action
@@ -614,10 +665,20 @@ async fn spawn_mock_ws_server(
                                             if let Some(ref c) = canceled.cloid {
                                                 fill_obj["cloid"] = json!(c);
                                             }
-                                            ws_pushes.push(json!({
+                                            let fill_msg = json!({
                                                 "channel": "userEvents",
                                                 "data": { "fills": [fill_obj] }
-                                            }));
+                                            });
+                                            if let Some(delay_ms) = state
+                                                .cancel_before_fill_delay_ms
+                                                .lock()
+                                                .unwrap()
+                                                .take()
+                                            {
+                                                delayed_pushes.push((delay_ms, fill_msg));
+                                            } else {
+                                                ws_pushes.push(fill_msg);
+                                            }
                                         }
 
                                         let mut cancel_obj = json!({
@@ -668,6 +729,13 @@ async fn spawn_mock_ws_server(
                             let _ = ws.send(Message::Text(post_resp.to_string().into())).await;
                             for push in ws_pushes {
                                 let _ = ws.send(Message::Text(push.to_string().into())).await;
+                            }
+                            for (delay_ms, push) in delayed_pushes {
+                                let tx = delayed_tx.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    let _ = tx.send(push);
+                                });
                             }
                         }
                         _ => {}
@@ -1961,6 +2029,1149 @@ fn live_recovery_reconciles_open_chase_partial_fill_at_tight_exposure_and_halts_
                     .contains("missing authoritative price"),
                 "expected missing authoritative price error, got {:?}",
                 nopx_rec.last_error
+            );
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn mock_live_chase_cancel_before_late_fill_waits_and_submits_exact_remaining() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mock-live-cancel-before-fill.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let host = LiveNodeHost::build(
+            &registry,
+            LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-MOCK-CBF"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    base_url_http: Some(format!("http://{http_addr}")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..VenueLiveOptions::default()
+                },
+                credentials: Some(test_credentials()),
+                intent_db_path: Some(db_path),
+                preopened_intent_db: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                defer_risk_limit_commit: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            },
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open");
+
+            let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let initial_quote = QuoteTick::new(
+                btc_id,
+                Price::from("50000.0"),
+                Price::from("50002.0"),
+                Quantity::from("5.0000"),
+                Quantity::from("5.0000"),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+            );
+            ctx.cache.borrow_mut().add_quote(initial_quote).unwrap();
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+
+            let chase_cmd = parse_command("chase buy 0.010 to 50050 for BTC").unwrap();
+            let res = ctx
+                .execute_manual_command(&chase_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let parent_id = summary.parent_id.clone();
+
+            timeout(Duration::from_secs(5), async {
+                while state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("Child 0 did not rest on mock venue");
+
+            // Deliver `orderUpdates(canceled, leaves=0.006, orig=0.010)` 150ms BEFORE `userEvents(fills: 0.004)`!
+            *state.mid_cancel_partial_fill_qty.lock().unwrap() = Some(dec("0.004"));
+            *state.cancel_before_fill_delay_ms.lock().unwrap() = Some(150);
+            *state.current_bid_ask.lock().unwrap() = ("50020.0".into(), "50022.0".into());
+
+            let moved_quote = QuoteTick::new(
+                btc_id,
+                Price::from("50020.0"),
+                Price::from("50022.0"),
+                Quantity::from("5.0000"),
+                Quantity::from("5.0000"),
+                UnixNanos::from(1_700_000_001_000_000_000u64),
+                UnixNanos::from(1_700_000_001_000_000_000u64),
+            );
+            ctx.cache.borrow_mut().add_quote(moved_quote).unwrap();
+            msgbus::publish_quote(get_quotes_topic(btc_id), &moved_quote);
+
+            // Wait for the late fill (150ms) to arrive, release the parked cancel, and emit Child 1 at 50020.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let ready = {
+                        let open = state.open_orders.lock().unwrap();
+                        open.len() == 1 && dec(&open[0].limit_px) == dec("50020")
+                    };
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("replacement Child 1 did not rest at 50020 after late fill");
+
+            {
+                let open = state.open_orders.lock().unwrap();
+                assert_eq!(open.len(), 1);
+                assert_eq!(
+                    dec(&open[0].sz),
+                    dec("0.006"),
+                    "replacement qty must be exact remaining 0.006, never over-ordered 0.010"
+                );
+            }
+
+            // Confirm across ALL recorded order submissions that exactly 2 orders were sent:
+            // Child 0 (0.010 @ 50000) and Child 1 (0.006 @ 50020) — NEVER a 0.010 replacement!
+            let submitted_sizes: Vec<Decimal> = state
+                .received_actions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .flat_map(|a| a["orders"].as_array().cloned().unwrap_or_default())
+                .map(|o| dec(o["s"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                submitted_sizes,
+                vec![dec("0.010"), dec("0.006")],
+                "expected exact [0.010, 0.006] order submissions, got {submitted_sizes:?}"
+            );
+
+            let _ = mgr.cancel_parent(&parent_id).await.unwrap();
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    });
+}
+
+#[test]
+fn mock_live_market_buy_smart_order_respects_admitted_budget_price_cap_after_quote_jump() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mock-live-cap.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let host = LiveNodeHost::build(
+            &registry,
+            LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-MOCK-CAP"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    base_url_http: Some(format!("http://{http_addr}")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..VenueLiveOptions::default()
+                },
+                credentials: Some(test_credentials()),
+                intent_db_path: Some(db_path),
+                preopened_intent_db: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                defer_risk_limit_commit: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            },
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open");
+
+            let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let btc_inst = ctx.cache.borrow().instrument(&btc_id).unwrap().clone();
+            let initial_quote = QuoteTick::new(
+                btc_id,
+                Price::from("50000.0"),
+                Price::from("50002.0"),
+                Quantity::from("5.0000"),
+                Quantity::from("5.0000"),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+            );
+            ctx.cache.borrow_mut().add_quote(initial_quote).unwrap();
+
+            let (_, cap_params, _) = velo_engine::smart_order_planner::build_child_order(
+                ctx.trader_id,
+                nautilus_model::identifiers::StrategyId::from("VELO-MANUAL-001"),
+                &btc_inst,
+                &smart_orders::SmartOrderAction::SubmitChild {
+                    client_order_id: "VELO-ALGO-CAP-PROBE".into(),
+                    side: nautilus_model::enums::OrderSide::Buy,
+                    qty: dec("0.002"),
+                    order_type: smart_orders::ChildOrderType::Market,
+                    reduce_only: false,
+                },
+                Some(initial_quote),
+                UnixNanos::from(1_700_000_000_000_000_000u64),
+            )
+            .unwrap();
+            let expected_cap = dec(cap_params
+                .as_ref()
+                .unwrap()
+                .get("velo_order_limit_price_cap")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("VELO-ALGO-CAP-PROBE")
+                .unwrap()
+                .as_str()
+                .unwrap());
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.set_test_clock_ms(Some(100_000));
+            mgr.attach_context(&ctx);
+
+            // Submit 2-slice market-buy LocalTwap over 2s (slice 0 at 100_000, slice 1 at 101_000).
+            let twap_cmd = parse_command("twap buy 0.004 into 2 over 2 for BTC").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let parent_id = summary.parent_id.clone();
+
+            // Wait for slice 0 to fill cleanly.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == parent_id)
+                        .unwrap();
+                    if p.filled_qty == dec("0.002") && p.active_child_id.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("slice 0 did not fill");
+
+            // Jump the venue quote in Cache to 58000 / 58002 (WITHOUT publishing via msgbus) so
+            // slice 1 is planned at the admitted 50002 quote while HyperliquidExecutionClient
+            // reads the jumped 58002 quote from Cache and MUST clamp `limit_px` to `budget_px`!
+            let jumped_quote = QuoteTick::new(
+                btc_id,
+                Price::from("58000.0"),
+                Price::from("58002.0"),
+                Quantity::from("5.0000"),
+                Quantity::from("5.0000"),
+                UnixNanos::from(1_700_000_001_000_000_000u64),
+                UnixNanos::from(1_700_000_001_000_000_000u64),
+            );
+            ctx.cache.borrow_mut().add_quote(jumped_quote).unwrap();
+
+            mgr.set_test_clock_ms(Some(101_000));
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == parent_id)
+                        .unwrap();
+                    if p.status == "completed" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("slice 1 did not complete");
+
+            let order_prices: Vec<Decimal> = state
+                .received_actions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+                .flat_map(|a| a["orders"].as_array().cloned().unwrap_or_default())
+                .map(|o| dec(o["p"].as_str().unwrap()))
+                .collect();
+            assert_eq!(order_prices.len(), 2, "expected 2 outbound market orders");
+            let slice1_px = order_prices[1];
+            assert!(
+                slice1_px <= expected_cap && slice1_px < dec("51000"),
+                "outbound slice 1 limit_px ({slice1_px}) must respect admitted budget_px cap ({expected_cap}) despite Cache quote jump to 58002"
+            );
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    });
+}
+
+#[test]
+fn mock_live_standalone_chase_subscribes_upstream_quotes_and_repegs_from_ws_bbo() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mock-live-bbo-sub.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let host = LiveNodeHost::build(
+            &registry,
+            LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-MOCK-BBO"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    base_url_http: Some(format!("http://{http_addr}")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..VenueLiveOptions::default()
+                },
+                credentials: Some(test_credentials()),
+                intent_db_path: Some(db_path),
+                preopened_intent_db: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                defer_risk_limit_commit: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            },
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open");
+
+            // Notice: ZERO manual `cache.add_quote` or `msgbus::publish_quote`!
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+
+            let chase_cmd = parse_command("chase buy 0.010 to 50050 for BTC").unwrap();
+            let res = ctx
+                .execute_manual_command(&chase_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let parent_id = summary.parent_id.clone();
+
+            // 1. Assert upstream WS `bbo` subscription was requested by VeloManualDesk / DataEngine!
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let has_bbo_sub =
+                        state
+                            .received_subscriptions
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|s| {
+                                s.get("type").and_then(Value::as_str) == Some("bbo")
+                                    && s.get("coin").and_then(Value::as_str) == Some("BTC")
+                            });
+                    let has_open = !state.open_orders.lock().unwrap().is_empty();
+                    if has_bbo_sub && has_open {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("standalone Live Chase did not subscribe upstream WS bbo quotes");
+
+            // Give the WS subscription ack a brief moment to settle, then push WS BBO update!
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            state.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_002_000);
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let repegged = {
+                        let open = state.open_orders.lock().unwrap();
+                        open.len() == 1 && dec(&open[0].limit_px) == dec("50020")
+                    };
+                    if repegged {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("standalone Live Chase did not re-peg from upstream WS BBO update");
+
+            // 2. Verify recovery also re-subscribes upstream quotes on a fresh SmartOrderManager!
+            mgr.detach_context();
+            state.received_subscriptions.lock().unwrap().clear();
+
+            let mgr2 = Rc::new(SmartOrderManager::new());
+            mgr2.attach_context(&ctx);
+            mgr2.recover_from_db().await.unwrap();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let has_bbo_sub =
+                        state
+                            .received_subscriptions
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|s| {
+                                s.get("type").and_then(Value::as_str) == Some("bbo")
+                                    && s.get("coin").and_then(Value::as_str) == Some("BTC")
+                            });
+                    if has_bbo_sub {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("recovered Live Chase did not re-subscribe upstream WS bbo quotes");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            state.push_bbo("BTC", "50030.0", "50032.0", 1_700_000_003_000);
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let repegged = {
+                        let open = state.open_orders.lock().unwrap();
+                        open.len() == 1 && dec(&open[0].limit_px) == dec("50030")
+                    };
+                    if repegged {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("recovered Live Chase did not re-peg from upstream WS BBO update");
+
+            let _ = mgr2.cancel_parent(&parent_id).await.unwrap();
+            mgr2.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    });
+}
+
+#[test]
+fn live_recovery_reconciles_closed_twap_slice_0_and_submits_rescheduled_slice_1() {
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::{
+        enums::{LiquiditySide, OrderSide, OrderType, TimeInForce},
+        events::{OrderAccepted, OrderEventAny, OrderFilled},
+        identifiers::{ClientOrderId, PositionId, StrategyId, TradeId, VenueOrderId},
+        orders::{MarketOrder, OrderAny},
+    };
+
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("recovery-closed-slice0.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        // Seed 3-slice LocalTwap (0.009 total over 30s -> slices at 100k, 110k, 120k; deadline 130k)
+        // with slice 0 (0.003) still recorded as active in SQLite.
+        let slice0_cid_str = {
+            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let mut twap = smart_orders::SmartOrderParent::new_local_twap(
+                smart_orders::SmartOrderParams {
+                    parent_id: "ALGO-REC-SLICE0".into(),
+                    account_id: account_id.to_string(),
+                    instrument_id: btc_id.to_string(),
+                    side: OrderSide::Buy,
+                    reduce_only: false,
+                    total_qty: dec("0.009"),
+                    size_increment: dec("0.001"),
+                    price_increment: dec("1"),
+                    deadline_ms: Some(130_000),
+                    price_bound: None,
+                    owner_epoch: db.owner_epoch(),
+                    run_epoch: 1,
+                    seed: 5,
+                    now_ms: 100_000,
+                },
+                3,
+                30_000,
+            )
+            .unwrap();
+            let a0 = twap.on_tick(100_000, None);
+            assert_eq!(a0.len(), 1);
+            let cid0 = twap.active_child_id.clone().unwrap();
+            db.upsert_smart_order_parent(
+                &velo_engine::smart_order_planner::parent_to_persisted(&twap).unwrap(),
+            )
+            .unwrap();
+            cid0
+        };
+
+        let host = LiveNodeHost::build_offline_live_for_test(
+            &registry,
+            TraderId::from("TRADER-REC-S0"),
+            venue,
+            account_id,
+            true,
+            Some(&db_path),
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().quote(&btc_id).is_none() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Seed Cache with slice 0 ALREADY CLOSED & FILLED (0.003).
+            let cid0 = ClientOrderId::from(slice0_cid_str.as_str());
+            let mut order0 = OrderAny::Market(MarketOrder::new(
+                ctx.trader_id,
+                StrategyId::from("VELO-MANUAL-001"),
+                btc_id,
+                cid0,
+                OrderSide::Buy,
+                Quantity::from("0.00300"),
+                TimeInForce::Ioc,
+                UUID4::new(),
+                UnixNanos::from(10u64),
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+            order0
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    ctx.trader_id,
+                    StrategyId::from("VELO-MANUAL-001"),
+                    btc_id,
+                    cid0,
+                    VenueOrderId::from("V-SLICE0"),
+                    account_id,
+                    UUID4::new(),
+                    UnixNanos::from(11u64),
+                    UnixNanos::from(11u64),
+                    false,
+                )))
+                .unwrap();
+            order0
+                .apply(OrderEventAny::Filled(OrderFilled::new(
+                    ctx.trader_id,
+                    StrategyId::from("VELO-MANUAL-001"),
+                    btc_id,
+                    cid0,
+                    VenueOrderId::from("V-SLICE0"),
+                    account_id,
+                    TradeId::from("T-SLICE0"),
+                    OrderSide::Buy,
+                    OrderType::Market,
+                    Quantity::from("0.00300"),
+                    Price::from("50000.0"),
+                    Currency::USDC(),
+                    LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(12u64),
+                    UnixNanos::from(12u64),
+                    false,
+                    Some(PositionId::from("POS-S0")),
+                    Some(Money::new(0.0, Currency::USDC())),
+                    None,
+                )))
+                .unwrap();
+            ctx.cache
+                .borrow_mut()
+                .add_order(order0, None, None, false)
+                .unwrap();
+
+            // Restart at t=115_000 (AFTER slice 1 was due at 110_000, BEFORE deadline 130_000)!
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.set_test_clock_ms(Some(115_000));
+            mgr.attach_context(&ctx);
+            mgr.recover_from_db().await.unwrap();
+
+            // Slice 1 MUST NOT be stranded unsent — it must actually submit into Cache and fill!
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == "ALGO-REC-SLICE0")
+                        .unwrap();
+                    if p.filled_qty == dec("0.006") && p.active_child_id.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("rescheduled slice 1 was stranded unsent instead of submitting into Cache");
+
+            let cache_orders = ctx
+                .cache
+                .borrow()
+                .orders(None, Some(&btc_id), None, None, None)
+                .len();
+            assert_eq!(
+                cache_orders, 2,
+                "expected slice 0 + actually submitted slice 1 in Cache, got {cache_orders}"
+            );
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn mock_live_recovery_redrives_persisted_canceling_and_clears_stale_active_cancel_flag() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mock-live-redrive-cancel.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let host = LiveNodeHost::build(
+            &registry,
+            LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-MOCK-REDRIVE"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    base_url_http: Some(format!("http://{http_addr}")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..VenueLiveOptions::default()
+                },
+                credentials: Some(test_credentials()),
+                intent_db_path: Some(db_path),
+                preopened_intent_db: None,
+                max_order_notional: None,
+                max_market_exposure: None,
+                clear_risk_limits: false,
+                defer_risk_limit_commit: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            },
+        )
+        .unwrap();
+
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open");
+
+            let db = ctx.intent_db.as_ref().unwrap().clone();
+
+            // --- Case 1: Crash with `Canceling` + `awaiting_cancel_confirm = true` & open child ---
+            let mgr1 = Rc::new(SmartOrderManager::new());
+            mgr1.attach_context(&ctx);
+
+            let cmd1 = parse_command("chase buy 0.010 to 40000 for BTC").unwrap();
+            let res1 = ctx
+                .execute_manual_command(&cmd1, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(s1)) = res1.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let pid1 = s1.parent_id.clone();
+
+            timeout(Duration::from_secs(5), async {
+                while state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("Case 1 child did not rest on mock venue");
+
+            // Simulate process crash after persisting `Canceling` + `awaiting_cancel_confirm = true`.
+            mgr1.detach_context();
+            {
+                let rows = db.load_active_smart_order_parents().unwrap();
+                let row = rows.into_iter().find(|r| r.parent_id == pid1).unwrap();
+                let mut parent: smart_orders::SmartOrderParent =
+                    serde_json::from_str(&row.state_json).unwrap();
+                parent.status = smart_orders::SmartOrderStatus::Canceling;
+                parent.cancel_target_status = Some(smart_orders::SmartOrderStatus::Canceled);
+                parent.awaiting_cancel_confirm = true;
+                db.upsert_smart_order_parent(
+                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
+                )
+                .unwrap();
+            }
+
+            let mgr2 = Rc::new(SmartOrderManager::new());
+            mgr2.attach_context(&ctx);
+            mgr2.recover_from_db().await.unwrap();
+
+            // Recovery MUST actively re-drive `CancelChild` and transition cleanly to `canceled`!
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let done = mgr2
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .any(|a| a.parent_id == pid1 && a.status == "canceled");
+                    if done && state.open_orders.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("recovery did not re-drive persisted Canceling to terminal Canceled");
+
+            // --- Case 2: Crash with `Active` Chase + stale `awaiting_cancel_confirm = true` ---
+            let cmd2 = parse_command("chase buy 0.010 to 50050 for BTC").unwrap();
+            let res2 = ctx
+                .execute_manual_command(&cmd2, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(s2)) = res2.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let pid2 = s2.parent_id.clone();
+
+            timeout(Duration::from_secs(5), async {
+                while state.open_orders.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("Case 2 child did not rest on mock venue");
+
+            // Simulate process crash mid-repeg (`Active` + `awaiting_cancel_confirm = true`).
+            mgr2.detach_context();
+            {
+                let rows = db.load_active_smart_order_parents().unwrap();
+                let row = rows.into_iter().find(|r| r.parent_id == pid2).unwrap();
+                let mut parent: smart_orders::SmartOrderParent =
+                    serde_json::from_str(&row.state_json).unwrap();
+                assert_eq!(parent.status, smart_orders::SmartOrderStatus::Active);
+                parent.awaiting_cancel_confirm = true;
+                db.upsert_smart_order_parent(
+                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
+                )
+                .unwrap();
+            }
+
+            let mgr3 = Rc::new(SmartOrderManager::new());
+            mgr3.attach_context(&ctx);
+            mgr3.recover_from_db().await.unwrap();
+
+            // Push quote move over WS BBO -> cleared flag allows clean re-peg to 50015!
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            state.push_bbo("BTC", "50015.0", "50017.0", 1_700_000_005_000);
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let repegged = {
+                        let open = state.open_orders.lock().unwrap();
+                        open.len() == 1 && dec(&open[0].limit_px) == dec("50015")
+                    };
+                    if repegged {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("stale awaiting_cancel_confirm blocked re-peg after recovery");
+
+            // And `cancel algo` works cleanly!
+            let canceled = mgr3.cancel_parent(&pid2).await.unwrap();
+            assert_eq!(canceled.status, "canceled");
+            assert!(state.open_orders.lock().unwrap().is_empty());
+
+            mgr3.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    });
+}
+
+#[test]
+fn live_cancel_algo_fails_closed_when_sqlite_persistence_fails() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = LocalSet::new();
+
+    local.block_on(&rt, async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cancel-persist-fail.sqlite3");
+        let registry = VenueRegistry::with_defaults();
+        let venue = Venue::from("HYPERLIQUID");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let host = LiveNodeHost::build_offline_live_for_test(
+            &registry,
+            TraderId::from("TRADER-CANCEL-PERSIST"),
+            venue,
+            account_id,
+            true,
+            Some(&db_path),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let db_path_inner = db_path.clone();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().quote(&btc_id).is_none()
+                    || ctx.risk_gate.needs_account_twap_reconcile()
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.set_test_clock_ms(Some(100_000));
+            mgr.attach_context(&ctx);
+
+            // Part A: Immediate cancel between LocalTwap slices (no active child).
+            let twap_cmd = parse_command("twap buy 0.010 into 4 over 40 for BTC").unwrap();
+            let res = ctx
+                .execute_manual_command(&twap_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder");
+            };
+            let twap_id = summary.parent_id.clone();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.parent_id == twap_id)
+                        .unwrap();
+                    if p.filled_qty == dec("0.0025") && p.active_child_id.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("slice 0 did not fill");
+
+            let reserved_before = ctx
+                .risk_gate
+                .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id);
+            assert!(reserved_before > Decimal::ZERO);
+
+            // Inject SQLite write failure on `smart_order_parents` UPDATE!
+            let raw_conn = rusqlite::Connection::open(&db_path_inner).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER inject_cancel_persist_fail
+                     BEFORE UPDATE ON smart_order_parents
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_disk_full');
+                     END;",
+                )
+                .unwrap();
+
+            let cancel_cmd = parse_command(&format!("cancel algo {twap_id}")).unwrap();
+            let err = ctx
+                .execute_manual_command(&cancel_cmd, None)
+                .await
+                .expect_err("cancel algo MUST fail closed when SQLite persistence fails");
+            assert_eq!(err.code, "algo_persist_failed");
+
+            // In-memory state and risk reservation MUST remain intact (never falsely canceled!).
+            let still_active = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.parent_id == twap_id)
+                .unwrap();
+            assert_eq!(still_active.status, "active");
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                reserved_before,
+                "failed cancel persist must NOT release parent risk reservation"
+            );
+
+            // Remove fault injection -> retry `cancel algo` succeeds cleanly and releases budget!
+            raw_conn
+                .execute_batch("DROP TRIGGER inject_cancel_persist_fail;")
+                .unwrap();
+            let ok_res = ctx.execute_manual_command(&cancel_cmd, None).await.unwrap();
+            let Some(ExchangeResult::SmartOrder(canceled)) = ok_res.exchange else {
+                panic!("expected SmartOrder cancel receipt");
+            };
+            assert_eq!(canceled.status, "canceled");
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                Decimal::ZERO
+            );
+
+            // Part B: Active-child Chase where `Canceling` persists, child cancels, and terminal
+            // `canceled` persistence fails -> `cancel algo` MUST return `algo_persist_failed`!
+            let chase_cmd = parse_command("chase buy 0.004 to 40000 for BTC").unwrap();
+            let chase_res = ctx
+                .execute_manual_command(&chase_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(chase)) = chase_res.exchange else {
+                panic!("expected SmartOrder for chase");
+            };
+            let chase_id = chase.parent_id.clone();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let has_open = ctx
+                        .cache
+                        .borrow()
+                        .orders_open(None, Some(&btc_id), None, None, None)
+                        .into_iter()
+                        .any(|o| o.client_order_id().as_str().starts_with("VELO-ALGO-"));
+                    if has_open {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("chase child did not rest open in Cache");
+
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER inject_terminal_cancel_fail
+                     BEFORE UPDATE ON smart_order_parents
+                     WHEN NEW.status = 'canceled'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_terminal_cancel_fail');
+                     END;",
+                )
+                .unwrap();
+
+            let cancel_chase = parse_command(&format!("cancel algo {chase_id}")).unwrap();
+            let term_err = ctx
+                .execute_manual_command(&cancel_chase, None)
+                .await
+                .expect_err("terminal cancel persistence failure must surface algo_persist_failed");
+            assert_eq!(term_err.code, "algo_persist_failed");
+
+            // Drop fault injection -> retrying `cancel algo` persists cleanly and returns Ok(canceled).
+            raw_conn
+                .execute_batch("DROP TRIGGER inject_terminal_cancel_fail;")
+                .unwrap();
+            let retry_res = ctx
+                .execute_manual_command(&cancel_chase, None)
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(chase_canceled)) = retry_res.exchange else {
+                panic!("expected SmartOrder on retry");
+            };
+            assert_eq!(chase_canceled.status, "canceled");
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                Decimal::ZERO
             );
 
             mgr.shutdown().await;

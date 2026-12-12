@@ -1677,3 +1677,227 @@ async fn query_open_orders_single_dex_timeout_fails_closed() {
 
     let _ = h.client.disconnect().await;
 }
+
+#[test]
+fn ws_dispatch_parks_canceled_and_expired_until_single_and_multipart_fills_arrive() {
+    use nautilus_hyperliquid::websocket::dispatch::{
+        DispatchOutcome, WsDispatchState, dispatch_order_event, dispatch_order_fill,
+    };
+    use nautilus_live::{
+        ExecutionEventEmitter,
+        execution::context::{OrderContext, OrderIdentity},
+    };
+    use nautilus_model::{
+        enums::{LiquiditySide, OrderStatus, OrderType},
+        identifiers::TradeId,
+        reports::{FillReport, OrderStatusReport},
+    };
+
+    let inst = btc_perp_instrument();
+    let inst_id = inst.id();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    for (terminal_status, parts) in [
+        (OrderStatus::Canceled, vec!["0.005"]),
+        (OrderStatus::Expired, vec!["0.005"]),
+        (OrderStatus::Canceled, vec!["0.003", "0.002"]),
+        (OrderStatus::Expired, vec!["0.003", "0.002"]),
+    ] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut emitter = ExecutionEventEmitter::new(
+            nautilus_core::time::get_atomic_clock_realtime(),
+            TraderId::from("TRADER-001"),
+            account_id,
+            AccountType::Margin,
+            None,
+        );
+        emitter.set_sender(tx);
+
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::from(format!("O-CBF-{terminal_status:?}-{}", parts.len()));
+        let voi = VenueOrderId::from("55001");
+        let context = OrderContext {
+            identity: OrderIdentity {
+                client_order_id: cid,
+                instrument_id: inst_id,
+                strategy_id: StrategyId::from("VELO-MANUAL-001"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+            },
+            quantity: Quantity::from("0.010"),
+            price: Some(Price::from("50000.00")),
+            trigger_price: None,
+            trigger_type: None,
+            time_in_force: TimeInForce::Gtc,
+            is_post_only: false,
+            is_reduce_only: false,
+            is_quote_quantity: false,
+        };
+        state.register_context(context);
+        state.insert_accepted(cid);
+
+        // Terminal Canceled / Expired report with filled_qty = 0.005 arrives BEFORE userFills!
+        let mut terminal = OrderStatusReport::new(
+            account_id,
+            inst_id,
+            Some(cid),
+            voi,
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            terminal_status,
+            Quantity::from("0.010"),
+            Quantity::from("0.005"),
+            UnixNanos::from(10),
+            UnixNanos::from(10),
+            UnixNanos::from(10),
+            None,
+        );
+        terminal.price = Some(Price::from("50000.00"));
+
+        assert_eq!(
+            dispatch_order_event(&terminal, &state, &emitter, UnixNanos::from(10)),
+            DispatchOutcome::Skip,
+            "terminal report with unreported fills must be parked before closing"
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(state.drain_released_cancels().is_empty());
+        assert!(state.lookup_context(&cid).is_some());
+
+        // Deliver single or multi-part late fills totaling 0.005.
+        for (idx, part) in parts.iter().enumerate() {
+            let qty = Quantity::from(*part);
+            let fill = FillReport::new(
+                account_id,
+                inst_id,
+                voi,
+                TradeId::from(format!("T-{terminal_status:?}-{idx}")),
+                OrderSide::Buy,
+                qty,
+                Price::from("50000.00"),
+                Money::new(0.0, Currency::USDC()),
+                LiquiditySide::Maker,
+                Some(cid),
+                None,
+                UnixNanos::from(20 + idx as u64),
+                UnixNanos::from(20 + idx as u64),
+                None,
+            );
+            assert_eq!(
+                dispatch_order_fill(&fill, &state, &emitter, UnixNanos::from(20 + idx as u64)),
+                DispatchOutcome::Tracked
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Filled(f)) if f.last_qty == qty
+            ));
+            if idx + 1 < parts.len() {
+                assert!(
+                    state.drain_released_cancels().is_empty(),
+                    "terminal report must remain parked until all partial fills arrive"
+                );
+            }
+        }
+
+        // Now the parked terminal report is released with its original Canceled/Expired status!
+        let released = state.drain_released_cancels();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].order_status, terminal_status);
+        assert_eq!(
+            dispatch_order_event(&released[0], &state, &emitter, UnixNanos::from(30)),
+            DispatchOutcome::Tracked
+        );
+        let term_ev = rx.try_recv().unwrap();
+        match terminal_status {
+            OrderStatus::Canceled => assert!(matches!(
+                term_ev,
+                ExecutionEvent::Order(OrderEventAny::Canceled(c)) if c.client_order_id == cid
+            )),
+            OrderStatus::Expired => assert!(matches!(
+                term_ev,
+                ExecutionEvent::Order(OrderEventAny::Expired(e)) if e.client_order_id == cid
+            )),
+            other => panic!("unexpected status {other:?}"),
+        }
+        assert!(state.lookup_context(&cid).is_none());
+    }
+
+    // Also verify a full terminal fill clears any parked terminal report without releasing a cancel!
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut emitter = ExecutionEventEmitter::new(
+        nautilus_core::time::get_atomic_clock_realtime(),
+        TraderId::from("TRADER-001"),
+        account_id,
+        AccountType::Margin,
+        None,
+    );
+    emitter.set_sender(tx);
+    let state = WsDispatchState::new();
+    let cid = ClientOrderId::from("O-CBF-FULL-FILL");
+    let voi = VenueOrderId::from("55002");
+    state.register_context(OrderContext {
+        identity: OrderIdentity {
+            client_order_id: cid,
+            instrument_id: inst_id,
+            strategy_id: StrategyId::from("VELO-MANUAL-001"),
+            order_side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+        },
+        quantity: Quantity::from("0.010"),
+        price: Some(Price::from("50000.00")),
+        trigger_price: None,
+        trigger_type: None,
+        time_in_force: TimeInForce::Gtc,
+        is_post_only: false,
+        is_reduce_only: false,
+        is_quote_quantity: false,
+    });
+    state.insert_accepted(cid);
+
+    let terminal = OrderStatusReport::new(
+        account_id,
+        inst_id,
+        Some(cid),
+        voi,
+        Some(OrderSide::Buy),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Canceled,
+        Quantity::from("0.010"),
+        Quantity::from("0.010"),
+        UnixNanos::from(10),
+        UnixNanos::from(10),
+        UnixNanos::from(10),
+        None,
+    );
+    assert_eq!(
+        dispatch_order_event(&terminal, &state, &emitter, UnixNanos::from(10)),
+        DispatchOutcome::Skip
+    );
+    let full_fill = FillReport::new(
+        account_id,
+        inst_id,
+        voi,
+        TradeId::from("T-FULL-55002"),
+        OrderSide::Buy,
+        Quantity::from("0.010"),
+        Price::from("50000.00"),
+        Money::new(0.0, Currency::USDC()),
+        LiquiditySide::Maker,
+        Some(cid),
+        None,
+        UnixNanos::from(20),
+        UnixNanos::from(20),
+        None,
+    );
+    assert_eq!(
+        dispatch_order_fill(&full_fill, &state, &emitter, UnixNanos::from(20)),
+        DispatchOutcome::Tracked
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ExecutionEvent::Order(OrderEventAny::Filled(f)) if f.last_qty == Quantity::from("0.010")
+    ));
+    assert!(state.drain_released_cancels().is_empty());
+    assert!(state.lookup_context(&cid).is_none());
+}
