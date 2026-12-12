@@ -107,7 +107,7 @@ mod windows_ctrl_c {
     use windows_sys::{
         Win32::System::{
             Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler},
-            Threading::CREATE_NEW_CONSOLE,
+            Threading::CREATE_NO_WINDOW,
         },
         core::BOOL,
     };
@@ -151,7 +151,7 @@ mod windows_ctrl_c {
                 .env("VELO_TEST_STDOUT_FILE", &stdout_file)
                 .env("VELO_TEST_STDERR_FILE", &stderr_file)
                 .env("VELO_TEST_EXIT_FILE", &exit_file)
-                .creation_flags(CREATE_NEW_CONSOLE)
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -207,7 +207,7 @@ mod windows_ctrl_c {
         let exit_file = PathBuf::from(env::var_os("VELO_TEST_EXIT_FILE").unwrap());
 
         // Clear any inherited `SetConsoleCtrlHandler(None, 1)` ignore attribute (which Windows
-        // inherits even across `CREATE_NEW_CONSOLE`) before installing our non-inherited custom
+        // inherits even across `CREATE_NO_WINDOW`) before installing our non-inherited custom
         // handler and spawning descendants.
         let cleared = unsafe { SetConsoleCtrlHandler(None, 0) };
         assert_ne!(
@@ -327,7 +327,7 @@ mod windows_ctrl_c {
                 "--ignored",
                 "--nocapture",
             ])
-            .creation_flags(CREATE_NEW_CONSOLE)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

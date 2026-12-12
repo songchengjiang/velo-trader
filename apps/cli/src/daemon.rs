@@ -1678,7 +1678,7 @@ fn detach_child(command: &mut Command) {
         System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
     };
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
     // Prevent the detached velod child from inheriting velo's own caller-owned stdio pipes
@@ -1694,8 +1694,10 @@ fn detach_child(command: &mut Command) {
     }
 
     // Spawn suspended at instruction 0 so the child is assigned to our Windows Job Object before
-    // any user code runs or any descendant process can be spawned.
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_SUSPENDED);
+    // any user code runs or any descendant process can be spawned. Use `CREATE_NO_WINDOW` (not
+    // `DETACHED_PROCESS`) so the daemon gets a hidden console session and never causes Windows to
+    // pop up a visible console window for itself or console children.
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_SUSPENDED);
 }
 
 fn resolve_velod_binary() -> io::Result<PathBuf> {
