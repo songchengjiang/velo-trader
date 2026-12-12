@@ -88,3 +88,216 @@ fn backtest_and_bt_passthrough_preserve_full_exit_code() {
         );
     }
 }
+
+#[cfg(windows)]
+mod windows_ctrl_c {
+    use std::{
+        env,
+        fs::{self, File},
+        io::{self, Write},
+        os::windows::process::CommandExt,
+        path::PathBuf,
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use serde_json::Value;
+    use windows_sys::{
+        Win32::System::{
+            Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler},
+            Threading::CREATE_NEW_CONSOLE,
+        },
+        core::BOOL,
+    };
+
+    const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
+    static FAKE_RUNNER_GOT_CTRL_C: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn driver_ignore_ctrl_c(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
+    }
+
+    unsafe extern "system" fn fake_runner_ctrl_c(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT {
+            FAKE_RUNNER_GOT_CTRL_C.store(true, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn backtest_and_bt_ctrl_c_preserves_runner_exit_code() {
+        let current_exe = env::current_exe().unwrap();
+        for (alias, expected_code) in [("backtest", 1), ("bt", 1), ("bt", 73)] {
+            let temp = tempfile::tempdir().unwrap();
+            let ready_file = temp.path().join("ready");
+            let stdout_file = temp.path().join("stdout.json");
+            let stderr_file = temp.path().join("stderr.log");
+            let exit_file = temp.path().join("exit_code.txt");
+
+            let driver_out = Command::new(&current_exe)
+                .args([
+                    "--exact",
+                    "windows_ctrl_c::ctrl_c_console_driver",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("VELO_TEST_ALIAS", alias)
+                .env("VELO_TEST_EXPECTED_EXIT", expected_code.to_string())
+                .env("VELO_TEST_READY_FILE", &ready_file)
+                .env("VELO_TEST_STDOUT_FILE", &stdout_file)
+                .env("VELO_TEST_STDERR_FILE", &stderr_file)
+                .env("VELO_TEST_EXIT_FILE", &exit_file)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+
+            assert!(
+                driver_out.status.success(),
+                "console driver failed for `{alias} run`: status={:?}\nstdout={}\nstderr={}",
+                driver_out.status,
+                String::from_utf8_lossy(&driver_out.stdout),
+                String::from_utf8_lossy(&driver_out.stderr),
+            );
+
+            let recorded_code: i32 = fs::read_to_string(&exit_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let stdout = fs::read_to_string(&stdout_file).unwrap();
+            let stderr = fs::read_to_string(&stderr_file).unwrap();
+            assert_ne!(
+                recorded_code, STATUS_CONTROL_C_EXIT,
+                "velo `{alias} run` terminated with STATUS_CONTROL_C_EXIT instead of propagating runner exit code (stdout={stdout:?}, stderr={stderr:?})"
+            );
+            assert_eq!(
+                recorded_code, expected_code,
+                "velo `{alias} run` did not preserve runner exit code on Ctrl+C (stdout={stdout:?}, stderr={stderr:?})"
+            );
+
+            // `libtest` prints its `running 1 test` header before invoking the fake runner helper.
+            let json_line = stdout
+                .lines()
+                .rev()
+                .find(|line| line.trim_start().starts_with('{'))
+                .unwrap_or(&stdout);
+            let json: Value = serde_json::from_str(json_line).unwrap_or_else(|err| {
+                panic!("expected JSON line from `{alias} run` ({err}): stdout={stdout:?}, stderr={stderr:?}")
+            });
+            assert_eq!(json["status"], "failed", "{json}");
+            assert_eq!(json["summary"]["frames"], 4096, "{json}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn ctrl_c_console_driver() {
+        let alias = env::var("VELO_TEST_ALIAS").unwrap();
+        let expected_exit = env::var("VELO_TEST_EXPECTED_EXIT").unwrap();
+        let ready_file = PathBuf::from(env::var_os("VELO_TEST_READY_FILE").unwrap());
+        let stdout_file = PathBuf::from(env::var_os("VELO_TEST_STDOUT_FILE").unwrap());
+        let stderr_file = PathBuf::from(env::var_os("VELO_TEST_STDERR_FILE").unwrap());
+        let exit_file = PathBuf::from(env::var_os("VELO_TEST_EXIT_FILE").unwrap());
+
+        // Install a custom handler (not NULL/TRUE) so the child `velo` and grandchild fake runner
+        // still receive `CTRL_C_EVENT` normally in this isolated console.
+        let installed = unsafe { SetConsoleCtrlHandler(Some(driver_ignore_ctrl_c), 1) };
+        assert_ne!(installed, 0, "SetConsoleCtrlHandler failed");
+
+        let current_exe = env::current_exe().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_velo"))
+            .env("VELO_RUNNER", &current_exe)
+            .env("VELO_TEST_EXPECTED_EXIT", expected_exit)
+            .env("VELO_TEST_READY_FILE", &ready_file)
+            .args([
+                &alias,
+                "run",
+                "--exact",
+                "windows_ctrl_c::ctrl_c_fake_runner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(&stdout_file).unwrap()))
+            .stderr(Stdio::from(File::create(&stderr_file).unwrap()))
+            .spawn()
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_file.is_file() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!(
+                    "velo exited before fake runner installed Ctrl+C handler: status={status:?}"
+                );
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for fake runner readiness"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) };
+        assert_ne!(
+            sent,
+            0,
+            "GenerateConsoleCtrlEvent failed: {}",
+            io::Error::last_os_error()
+        );
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out waiting for velo `{alias} run` to exit after Ctrl+C");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let code = status.code().expect("Windows process must have exit code");
+        fs::write(&exit_file, code.to_string()).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn ctrl_c_fake_runner() {
+        let expected_exit: i32 = env::var("VELO_TEST_EXPECTED_EXIT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ready_file = PathBuf::from(env::var_os("VELO_TEST_READY_FILE").unwrap());
+
+        FAKE_RUNNER_GOT_CTRL_C.store(false, Ordering::SeqCst);
+        let installed = unsafe { SetConsoleCtrlHandler(Some(fake_runner_ctrl_c), 1) };
+        assert_ne!(installed, 0, "fake runner SetConsoleCtrlHandler failed");
+        fs::write(&ready_file, "ready").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !FAKE_RUNNER_GOT_CTRL_C.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                eprintln!("fake runner did not receive CTRL_C_EVENT within timeout");
+                let _ = io::stderr().flush();
+                std::process::exit(99);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Wait briefly before emitting JSON and exiting so we also verify `velo` waits for child
+        // teardown instead of exiting early when Ctrl+C arrives.
+        thread::sleep(Duration::from_millis(150));
+        println!(r#"{{"status":"failed","summary":{{"frames":4096}}}}"#);
+        let _ = io::stdout().flush();
+        std::process::exit(expected_exit);
+    }
+}

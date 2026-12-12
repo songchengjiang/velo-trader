@@ -114,20 +114,27 @@ fn try_backtest_passthrough(
     match args.next() {
         Some(sub) if sub == "run" => {
             let runner = resolve_velo_runner()?;
-            let status = Command::new(&runner)
+            let _ctrl_c_guard = backtest_ctrl_c_guard::Guard::install();
+            let mut child = Command::new(&runner)
                 .arg("run")
                 .args(args)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
-                .status()
+                .spawn()
                 .map_err(|err| {
                     io::Error::new(
                         err.kind(),
                         format!("failed to execute {}: {err}", runner.display()),
                     )
                 })?;
-            Ok(Some(status.code().unwrap_or(1)))
+            let status = child.wait().map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed waiting for {}: {err}", runner.display()),
+                )
+            })?;
+            Ok(Some(child_exit_code(status)))
         }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
@@ -140,6 +147,120 @@ fn try_backtest_passthrough(
                 "velo: interactive backtest mode has been removed; use `velo backtest run ...` (or `velo bt run ...`). Run `velo backtest run --help` for options."
             );
             Ok(Some(1))
+        }
+    }
+}
+
+fn child_exit_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+#[cfg(windows)]
+mod backtest_ctrl_c_guard {
+    use windows_sys::{
+        Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
+        core::BOOL,
+    };
+
+    unsafe extern "system" fn ignore_ctrl_c(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
+    }
+
+    pub(super) struct Guard {
+        installed: bool,
+    }
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            // SAFETY: `ignore_ctrl_c` matches `PHANDLER_ROUTINE` and touches no Rust state.
+            // Unlike `SetConsoleCtrlHandler(None, 1)`, a custom handler is not inherited by
+            // child processes, so `velo-runner` still receives `CTRL_C_EVENT` normally while
+            // `velo` stays alive to wait for and propagate `velo-runner`'s exit code.
+            let installed = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) } != 0;
+            Self { installed }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.installed {
+                // SAFETY: Removes the exact handler function installed by `Guard::install`.
+                unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 0) };
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod backtest_ctrl_c_guard {
+    use std::{mem::MaybeUninit, ptr};
+
+    extern "C" fn ignore_sigint(_: libc::c_int) {}
+
+    pub(super) struct Guard {
+        previous: Option<libc::sigaction>,
+    }
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            let mut previous = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: `previous` points to writable `sigaction` storage.
+            if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), previous.as_mut_ptr()) } != 0 {
+                return Self { previous: None };
+            }
+            // SAFETY: `sigaction` succeeded and initialized `previous`.
+            let previous = unsafe { previous.assume_init() };
+            if previous.sa_sigaction == libc::SIG_IGN {
+                return Self { previous: None };
+            }
+
+            // SAFETY: Zero-initializing `libc::sigaction` is valid across Unix platforms,
+            // including targets with extra platform fields such as `sa_restorer`.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: `action.sa_mask` points to valid `sigset_t` storage.
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            action.sa_flags = libc::SA_RESTART;
+            action.sa_sigaction = ignore_sigint as *const () as libc::sighandler_t;
+
+            // SAFETY: Unlike `SIG_IGN`, a caught signal handler is reset to `SIG_DFL` on
+            // `execve`, so `velo-runner` still receives `SIGINT` normally while `velo`
+            // remains alive to wait for and propagate `velo-runner`'s exit status.
+            if unsafe { libc::sigaction(libc::SIGINT, &action, ptr::null_mut()) } != 0 {
+                return Self { previous: None };
+            }
+            Self {
+                previous: Some(previous),
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous {
+                // SAFETY: `previous` was retrieved from `sigaction(SIGINT, ...)` in `install`.
+                unsafe { libc::sigaction(libc::SIGINT, &previous, ptr::null_mut()) };
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod backtest_ctrl_c_guard {
+    pub(super) struct Guard;
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            Self
         }
     }
 }

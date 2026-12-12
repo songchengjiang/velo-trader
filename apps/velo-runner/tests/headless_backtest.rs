@@ -2104,3 +2104,298 @@ export default VeloStrategy({
         "expected preserved streaming error in human summary: {human_stdout}"
     );
 }
+
+#[cfg(windows)]
+mod windows_ctrl_c_passthrough {
+    use std::{
+        env,
+        ffi::OsString,
+        fs::{self, File},
+        io,
+        os::windows::process::CommandExt,
+        path::PathBuf,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use arrow_array::{
+        Int64Array, RecordBatch,
+        builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+    };
+    use arrow_schema::{DataType, Field};
+    use parquet::arrow::ArrowWriter;
+    use serde_json::Value;
+    use velo_engine::backtest_host::BACKTEST_CHUNK_FRAMES;
+
+    use super::{cli_bin, runner_bin};
+
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CTRL_C_EVENT: u32 = 0;
+    const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
+
+    type HandlerRoutine = Option<unsafe extern "system" fn(ctrl_type: u32) -> i32>;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler_routine: HandlerRoutine, add: i32) -> i32;
+        fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
+    }
+
+    unsafe extern "system" fn driver_ignore_ctrl_c(ctrl_type: u32) -> i32 {
+        if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
+    }
+
+    fn write_chunked_l2_parquet(path: &PathBuf, start_ms: i64, chunks: usize, chunk_size: usize) {
+        let make_batch = |chunk_idx: usize| {
+            let base = chunk_idx * chunk_size;
+            let times: Vec<i64> = (0..chunk_size)
+                .map(|i| start_ms + ((base + i) as i64) * 100)
+                .collect();
+            let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+                vec![
+                    Field::new("px", DataType::Utf8, false),
+                    Field::new("sz", DataType::Utf8, false),
+                    Field::new("n", DataType::Int32, false),
+                ],
+                chunk_size * 2,
+            )));
+            for _ in 0..chunk_size {
+                for px in ["100.0", "100.5"] {
+                    let sides = levels.values();
+                    let level = sides.values();
+                    level
+                        .field_builder::<StringBuilder>(0)
+                        .unwrap()
+                        .append_value(px);
+                    level
+                        .field_builder::<StringBuilder>(1)
+                        .unwrap()
+                        .append_value("2.00000");
+                    level
+                        .field_builder::<Int32Builder>(2)
+                        .unwrap()
+                        .append_value(1);
+                    level.append(true);
+                    sides.append(true);
+                }
+                levels.append(true);
+            }
+            RecordBatch::try_from_iter([
+                ("time", std::sync::Arc::new(Int64Array::from(times)) as _),
+                ("levels", std::sync::Arc::new(levels.finish()) as _),
+            ])
+            .unwrap()
+        };
+
+        let first = make_batch(0);
+        let mut writer =
+            ArrowWriter::try_new(File::create(path).unwrap(), first.schema(), None).unwrap();
+        writer.write(&first).unwrap();
+        writer.flush().unwrap();
+        for chunk_idx in 1..chunks {
+            writer.write(&make_batch(chunk_idx)).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn windows_ctrl_c_preserves_runner_exit_code_for_backtest_and_bt() {
+        const T0: i64 = 1_704_083_260_000;
+        let chunks = 30;
+        let total_rows = BACKTEST_CHUNK_FRAMES * chunks;
+        let dir = tempfile::tempdir().unwrap();
+        let parquet = dir.path().join("ctrlc_long.parquet");
+        write_chunked_l2_parquet(&parquet, T0, chunks, BACKTEST_CHUNK_FRAMES);
+
+        // Process the first chunk at full speed so partial frames (> 0) are committed quickly even
+        // under parallel test load, then pace subsequent chunks (~512ms each) so the run stays
+        // active well past the Ctrl+C delivery window without tripping the per-callback watchdog.
+        let strat = dir.path().join("steady_slow.ts");
+        fs::write(
+            &strat,
+            format!(
+                r#"
+import {{ VeloStrategy }} from "@velo/strategy-sdk";
+
+let seen = 0;
+export default VeloStrategy({{
+  on_quote(_ctx, _q) {{
+    seen += 1;
+    if (seen > {BACKTEST_CHUNK_FRAMES} && (seen & 15) === 0) {{
+      const start = Date.now();
+      while (Date.now() - start < 4) {{}}
+    }}
+  }},
+}});
+"#
+            ),
+        )
+        .unwrap();
+
+        let from_s = T0.to_string();
+        let to_s = (T0 + (total_rows as i64) * 100 + 100).to_string();
+        let current_exe = env::current_exe().unwrap();
+
+        for mode in ["runner", "backtest", "bt"] {
+            let run_dir = dir.path().join(format!("run-{mode}"));
+            fs::create_dir(&run_dir).unwrap();
+            let stdout_file = run_dir.join("stdout.json");
+            let stderr_file = run_dir.join("stderr.log");
+            let exit_file = run_dir.join("exit_code.txt");
+
+            let driver_out = Command::new(&current_exe)
+                .args([
+                    "--exact",
+                    "windows_ctrl_c_passthrough::ctrl_c_backtest_driver",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("VELO_CTRLC_MODE", mode)
+                .env("VELO_CTRLC_PARQUET", &parquet)
+                .env("VELO_CTRLC_FROM", &from_s)
+                .env("VELO_CTRLC_TO", &to_s)
+                .env("VELO_CTRLC_STRATEGY", &strat)
+                .env("VELO_CTRLC_STDOUT", &stdout_file)
+                .env("VELO_CTRLC_STDERR", &stderr_file)
+                .env("VELO_CTRLC_EXIT", &exit_file)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+
+            assert!(
+                driver_out.status.success(),
+                "Ctrl+C console driver failed for mode `{mode}`: status={:?}\nstdout={}\nstderr={}",
+                driver_out.status,
+                String::from_utf8_lossy(&driver_out.stdout),
+                String::from_utf8_lossy(&driver_out.stderr),
+            );
+
+            let exit_code: i32 = fs::read_to_string(&exit_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let stdout = fs::read_to_string(&stdout_file).unwrap();
+            let stderr = fs::read_to_string(&stderr_file).unwrap();
+
+            assert_ne!(
+                exit_code, STATUS_CONTROL_C_EXIT,
+                "mode `{mode}` exited with STATUS_CONTROL_C_EXIT (0xC000013A): stdout={stdout:?}, stderr={stderr:?}"
+            );
+            assert_eq!(
+                exit_code, 1,
+                "mode `{mode}` expected exit code 1 after Ctrl+C cancellation: stdout={stdout:?}, stderr={stderr:?}"
+            );
+
+            let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+                panic!("mode `{mode}` did not emit clean JSON on Ctrl+C ({err}): stdout={stdout:?}, stderr={stderr:?}")
+            });
+            assert_eq!(json["status"], "failed", "mode `{mode}` json={json}");
+            let frames = json["summary"]["frames"].as_u64().unwrap_or(0);
+            assert!(
+                frames > 0 && frames < total_rows as u64,
+                "mode `{mode}` expected partial frames (0 < frames < {total_rows}), got {frames}: {json}"
+            );
+            println!(
+                "ctrl-c verification [{mode}]: exit_code={exit_code}, status={}, frames={frames}/{total_rows}, strategy_state={}, last_error={}",
+                json["status"], json["strategies"][0]["state"], json["strategies"][0]["last_error"],
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn ctrl_c_backtest_driver() {
+        let mode = env::var("VELO_CTRLC_MODE").unwrap();
+        let parquet = PathBuf::from(env::var_os("VELO_CTRLC_PARQUET").unwrap());
+        let from_s = env::var("VELO_CTRLC_FROM").unwrap();
+        let to_s = env::var("VELO_CTRLC_TO").unwrap();
+        let strat = PathBuf::from(env::var_os("VELO_CTRLC_STRATEGY").unwrap());
+        let stdout_file = PathBuf::from(env::var_os("VELO_CTRLC_STDOUT").unwrap());
+        let stderr_file = PathBuf::from(env::var_os("VELO_CTRLC_STDERR").unwrap());
+        let exit_file = PathBuf::from(env::var_os("VELO_CTRLC_EXIT").unwrap());
+
+        // Custom handler keeps this driver alive during GenerateConsoleCtrlEvent without being
+        // inherited by the spawned child process.
+        let installed = unsafe { SetConsoleCtrlHandler(Some(driver_ignore_ctrl_c), 1) };
+        assert_ne!(installed, 0, "SetConsoleCtrlHandler failed");
+
+        let mut cmd = match mode.as_str() {
+            "runner" => {
+                let mut c = Command::new(runner_bin());
+                c.arg("run");
+                c
+            }
+            "backtest" | "bt" => {
+                let mut c = Command::new(cli_bin());
+                c.env("VELO_RUNNER", runner_bin());
+                c.args([mode.as_str(), "run"]);
+                c
+            }
+            other => panic!("unexpected mode: {other}"),
+        };
+
+        let backtest_args: [OsString; 9] = [
+            "--parquet".into(),
+            parquet.into_os_string(),
+            "--from".into(),
+            from_s.into(),
+            "--to".into(),
+            to_s.into(),
+            "--strategy".into(),
+            strat.into_os_string(),
+            "--json".into(),
+        ];
+
+        let mut child = cmd
+            .args(backtest_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(&stdout_file).unwrap()))
+            .stderr(Stdio::from(File::create(&stderr_file).unwrap()))
+            .spawn()
+            .unwrap();
+
+        // Let the backtest initialize V8, install Tokio's Ctrl+C handler, and complete at least
+        // one chunk before delivering CTRL_C_EVENT (with headroom for parallel test CPU load).
+        let cancel_at = Instant::now() + Duration::from_millis(4000);
+        while Instant::now() < cancel_at {
+            if let Some(status) = child.try_wait().unwrap() {
+                let stdout = fs::read_to_string(&stdout_file).unwrap_or_default();
+                let stderr = fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!(
+                    "mode `{mode}` exited before Ctrl+C was sent: status={status:?}\nstdout={stdout}\nstderr={stderr}"
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) };
+        assert_ne!(
+            sent,
+            0,
+            "GenerateConsoleCtrlEvent failed: {}",
+            io::Error::last_os_error()
+        );
+
+        let exit_deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out waiting for mode `{mode}` to exit after Ctrl+C");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        let code = status.code().expect("Windows process must have exit code");
+        fs::write(&exit_file, code.to_string()).unwrap();
+    }
+}
