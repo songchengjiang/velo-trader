@@ -1256,6 +1256,17 @@ mod tests {
             Options::try_parse_from(["velo", "--environment", "testnet", "nuke", "--all"]).unwrap();
         assert_eq!(options.environment, Some(Environment::Testnet));
         assert_eq!(options.command.join(" "), "nuke --all");
+        let forced = Options::try_parse_from([
+            "velo",
+            "--environment",
+            "testnet",
+            "nuke",
+            "--all",
+            "--force-close-all",
+        ])
+        .unwrap();
+        assert_eq!(forced.environment, Some(Environment::Testnet));
+        assert_eq!(forced.command.join(" "), "nuke --all --force-close-all");
         let clear = Options::try_parse_from(["velo", "use", "--clear"]).unwrap();
         assert_eq!(clear.command.join(" "), "use --clear");
         let mainnet = Options::try_parse_from([

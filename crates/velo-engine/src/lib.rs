@@ -14,5 +14,5 @@ pub mod strategy_staging;
 
 pub use intent_db::{
     CURRENT_SCHEMA_VERSION, DbBackupReceipt, DbHealthSummary, DbRestoreReceipt, IntentDbError,
-    MIGRATIONS, MigrationStep, VeloIntentDatabase, migration_checksum,
+    MIGRATIONS, MigrationStep, PersistedNukeTask, VeloIntentDatabase, migration_checksum,
 };

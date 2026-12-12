@@ -1,0 +1,1787 @@
+//! Stage 06 integration test suite (`step_06`):
+//! Crash-recoverable `nuke --all`, `EmergencyStopParticipant`, external-order isolation,
+//! partial reduce-only fill handling, real subprocess crash/restart continuation, and
+//! controlled restore (`owner_epoch` / `restored_requires_reconcile`) interaction with
+//! the emergency nuke latch.
+
+use std::{
+    io::{BufRead, BufReader},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use nautilus_model::{
+    enums::TradingState,
+    identifiers::{AccountId, TraderId},
+    types::Money,
+};
+use rusqlite::{Connection, OpenFlags};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Notify,
+    time::timeout,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use velo_command::{
+    data_dir::intent_db_path_in,
+    dsl::compile as parse_command,
+    protocol::{Environment, ExchangeResult, NukeTaskState},
+};
+use velo_engine::VeloIntentDatabase;
+use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
+use velod::{
+    live_host::{LiveNodeContext, LiveNodeHost, LiveNodeHostConfig},
+    nuke_manager::{EmergencyFreezeSummary, EmergencyStopParticipant},
+};
+
+const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_ACCOUNT_ADDR: &str = "0x0000000000000000000000000000000000000001";
+
+static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_NODE_LOCK: Mutex<()> = Mutex::new(());
+
+fn next_namespace(prefix: &str) -> String {
+    format!(
+        "step06-{prefix}-{}-{}",
+        std::process::id(),
+        NEXT_NS.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn velod_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_velod"))
+}
+
+fn velo_bin() -> PathBuf {
+    let name = format!("velo{}", std::env::consts::EXE_SUFFIX);
+    let executable = std::env::var_os("VELO_TEST_CLI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| velod_bin().with_file_name(name));
+    assert!(
+        executable.is_file(),
+        "build velo-cli before running step_06 tests: expected {}",
+        executable.display()
+    );
+    executable
+}
+
+fn test_credentials() -> VenueCredentials {
+    VenueCredentials {
+        api_key: None,
+        api_secret: TEST_PRIVATE_KEY.to_owned(),
+        account_address: Some(TEST_ACCOUNT_ADDR.to_owned()),
+        vault_address: None,
+    }
+}
+
+/// Mock `EmergencyStopParticipant` verifying freeze-before-cancel ordering and reporting.
+struct MockStrategyParticipant {
+    name: &'static str,
+    active_run_ids: Vec<String>,
+    frozen_calls: AtomicUsize,
+}
+
+impl MockStrategyParticipant {
+    fn new(name: &'static str, active_run_ids: Vec<String>) -> Self {
+        Self {
+            name,
+            active_run_ids,
+            frozen_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.frozen_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl EmergencyStopParticipant for MockStrategyParticipant {
+    fn participant_name(&self) -> &'static str {
+        self.name
+    }
+
+    async fn freeze_and_cancel_pending(&self) -> EmergencyFreezeSummary {
+        self.frozen_calls.fetch_add(1, Ordering::SeqCst);
+        EmergencyFreezeSummary {
+            participant: self.name.to_owned(),
+            frozen_count: self.active_run_ids.len(),
+            canceled_pending_count: 1,
+            frozen_ids: self.active_run_ids.clone(),
+            errors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MockOpenOrder {
+    oid: u64,
+    cloid: Option<String>,
+    coin: String,
+    side: String,
+    limit_px: String,
+    sz: String,
+}
+
+struct MockVenueState {
+    next_oid: AtomicU64,
+    next_tid: AtomicU64,
+    open_orders: Mutex<Vec<MockOpenOrder>>,
+    position_szi: Mutex<Decimal>,
+    received_actions: Mutex<Vec<Value>>,
+    /// If set, canceling an order with this `cloid` (or any order when `None`) emits a
+    /// mid-cancel partial fill of the given quantity BEFORE sending the terminal cancel update.
+    mid_cancel_partial_fill_qty: Mutex<Option<Decimal>>,
+    /// If set, the next IOC order fills only this quantity and cancels the remainder.
+    partial_fill_ioc_qty: Mutex<Option<Decimal>>,
+    /// If true, holds incoming `cancel`/`cancelByCloid` actions BEFORE mutating `open_orders`
+    /// so tests can hard-kill a real `velod` subprocess mid-nuke.
+    hold_cancel_before_apply: AtomicBool,
+    cancel_arrived: Notify,
+    /// Number of upcoming `twapHistory` HTTP queries that should fail (simulating outage
+    /// during post-restore reconciliation).
+    fail_twap_history_times: AtomicU64,
+}
+
+impl MockVenueState {
+    fn new(initial_szi: Decimal) -> Arc<Self> {
+        Arc::new(Self {
+            next_oid: AtomicU64::new(91_000),
+            next_tid: AtomicU64::new(500_000),
+            open_orders: Mutex::new(Vec::new()),
+            position_szi: Mutex::new(initial_szi),
+            received_actions: Mutex::new(Vec::new()),
+            mid_cancel_partial_fill_qty: Mutex::new(None),
+            partial_fill_ioc_qty: Mutex::new(None),
+            hold_cancel_before_apply: AtomicBool::new(false),
+            cancel_arrived: Notify::new(),
+            fail_twap_history_times: AtomicU64::new(0),
+        })
+    }
+
+    fn apply_fill(&self, side: &str, qty: Decimal) {
+        let mut szi = self.position_szi.lock().unwrap();
+        if side == "B" {
+            *szi += qty;
+        } else {
+            *szi -= qty;
+        }
+    }
+
+    fn current_szi(&self) -> Decimal {
+        *self.position_szi.lock().unwrap()
+    }
+
+    fn actions(&self) -> Vec<Value> {
+        self.received_actions.lock().unwrap().clone()
+    }
+
+    fn open_order_count(&self) -> usize {
+        self.open_orders.lock().unwrap().len()
+    }
+}
+
+async fn spawn_mock_http_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(0);
+                let body_bytes = &buf[end..buf.len().min(end + content_len)];
+                let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+
+                let resp_json = match req_type {
+                    "allPerpMetas" => json!([{
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                            { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                        ]
+                    }]),
+                    "meta" => json!({
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                            { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                        ]
+                    }),
+                    "metaAndAssetCtxs" => json!([
+                        {
+                            "universe": [
+                                { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                            ]
+                        },
+                        [
+                            {
+                                "funding": "0.0001",
+                                "openInterest": "1000.0",
+                                "prevDayPx": "50000.0",
+                                "dayNtlVlm": "10000000.0",
+                                "premium": "0.0001",
+                                "oraclePx": "50000.0",
+                                "markPx": "50000.0",
+                                "midPx": "50000.0",
+                                "impactPxs": ["49999.0", "50001.0"]
+                            },
+                            {
+                                "funding": "0.0001",
+                                "openInterest": "5000.0",
+                                "prevDayPx": "3000.0",
+                                "dayNtlVlm": "5000000.0",
+                                "premium": "0.0001",
+                                "oraclePx": "3000.0",
+                                "markPx": "3000.0",
+                                "midPx": "3000.0",
+                                "impactPxs": ["2999.0", "3001.0"]
+                            }
+                        ]
+                    ]),
+                    "spotMeta" => json!({
+                        "tokens": [
+                            { "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }
+                        ],
+                        "universe": []
+                    }),
+                    "perpDexs" => json!([null]),
+                    "clearinghouseState" => {
+                        let szi = state.current_szi();
+                        let pos_val = (szi.abs() * Decimal::from(50_000)).normalize().to_string();
+                        let asset_positions = if !szi.is_zero() {
+                            json!([{
+                                "type": "oneWay",
+                                "position": {
+                                    "coin": "BTC",
+                                    "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                    "entryPx": "50000.0",
+                                    "leverage": { "type": "cross", "value": 5 },
+                                    "liquidationPx": "25000.0",
+                                    "marginUsed": "500.0",
+                                    "maxLeverage": 50,
+                                    "positionValue": pos_val,
+                                    "returnOnEquity": "0.0",
+                                    "szi": szi.normalize().to_string(),
+                                    "unrealizedPnl": "0.0"
+                                }
+                            }])
+                        } else {
+                            json!([])
+                        };
+                        json!({
+                            "assetPositions": asset_positions,
+                            "crossMaintenanceMarginUsed": "0.0",
+                            "crossMarginSummary": {
+                                "accountValue": "100000.0",
+                                "totalMarginUsed": "0.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0"
+                            },
+                            "marginSummary": {
+                                "accountValue": "100000.0",
+                                "totalMarginUsed": "0.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0"
+                            },
+                            "time": 1_700_000_000_000u64,
+                            "withdrawable": "100000.0"
+                        })
+                    }
+                    "frontendOpenOrders" | "openOrders" => {
+                        let orders = state.open_orders.lock().unwrap();
+                        let arr: Vec<Value> = orders
+                            .iter()
+                            .map(|o| {
+                                json!({
+                                    "coin": o.coin,
+                                    "side": o.side,
+                                    "limitPx": o.limit_px,
+                                    "sz": o.sz,
+                                    "oid": o.oid,
+                                    "timestamp": 1_700_000_000_000u64,
+                                    "origSz": o.sz,
+                                    "cloid": o.cloid,
+                                    "orderType": "Limit",
+                                    "tif": "Gtc",
+                                    "isTrigger": false,
+                                    "isPositionTpsl": false,
+                                    "reduceOnly": false,
+                                    "triggerPx": "0.0",
+                                    "triggerCondition": "N/A",
+                                    "children": []
+                                })
+                            })
+                            .collect();
+                        Value::Array(arr)
+                    }
+                    "spotClearinghouseState" => json!({ "balances": [] }),
+                    "userAbstraction" => json!("disabled"),
+                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
+                        json!([])
+                    }
+                    "twapHistory" => {
+                        let should_fail = state
+                            .fail_twap_history_times
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
+                            })
+                            .is_ok();
+                        if should_fail {
+                            json!({ "error": "simulated twapHistory outage" })
+                        } else {
+                            json!([])
+                        }
+                    }
+                    "l2Book" => {
+                        let coin = req_json
+                            .get("coin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("BTC");
+                        let (bid, ask) = if coin == "ETH" {
+                            ("2999.0", "3001.0")
+                        } else {
+                            ("49999.0", "50001.0")
+                        };
+                        json!({
+                            "coin": coin,
+                            "time": 1_700_000_000_000u64,
+                            "levels": [
+                                [{ "px": bid, "sz": "2.0", "n": 1 }],
+                                [{ "px": ask, "sz": "2.0", "n": 1 }]
+                            ]
+                        })
+                    }
+                    "activeAssetData" => {
+                        let coin = req_json
+                            .get("coin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("BTC");
+                        let mark_px = if coin == "ETH" { "3000.0" } else { "50000.0" };
+                        json!({
+                            "user": TEST_ACCOUNT_ADDR,
+                            "coin": coin,
+                            "leverage": { "type": "cross", "value": 5 },
+                            "maxTradeSzs": ["10.0", "10.0"],
+                            "availableToTrade": ["100000.0", "100000.0"],
+                            "markPx": mark_px
+                        })
+                    }
+                    _ => json!({}),
+                };
+
+                let body = serde_json::to_vec(&resp_json).unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_mock_ws_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else {
+                        if let Message::Ping(p) = msg {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "ping" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"channel": "pong"}).to_string().into()))
+                                .await;
+                        }
+                        "subscribe" => {
+                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                            let ack = json!({
+                                "channel": "subscriptionResponse",
+                                "data": {
+                                    "method": "subscribe",
+                                    "subscription": sub
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                        }
+                        "post" => {
+                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                            let action = val
+                                .pointer("/request/payload/action")
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            state.received_actions.lock().unwrap().push(action.clone());
+                            let action_type =
+                                action.get("type").and_then(Value::as_str).unwrap_or("");
+
+                            if matches!(action_type, "cancel" | "cancelByCloid")
+                                && state.hold_cancel_before_apply.load(Ordering::SeqCst)
+                            {
+                                state.cancel_arrived.notify_waiters();
+                                // Park without applying the cancel until the killed daemon
+                                // closes the WebSocket connection.
+                                while let Some(Ok(_)) = ws.next().await {}
+                                break;
+                            }
+
+                            let mut ws_pushes: Vec<Value> = Vec::new();
+                            let response_payload = match action_type {
+                                "order" => {
+                                    let orders = action
+                                        .get("orders")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut statuses = Vec::with_capacity(orders.len());
+                                    let mut updates = Vec::with_capacity(orders.len());
+                                    for o in &orders {
+                                        let oid = state.next_oid.fetch_add(1, Ordering::Relaxed);
+                                        let cloid = o
+                                            .get("c")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        let side_str = if o
+                                            .get("b")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true)
+                                        {
+                                            "B"
+                                        } else {
+                                            "A"
+                                        };
+                                        let limit_px = o
+                                            .get("p")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("50000.0")
+                                            .to_owned();
+                                        let sz = o
+                                            .get("s")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("0.01")
+                                            .to_owned();
+                                        let sz_dec =
+                                            Decimal::from_str_exact(&sz).unwrap_or(Decimal::ZERO);
+                                        let is_ioc =
+                                            o.pointer("/t/limit/tif").and_then(Value::as_str)
+                                                == Some("Ioc");
+
+                                        let partial_ioc_qty = if is_ioc {
+                                            state.partial_fill_ioc_qty.lock().unwrap().take()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(fill_qty) = partial_ioc_qty {
+                                            let rem_qty = (sz_dec - fill_qty).max(Decimal::ZERO);
+                                            let fill_str = fill_qty.normalize().to_string();
+                                            let rem_str = rem_qty.normalize().to_string();
+                                            let tid =
+                                                state.next_tid.fetch_add(1, Ordering::Relaxed);
+                                            let start_pos =
+                                                state.current_szi().normalize().to_string();
+                                            state.apply_fill(side_str, fill_qty);
+
+                                            let mut filled = json!({
+                                                "totalSz": fill_str,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+
+                                            let mut fill_obj = json!({
+                                                "coin": "BTC",
+                                                "px": limit_px,
+                                                "sz": fill_str,
+                                                "side": side_str,
+                                                "time": 1_700_000_000_010u64,
+                                                "startPosition": start_pos,
+                                                "dir": if side_str == "B" { "Open Long" } else { "Close Long" },
+                                                "closedPnl": "0.0",
+                                                "hash": format!("0x{tid:016x}"),
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": tid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+
+                                            let mut cancel_order_obj = json!({
+                                                "coin": "BTC",
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": rem_str,
+                                                "oid": oid,
+                                                "timestamp": 1_700_000_000_011u64,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                cancel_order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": cancel_order_obj,
+                                                "status": "canceled",
+                                                "statusTimestamp": 1_700_000_000_011u64
+                                            }));
+                                            continue;
+                                        }
+
+                                        if is_ioc {
+                                            let tid =
+                                                state.next_tid.fetch_add(1, Ordering::Relaxed);
+                                            let start_pos =
+                                                state.current_szi().normalize().to_string();
+                                            state.apply_fill(side_str, sz_dec);
+
+                                            let mut filled = json!({
+                                                "totalSz": sz,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+
+                                            let mut order_obj = json!({
+                                                "coin": "BTC",
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": "0.0",
+                                                "oid": oid,
+                                                "timestamp": 1_700_000_000_020u64,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": order_obj,
+                                                "status": "filled",
+                                                "statusTimestamp": 1_700_000_000_020u64
+                                            }));
+
+                                            let mut fill_obj = json!({
+                                                "coin": "BTC",
+                                                "px": limit_px,
+                                                "sz": sz,
+                                                "side": side_str,
+                                                "time": 1_700_000_000_020u64,
+                                                "startPosition": start_pos,
+                                                "dir": if side_str == "B" { "Open Long" } else { "Close Long" },
+                                                "closedPnl": "0.0",
+                                                "hash": format!("0x{tid:016x}"),
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": tid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                            continue;
+                                        }
+
+                                        state.open_orders.lock().unwrap().push(MockOpenOrder {
+                                            oid,
+                                            cloid: cloid.clone(),
+                                            coin: "BTC".to_owned(),
+                                            side: side_str.to_owned(),
+                                            limit_px: limit_px.clone(),
+                                            sz: sz.clone(),
+                                        });
+                                        let mut resting = json!({ "oid": oid });
+                                        if let Some(ref c) = cloid {
+                                            resting["cloid"] = json!(c);
+                                        }
+                                        statuses.push(json!({ "resting": resting }));
+
+                                        let mut order_obj = json!({
+                                            "coin": "BTC",
+                                            "side": side_str,
+                                            "limitPx": limit_px,
+                                            "sz": sz,
+                                            "oid": oid,
+                                            "timestamp": 1_700_000_000_000u64,
+                                            "origSz": sz,
+                                        });
+                                        if let Some(ref c) = cloid {
+                                            order_obj["cloid"] = json!(c);
+                                        }
+                                        updates.push(json!({
+                                            "order": order_obj,
+                                            "status": "open",
+                                            "statusTimestamp": 1_700_000_000_000u64
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "order",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                "cancel" | "cancelByCloid" => {
+                                    let mut orders = state.open_orders.lock().unwrap();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    for cancel in action["cancels"].as_array().unwrap() {
+                                        let index = orders.iter().position(|order| {
+                                            cancel["o"].as_u64() == Some(order.oid)
+                                                || order.cloid.as_deref().is_some_and(|cloid| {
+                                                    cancel["cloid"].as_str() == Some(cloid)
+                                                })
+                                        });
+                                        let Some(index) = index else {
+                                            statuses.push(json!({ "error": "order not found" }));
+                                            continue;
+                                        };
+                                        let canceled = orders.remove(index);
+                                        statuses.push(json!("success"));
+
+                                        let orig_sz_dec = Decimal::from_str_exact(&canceled.sz)
+                                            .unwrap_or(Decimal::ZERO);
+                                        let mut rem_sz_str = canceled.sz.clone();
+
+                                        // Simulate a mid-cancel partial fill arriving right before
+                                        // the terminal canceled event!
+                                        if let Some(partial_qty) =
+                                            state.mid_cancel_partial_fill_qty.lock().unwrap().take()
+                                        {
+                                            let rem =
+                                                (orig_sz_dec - partial_qty).max(Decimal::ZERO);
+                                            rem_sz_str = rem.normalize().to_string();
+                                            let tid =
+                                                state.next_tid.fetch_add(1, Ordering::Relaxed);
+                                            let start_pos =
+                                                state.current_szi().normalize().to_string();
+                                            state.apply_fill(&canceled.side, partial_qty);
+
+                                            let mut fill_obj = json!({
+                                                "coin": canceled.coin,
+                                                "px": canceled.limit_px,
+                                                "sz": partial_qty.normalize().to_string(),
+                                                "side": canceled.side,
+                                                "time": 1_700_000_000_050u64,
+                                                "startPosition": start_pos,
+                                                "dir": "Open Long",
+                                                "closedPnl": "0.0",
+                                                "hash": format!("0x{tid:016x}"),
+                                                "oid": canceled.oid,
+                                                "crossed": false,
+                                                "fee": "0.0",
+                                                "tid": tid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = canceled.cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                        }
+
+                                        updates.push(json!({
+                                            "order": {
+                                                "coin": canceled.coin,
+                                                "side": canceled.side,
+                                                "limitPx": canceled.limit_px,
+                                                "sz": rem_sz_str,
+                                                "oid": canceled.oid,
+                                                "cloid": canceled.cloid,
+                                                "origSz": canceled.sz,
+                                                "timestamp": 1_700_000_000_051u64
+                                            },
+                                            "status": "canceled",
+                                            "statusTimestamp": 1_700_000_000_051u64
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(
+                                            json!({ "channel": "orderUpdates", "data": updates }),
+                                        );
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "cancel",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                _ => json!({
+                                    "status": "ok",
+                                    "response": { "type": "default" }
+                                }),
+                            };
+
+                            let post_resp = json!({
+                                "channel": "post",
+                                "data": {
+                                    "id": req_id,
+                                    "response": {
+                                        "type": "action",
+                                        "payload": response_payload
+                                    }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(post_resp.to_string().into())).await;
+                            for push in ws_pushes {
+                                let _ = ws.send(Message::Text(push.to_string().into())).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+fn run_with_mock_venue<F, Fut>(state: Arc<MockVenueState>, db_path: PathBuf, body: F)
+where
+    F: FnOnce(LiveNodeContext, Arc<MockVenueState>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _serial = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async move {
+        let (http_addr, http_handle) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_handle) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let registry = VenueRegistry::with_defaults();
+        let venue = registry.default_venue();
+        let account_id = AccountId::from(format!("{venue}-001").as_str());
+        let cfg = LiveNodeHostConfig {
+            trader_id: TraderId::from("TRADER-STEP06"),
+            venue,
+            venue_env: VenueEnvironment::Testnet,
+            account_id,
+            credentials: Some(test_credentials()),
+            live_options: VenueLiveOptions {
+                environment: VenueEnvironment::Testnet,
+                account_id: Some(account_id),
+                connect_execution: true,
+                base_url_http: Some(format!("http://{http_addr}")),
+                base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                ..VenueLiveOptions::default()
+            },
+            intent_db_path: Some(db_path),
+            max_order_notional: None,
+            max_market_exposure: None,
+            clear_risk_limits: false,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+        };
+        let host = LiveNodeHost::build(&registry, cfg).expect("build LiveNodeHost");
+        let state_inner = Arc::clone(&state);
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(15)).await?;
+            // Wait until the startup watcher opens `recovery_gate` (post-reconciliation).
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while let Some(gate) = &ctx.recovery_gate {
+                if gate.state().ready {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for recovery_gate to open"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            body(ctx, state_inner).await;
+            Ok(())
+        })
+        .await
+        .expect("run_hosted failed");
+
+        http_handle.abort();
+        ws_handle.abort();
+    }));
+}
+
+async fn wait_for_position_qty(ctx: &LiveNodeContext, expected_abs_qty: Decimal) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let qty: Decimal = {
+            let cache = ctx.cache.borrow();
+            cache
+                .positions_open(None, None, None, None, None)
+                .into_iter()
+                .map(|p| p.quantity.as_decimal().abs())
+                .fold(Decimal::ZERO, |a, b| a + b)
+        };
+        if qty == expected_abs_qty {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Cache open position qty == {expected_abs_qty}, observed {qty}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Scenario 1: Full `nuke --all` lifecycle:
+/// - Part A: Mock venue with active strategy participant + open position `0.004` + resting
+///   order `0.006` that receives a `0.001` mid-cancel partial fill -> reconciles exact
+///   post-cancel net qty (`0.005`), closes `0.005` reduce-only, reaches `CompletedLatched`,
+///   blocks opening orders until explicit `resume`, then allows opening after `resume`.
+/// - Part B: Native simulated paper node (`LiveNodeHost::build_paper`) full `nuke --all`
+///   lifecycle with participant freeze, order cancel, position close, latch, and resume.
+#[test]
+fn scenario_1_full_nuke_lifecycle_mid_cancel_fill_and_paper_node() {
+    // Part A: Live-like node with deterministic mid-cancel partial fill reconciliation.
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("scenario1.sqlite3");
+        let state = MockVenueState::new(Decimal::ZERO);
+
+        run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+            let participant = Rc::new(MockStrategyParticipant::new(
+                "strategy_supervisor",
+                vec!["strat-run-btc-1".into()],
+            ));
+            let weak: std::rc::Weak<dyn EmergencyStopParticipant> =
+                Rc::downgrade(&participant) as std::rc::Weak<dyn EmergencyStopParticipant>;
+            ctx.register_emergency_participant(weak);
+
+            // 1. Open 0.004 BTC long (market IOC fill).
+            let open_cmd = parse_command("buy 0.004").unwrap();
+            ctx.execute_manual_command(&open_cmd, Some("BTC"))
+                .await
+                .expect("open 0.004 BTC");
+            wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+
+            // 2. Place a resting Velo limit buy 0.006 BTC @ 49000.
+            let limit_cmd = parse_command("limit buy 0.006 at 49000").unwrap();
+            ctx.execute_manual_command(&limit_cmd, Some("BTC"))
+                .await
+                .expect("resting limit buy");
+            assert_eq!(state.open_order_count(), 1);
+
+            // Configure mock venue to emit a 0.001 BTC mid-cancel partial fill right before
+            // canceling the remaining 0.005 BTC!
+            *state.mid_cancel_partial_fill_qty.lock().unwrap() = Some(Decimal::new(1, 3));
+
+            // 3. Execute `nuke --all`.
+            let nuke_cmd = parse_command("nuke --all").unwrap();
+            let nuke_res = ctx
+                .execute_manual_command(&nuke_cmd, None)
+                .await
+                .expect("nuke --all must succeed");
+            let Some(ExchangeResult::Nuke(report)) = nuke_res.exchange else {
+                panic!("expected ExchangeResult::Nuke, got {:?}", nuke_res.exchange);
+            };
+
+            assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+            assert!(report.latched);
+            assert!(!report.force_close_all);
+            assert!(report.verified_at_ms.is_some());
+            assert!(report.residual_positions.is_empty(), "{report:?}");
+            assert!(report.external_orders_untouched.is_empty(), "{report:?}");
+            assert!(report.pending_intents.is_empty(), "{report:?}");
+            assert!(report.failure_reasons.is_empty(), "{report:?}");
+
+            // Participant frozen.
+            assert_eq!(participant.call_count(), 1);
+            assert_eq!(report.frozen_participants.len(), 1);
+            assert_eq!(report.frozen_participants[0].frozen_count, 1);
+            assert_eq!(
+                report.frozen_participants[0].frozen_ids,
+                vec!["strat-run-btc-1".to_owned()]
+            );
+
+            // Canceled order + mid-cancel partial fill reconciled.
+            assert_eq!(report.canceled_orders.len(), 1, "{report:?}");
+            assert_eq!(report.canceled_orders[0].filled_qty, Decimal::new(1, 3));
+            assert!(
+                report
+                    .reconciled_fills
+                    .iter()
+                    .any(|f| f.filled_qty == Decimal::new(1, 3)),
+                "mid-cancel partial fill 0.001 must appear in reconciled_fills: {:?}",
+                report.reconciled_fills
+            );
+
+            // Reduce-only close sized to EXACT post-cancel net qty 0.005 (0.004 + 0.001)!
+            assert_eq!(report.close_attempts.len(), 1, "{report:?}");
+            assert_eq!(report.close_attempts[0].side, "SELL");
+            assert_eq!(report.close_attempts[0].requested_qty, Decimal::new(5, 3));
+            assert_eq!(report.close_attempts[0].filled_qty, Decimal::new(5, 3));
+
+            // Venue and Cache are flat with 0 open orders.
+            assert_eq!(state.current_szi(), Decimal::ZERO);
+            assert_eq!(state.open_order_count(), 0);
+            wait_for_position_qty(&ctx, Decimal::ZERO).await;
+
+            // Latch enforced: RiskEngine::Reducing, opening_gate closed, query status reflects nuke.
+            assert_eq!(
+                ctx.risk_engine.borrow().trading_state(),
+                TradingState::Reducing
+            );
+            assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+            let status = ctx.recovery_status();
+            let nuke_summary = status
+                .nuke_task
+                .expect("query status must expose nuke_task");
+            assert_eq!(nuke_summary.state, NukeTaskState::CompletedLatched);
+            assert!(nuke_summary.latched);
+
+            // Opening order MUST be rejected while latched.
+            let blocked_open = parse_command("limit buy 0.002 at 48000").unwrap();
+            let err = ctx
+                .execute_manual_command(&blocked_open, Some("BTC"))
+                .await
+                .expect_err("opening order must be rejected while nuke-latched");
+            assert_eq!(err.code, "risk_paused");
+
+            // Explicit `resume` clears latch and allows new opening orders.
+            let resume_cmd = parse_command("resume").unwrap();
+            ctx.execute_manual_command(&resume_cmd, None)
+                .await
+                .expect("explicit resume after CompletedLatched");
+            assert_eq!(
+                ctx.risk_engine.borrow().trading_state(),
+                TradingState::Active
+            );
+            assert!(ctx.opening_gate.as_ref().unwrap().state().ready);
+
+            ctx.execute_manual_command(&blocked_open, Some("BTC"))
+                .await
+                .expect("opening order must succeed after explicit resume");
+            assert_eq!(state.open_order_count(), 1);
+        });
+    }
+
+    // Part B: Simulated paper node (`LiveNodeHost::build_paper`) full `nuke --all` lifecycle.
+    {
+        let _serial = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-STEP06-PAPER"),
+                venue,
+                Money::from("100000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .expect("build paper host");
+            host.run_hosted(|ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(10)).await?;
+                let participant = Rc::new(MockStrategyParticipant::new(
+                    "strategy_supervisor",
+                    vec!["paper-strat-1".into()],
+                ));
+                let weak: std::rc::Weak<dyn EmergencyStopParticipant> =
+                    Rc::downgrade(&participant) as std::rc::Weak<dyn EmergencyStopParticipant>;
+                ctx.register_emergency_participant(weak);
+
+                // Open a paper position and place a resting paper limit order.
+                let buy_cmd = parse_command("buy 0.01").unwrap();
+                ctx.execute_manual_command(&buy_cmd, Some("BTC"))
+                    .await
+                    .expect("paper market buy");
+                wait_for_position_qty(&ctx, Decimal::new(1, 2)).await;
+
+                let resting_cmd = parse_command("limit buy 0.01 at 45000").unwrap();
+                ctx.execute_manual_command(&resting_cmd, Some("BTC"))
+                    .await
+                    .expect("paper resting limit");
+
+                let nuke_cmd = parse_command("nuke --all").unwrap();
+                let res = ctx
+                    .execute_manual_command(&nuke_cmd, None)
+                    .await
+                    .expect("paper nuke --all");
+                let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+                    panic!("expected Nuke report in paper mode");
+                };
+                assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+                assert!(report.latched);
+                assert_eq!(participant.call_count(), 1);
+                assert_eq!(report.canceled_orders.len(), 1);
+                assert_eq!(report.close_attempts.len(), 1);
+                assert_eq!(report.close_attempts[0].requested_qty, Decimal::new(1, 2));
+                assert_eq!(report.close_attempts[0].filled_qty, Decimal::new(1, 2));
+                assert!(report.residual_positions.is_empty());
+                wait_for_position_qty(&ctx, Decimal::ZERO).await;
+
+                // Opening blocked until explicit resume.
+                let err = ctx
+                    .execute_manual_command(&resting_cmd, Some("BTC"))
+                    .await
+                    .expect_err("paper opening must be blocked while latched");
+                assert_eq!(err.code, "risk_paused");
+
+                ctx.execute_manual_command(&parse_command("resume").unwrap(), None)
+                    .await
+                    .expect("paper resume");
+                ctx.execute_manual_command(&resting_cmd, Some("BTC"))
+                    .await
+                    .expect("paper opening allowed after resume");
+                Ok(())
+            })
+            .await
+            .expect("paper run_hosted");
+        }));
+    }
+}
+
+/// Scenario 2: Conservative external-order & unattributed-position isolation:
+/// - Account has 1 Velo order + 1 external order (no Velo cloid) + 0.020 BTC unattributed
+///   external position.
+/// - Default `nuke --all` cancels ONLY the Velo order (0 cancels on external, 0 blind close
+///   orders), persists `HaltedForManualReview`, and stays latched across restart without
+///   auto-closing.
+/// - Explicit `nuke --all --force-close-all` then cancels the external order, closes the
+///   position, and reaches `CompletedLatched`.
+#[test]
+fn scenario_2_conservative_external_order_isolation_and_force_close_all() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("scenario2.sqlite3");
+    let external_oid = 777_001u64;
+    let state = MockVenueState::new(Decimal::new(20, 3)); // 0.020 BTC unattributed external position
+    state.open_orders.lock().unwrap().push(MockOpenOrder {
+        oid: external_oid,
+        cloid: None,
+        coin: "BTC".into(),
+        side: "A".into(),
+        limit_px: "55000.0".into(),
+        sz: "0.015".into(),
+    });
+
+    // Session 1: Place 1 Velo order alongside the external order + unattributed position, then
+    // run conservative `nuke --all`.
+    run_with_mock_venue(
+        Arc::clone(&state),
+        db_path.clone(),
+        |ctx, state| async move {
+            let velo_limit = parse_command("limit buy 0.005 at 48000").unwrap();
+            ctx.execute_manual_command(&velo_limit, Some("BTC"))
+                .await
+                .expect("place Velo limit order");
+            assert_eq!(state.open_order_count(), 2);
+
+            let before_actions = state.actions().len();
+            let nuke_cmd = parse_command("nuke --all").unwrap();
+            let res = ctx
+                .execute_manual_command(&nuke_cmd, None)
+                .await
+                .expect("conservative nuke --all");
+            let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+                panic!("expected Nuke report");
+            };
+
+            assert_eq!(
+                report.state,
+                NukeTaskState::HaltedForManualReview,
+                "{report:?}"
+            );
+            assert!(report.latched);
+            assert!(!report.force_close_all);
+            assert!(report.verified_at_ms.is_none());
+
+            // ONLY Velo order canceled; external order untouched; ZERO blind close orders sent!
+            assert_eq!(report.canceled_orders.len(), 1, "{report:?}");
+            assert_eq!(report.external_orders_untouched.len(), 1, "{report:?}");
+            assert_eq!(
+                report.external_orders_untouched[0]
+                    .venue_order_id
+                    .as_deref(),
+                Some("777001")
+            );
+            assert!(report.close_attempts.is_empty(), "{report:?}");
+            assert_eq!(report.residual_positions.len(), 1, "{report:?}");
+            assert_eq!(report.residual_positions[0].quantity, Decimal::new(20, 3));
+            assert!(report.residual_positions[0].unattributed);
+            assert!(!report.failure_reasons.is_empty());
+
+            // Verify on wire: 0 cancels targeting external_oid, 0 order actions during nuke!
+            let nuke_actions = &state.actions()[before_actions..];
+            for act in nuke_actions {
+                let ty = act.get("type").and_then(Value::as_str).unwrap_or("");
+                assert_ne!(
+                    ty, "order",
+                    "conservative nuke MUST NOT send blind close orders: {act}"
+                );
+                if matches!(ty, "cancel" | "cancelByCloid")
+                    && let Some(cancels) = act.get("cancels").and_then(Value::as_array)
+                {
+                    for c in cancels {
+                        assert_ne!(
+                            c.get("o").and_then(Value::as_u64),
+                            Some(external_oid),
+                            "conservative nuke MUST NOT cancel external order {external_oid}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(state.open_order_count(), 1);
+            assert_eq!(state.current_szi(), Decimal::new(20, 3));
+        },
+    );
+
+    // Session 2: Restart against the SAME SQLite DB & Mock Venue -> must stay latched in
+    // `HaltedForManualReview` with ZERO auto-close orders, then clear everything via explicit
+    // `nuke --all --force-close-all`.
+    let actions_before_restart = state.actions().len();
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        // Give startup watcher a beat to run `recover_nuke_task_on_startup`.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert!(ctx.risk_gate.settings().paused);
+        assert_eq!(
+            ctx.risk_engine.borrow().trading_state(),
+            TradingState::Reducing
+        );
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(
+            state.actions().len(),
+            actions_before_restart,
+            "restart in HaltedForManualReview must NOT send blind cancel/close actions"
+        );
+        assert_eq!(state.open_order_count(), 1);
+        assert_eq!(state.current_szi(), Decimal::new(20, 3));
+
+        let status = ctx.recovery_status();
+        let summary = status
+            .nuke_task
+            .expect("query status must surface HaltedForManualReview across restart");
+        assert_eq!(summary.state, NukeTaskState::HaltedForManualReview);
+        assert!(summary.latched);
+        assert_eq!(summary.external_order_count, 1);
+        assert_eq!(summary.residual_position_count, 1);
+
+        // Opening orders remain blocked across restart.
+        let blocked = ctx
+            .execute_manual_command(&parse_command("buy 0.001").unwrap(), Some("BTC"))
+            .await
+            .expect_err("opening must stay blocked after restart");
+        assert_eq!(blocked.code, "risk_paused");
+
+        // Now run explicit `nuke --all --force-close-all`.
+        let force_cmd = parse_command("nuke --all --force-close-all").unwrap();
+        let res = ctx
+            .execute_manual_command(&force_cmd, None)
+            .await
+            .expect("force-close-all nuke");
+        let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+        assert!(report.force_close_all);
+        assert!(report.latched);
+        assert!(report.external_orders_untouched.is_empty(), "{report:?}");
+        assert!(report.residual_positions.is_empty(), "{report:?}");
+        assert_eq!(report.canceled_orders.len(), 1, "{report:?}");
+        assert_eq!(report.close_attempts.len(), 1, "{report:?}");
+        assert_eq!(report.close_attempts[0].requested_qty, Decimal::new(20, 3));
+        assert_eq!(report.close_attempts[0].filled_qty, Decimal::new(20, 3));
+
+        assert_eq!(state.open_order_count(), 0);
+        assert_eq!(state.current_szi(), Decimal::ZERO);
+        assert_eq!(
+            ctx.recovery_status().nuke_task.unwrap().state,
+            NukeTaskState::CompletedLatched
+        );
+    });
+}
+
+struct VelodChild {
+    child: Child,
+}
+
+impl VelodChild {
+    fn spawn(
+        data_dir: &Path,
+        cwd: &Path,
+        namespace: &str,
+        http_addr: SocketAddr,
+        ws_addr: SocketAddr,
+    ) -> Self {
+        let mut child = Command::new(velod_bin())
+            .args(["--environment", "testnet", "--execute"])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("VELO_DATA_DIR", data_dir)
+            .env("VELO_IPC_NAMESPACE", namespace)
+            .env("VELO_TESTNET_HTTP_URL", format!("http://{http_addr}"))
+            .env("VELO_TESTNET_WS_URL", format!("ws://{ws_addr}/ws"))
+            .env("HYPERLIQUID_TESTNET_PK", TEST_PRIVATE_KEY)
+            .env("HYPERLIQUID_ACCOUNT_ADDRESS", TEST_ACCOUNT_ADDR)
+            .spawn()
+            .expect("spawn velod subprocess");
+
+        let stdout = child.stdout.take().expect("velod stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.contains("testnet_execution_ready") {
+                    let _ = tx.send(Ok(()));
+                }
+            }
+            let _ = tx.send(Err(
+                "velod stdout closed before testnet_execution_ready".to_owned()
+            ));
+        });
+
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(())) => Self { child },
+            other => {
+                let _ = child.kill();
+                let out = child.wait_with_output().ok();
+                let stderr = out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                    .unwrap_or_default();
+                panic!("velod subprocess did not become ready ({other:?}); stderr:\n{stderr}");
+            }
+        }
+    }
+
+    fn kill_hard(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for VelodChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_velo_cli(data_dir: &Path, namespace: &str, args: &[&str]) -> std::process::Output {
+    Command::new(velo_bin())
+        .env("VELO_DATA_DIR", data_dir)
+        .env("VELO_IPC_NAMESPACE", namespace)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run velo CLI")
+}
+
+/// Scenario 3: Real `velod` subprocess crash/restart continuation:
+/// - Subprocess #1 opens a Velo position (`0.010` BTC) and places a resting Velo limit order.
+/// - Mock Venue holds the cancel reply; `nuke --all` begins and persists `paused = 1` +
+///   `nuke_tasks.state = 'canceling'` to SQLite WAL, then subprocess #1 is hard-killed (`kill()`).
+/// - Subprocess #2 restarts against the EXACT SAME SQLite DB & Mock Venue, keeps the account
+///   latched, automatically resumes and finishes the incomplete nuke task (`CompletedLatched`),
+///   continues rejecting opening orders until explicit `resume`, and allows opening after `resume`.
+#[test]
+fn scenario_3_real_subprocess_crash_restart_continuation() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let cwd = root.path().join("cwd");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let ns = next_namespace("subproc");
+    let db_path = intent_db_path_in(&data_dir, Environment::Testnet, Some(&ns)).unwrap();
+
+    let state = MockVenueState::new(Decimal::ZERO);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (http_addr, ws_addr, _handles) = rt.block_on(async {
+        let (h_addr, h_handle) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (w_addr, w_handle) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        (h_addr, w_addr, (h_handle, w_handle))
+    });
+
+    // 1. Spawn real velod subprocess #1.
+    let mut daemon1 = VelodChild::spawn(&data_dir, &cwd, &ns, http_addr, ws_addr);
+
+    // Submit a Velo market buy 0.010 BTC and a resting Velo limit buy 0.005 @ 48000 via `velo` CLI.
+    let buy_out = run_velo_cli(
+        &data_dir,
+        &ns,
+        &[
+            "--environment",
+            "testnet",
+            "--instrument",
+            "BTC",
+            "buy",
+            "0.010",
+        ],
+    );
+    assert!(
+        buy_out.status.success(),
+        "buy 0.010 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&buy_out.stdout),
+        String::from_utf8_lossy(&buy_out.stderr)
+    );
+    assert_eq!(state.current_szi(), Decimal::new(10, 3));
+
+    let lmt_out = run_velo_cli(
+        &data_dir,
+        &ns,
+        &[
+            "--environment",
+            "testnet",
+            "--instrument",
+            "BTC",
+            "limit",
+            "buy",
+            "0.005",
+            "at",
+            "48000",
+        ],
+    );
+    assert!(
+        lmt_out.status.success(),
+        "limit buy failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lmt_out.stdout),
+        String::from_utf8_lossy(&lmt_out.stderr)
+    );
+    assert_eq!(state.open_order_count(), 1);
+
+    // 2. Hold the cancel reply on Mock Venue, invoke `nuke --all` in a background thread, wait
+    //    until the cancel hits the venue (meaning `paused=1` and `nuke_tasks.state='canceling'`
+    //    are durably committed in SQLite), and HARD-KILL velod subprocess #1!
+    state.hold_cancel_before_apply.store(true, Ordering::SeqCst);
+    let data_dir_nuke = data_dir.clone();
+    let ns_nuke = ns.clone();
+    let cli_nuke_handle = std::thread::spawn(move || {
+        run_velo_cli(
+            &data_dir_nuke,
+            &ns_nuke,
+            &["--environment", "testnet", "nuke", "--all"],
+        )
+    });
+
+    rt.block_on(async {
+        timeout(Duration::from_secs(15), state.cancel_arrived.notified())
+            .await
+            .expect("velod #1 must reach Canceling phase and send cancel to mock venue");
+    });
+
+    daemon1.kill_hard();
+    let _ = cli_nuke_handle.join();
+    state
+        .hold_cancel_before_apply
+        .store(false, Ordering::SeqCst);
+
+    // Verify SQLite DB on disk persisted paused=1 and in-progress nuke_tasks row (`canceling`)
+    // AND mock venue still has the open order + 0.010 BTC position!
+    assert_eq!(state.open_order_count(), 1);
+    assert_eq!(state.current_szi(), Decimal::new(10, 3));
+    {
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open SQLite after crash");
+        let paused: i64 = conn
+            .query_row(
+                "SELECT paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("paused row must exist after crash");
+        assert_eq!(paused, 1);
+        let task_state: String = conn
+            .query_row(
+                "SELECT state FROM nuke_tasks WHERE account_id = 'HYPERLIQUID-001' ORDER BY updated_at_ms DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("nuke_tasks row must exist after crash");
+        assert_eq!(task_state, "canceling");
+    }
+
+    // 3. Restart real velod subprocess #2 against the SAME SQLite DB & Mock Venue!
+    let mut daemon2 = VelodChild::spawn(&data_dir, &cwd, &ns, http_addr, ws_addr);
+
+    // Poll `velo --environment testnet query status` until startup crash-recovery completes the
+    // interrupted nuke task to `Completed (Latched)`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut final_status_text = String::new();
+    loop {
+        let out = run_velo_cli(
+            &data_dir,
+            &ns,
+            &["--environment", "testnet", "query", "status"],
+        );
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if text.contains("Completed (Latched)") {
+                final_status_text = text;
+                break;
+            }
+            final_status_text = text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for restarted velod #2 to complete resumed nuke task; last status:\n{final_status_text}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        final_status_text.contains("Nuke Latched"),
+        "{final_status_text}"
+    );
+    assert_eq!(state.open_order_count(), 0);
+    assert_eq!(state.current_szi(), Decimal::ZERO);
+
+    // 4. Opening orders MUST remain rejected after crash-recovery completion until explicit `resume`.
+    let blocked_out = run_velo_cli(
+        &data_dir,
+        &ns,
+        &[
+            "--environment",
+            "testnet",
+            "--instrument",
+            "BTC",
+            "buy",
+            "0.002",
+        ],
+    );
+    assert!(
+        !blocked_out.status.success(),
+        "opening order must stay rejected while latched after crash-restart: stdout={}",
+        String::from_utf8_lossy(&blocked_out.stdout)
+    );
+    let blocked_err = String::from_utf8_lossy(&blocked_out.stderr);
+    assert!(
+        blocked_err.contains("risk_paused") || blocked_err.contains("paused"),
+        "expected risk_paused rejection, got stderr:\n{blocked_err}"
+    );
+
+    // 5. Explicit `resume` clears latch and allows new opening orders.
+    let resume_out = run_velo_cli(&data_dir, &ns, &["--environment", "testnet", "resume"]);
+    assert!(
+        resume_out.status.success(),
+        "resume failed: stderr={}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    let after_resume = run_velo_cli(
+        &data_dir,
+        &ns,
+        &[
+            "--environment",
+            "testnet",
+            "--instrument",
+            "BTC",
+            "buy",
+            "0.002",
+        ],
+    );
+    assert!(
+        after_resume.status.success(),
+        "opening after resume failed: stderr={}",
+        String::from_utf8_lossy(&after_resume.stderr)
+    );
+    assert_eq!(state.current_szi(), Decimal::new(2, 3));
+
+    daemon2.kill_hard();
+}
+
+/// Scenario 4: Partial reduce-only fill leaving residual position:
+/// - Account holds 0.005 BTC Velo-attributed long position.
+/// - Mock Venue fills only 0.003 BTC of the 0.005 reduce-only IOC close and cancels 0.002 BTC.
+/// - `NukeManager` MUST NOT claim `CompletedLatched`; reports `HaltedForManualReview` with
+///   exact residual exposure (`0.002` BTC LONG) and keeps the account latched.
+/// - Subsequent `nuke --all` closes the remaining 0.002 BTC and reaches `CompletedLatched`.
+#[test]
+fn scenario_4_partial_reduce_only_fill_reports_residual_and_stays_latched() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("scenario4.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        ctx.execute_manual_command(&parse_command("buy 0.005").unwrap(), Some("BTC"))
+            .await
+            .expect("open 0.005 BTC");
+        wait_for_position_qty(&ctx, Decimal::new(5, 3)).await;
+
+        // Configure Mock Venue so the reduce-only IOC close fills only 0.003 of 0.005!
+        *state.partial_fill_ioc_qty.lock().unwrap() = Some(Decimal::new(3, 3));
+
+        let res = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("nuke --all with partial fill");
+        let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+            panic!("expected Nuke report");
+        };
+
+        assert_ne!(
+            report.state,
+            NukeTaskState::CompletedLatched,
+            "partial reduce-only fill MUST NOT falsely report CompletedLatched: {report:?}"
+        );
+        assert_eq!(report.state, NukeTaskState::HaltedForManualReview);
+        assert!(report.latched);
+        assert!(report.verified_at_ms.is_none());
+
+        assert_eq!(report.close_attempts.len(), 1);
+        assert_eq!(report.close_attempts[0].requested_qty, Decimal::new(5, 3));
+        assert_eq!(report.close_attempts[0].filled_qty, Decimal::new(3, 3));
+
+        assert_eq!(report.residual_positions.len(), 1, "{report:?}");
+        assert_eq!(report.residual_positions[0].quantity, Decimal::new(2, 3));
+        assert_eq!(report.residual_positions[0].side, "LONG");
+        assert!(!report.failure_reasons.is_empty());
+        assert_eq!(state.current_szi(), Decimal::new(2, 3));
+
+        // Account remains latched -> opening order rejected.
+        let err = ctx
+            .execute_manual_command(&parse_command("buy 0.001").unwrap(), Some("BTC"))
+            .await
+            .expect_err("opening must stay blocked with residual exposure");
+        assert_eq!(err.code, "risk_paused");
+
+        // Second `nuke --all` with full liquidity closes the remaining 0.002 BTC cleanly.
+        let res2 = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("second nuke --all");
+        let Some(ExchangeResult::Nuke(report2)) = res2.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            report2.state,
+            NukeTaskState::CompletedLatched,
+            "{report2:?}"
+        );
+        assert!(report2.latched);
+        assert!(report2.residual_positions.is_empty());
+        assert_eq!(report2.close_attempts.len(), 1);
+        assert_eq!(report2.close_attempts[0].requested_qty, Decimal::new(2, 3));
+        assert_eq!(report2.close_attempts[0].filled_qty, Decimal::new(2, 3));
+        assert_eq!(state.current_szi(), Decimal::ZERO);
+    });
+}
+
+/// Scenario 5: Controlled restore + `owner_epoch` / `restored_requires_reconcile` interaction
+/// with emergency nuke latch:
+/// - Backup taken at `owner_epoch = 1`; controlled restore bumps `owner_epoch = 2` and sets
+///   `restored_requires_reconcile = 1`.
+/// - Stale epoch 1 fails validation (`stale_owner_epoch`).
+/// - While post-restore reconciliation is failing/pending, `nuke --all` engages the fail-closed
+///   nuke latch at `owner_epoch = 2`, and `resume` is strictly rejected (`reconciliation_required`).
+/// - Once post-restore reconciliation succeeds and clears `restored_requires_reconcile = 0`,
+///   the nuke latch (`paused = true`) MUST STILL keep `opening_gate` closed, `RiskEngine` in
+///   `TradingState::Reducing`, and opening orders rejected (`risk_paused`).
+/// - While `nuke_in_progress` is active, `resume` is strictly rejected (`nuke_in_progress`).
+/// - Only explicit `resume` after reconciliation + terminal nuke unlocks opening at epoch 2.
+#[test]
+fn scenario_5_controlled_restore_owner_epoch_and_reconcile_interact_fail_closed_with_nuke_latch() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("scenario5.sqlite3");
+    let backup_path = dir.path().join("scenario5-backup.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // 1. Create epoch-1 DB and take a clean backup before any nuke.
+    {
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        assert_eq!(db.owner_epoch(), 1);
+        db.backup_to(&backup_path).unwrap();
+    }
+
+    // 2. Controlled restore -> owner_epoch = 2, restored_requires_reconcile = true.
+    let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
+    assert_eq!(receipt.previous_owner_epoch, 1);
+    assert_eq!(receipt.new_owner_epoch, 2);
+    assert!(receipt.restored_requires_reconcile);
+
+    // 3. Start LiveNodeHost against restored DB while venue `twapHistory` fails so
+    //    `restored_requires_reconcile` stays `true`.
+    let state = MockVenueState::new(Decimal::ZERO);
+    state.fail_twap_history_times.store(100, Ordering::SeqCst);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        assert_eq!(ctx.owner_epoch(), 2);
+        let stale_err = ctx
+            .validate_owner_epoch(1)
+            .expect_err("stale owner_epoch 1 must be rejected after restore");
+        assert_eq!(stale_err.code, "stale_owner_epoch");
+        ctx.validate_owner_epoch(2)
+            .expect("current owner_epoch 2 must validate");
+
+        // Opening blocked by restored_requires_reconcile.
+        assert!(ctx.risk_gate.restored_reconcile_required());
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        let pre_nuke_open = ctx
+            .execute_manual_command(&parse_command("buy 0.002").unwrap(), Some("BTC"))
+            .await
+            .expect_err("opening must be blocked while restored_requires_reconcile=true");
+        assert_eq!(pre_nuke_open.code, "reconciliation_required");
+
+        // Run `nuke --all` while restored_requires_reconcile is still true.
+        let nuke_res = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("nuke --all while awaiting post-restore reconcile");
+        let Some(ExchangeResult::Nuke(report)) = nuke_res.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+        assert_eq!(report.owner_epoch, 2);
+        assert!(report.latched);
+        assert!(ctx.risk_gate.settings().paused);
+
+        // `resume` MUST fail closed while `restored_requires_reconcile` is still true and
+        // MUST NOT clear `paused`!
+        let resume_blocked = ctx
+            .execute_manual_command(&parse_command("resume").unwrap(), None)
+            .await
+            .expect_err("resume must fail closed while post-restore reconcile is pending");
+        assert_eq!(resume_blocked.code, "reconciliation_required");
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(
+            ctx.risk_engine.borrow().trading_state(),
+            TradingState::Reducing
+        );
+
+        // Allow post-restore reconciliation to succeed now.
+        state.fail_twap_history_times.store(0, Ordering::SeqCst);
+        let reconciled = ctx.try_complete_restored_reconciliation().await;
+        assert!(reconciled, "post-restore reconciliation should succeed now");
+        assert!(!ctx.risk_gate.restored_reconcile_required());
+
+        // CRITICAL: Clearing `restored_requires_reconcile` MUST NOT bypass the nuke latch!
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(
+            ctx.risk_engine.borrow().trading_state(),
+            TradingState::Reducing
+        );
+        let still_latched = ctx
+            .execute_manual_command(&parse_command("buy 0.002").unwrap(), Some("BTC"))
+            .await
+            .expect_err("nuke latch must keep opening blocked even after restore reconcile clears");
+        assert_eq!(still_latched.code, "risk_paused");
+
+        // Verify `resume` is also blocked while a nuke task is flagged in-progress.
+        ctx.risk_gate.set_nuke_in_progress(true);
+        let in_prog_err = ctx
+            .execute_manual_command(&parse_command("resume").unwrap(), None)
+            .await
+            .expect_err("resume must be rejected while nuke is in progress");
+        assert_eq!(in_prog_err.code, "nuke_in_progress");
+        ctx.risk_gate.set_nuke_in_progress(false);
+
+        // Explicit `resume` now succeeds cleanly at epoch 2 and opens trading.
+        ctx.execute_manual_command(&parse_command("resume").unwrap(), None)
+            .await
+            .expect("explicit resume after reconcile + terminal nuke");
+        assert!(!ctx.risk_gate.settings().paused);
+        assert!(ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(
+            ctx.risk_engine.borrow().trading_state(),
+            TradingState::Active
+        );
+
+        ctx.execute_manual_command(&parse_command("buy 0.002").unwrap(), Some("BTC"))
+            .await
+            .expect("new opening order at epoch 2 must succeed after explicit resume");
+        assert_eq!(state.current_szi(), Decimal::new(2, 3));
+    });
+}

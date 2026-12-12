@@ -84,6 +84,12 @@ pub async fn run(
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
+    if let LocalBackend::Live { ctx, .. } = &backend {
+        let participant: std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant> =
+            Rc::downgrade(&supervisor)
+                as std::rc::Weak<dyn velod::nuke_manager::EmergencyStopParticipant>;
+        ctx.register_emergency_participant(participant);
+    }
     let (accepting, stop_accepting) = watch::channel(());
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
     let daemon_info = Arc::new(daemon_info);

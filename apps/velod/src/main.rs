@@ -200,6 +200,26 @@ fn resolve_rate_limit(cli_value: Option<String>, env_var: &str) -> Result<String
     Ok(DEFAULT_ORDER_RATE_LIMIT.to_owned())
 }
 
+fn resolve_testnet_override_url(env_var: &str) -> Result<Option<String>, RunError> {
+    let Some(raw) = std::env::var(env_var)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let is_loopback = raw.starts_with("http://127.0.0.1:")
+        || raw.starts_with("ws://127.0.0.1:")
+        || raw.starts_with("http://localhost:")
+        || raw.starts_with("ws://localhost:");
+    if !is_loopback {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} must point to a local loopback endpoint (http://127.0.0.1:... or ws://127.0.0.1:...)"
+        )));
+    }
+    Ok(Some(raw))
+}
+
 fn book_feed_label(mode: BookFeedMode) -> &'static str {
     match mode {
         BookFeedMode::Snapshot => "l2Book",
@@ -482,6 +502,15 @@ fn run(args: Args) -> Result<(), RunError> {
                 let account_id = nautilus_model::identifiers::AccountId::from(
                     format!("{primary_venue}-001").as_str(),
                 );
+                let (testnet_http_url, testnet_ws_url) = if args.environment == Environment::Testnet
+                {
+                    (
+                        resolve_testnet_override_url("VELO_TESTNET_HTTP_URL")?,
+                        resolve_testnet_override_url("VELO_TESTNET_WS_URL")?,
+                    )
+                } else {
+                    (None, None)
+                };
                 let cfg = LiveNodeHostConfig {
                     trader_id,
                     venue: primary_venue,
@@ -494,6 +523,8 @@ fn run(args: Args) -> Result<(), RunError> {
                         connect_execution: args.execute,
                         ws_action_limit,
                         book_feed: args.book_feed,
+                        base_url_http: testnet_http_url,
+                        base_url_ws: testnet_ws_url,
                         ..VenueLiveOptions::default()
                     },
                     intent_db_path: live_intent_db_path,
