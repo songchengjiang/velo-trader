@@ -527,6 +527,7 @@ fn wire_large_payload_over_64kib_round_trips_within_4mib_cap() {
         bar_type: None,
         indicator_bars: BTreeMap::new(),
         bar_type_table: Vec::new(),
+        initial_params: BTreeMap::new(),
     };
 
     // 2,500 deltas * 69B + 29B = 172,529 bytes (> 160 KiB, well above old 64 KiB cap)
@@ -614,6 +615,7 @@ fn wire_empty_log_callback_round_trip_uses_at_most_4_io_calls() {
         bar_type: None,
         indicator_bars: BTreeMap::new(),
         bar_type_table: Vec::new(),
+        initial_params: BTreeMap::new(),
     };
 
     // 1. SyncWire host <-> SyncWire runner (counting every single Read::read & Write::write call)
@@ -919,6 +921,7 @@ impl SubprocessBenchStepHandler {
                     bar_type: None,
                     indicator_bars: BTreeMap::new(),
                     bar_type_table: bar_type_table.clone(),
+                    initial_params: BTreeMap::new(),
                 },
                 None,
             )
@@ -1484,6 +1487,11 @@ export default VeloStrategy({
         candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
+        param_version: 1,
+        params: BTreeMap::new(),
+        param_schema: BTreeMap::new(),
+        commands: Vec::new(),
+        run_epoch: 1,
     });
 
     let sub_start = Instant::now();
@@ -1640,6 +1648,7 @@ export default VeloStrategy({
                 bar_type: None,
                 indicator_bars: BTreeMap::new(),
                 bar_type_table: Vec::new(),
+                initial_params: BTreeMap::new(),
             })
             .await
             .unwrap();

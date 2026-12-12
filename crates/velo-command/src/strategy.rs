@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
@@ -9,7 +12,9 @@ use nautilus_model::{
     },
     identifiers::{InstrumentId, StrategyId},
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::protocol::CommandError;
 
@@ -378,6 +383,517 @@ impl StrategyState {
     }
 }
 
+/// Built-in DSL and CLI keywords reserved against strategy custom command shadowing.
+pub const RESERVED_STRATEGY_COMMANDS: &[&str] = &[
+    "help",
+    "use",
+    "buy",
+    "sell",
+    "limit",
+    "market",
+    "stop",
+    "take",
+    "scale",
+    "twap",
+    "trailing",
+    "cancel",
+    "amend",
+    "close",
+    "protect",
+    "nuke",
+    "halt",
+    "resume",
+    "query",
+    "strat",
+    "replay",
+    "handover",
+    "resolve",
+    "alias",
+    "unalias",
+    "indicator",
+    "start",
+    "status",
+    "backtest",
+    "bt",
+    "chase",
+    "swarm",
+    "opt",
+    "quit",
+    "exit",
+    "clear",
+    "history",
+    "leverage",
+    "margin",
+    "if",
+];
+
+pub const MAX_STRATEGY_PARAM_NAME_LEN: usize = 64;
+pub const MAX_STRATEGY_COMMAND_NAME_LEN: usize = 64;
+const MAX_JS_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyParamType {
+    Number,
+    Integer,
+    Decimal,
+    Boolean,
+    String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyParamSpec {
+    #[serde(rename = "type")]
+    pub param_type: StrategyParamType,
+    pub default: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "enum")]
+    pub allowed: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyCustomCommandArgSpec {
+    #[serde(rename = "type")]
+    pub arg_type: StrategyParamType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyCustomCommandSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, StrategyCustomCommandArgSpec>,
+}
+
+/// Validates a strategy parameter or custom-command argument identifier.
+pub fn validate_param_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_STRATEGY_PARAM_NAME_LEN {
+        return Err(format!(
+            "Invalid strategy parameter name {name:?}: length must be 1..={MAX_STRATEGY_PARAM_NAME_LEN}"
+        ));
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(format!(
+            "Invalid strategy parameter name {name:?}: must start with an ASCII letter or '_'"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(format!(
+            "Invalid strategy parameter name {name:?}: only ASCII letters, digits, '_', and '-' are allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a strategy custom command name against syntax rules and reserved keywords.
+pub fn validate_custom_command_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_STRATEGY_COMMAND_NAME_LEN {
+        return Err(format!(
+            "Invalid strategy command name {name:?}: length must be 1..={MAX_STRATEGY_COMMAND_NAME_LEN}"
+        ));
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return Err(format!(
+            "Invalid strategy command name {name:?}: must start with a lowercase ASCII letter"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return Err(format!(
+            "Invalid strategy command name {name:?}: must match [a-z][a-z0-9_-]*"
+        ));
+    }
+    if RESERVED_STRATEGY_COMMANDS.contains(&name) {
+        return Err(format!(
+            "Strategy command name {name:?} conflicts with a built-in Velo command"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_strict_decimal(text: &str) -> Result<Decimal, String> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Err("Decimal value cannot be empty".to_owned());
+    }
+    let mut i = 0;
+    if bytes[0] == b'-' {
+        i = 1;
+        if i >= bytes.len() {
+            return Err(format!("Invalid decimal string {text:?}"));
+        }
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return Err(format!("Invalid decimal string {text:?}"));
+    }
+    if i < bytes.len() {
+        if bytes[i] != b'.' {
+            return Err(format!("Invalid decimal string {text:?}"));
+        }
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start || i != bytes.len() {
+            return Err(format!("Invalid decimal string {text:?}"));
+        }
+    }
+    let parsed = Decimal::from_str_exact(text)
+        .map_err(|err| format!("Invalid decimal string {text:?}: {err}"))?;
+    Ok(if parsed.is_zero() {
+        Decimal::ZERO
+    } else {
+        parsed.normalize()
+    })
+}
+
+fn canonicalize_typed_value(
+    label: &str,
+    param_type: StrategyParamType,
+    raw: &Value,
+) -> Result<Value, String> {
+    match param_type {
+        StrategyParamType::Number => {
+            let number = raw
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("{label} must be a finite number"))?;
+            let number = if number == 0.0 { 0.0 } else { number };
+            serde_json::Number::from_f64(number)
+                .map(Value::Number)
+                .ok_or_else(|| format!("{label} must be a finite number"))
+        }
+        StrategyParamType::Integer => {
+            let integer = raw
+                .as_i64()
+                .or_else(|| raw.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .ok_or_else(|| format!("{label} must be an integer"))?;
+            if !(-MAX_JS_SAFE_INTEGER..=MAX_JS_SAFE_INTEGER).contains(&integer) {
+                return Err(format!("{label} must be a safe integer"));
+            }
+            Ok(Value::Number(integer.into()))
+        }
+        StrategyParamType::Decimal => {
+            let text = raw
+                .as_str()
+                .ok_or_else(|| format!("{label} must be a decimal string"))?;
+            let decimal = parse_strict_decimal(text).map_err(|err| format!("{label}: {err}"))?;
+            Ok(Value::String(decimal.to_string()))
+        }
+        StrategyParamType::Boolean => raw
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| format!("{label} must be a boolean")),
+        StrategyParamType::String => raw
+            .as_str()
+            .map(|s| Value::String(s.to_owned()))
+            .ok_or_else(|| format!("{label} must be a string")),
+    }
+}
+
+fn check_bounds_and_enum(
+    label: &str,
+    spec: &StrategyParamSpec,
+    canonical: &Value,
+) -> Result<(), String> {
+    match spec.param_type {
+        StrategyParamType::Number => {
+            let val = canonical.as_f64().expect("canonical number");
+            if let Some(min) = spec.min.as_ref().and_then(Value::as_f64)
+                && val < min
+            {
+                return Err(format!("{label} value {val} is below min {min}"));
+            }
+            if let Some(max) = spec.max.as_ref().and_then(Value::as_f64)
+                && val > max
+            {
+                return Err(format!("{label} value {val} exceeds max {max}"));
+            }
+            if let Some(allowed) = &spec.allowed
+                && !allowed
+                    .iter()
+                    .any(|item| item.as_f64().is_some_and(|a| a == val))
+            {
+                return Err(format!("{label} value {val} is not in allowed enum values"));
+            }
+        }
+        StrategyParamType::Integer => {
+            let val = canonical.as_i64().expect("canonical integer");
+            if let Some(min) = spec.min.as_ref().and_then(Value::as_i64)
+                && val < min
+            {
+                return Err(format!("{label} value {val} is below min {min}"));
+            }
+            if let Some(max) = spec.max.as_ref().and_then(Value::as_i64)
+                && val > max
+            {
+                return Err(format!("{label} value {val} exceeds max {max}"));
+            }
+            if let Some(allowed) = &spec.allowed
+                && !allowed.iter().any(|item| item.as_i64() == Some(val))
+            {
+                return Err(format!("{label} value {val} is not in allowed enum values"));
+            }
+        }
+        StrategyParamType::Decimal => {
+            let text = canonical.as_str().expect("canonical decimal");
+            let val = parse_strict_decimal(text)?;
+            if let Some(min_text) = spec.min.as_ref().and_then(Value::as_str) {
+                let min = parse_strict_decimal(min_text)?;
+                if val < min {
+                    return Err(format!("{label} value {val} is below min {min}"));
+                }
+            }
+            if let Some(max_text) = spec.max.as_ref().and_then(Value::as_str) {
+                let max = parse_strict_decimal(max_text)?;
+                if val > max {
+                    return Err(format!("{label} value {val} exceeds max {max}"));
+                }
+            }
+            if let Some(allowed) = &spec.allowed {
+                let mut matched = false;
+                for item in allowed {
+                    if let Some(s) = item.as_str()
+                        && let Ok(d) = parse_strict_decimal(s)
+                        && d == val
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(format!("{label} value {val} is not in allowed enum values"));
+                }
+            }
+        }
+        StrategyParamType::Boolean => {
+            if let Some(allowed) = &spec.allowed
+                && !allowed.contains(canonical)
+            {
+                return Err(format!("{label} value is not in allowed enum values"));
+            }
+        }
+        StrategyParamType::String => {
+            if let Some(allowed) = &spec.allowed
+                && !allowed.contains(canonical)
+            {
+                return Err(format!(
+                    "{label} value {} is not in allowed enum values",
+                    canonical
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates and canonicalizes a strategy parameter schema and its default values.
+pub fn validate_param_schema(
+    raw: BTreeMap<String, StrategyParamSpec>,
+) -> Result<(BTreeMap<String, StrategyParamSpec>, BTreeMap<String, Value>), String> {
+    let mut validated_schema = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
+
+    for (name, mut spec) in raw {
+        validate_param_name(&name)?;
+        let label = format!("Parameter '{name}'");
+        if matches!(
+            spec.param_type,
+            StrategyParamType::Boolean | StrategyParamType::String
+        ) && (spec.min.is_some() || spec.max.is_some())
+        {
+            return Err(format!(
+                "{label} of type {:?} cannot specify min or max",
+                spec.param_type
+            ));
+        }
+
+        if let Some(min_val) = &spec.min {
+            spec.min = Some(canonicalize_typed_value(
+                &format!("{label} min"),
+                spec.param_type,
+                min_val,
+            )?);
+        }
+        if let Some(max_val) = &spec.max {
+            spec.max = Some(canonicalize_typed_value(
+                &format!("{label} max"),
+                spec.param_type,
+                max_val,
+            )?);
+        }
+        if let (Some(min_val), Some(max_val)) = (&spec.min, &spec.max) {
+            let min_gt_max = match spec.param_type {
+                StrategyParamType::Number => {
+                    min_val.as_f64().expect("min") > max_val.as_f64().expect("max")
+                }
+                StrategyParamType::Integer => {
+                    min_val.as_i64().expect("min") > max_val.as_i64().expect("max")
+                }
+                StrategyParamType::Decimal => {
+                    parse_strict_decimal(min_val.as_str().expect("min"))?
+                        > parse_strict_decimal(max_val.as_str().expect("max"))?
+                }
+                StrategyParamType::Boolean | StrategyParamType::String => false,
+            };
+            if min_gt_max {
+                return Err(format!("{label} min cannot be greater than max"));
+            }
+        }
+
+        if let Some(allowed) = &spec.allowed {
+            if allowed.is_empty() {
+                return Err(format!("{label} enum must contain at least one value"));
+            }
+            let mut canonical_allowed = Vec::with_capacity(allowed.len());
+            for item in allowed {
+                let canonical_item = canonicalize_typed_value(
+                    &format!("{label} enum entry"),
+                    spec.param_type,
+                    item,
+                )?;
+                canonical_allowed.push(canonical_item);
+            }
+            spec.allowed = Some(canonical_allowed);
+        }
+
+        let canonical_default =
+            canonicalize_typed_value(&format!("{label} default"), spec.param_type, &spec.default)?;
+        check_bounds_and_enum(&format!("{label} default"), &spec, &canonical_default)?;
+        spec.default = canonical_default.clone();
+        defaults.insert(name.clone(), canonical_default);
+        validated_schema.insert(name, spec);
+    }
+
+    Ok((validated_schema, defaults))
+}
+
+/// Validates and canonicalizes a single parameter value against its declared spec.
+pub fn validate_param_value(
+    name: &str,
+    spec: &StrategyParamSpec,
+    raw: &Value,
+) -> Result<Value, String> {
+    let label = format!("Parameter '{name}'");
+    let canonical = canonicalize_typed_value(&label, spec.param_type, raw)?;
+    check_bounds_and_enum(&label, spec, &canonical)?;
+    Ok(canonical)
+}
+
+/// Atomically validates a batch of parameter updates against `schema`, returning the full
+/// candidate parameter map if every entry is valid.
+pub fn validate_param_updates(
+    schema: &BTreeMap<String, StrategyParamSpec>,
+    current: &BTreeMap<String, Value>,
+    updates: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, String> {
+    if updates.is_empty() {
+        return Err("At least one parameter update is required".to_owned());
+    }
+    let mut next = current.clone();
+    for (name, raw) in updates {
+        let spec = schema
+            .get(name)
+            .ok_or_else(|| format!("Unknown strategy parameter '{name}'"))?;
+        let canonical = validate_param_value(name, spec, raw)?;
+        next.insert(name.clone(), canonical);
+    }
+    Ok(next)
+}
+
+/// Validates a strategy's declared custom commands (names, reserved keywords, duplicates, arg specs).
+pub fn validate_command_specs(
+    raw: Vec<StrategyCustomCommandSpec>,
+) -> Result<Vec<StrategyCustomCommandSpec>, String> {
+    let mut seen = BTreeSet::new();
+    let mut validated = Vec::with_capacity(raw.len());
+    for mut spec in raw {
+        validate_custom_command_name(&spec.name)?;
+        if !seen.insert(spec.name.clone()) {
+            return Err(format!("Duplicate strategy command name {:?}", spec.name));
+        }
+        let mut validated_args = BTreeMap::new();
+        for (arg_name, mut arg_spec) in spec.args {
+            validate_param_name(&arg_name)?;
+            if let Some(default_val) = &arg_spec.default {
+                let canonical = canonicalize_typed_value(
+                    &format!("Command '{}' argument '{}' default", spec.name, arg_name),
+                    arg_spec.arg_type,
+                    default_val,
+                )?;
+                arg_spec.default = Some(canonical);
+            }
+            validated_args.insert(arg_name, arg_spec);
+        }
+        spec.args = validated_args;
+        validated.push(spec);
+    }
+    Ok(validated)
+}
+
+/// Validates and fills defaults for arguments passed to a custom strategy command.
+pub fn validate_command_args(
+    spec: &StrategyCustomCommandSpec,
+    raw_args: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, String> {
+    for arg_name in raw_args.keys() {
+        if !spec.args.contains_key(arg_name) {
+            return Err(format!(
+                "Unknown argument '{arg_name}' for strategy command '{}'",
+                spec.name
+            ));
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for (arg_name, arg_spec) in &spec.args {
+        if let Some(raw) = raw_args.get(arg_name) {
+            let canonical = canonicalize_typed_value(
+                &format!("Command '{}' argument '{arg_name}'", spec.name),
+                arg_spec.arg_type,
+                raw,
+            )?;
+            resolved.insert(arg_name.clone(), canonical);
+        } else if let Some(default_val) = &arg_spec.default {
+            resolved.insert(arg_name.clone(), default_val.clone());
+        } else if arg_spec.required {
+            return Err(format!(
+                "Missing required argument '{arg_name}' for strategy command '{}'",
+                spec.name
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StrategyStatus {
     pub name: String,
@@ -397,6 +913,16 @@ pub struct StrategyStatus {
     pub candle_interval: Option<String>,
     pub recent_logs: Vec<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub param_version: u64,
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub param_schema: BTreeMap<String, StrategyParamSpec>,
+    #[serde(default)]
+    pub commands: Vec<StrategyCustomCommandSpec>,
+    #[serde(default)]
+    pub run_epoch: u64,
 }
 
 #[cfg(test)]

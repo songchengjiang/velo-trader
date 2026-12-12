@@ -157,6 +157,19 @@ pub enum BacktestControl {
         strategy: MountedBacktestStrategy,
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
+    PollStrategyControls {
+        strategy_id: StrategyId,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    CancelStrategyOrders {
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        reply: oneshot::Sender<Result<usize, CommandError>>,
+    },
+    DetachStrategy {
+        strategy_id: StrategyId,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
     ManualCommand {
         command: CompiledCommand,
         instrument: Option<String>,
@@ -345,6 +358,50 @@ impl BacktestHostHandle {
         self.control_tx
             .send(BacktestControl::AttachStrategy {
                 strategy,
+                reply: tx,
+            })
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
+        rx.await
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
+    pub async fn poll_strategy_controls(
+        &self,
+        strategy_id: StrategyId,
+    ) -> Result<(), CommandError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(BacktestControl::PollStrategyControls {
+                strategy_id,
+                reply: tx,
+            })
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
+        rx.await
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
+    pub async fn cancel_strategy_orders(
+        &self,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+    ) -> Result<usize, CommandError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(BacktestControl::CancelStrategyOrders {
+                strategy_id,
+                instrument_id,
+                reply: tx,
+            })
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
+        rx.await
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
+    pub async fn detach_strategy(&self, strategy_id: StrategyId) -> Result<(), CommandError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(BacktestControl::DetachStrategy {
+                strategy_id,
                 reply: tx,
             })
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
@@ -544,6 +601,19 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             "Interactive manual orders are only supported in replay mode",
                         )));
                     }
+                    BacktestControl::PollStrategyControls { reply, .. }
+                    | BacktestControl::DetachStrategy { reply, .. } => {
+                        let _ = reply.send(Err(CommandError::new(
+                            "unsupported_in_backtest",
+                            "Interactive strategy controls are only supported in replay mode",
+                        )));
+                    }
+                    BacktestControl::CancelStrategyOrders { reply, .. } => {
+                        let _ = reply.send(Err(CommandError::new(
+                            "unsupported_in_backtest",
+                            "Interactive strategy controls are only supported in replay mode",
+                        )));
+                    }
                 }
             }
             if was_stopped {
@@ -675,6 +745,98 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                 }
                             }
                             let _ = reply.send(res);
+                        }
+                        BacktestControl::PollStrategyControls { strategy_id, reply } => {
+                            let ts_ns = engine.kernel().clock.borrow().timestamp_ns().as_u64();
+                            if let Some(mut bridge) =
+                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                            {
+                                bridge.poll_backtest_controls(ts_ns);
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                let _ = reply.send(Err(CommandError::new(
+                                    "strategy_not_found",
+                                    "Replay strategy bridge is not active",
+                                )));
+                            }
+                        }
+                        BacktestControl::CancelStrategyOrders {
+                            strategy_id,
+                            instrument_id,
+                            reply,
+                        } => {
+                            let open_before: Vec<ClientOrderId> = {
+                                let cache = engine.kernel().cache.borrow();
+                                cache
+                                    .orders_open(
+                                        None,
+                                        Some(&instrument_id),
+                                        Some(&strategy_id),
+                                        None,
+                                        None,
+                                    )
+                                    .into_iter()
+                                    .map(|o| o.client_order_id())
+                                    .collect()
+                            };
+                            let mut res = Ok(0usize);
+                            if !open_before.is_empty() {
+                                if let Some(mut bridge) =
+                                    try_get_actor_unchecked::<VeloStrategyBridge>(
+                                        &strategy_id.inner(),
+                                    )
+                                {
+                                    if let Err(err) =
+                                        bridge.cancel_all_backtest_orders(instrument_id)
+                                    {
+                                        res = Err(CommandError::new(
+                                            "handover_cancel_failed",
+                                            err.to_string(),
+                                        ));
+                                    } else {
+                                        let still_open: Vec<String> = {
+                                            let cache = engine.kernel().cache.borrow();
+                                            cache
+                                                .orders_open(
+                                                    None,
+                                                    Some(&instrument_id),
+                                                    Some(&strategy_id),
+                                                    None,
+                                                    None,
+                                                )
+                                                .into_iter()
+                                                .map(|o| o.client_order_id().to_string())
+                                                .collect()
+                                        };
+                                        if still_open.is_empty() {
+                                            res = Ok(open_before.len());
+                                        } else {
+                                            res = Err(CommandError::new(
+                                                "handover_unresolved_orders",
+                                                format!(
+                                                    "Handover held: unresolved open orders remain: [{}]",
+                                                    still_open.join(", ")
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    res = Err(CommandError::new(
+                                        "strategy_not_found",
+                                        "Replay strategy bridge is not active",
+                                    ));
+                                }
+                            }
+                            let _ = reply.send(res);
+                        }
+                        BacktestControl::DetachStrategy { strategy_id, reply } => {
+                            if let Some(mut bridge) =
+                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                            {
+                                bridge.detach_backtest();
+                            }
+                            mounted_strategy_ids.retain(|id| *id != strategy_id);
+                            let _ = reply.send(Ok(()));
                         }
                         BacktestControl::ManualCommand {
                             command,

@@ -1003,14 +1003,20 @@ fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
 
 fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut command = expression.split_whitespace();
-    if command
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("strat"))
-        && command
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("stop"))
-    {
-        return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
+    match command.next() {
+        Some(word) if word.eq_ignore_ascii_case("handover") => {
+            return STRATEGY_STOP_TIMEOUT + Duration::from_secs(5);
+        }
+        Some(word) if word.eq_ignore_ascii_case("strat") => match command.next() {
+            Some(sub) if sub.eq_ignore_ascii_case("stop") => {
+                return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
+            }
+            Some(sub) if sub.eq_ignore_ascii_case("set") || sub.eq_ignore_ascii_case("cmd") => {
+                return EXCHANGE_COMMAND_TIMEOUT;
+            }
+            _ => {}
+        },
+        _ => {}
     }
     if matches!(
         compile(expression).map(|command| command.action),

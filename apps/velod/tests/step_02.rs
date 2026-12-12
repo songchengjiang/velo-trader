@@ -932,12 +932,6 @@ fn cli_simulates_every_dsl_action() {
             "/action/retracement/value/decimal",
             json!("1.5"),
         ),
-        (
-            "handover BTC-USDC to trailing_atr_exit",
-            "handover",
-            "/action/strategy",
-            json!("trailing_atr_exit"),
-        ),
         ("nuke --all", "nuke", "/action/all", json!(true)),
     ];
 
@@ -1876,7 +1870,7 @@ fn cli_can_query_velod_after_a_strategy_callback_times_out() {
     assert!(!output.status.success());
     assert_eq!(
         service.event("command_error")["error"]["code"],
-        "strategy_parameters_unavailable"
+        "strategy_not_found"
     );
     let stuck = service.strategy("strat start stuck for btc");
     assert_eq!(stuck["state"], "starting");

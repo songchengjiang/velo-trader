@@ -174,6 +174,12 @@ pub trait BacktestStepHandler: 'static {
     ) {
         self.on_finish(trailing_exec_events);
     }
+
+    /// Processes any queued out-of-band strategy controls (such as `strat set` or `strat cmd`)
+    /// strictly between frames on the `BacktestEngine` thread.
+    fn poll_controls(&mut self, _cache: &Cache) -> BacktestStepOutput {
+        BacktestStepOutput::default()
+    }
 }
 
 /// Single-init factory constructed on the caller's thread (`Send`) and invoked once on
@@ -878,6 +884,7 @@ impl VeloStrategyBridge {
             handler,
             pending_exec_events,
             pending_command_rejections,
+            faulted,
             ..
         } = &mut self.mode
         {
@@ -885,7 +892,41 @@ impl VeloStrategyBridge {
             let trailing = std::mem::take(pending_exec_events);
             let trailing_rejections = std::mem::take(pending_command_rejections);
             handler.on_finish_with_context(trailing, trailing_rejections);
+            *faulted = true;
         }
+    }
+
+    /// Runs any pending out-of-band controls (such as `strat set` or `strat cmd`) on a mounted
+    /// backtest/replay strategy strictly between frames.
+    pub fn poll_backtest_controls(&mut self, ts_ns: u64) {
+        let cache_rc = self.core.cache_rc();
+        let output = match &mut self.mode {
+            BridgeMode::Backtest {
+                handler, faulted, ..
+            } if !*faulted => {
+                let cache_ref = cache_rc.borrow();
+                handler.poll_controls(&cache_ref)
+            }
+            _ => return,
+        };
+        if !output.commands.is_empty() || output.faulted.is_some() {
+            self.enqueue_backtest_output(ts_ns, output);
+        }
+    }
+
+    /// Drops buffered unsubmitted commands and submits `cancel_all_orders` for this strategy on
+    /// `instrument_id` during a replay handover.
+    pub fn cancel_all_backtest_orders(
+        &mut self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<()> {
+        self.release_buffered_backtest_reservations();
+        Strategy::cancel_all_orders(self, instrument_id, None, None, false, None)
+    }
+
+    /// Cleanly stops and detaches a mounted backtest/replay strategy during handover.
+    pub fn detach_backtest(&mut self) {
+        self.finish_unstarted_backtest();
     }
 }
 

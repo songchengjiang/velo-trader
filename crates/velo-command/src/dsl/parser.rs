@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
@@ -7,10 +7,12 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
+use crate::strategy::{validate_custom_command_name, validate_param_name};
+
 use super::{
     Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
     MAX_NATIVE_TWAP_MINUTES, MIN_NATIVE_TWAP_MINUTES, MarginMode, ReplayCommand, ReplayInput,
-    RequiredCapability, StrategyCommand, StrategyParameter, UnaryOp, Unit,
+    RequiredCapability, StrategyArgValue, StrategyCommand, StrategyParameter, UnaryOp, Unit,
     expr::require,
     lex::{Kind, Token, lex},
 };
@@ -44,18 +46,25 @@ impl<'a> Parser<'a> {
         }
         let mut action = if let Some(side) = order_side(token) {
             self.market(side)?
+        } else if let Some(kind) = BUILTIN_ACTIONS
+            .iter()
+            .copied()
+            .find(|kind| token.is(kind.as_str()))
+        {
+            self.action(kind)?
+        } else if token.kind == Kind::Word && validate_custom_command_name(token.text).is_ok() {
+            let (args, _) = self.key_value_args(false)?;
+            self.expect_end()?;
+            Action::CustomStrategyCommand {
+                command: token.text.to_owned(),
+                args,
+            }
         } else {
-            let kind = BUILTIN_ACTIONS
-                .iter()
-                .copied()
-                .find(|kind| token.is(kind.as_str()));
-            self.action(kind.ok_or_else(|| {
-                DslError::new(
-                    "unknown_action",
-                    token.start,
-                    format!("Unknown action {:?}", token.text),
-                )
-            })?)?
+            return Err(DslError::new(
+                "unknown_action",
+                token.start,
+                format!("Unknown action {:?}", token.text),
+            ));
         };
 
         let mut edge = false;
@@ -67,7 +76,7 @@ impl<'a> Parser<'a> {
                 action,
                 Action::Strategy {
                     command: StrategyCommand::Start { .. }
-                }
+                } | Action::Handover { .. }
             );
         while let Some(token) = self.peek() {
             if token.is("for") && instrument.is_none() && accepts_instrument {
@@ -298,13 +307,15 @@ impl<'a> Parser<'a> {
                 command: self.replay()?,
             },
             ActionKind::Handover => {
-                let instrument = self.identifier("an instrument")?.to_owned();
+                let from = self
+                    .identifier("a source strategy name or run ID")?
+                    .to_owned();
                 self.expect("to")?;
-                let strategy = self.identifier("a strategy")?.to_owned();
-                Action::Handover {
-                    instrument,
-                    strategy,
-                }
+                let to = self.identifier("a target strategy name")?.to_owned();
+                Action::Handover { from, to }
+            }
+            ActionKind::CustomStrategyCommand => {
+                unreachable!("CustomStrategyCommand is parsed outside BUILTIN_ACTIONS")
             }
             ActionKind::Nuke => Action::Nuke {
                 all: self.accept("--all"),
@@ -657,8 +668,9 @@ impl<'a> Parser<'a> {
     }
 
     fn strategy(&mut self) -> Result<StrategyCommand, DslError> {
-        let operation =
-            self.next("a strategy operation (start, pause, resume, stop, status, or set)")?;
+        let operation = self.next(
+            "a strategy operation (start, pause, resume, stop, status, set, commands, or cmd)",
+        )?;
         if operation.is("status") {
             let target = if self
                 .peek()
@@ -673,9 +685,20 @@ impl<'a> Parser<'a> {
             };
             return Ok(StrategyCommand::Status { target });
         }
+        if operation.is("commands") {
+            let target = if self
+                .peek()
+                .is_some_and(|token| !token.is("if") && token.kind != Kind::Flag)
+            {
+                Some(self.identifier("a strategy name or run ID")?.to_owned())
+            } else {
+                None
+            };
+            return Ok(StrategyCommand::Commands { target });
+        }
         if !matches!(
             operation.text,
-            "start" | "pause" | "resume" | "stop" | "set"
+            "start" | "pause" | "resume" | "stop" | "set" | "cmd"
         ) || operation.kind != Kind::Word
         {
             return Err(DslError::new(
@@ -685,8 +708,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let expected = match operation.text {
-            "start" => "a strategy name or run ID",
-            "set" => "a strategy name",
+            "start" | "set" | "cmd" => "a strategy name or run ID",
             _ => "a strategy name, run ID, or '*'",
         };
         let target = self.identifier(expected)?.to_owned();
@@ -698,10 +720,35 @@ impl<'a> Parser<'a> {
             "pause" => StrategyCommand::Pause { target },
             "resume" => StrategyCommand::Resume { target },
             "stop" => StrategyCommand::Stop { target },
-            _ => StrategyCommand::Set {
-                target,
-                parameters: self.strategy_parameters()?,
-            },
+            "set" => {
+                let (parameters, expected_version) = self.strategy_parameters()?;
+                StrategyCommand::Set {
+                    target,
+                    parameters,
+                    expected_version,
+                }
+            }
+            "cmd" => {
+                let cmd_tok = self.next("a custom command name")?;
+                if cmd_tok.kind != Kind::Word {
+                    return Err(DslError::new(
+                        "invalid_argument",
+                        cmd_tok.start,
+                        "Expected a custom command name",
+                    ));
+                }
+                if let Err(msg) = validate_custom_command_name(cmd_tok.text) {
+                    return Err(DslError::new("invalid_argument", cmd_tok.start, msg));
+                }
+                let (args, expected_version) = self.key_value_args(true)?;
+                StrategyCommand::InvokeCommand {
+                    target,
+                    command: cmd_tok.text.to_owned(),
+                    args,
+                    expected_version,
+                }
+            }
+            _ => unreachable!(),
         })
     }
 
@@ -740,17 +787,56 @@ impl<'a> Parser<'a> {
         Ok(self.input[count.start..unit.end].to_owned())
     }
 
-    fn strategy_parameters(&mut self) -> Result<Vec<StrategyParameter>, DslError> {
+    fn strategy_parameters(&mut self) -> Result<(Vec<StrategyParameter>, Option<u64>), DslError> {
         let mut parameters = Vec::new();
         let mut names = BTreeSet::new();
-        loop {
-            let parameter = self.next("a parameter assignment such as @skew=0.35")?;
-            if parameter.kind != Kind::Variable {
+        let mut expected_version = None;
+
+        while let Some(token) = self.peek() {
+            if token.is("if") || token.kind == Kind::Flag {
+                break;
+            }
+            if token.is("version")
+                && !self
+                    .tokens
+                    .get(self.position + 1)
+                    .is_some_and(|next| next.is("="))
+            {
+                if expected_version.is_some() {
+                    return Err(DslError::new(
+                        "invalid_argument",
+                        token.start,
+                        "Duplicate parameter version guard",
+                    ));
+                }
+                self.advance();
+                let ver_tok = self.next("a positive integer parameter version")?;
+                let parsed = ver_tok
+                    .text
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0 && ver_tok.kind == Kind::Number(Unit::Scalar))
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            ver_tok.start,
+                            "Expected a positive integer parameter version",
+                        )
+                    })?;
+                expected_version = Some(parsed);
+                continue;
+            }
+
+            let parameter = self.next("a parameter assignment such as spread=0.35")?;
+            if !matches!(parameter.kind, Kind::Word | Kind::Variable) {
                 return Err(DslError::new(
                     "invalid_syntax",
                     parameter.start,
                     "Expected a strategy parameter name",
                 ));
+            }
+            if let Err(msg) = validate_param_name(parameter.text) {
+                return Err(DslError::new("invalid_argument", parameter.start, msg));
             }
             if !names.insert(parameter.text) {
                 return Err(DslError::new(
@@ -760,17 +846,153 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect("=")?;
+            let value = self.strategy_arg_value()?;
             parameters.push(StrategyParameter {
                 name: parameter.text.to_owned(),
-                value: self.expression()?,
+                value,
             });
-            if !self
-                .peek()
-                .is_some_and(|token| token.kind == Kind::Variable)
-            {
-                return Ok(parameters);
-            }
         }
+
+        if parameters.is_empty() {
+            return Err(self.expected("a parameter assignment such as spread=0.35"));
+        }
+        Ok((parameters, expected_version))
+    }
+
+    fn key_value_args(
+        &mut self,
+        allow_version_guard: bool,
+    ) -> Result<(BTreeMap<String, StrategyArgValue>, Option<String>), DslError> {
+        let mut args = BTreeMap::new();
+        let mut expected_version = None;
+
+        while let Some(token) = self.peek() {
+            if token.is("if") || token.kind == Kind::Flag {
+                break;
+            }
+            if allow_version_guard
+                && token.is("version")
+                && !self
+                    .tokens
+                    .get(self.position + 1)
+                    .is_some_and(|next| next.is("="))
+            {
+                if expected_version.is_some() {
+                    return Err(DslError::new(
+                        "invalid_argument",
+                        token.start,
+                        "Duplicate strategy version guard",
+                    ));
+                }
+                self.advance();
+                let ver = self.identifier("a strategy version hash")?.to_owned();
+                expected_version = Some(ver);
+                continue;
+            }
+
+            let key = self.next("a key=value argument")?;
+            if !matches!(key.kind, Kind::Word | Kind::Variable) {
+                return Err(DslError::new(
+                    "invalid_syntax",
+                    key.start,
+                    "Expected a key=value argument",
+                ));
+            }
+            if let Err(msg) = validate_param_name(key.text) {
+                return Err(DslError::new("invalid_argument", key.start, msg));
+            }
+            self.expect("=")?;
+            if args.contains_key(key.text) {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    key.start,
+                    format!("Duplicate argument {:?}", key.text),
+                ));
+            }
+            let value = self.strategy_arg_value()?;
+            args.insert(key.text.to_owned(), value);
+        }
+
+        Ok((args, expected_version))
+    }
+
+    fn strategy_arg_value(&mut self) -> Result<StrategyArgValue, DslError> {
+        let token = self.next("a value")?;
+        if token.kind == Kind::Quoted {
+            return Ok(StrategyArgValue::String {
+                value: token.text.to_owned(),
+            });
+        }
+        if token.kind == Kind::Word
+            && matches!(token.text, "true" | "false")
+            && !self
+                .peek()
+                .is_some_and(|next| next.start == token.end && !next.is("="))
+        {
+            return Ok(StrategyArgValue::Boolean {
+                value: token.text == "true",
+            });
+        }
+        if (token.is("-") || token.is("+"))
+            && let Some(num) = self.peek().filter(|next| {
+                next.start == token.end && matches!(next.kind, Kind::Number(Unit::Scalar))
+            })
+        {
+            self.advance();
+            if let Some(extra) = self.peek().filter(|next| next.start == num.end) {
+                return Err(unexpected(extra));
+            }
+            let sign = if token.is("-") { "-" } else { "" };
+            return Ok(StrategyArgValue::Number {
+                value: format!("{sign}{}", num.text),
+            });
+        }
+        if let Kind::Number(unit) = token.kind {
+            if unit != Unit::Scalar {
+                return Err(DslError::new(
+                    "invalid_argument",
+                    token.start,
+                    "Unit suffixes ($, %, bps) are not valid in strategy parameter values",
+                ));
+            }
+            let mut end = token.end;
+            let mut joined = false;
+            while let Some(next) = self
+                .peek()
+                .filter(|next| next.start == end && !next.is("="))
+            {
+                self.advance();
+                end = next.end;
+                joined = true;
+            }
+            return if joined {
+                Ok(StrategyArgValue::String {
+                    value: self.input[token.start..end].to_owned(),
+                })
+            } else {
+                Ok(StrategyArgValue::Number {
+                    value: token.text.to_owned(),
+                })
+            };
+        }
+        if token.kind == Kind::Word {
+            let mut end = token.end;
+            while let Some(next) = self
+                .peek()
+                .filter(|next| next.start == end && !next.is("="))
+            {
+                self.advance();
+                end = next.end;
+            }
+            return Ok(StrategyArgValue::String {
+                value: self.input[token.start..end].to_owned(),
+            });
+        }
+        Err(DslError::new(
+            "invalid_argument",
+            token.start,
+            "Expected a number, boolean, or string value",
+        ))
     }
 
     fn market(&mut self, side: OrderSide) -> Result<Action, DslError> {

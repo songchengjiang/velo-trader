@@ -172,6 +172,9 @@ async fn run_loop(
         callbacks,
         indicators,
         execution_callbacks: runtime.execution_callbacks,
+        param_schema: runtime.param_schema().clone(),
+        initial_params: runtime.params().clone(),
+        commands: runtime.commands().to_vec(),
     })?;
 
     let mut bound_instrument = None;
@@ -180,60 +183,109 @@ async fn run_loop(
         let request = connection.borrow_mut().receive()?;
         let Some(request) = request else { break };
         let finished = matches!(request, WireRequest::FinishStop);
-        let result = match request {
-            WireRequest::TradeResult { id, result } if bound_instrument.is_some() => {
-                runtime.complete_trade(id, &result).await
+        let (reply, recoverable_error) = match request {
+            WireRequest::UpdateParams {
+                updates,
+                expected_version,
+            } if !stopping => match runtime.update_params(updates, expected_version).await {
+                Ok((version, params, logs)) => (
+                    WireReply::ParamsUpdated {
+                        version,
+                        params,
+                        logs,
+                    },
+                    false,
+                ),
+                Err(message) => (
+                    failure(message),
+                    !runtime.is_oom() && runtime.guard_fault().is_none(),
+                ),
+            },
+            WireRequest::InvokeCommand {
+                command,
+                args,
+                allow_trades,
+            } if !stopping => match runtime.invoke_command(&command, args, allow_trades).await {
+                Ok((data, logs)) => (WireReply::CommandCompleted { data, logs }, false),
+                Err(message) => (
+                    failure(message),
+                    !runtime.is_oom() && runtime.guard_fault().is_none(),
+                ),
+            },
+            other => {
+                let result = match other {
+                    WireRequest::TradeResult { id, result } if bound_instrument.is_some() => {
+                        runtime.complete_trade(id, &result).await
+                    }
+                    WireRequest::FinishStop if stopping => Ok(Vec::new()),
+                    _ if stopping => {
+                        Err("Unexpected request while the strategy is stopping".to_owned())
+                    }
+                    WireRequest::Start {
+                        instrument_id,
+                        bar_type,
+                        indicator_bars,
+                        bar_type_table: _,
+                        initial_params,
+                    } if bound_instrument.is_none() => {
+                        bound_instrument = Some(instrument_id);
+                        runtime
+                            .start_with_params(
+                                instrument_id,
+                                bar_type,
+                                indicator_bars,
+                                initial_params,
+                            )
+                            .await
+                    }
+                    WireRequest::Quote(quote) if bound_instrument == Some(quote.instrument_id) => {
+                        runtime.invoke_market(MarketEvent::Quote(&quote)).await
+                    }
+                    WireRequest::TradeTick(trade)
+                        if bound_instrument == Some(trade.instrument_id) =>
+                    {
+                        runtime.invoke_market(MarketEvent::Trade(&trade)).await
+                    }
+                    WireRequest::BookDeltas(deltas)
+                        if bound_instrument == Some(deltas.instrument_id) =>
+                    {
+                        runtime
+                            .invoke_market(MarketEvent::BookDeltas(&deltas))
+                            .await
+                    }
+                    WireRequest::Bar(bar) if bound_instrument == Some(bar.instrument_id()) => {
+                        runtime.invoke_market(MarketEvent::Bar(&bar)).await
+                    }
+                    WireRequest::Execution(execution)
+                        if bound_instrument == Some(execution.owner().1) =>
+                    {
+                        runtime.invoke_execution(&execution).await
+                    }
+                    WireRequest::Execution(_) => {
+                        Err("Execution event does not match the strategy's instrument".to_owned())
+                    }
+                    WireRequest::Quote(_)
+                    | WireRequest::TradeTick(_)
+                    | WireRequest::BookDeltas(_)
+                    | WireRequest::Bar(_) => {
+                        Err("Market event does not match the strategy's instrument".to_owned())
+                    }
+                    WireRequest::Stop if bound_instrument.is_some() => {
+                        stopping = true;
+                        runtime.invoke("on_stop", None).await
+                    }
+                    _ => Err("Unexpected strategy lifecycle request".to_owned()),
+                };
+                let reply = match result {
+                    Ok(logs) => WireReply::Completed { logs },
+                    Err(message) => failure(message),
+                };
+                (reply, false)
             }
-            WireRequest::FinishStop if stopping => Ok(Vec::new()),
-            _ if stopping => Err("Unexpected request while the strategy is stopping".to_owned()),
-            WireRequest::Start {
-                instrument_id,
-                bar_type,
-                indicator_bars,
-                bar_type_table: _,
-            } if bound_instrument.is_none() => {
-                bound_instrument = Some(instrument_id);
-                runtime.start(instrument_id, bar_type, indicator_bars).await
-            }
-            WireRequest::Quote(quote) if bound_instrument == Some(quote.instrument_id) => {
-                runtime.invoke_market(MarketEvent::Quote(&quote)).await
-            }
-            WireRequest::TradeTick(trade) if bound_instrument == Some(trade.instrument_id) => {
-                runtime.invoke_market(MarketEvent::Trade(&trade)).await
-            }
-            WireRequest::BookDeltas(deltas) if bound_instrument == Some(deltas.instrument_id) => {
-                runtime
-                    .invoke_market(MarketEvent::BookDeltas(&deltas))
-                    .await
-            }
-            WireRequest::Bar(bar) if bound_instrument == Some(bar.instrument_id()) => {
-                runtime.invoke_market(MarketEvent::Bar(&bar)).await
-            }
-            WireRequest::Execution(execution) if bound_instrument == Some(execution.owner().1) => {
-                runtime.invoke_execution(&execution).await
-            }
-            WireRequest::Execution(_) => {
-                Err("Execution event does not match the strategy's instrument".to_owned())
-            }
-            WireRequest::Quote(_)
-            | WireRequest::TradeTick(_)
-            | WireRequest::BookDeltas(_)
-            | WireRequest::Bar(_) => {
-                Err("Market event does not match the strategy's instrument".to_owned())
-            }
-            WireRequest::Stop if bound_instrument.is_some() => {
-                stopping = true;
-                runtime.invoke("on_stop", None).await
-            }
-            _ => Err("Unexpected strategy lifecycle request".to_owned()),
         };
 
-        let reply = match result {
-            Ok(logs) => WireReply::Completed { logs },
-            Err(message) => failure(message),
-        };
         connection.borrow_mut().send(&reply)?;
-        if finished || matches!(reply, WireReply::Failed { .. }) {
+        if finished || (matches!(reply, WireReply::Failed { .. }) && !recoverable_error) {
             break;
         }
     }
