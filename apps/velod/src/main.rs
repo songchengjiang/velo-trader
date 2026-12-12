@@ -479,6 +479,23 @@ impl LiveHostFactory for ProductionLiveHostFactory {
         let account_id = AccountId::from(format!("{}-001", self.primary_venue).as_str());
         let db = VeloIntentDatabase::open(&path, account_id)
             .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+        let code = match environment {
+            Environment::Mainnet => "mainnet_execution_init_failed",
+            Environment::Testnet => "testnet_execution_init_failed",
+            _ => "execution_init_failed",
+        };
+        db.load_risk_settings().map_err(|err| {
+            CommandError::new(
+                code,
+                format!("failed to read persisted risk settings: {err}"),
+            )
+        })?;
+        db.load_latest_nuke_task().map_err(|err| {
+            CommandError::new(
+                code,
+                format!("failed to read persisted emergency stop state: {err}"),
+            )
+        })?;
         Ok(Some(db))
     }
 

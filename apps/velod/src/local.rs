@@ -325,6 +325,21 @@ impl LiveHotSwapController {
         // 4. Pre-validate credentials & open/lock/validate intent DB BEFORE stopping read-only host.
         let credentials = self.factory.load_credentials(self.environment)?;
         let preopened_intent_db = self.factory.open_intent_db(self.environment)?;
+        if let Some(db) = &preopened_intent_db {
+            let code = self.execution_init_error_code();
+            db.load_risk_settings().map_err(|err| {
+                CommandError::new(
+                    code,
+                    format!("failed to read persisted risk settings: {err}"),
+                )
+            })?;
+            db.load_latest_nuke_task().map_err(|err| {
+                CommandError::new(
+                    code,
+                    format!("failed to read persisted emergency stop state: {err}"),
+                )
+            })?;
+        }
 
         // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
         let effective_ws = overrides
