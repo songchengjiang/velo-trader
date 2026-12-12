@@ -127,6 +127,9 @@ struct MockVenueState {
     historical_orders: Mutex<Vec<Value>>,
     user_fills: Mutex<Vec<Value>>,
     active_extra_hip3_dex: Mutex<Option<(String, String)>>,
+    all_dexs_ws_count: AtomicU64,
+    reject_all_dexs_ws: AtomicBool,
+    on_twap_history_open_extra_hip3: Mutex<Option<(String, String)>>,
 }
 
 impl MockVenueState {
@@ -172,6 +175,9 @@ impl MockVenueState {
             historical_orders: Mutex::new(Vec::new()),
             user_fills: Mutex::new(Vec::new()),
             active_extra_hip3_dex: Mutex::new(None),
+            all_dexs_ws_count: AtomicU64::new(0),
+            reject_all_dexs_ws: AtomicBool::new(false),
+            on_twap_history_open_extra_hip3: Mutex::new(None),
         })
     }
 
@@ -599,6 +605,11 @@ async fn spawn_mock_http_server(
                                     .store(fail_ch_times, Ordering::SeqCst);
                             }
                         }
+                        if let Some((dex, szi)) =
+                            state.on_twap_history_open_extra_hip3.lock().unwrap().take()
+                        {
+                            *state.active_extra_hip3_dex.lock().unwrap() = Some((dex, szi));
+                        }
                         let should_fail = state
                             .fail_twap_history_times
                             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
@@ -754,14 +765,176 @@ async fn spawn_mock_ws_server(
                         }
                         "subscribe" => {
                             let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
-                            let ack = json!({
-                                "channel": "subscriptionResponse",
-                                "data": {
-                                    "method": "subscribe",
-                                    "subscription": sub
+                            let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
+                            if sub_type == "allDexsClearinghouseState" {
+                                state.all_dexs_ws_count.fetch_add(1, Ordering::SeqCst);
+                                let delay_ms = state.info_delay_ms.load(Ordering::SeqCst);
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                 }
-                            });
-                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                if state.reject_all_dexs_ws.load(Ordering::SeqCst) {
+                                    let err_msg = json!({
+                                        "channel": "error",
+                                        "data": "simulated allDexsClearinghouseState rejected"
+                                    });
+                                    let _ =
+                                        ws.send(Message::Text(err_msg.to_string().into())).await;
+                                    continue;
+                                }
+                                let ack = json!({
+                                    "channel": "subscriptionResponse",
+                                    "data": {
+                                        "method": "subscribe",
+                                        "subscription": sub
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(ack.to_string().into())).await;
+
+                                let build_state = |positions: Value| {
+                                    json!({
+                                        "assetPositions": positions,
+                                        "crossMaintenanceMarginUsed": "0.0",
+                                        "crossMarginSummary": {
+                                            "accountValue": "100000.0",
+                                            "totalMarginUsed": "0.0",
+                                            "totalNtlPos": "0.0",
+                                            "totalRawUsd": "100000.0"
+                                        },
+                                        "marginSummary": {
+                                            "accountValue": "100000.0",
+                                            "totalMarginUsed": "0.0",
+                                            "totalNtlPos": "0.0",
+                                            "totalRawUsd": "100000.0"
+                                        },
+                                        "time": 1_700_000_000_000u64,
+                                        "withdrawable": "100000.0"
+                                    })
+                                };
+
+                                let mut ch_states: Vec<Value> = Vec::new();
+                                let btc_szi = state.position_szi.lock().unwrap().clone();
+                                let btc_positions = if btc_szi != "0.0" && btc_szi != "0" {
+                                    let pos_val = Decimal::from_str_exact(&btc_szi)
+                                        .map(|d| {
+                                            (d.abs() * Decimal::from(50_000))
+                                                .normalize()
+                                                .to_string()
+                                        })
+                                        .unwrap_or_else(|_| "5000.0".to_owned());
+                                    json!([{
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": "BTC",
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": "50000.0",
+                                            "leverage": { "type": "cross", "value": state.leverage.load(Ordering::SeqCst) },
+                                            "liquidationPx": "25000.0",
+                                            "marginUsed": "1000.0",
+                                            "maxLeverage": 50,
+                                            "positionValue": pos_val,
+                                            "returnOnEquity": "0.0",
+                                            "szi": btc_szi,
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    }])
+                                } else {
+                                    json!([])
+                                };
+                                ch_states.push(json!(["", build_state(btc_positions)]));
+
+                                if state.enable_hip3_dex.load(Ordering::SeqCst) {
+                                    let hip3_szi = state.hip3_position_szi.lock().unwrap().clone();
+                                    let hip3_positions = if hip3_szi != "0.0" && hip3_szi != "0" {
+                                        let pos_val = Decimal::from_str_exact(&hip3_szi)
+                                            .map(|d| {
+                                                (d.abs() * Decimal::from(200))
+                                                    .normalize()
+                                                    .to_string()
+                                            })
+                                            .unwrap_or_else(|_| "0.0".to_owned());
+                                        json!([{
+                                            "type": "oneWay",
+                                            "position": {
+                                                "coin": "xyz:TSLA",
+                                                "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                                "entryPx": "200.0",
+                                                "leverage": { "type": "cross", "value": 5 },
+                                                "liquidationPx": "100.0",
+                                                "marginUsed": "200.0",
+                                                "maxLeverage": 10,
+                                                "positionValue": pos_val,
+                                                "returnOnEquity": "0.0",
+                                                "szi": hip3_szi,
+                                                "unrealizedPnl": "0.0"
+                                            }
+                                        }])
+                                    } else {
+                                        json!([])
+                                    };
+                                    ch_states.push(json!(["xyz", build_state(hip3_positions)]));
+                                }
+
+                                let extra_count = state.extra_hip3_dex_count.load(Ordering::SeqCst);
+                                let extra_active =
+                                    state.active_extra_hip3_dex.lock().unwrap().clone();
+                                for i in 0..extra_count {
+                                    let dex = format!("hip{i:02}");
+                                    let positions = if let Some((ref adex, ref aszi)) = extra_active
+                                        && adex == &dex
+                                        && aszi != "0.0"
+                                        && aszi != "0"
+                                    {
+                                        let pos_val = Decimal::from_str_exact(aszi)
+                                            .map(|d| {
+                                                (d.abs() * Decimal::from(100))
+                                                    .normalize()
+                                                    .to_string()
+                                            })
+                                            .unwrap_or_else(|_| "0.0".to_owned());
+                                        json!([{
+                                            "type": "oneWay",
+                                            "position": {
+                                                "coin": format!("{dex}:ASSET"),
+                                                "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                                "entryPx": "100.0",
+                                                "leverage": { "type": "cross", "value": 5 },
+                                                "liquidationPx": "50.0",
+                                                "marginUsed": "200.0",
+                                                "maxLeverage": 10,
+                                                "positionValue": pos_val,
+                                                "returnOnEquity": "0.0",
+                                                "szi": aszi,
+                                                "unrealizedPnl": "0.0"
+                                            }
+                                        }])
+                                    } else {
+                                        json!([])
+                                    };
+                                    ch_states.push(json!([dex, build_state(positions)]));
+                                }
+
+                                let user = sub
+                                    .get("user")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x0000000000000000000000000000000000000001");
+                                let snap = json!({
+                                    "channel": "allDexsClearinghouseState",
+                                    "data": {
+                                        "user": user,
+                                        "clearinghouseStates": ch_states,
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(snap.to_string().into())).await;
+                            } else {
+                                let ack = json!({
+                                    "channel": "subscriptionResponse",
+                                    "data": {
+                                        "method": "subscribe",
+                                        "subscription": sub
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                            }
                         }
                         "post" => {
                             let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
@@ -6080,8 +6253,12 @@ fn multi_hip3_dex_startup_reconciliation_with_rtt_latency_succeeds_within_budget
                 "startup must issue exactly 1 account-wide twapHistory request across 36 dexes"
             );
             assert!(
+                state_check.all_dexs_ws_count.load(Ordering::SeqCst) >= 1,
+                "36-dex startup reconciliation must use authoritative allDexsClearinghouseState WS snapshot"
+            );
+            assert!(
                 state_check.clearinghouse_http_count.load(Ordering::SeqCst) <= 10,
-                "activity-pruned clearinghouse sweep must not fan out to all 36 dexes, saw {}",
+                "allDexsClearinghouseState WS snapshot must avoid 36-dex HTTP fan-out, saw {}",
                 state_check.clearinghouse_http_count.load(Ordering::SeqCst)
             );
 
@@ -6216,4 +6393,111 @@ fn twap_reconcile_failure_surfaces_waiting_status_blocks_openings_and_self_recov
         http_task.abort();
         ws_task.abort();
     });
+}
+
+#[test]
+fn late_hip3_position_on_previously_idle_dex_is_observed_in_reconcile_and_nuke_over_35_dexes() {
+    for (label, reject_ws, target_dex) in [
+        ("ws_all_dexs", false, "hip29"),
+        ("http_fallback", true, "hip31"),
+    ] {
+        run_isolated_local_test(move || async move {
+            let dir = TempDir::new().unwrap();
+            let db_path = dir.path().join(format!("late_hip3_{label}.sqlite3"));
+
+            let state = MockVenueState::new();
+            // 35 HIP-3 DEXes (36 total clearinghouses > 16) with ZERO history entries!
+            state.extra_hip3_dex_count.store(35, Ordering::SeqCst);
+            state.reject_all_dexs_ws.store(reject_ws, Ordering::SeqCst);
+            *state.position_szi.lock().unwrap() = "0.0".to_owned();
+            // Position opens on a previously idle HIP-3 DEX AFTER startup discovery begins (during
+            // `twapHistory`) and BEFORE position verification runs — absent from local `Cache` AND
+            // absent from `historicalOrders`/`userFills`!
+            *state.on_twap_history_open_extra_hip3.lock().unwrap() =
+                Some((target_dex.to_owned(), "40.0".to_owned()));
+
+            let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+            let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+            let registry = VenueRegistry::with_defaults();
+
+            let cfg = make_live_config(
+                http_addr,
+                ws_addr,
+                db_path,
+                None,
+                Some(Decimal::from(5_000)),
+            );
+            let host = LiveNodeHost::build(&registry, cfg).unwrap();
+            let state_check = Arc::clone(&state);
+            let coin = format!("{target_dex}:ASSET");
+
+            host.run_hosted(move |ctx| async move {
+                wait_until_running(&ctx).await;
+
+                // 1. Reconciliation completes Ready and authoritatively observes the newly opened
+                //    $4,000 HIP-3 position (installing a lag reservation even though local Cache
+                //    is 0 and historicalOrders/userFills are empty!).
+                let status = ctx.recovery_status();
+                assert_eq!(
+                    status.state,
+                    velo_command::protocol::RecoveryState::Ready,
+                    "[{label}] expected Ready: {status:?}"
+                );
+                if reject_ws {
+                    assert!(
+                        state_check.clearinghouse_http_count.load(Ordering::SeqCst) >= 36,
+                        "[{label}] HTTP fallback must sweep ALL 36 clearinghouses without history pruning, saw {}",
+                        state_check.clearinghouse_http_count.load(Ordering::SeqCst)
+                    );
+                } else {
+                    assert!(
+                        state_check.all_dexs_ws_count.load(Ordering::SeqCst) >= 1,
+                        "[{label}] expected allDexsClearinghouseState WS snapshot"
+                    );
+                }
+
+                // 2. Adding $2,000 (`limit buy 20 at 100`) on the newly active HIP-3 market MUST
+                //    be rejected ($4,000 venue lag + $2,000 proposed = $6,000 > $5,000 limit)!
+                let over_cmd = parse_command("limit buy 20 at 100").unwrap();
+                let err = ctx
+                    .execute_manual_command(&over_cmd, Some(&coin))
+                    .await
+                    .expect_err("over-limit opening on late-opened HIP-3 DEX must be rejected");
+                assert_eq!(err.code, "risk_market_limit", "[{label}] got: {err:?}");
+
+                // 3. `nuke --all --force-close-all` MUST also observe the live HIP-3 position
+                //    authoritatively (because our mock server does not fill the close order, the
+                //    position remains open on the venue, so `nuke` MUST halt fail-closed and NEVER
+                //    emit `CompletedLatched`!).
+                let nuke_cmd = parse_command("nuke --all --force-close-all").unwrap();
+                let nuke_res = ctx
+                    .execute_manual_command(&nuke_cmd, None)
+                    .await
+                    .expect("nuke command");
+                let Some(velo_command::protocol::ExchangeResult::Nuke(report)) = nuke_res.exchange
+                else {
+                    panic!("[{label}] expected Nuke report");
+                };
+                assert_eq!(
+                    report.state,
+                    velo_command::protocol::NukeTaskState::HaltedForManualReview,
+                    "[{label}] live late-opened HIP-3 position must prevent CompletedLatched: {report:?}"
+                );
+                assert!(
+                    report
+                        .residual_positions
+                        .iter()
+                        .any(|p| p.instrument.contains(&coin) && p.quantity == Decimal::from(40)),
+                    "[{label}] nuke must report exact 40-unit residual on {coin}: {report:?}"
+                );
+
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            http_task.abort();
+            ws_task.abort();
+        });
+    }
 }

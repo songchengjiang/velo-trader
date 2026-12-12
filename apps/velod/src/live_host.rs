@@ -89,8 +89,13 @@ use crate::{
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Budget for account-wide multi-clearinghouse position snapshot reconciliation (covers normal
-/// activity-pruned sweeps in ~1s and saturated-history bounded-concurrency fallbacks).
+/// `allDexsClearinghouseState` WS snapshots in <1s and bounded-concurrency HTTP fallbacks).
 const ACCOUNT_RECONCILE_POSITION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounded inline grace window that startup waits on initial account reconciliation before
+/// publishing degraded `WaitingForReconciliation` readiness (strictly below `local.rs`'s 20s
+/// `startup_timeout()` even when baseline multi-DEX instrument loading + connect takes ~12–15s,
+/// so slow venue snapshots never dispose/roll back a healthy `connect`).
+const INITIAL_RECONCILE_GRACE: Duration = Duration::from_secs(4);
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
@@ -164,6 +169,7 @@ pub struct LiveNodeContext {
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     pub(crate) defer_smart_order_recovery: bool,
+    initial_reconcile_grace: Duration,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
 }
@@ -267,24 +273,60 @@ fn spawn_ready_watcher(
                                 .map(Instrument::id)
                                 .collect()
                         };
+                        // Arm the fail-closed account reconciliation latch synchronously BEFORE
+                        // any reconciliation `.await` or readiness signal so opening orders are
+                        // strictly blocked (via `RiskAdmissionGate`, `opening_gate`, and
+                        // `RiskEngine::TradingState::Reducing`) while `reduce_only` and `cancel`
+                        // remain available as soon as `recovery_gate` opens.
+                        if ready_ctx.live_execution_enabled {
+                            let needs_blocking_reconcile = ready_ctx
+                                .risk_gate
+                                .settings()
+                                .max_market_exposure
+                                .is_some()
+                                || ready_ctx.risk_gate.restored_reconcile_required();
+                            if needs_blocking_reconcile {
+                                ready_ctx.risk_gate.set_twap_reconcile_required(true);
+                                *ready_ctx.last_reconcile_error.borrow_mut() =
+                                    Some("Initial account reconciliation in progress".to_owned());
+                            }
+                        }
                         ready_ctx
                             .risk_gate
                             .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
-                        if ready_ctx.live_execution_enabled {
-                            let cancelled = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                _ = ready_ctx.reconcile_account_recovery() => false,
-                            };
-                            if cancelled {
-                                break;
+
+                        // Drive initial account reconciliation with a bounded inline grace window
+                        // strictly shorter than `connect`'s startup timeout. Fast snapshots return
+                        // `Ready` immediately; slow snapshots leave the pinned reconciliation future
+                        // alive in the background and publish degraded `WaitingForReconciliation`
+                        // readiness so `connect` stays live instead of rolling back.
+                        let mut pending_reconcile = if ready_ctx.live_execution_enabled {
+                            let grace = ready_ctx.initial_reconcile_grace;
+                            let mut reconcile_fut = Box::pin(ready_ctx.reconcile_account_recovery());
+                            enum GraceOutcome {
+                                Cancelled,
+                                Completed,
+                                TimedOut,
                             }
-                        }
+                            let outcome = tokio::select! {
+                                biased;
+                                () = wait_watcher_cancel(&mut cancel_rx) => GraceOutcome::Cancelled,
+                                _ = &mut reconcile_fut => GraceOutcome::Completed,
+                                () = tokio::time::sleep(grace) => GraceOutcome::TimedOut,
+                            };
+                            match outcome {
+                                GraceOutcome::Cancelled => break,
+                                GraceOutcome::Completed => None,
+                                GraceOutcome::TimedOut => Some(reconcile_fut),
+                            }
+                        } else {
+                            None
+                        };
                         // Baseline connection and ordinary Nautilus startup reconciliation are
                         // complete (and startup watcher was not cancelled): open the shared
                         // venue `recovery_gate` so `reduce_only` standard orders and
                         // `reduce_only` native TWAPs can reach venue dispatch even while a
-                        // restore-specific reconcile latch keeps opening exposure blocked via
+                        // startup/restore reconcile latch keeps opening exposure blocked via
                         // `RiskAdmissionGate` + `opening_gate` +
                         // `RiskEngine::TradingState::Reducing`.
                         if let Some(gate) = &ready_ctx.recovery_gate {
@@ -318,6 +360,16 @@ fn spawn_ready_watcher(
                                 if algo_cancelled {
                                     break;
                                 }
+                            }
+                        }
+                        if let Some(reconcile_fut) = pending_reconcile.take() {
+                            let pending_cancelled = tokio::select! {
+                                biased;
+                                () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                _ = reconcile_fut => false,
+                            };
+                            if pending_cancelled {
+                                break;
                             }
                         }
                         if ready_ctx.live_execution_enabled {
@@ -710,10 +762,17 @@ impl LiveNodeHost {
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
             defer_smart_order_recovery: cfg.defer_risk_limit_commit,
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
+    }
+
+    /// Overrides the bounded inline grace window that startup waits on initial account
+    /// reconciliation before publishing degraded `WaitingForReconciliation` readiness.
+    pub fn set_initial_reconcile_grace(&mut self, grace: Duration) {
+        self.ctx.initial_reconcile_grace = grace;
     }
 
     /// Builds a `--environment paper` [`LiveNode`] powered by real venue market data (or offline
@@ -905,6 +964,7 @@ impl LiveNodeHost {
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
             defer_smart_order_recovery: false,
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1156,6 +1216,7 @@ impl LiveNodeHost {
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
             defer_smart_order_recovery: defer_risk_limit_commit,
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1686,7 +1747,7 @@ impl LiveNodeContext {
                     && self.is_running()
                     && self.risk_gate.account_reconcile_blocking()
                 {
-                    let _ = self.reconcile_account_recovery_if_needed().await;
+                    let _ = self.try_reconcile_account_recovery_if_needed().await;
                 }
                 if self.risk_gate.restored_reconcile_required() {
                     return Err(CommandError::new(
@@ -3887,9 +3948,10 @@ impl LiveNodeContext {
                     && risk.iter().any(|r| !r.reduce_only)
                     && self.live_execution_enabled =>
             {
-                // Reachable on-demand account-wide recovery retry independent of exposure limits
-                // or active TWAP state (serialized by `reconcile_lock`).
-                let _ = self.try_complete_restored_reconciliation().await;
+                // Reachable on-demand account-wide recovery retry when no reconciliation sweep is
+                // currently in flight; fails closed immediately if background reconciliation is
+                // already running.
+                let _ = self.try_reconcile_account_recovery_if_needed().await;
                 let cache = self.cache.borrow();
                 self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
             }
@@ -3899,10 +3961,10 @@ impl LiveNodeContext {
                     && self.risk_gate.has_active_native_twaps(inst.id()) =>
             {
                 if self.risk_gate.needs_account_twap_reconcile() {
-                    // Account-wide recovery failure MUST be resolved by a full account-wide
-                    // `twapHistory` reconciliation across ALL venue instruments before
-                    // clearing the account-level block.
-                    let _ = self.reconcile_account_recovery_if_needed().await;
+                    // Account-wide recovery MUST be resolved by a full account-wide reconciliation
+                    // before clearing the account-level block; if background reconciliation is
+                    // already in flight, fail closed immediately without blocking the order path.
+                    let _ = self.try_reconcile_account_recovery_if_needed().await;
                 } else {
                     self.reconcile_active_native_twaps(inst).await;
                 }
@@ -3947,6 +4009,18 @@ impl LiveNodeContext {
         self.run_account_recovery_locked().await
     }
 
+    async fn try_reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
+        let Ok(_guard) = self.reconcile_lock.try_lock() else {
+            return Err("Account reconciliation is currently in progress".to_owned());
+        };
+        if !self.risk_gate.restored_reconcile_required()
+            && !self.risk_gate.needs_account_twap_reconcile()
+        {
+            return Ok(());
+        }
+        self.run_account_recovery_locked().await
+    }
+
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
         if !self.live_execution_enabled {
             return Ok(());
@@ -3976,13 +4050,15 @@ impl LiveNodeContext {
                         *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
                         return Err(msg);
                     }
-                    self.risk_gate
-                        .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 }
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = None;
                 Ok(())
             }
             Err(err) => {
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = Some(err.clone());
                 Err(err)
             }
@@ -4081,6 +4157,7 @@ impl LiveNodeContext {
             None => Vec::new(),
         };
         if !has_exposure_limit && pending_attempts.is_empty() && !restored_required {
+            self.risk_gate.set_twap_reconcile_required(false);
             return Ok(());
         }
 

@@ -76,19 +76,19 @@ const OPEN_ORDERS_MAX_CONCURRENCY: usize = 16;
 const OPEN_ORDERS_DEX_TIMEOUT: Duration = Duration::from_secs(6);
 /// Bounded concurrency for multi-dex Hyperliquid Info queries (avoids burst 429s while keeping
 /// multi-dex sweeps well within reconciliation budgets).
-const MAX_DEX_QUERY_CONCURRENCY: usize = 8;
-/// Per-dex timeout for individual clearinghouse / activity discovery HTTP requests so one hanging
-/// or degraded HIP-3 dex cannot stall the entire reconciliation sweep.
+const MAX_DEX_QUERY_CONCURRENCY: usize = 16;
+/// Per-dex timeout for individual clearinghouse HTTP requests so one hanging or degraded HIP-3
+/// dex cannot stall the entire reconciliation sweep.
 const PER_DEX_QUERY_TIMEOUT: Duration = Duration::from_secs(6);
 /// When the number of loaded perpetual clearinghouse dexes is at or below this threshold, query
-/// all dexes directly with bounded concurrency (avoiding extra `historicalOrders` / `userFills`
-/// weight). Above this threshold (e.g. Hyperliquid testnet with 295+ permissionless HIP-3 dexes),
-/// discover active dexes from uncapped account history first and fall back fail-closed to a full
-/// bounded-concurrency sweep if history is capped or unavailable.
+/// all dexes directly via bounded-concurrent HTTP `clearinghouseState`. Above this threshold
+/// (e.g. Hyperliquid testnet with 295+ permissionless HIP-3 dexes), fetch an authoritative
+/// single-shot WebSocket `allDexsClearinghouseState` snapshot first, falling back fail-closed to
+/// a full bounded-concurrent HTTP sweep across EVERY in-scope dex (never pruning via history).
 const DIRECT_CLEARINGHOUSE_SWEEP_THRESHOLD: usize = 16;
-/// Hyperliquid's cap on `historicalOrders` and `userFills` responses; at or above this limit
-/// account history may be truncated, so we fail closed to sweeping all loaded dexes.
-const HYPERLIQUID_RECENT_HISTORY_LIMIT: usize = 2_000;
+/// Timeout for a single-shot WebSocket `allDexsClearinghouseState` snapshot before falling back
+/// to a full bounded-concurrent HTTP `clearinghouseState` sweep.
+const ALL_DEXS_WS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(4);
 const VAULT_TOKEN_PREFIX: &str = "vntls:";
 const HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5); // 0.00015 (1.5 bps)
 const HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4); // 0.00050 (5.0 bps)
@@ -362,90 +362,6 @@ impl HyperliquidExtension {
     fn dex_for_instrument(instrument: &InstrumentAny) -> Option<String> {
         let raw = instrument.raw_symbol();
         perp_dex_from_coin(raw.as_str())
-    }
-
-    /// Resolves which perpetual clearinghouse dexes must be queried for an account-wide position
-    /// snapshot sweep without blindly polling hundreds of untouched permissionless testnet HIP-3
-    /// dexes on every startup.
-    ///
-    /// Only classifies a dex as `skipped_inactive` when BOTH `historicalOrders` and `userFills`
-    /// succeed and return strictly fewer than [`HYPERLIQUID_RECENT_HISTORY_LIMIT`] rows (proving
-    /// complete account history with zero activity on those dexes). On any error, timeout, or
-    /// capped history response, fails closed by returning every dex in `active`.
-    pub(crate) async fn resolve_active_clearinghouse_dexes(
-        handle: &HyperliquidExecutionHandle,
-        all_dexes: &[Option<String>],
-    ) -> ActiveDexSweepPlan {
-        if all_dexes.len() <= DIRECT_CLEARINGHOUSE_SWEEP_THRESHOLD {
-            return ActiveDexSweepPlan {
-                active: all_dexes.to_vec(),
-                skipped_inactive: Vec::new(),
-            };
-        }
-
-        let user = &handle.account_address;
-        let (orders_res, fills_res) = tokio::join!(
-            timeout(
-                PER_DEX_QUERY_TIMEOUT,
-                handle.http_client.info_historical_orders(user),
-            ),
-            timeout(
-                PER_DEX_QUERY_TIMEOUT,
-                handle.http_client.info_user_fills(user),
-            ),
-        );
-
-        let (Ok(Ok(orders)), Ok(Ok(fills))) = (orders_res, fills_res) else {
-            return ActiveDexSweepPlan {
-                active: all_dexes.to_vec(),
-                skipped_inactive: Vec::new(),
-            };
-        };
-
-        if orders.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT
-            || fills.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT
-        {
-            return ActiveDexSweepPlan {
-                active: all_dexes.to_vec(),
-                skipped_inactive: Vec::new(),
-            };
-        }
-
-        let mut active_set: std::collections::BTreeSet<Option<String>> =
-            std::collections::BTreeSet::new();
-        active_set.insert(None);
-        for entry in &orders {
-            if let Some(dex) = perp_dex_from_coin(&entry.order.coin) {
-                active_set.insert(Some(dex));
-            }
-        }
-        for fill in &fills {
-            if let Some(dex) = perp_dex_from_coin(&fill.coin) {
-                active_set.insert(Some(dex));
-            }
-        }
-
-        let mut active = Vec::with_capacity(active_set.len());
-        let mut skipped_inactive = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for dex in all_dexes {
-            seen.insert(dex.clone());
-            if active_set.contains(dex) {
-                active.push(dex.clone());
-            } else {
-                skipped_inactive.push(dex.clone());
-            }
-        }
-        for dex in active_set {
-            if !seen.contains(&dex) {
-                active.push(dex);
-            }
-        }
-
-        ActiveDexSweepPlan {
-            active,
-            skipped_inactive,
-        }
     }
 }
 
@@ -1074,105 +990,107 @@ impl VenueExtension for HyperliquidExtension {
             by_dex.insert(None, Vec::new());
         }
 
-        let all_dexes: Vec<Option<String>> = by_dex.keys().cloned().collect();
-        let sweep_plan = Self::resolve_active_clearinghouse_dexes(&handle, &all_dexes).await;
-
         let mut snapshot = VenuePositionSnapshot::default();
-        // Dexes proven untouched by complete (uncapped) account history are flat and covered.
-        for inactive_dex in &sweep_plan.skipped_inactive {
-            if let Some(ch_instruments) = by_dex.get(inactive_dex) {
-                for inst in ch_instruments {
-                    snapshot.covered_instruments.insert(inst.id());
+        let account_id = handle.account_id;
+
+        // Authoritative all-DEX coverage (NEVER prune or mark any DEX covered via history):
+        // - For `> 16` loaded perp DEXes, try a single-shot WebSocket `allDexsClearinghouseState`
+        //   snapshot first (0 REST weight, current state across all DEXes).
+        // - Any DEXes not covered by the WS snapshot (or ALL in-scope DEXes when `<= 16` or if WS
+        //   fails/times out) are queried authoritatively via bounded-concurrent HTTP
+        //   `clearinghouseState` (`concurrency = 16`, `per_dex_timeout = 6s`).
+        if by_dex.len() > DIRECT_CLEARINGHOUSE_SWEEP_THRESHOLD
+            && let Ok(ws_states) = handle
+                .fetch_all_dexs_clearinghouse_state(ALL_DEXS_WS_SNAPSHOT_TIMEOUT)
+                .await
+        {
+            for (dex_key, raw_state) in ws_states {
+                let ch_label = dex_key.clone().unwrap_or_else(|| "default".to_owned());
+                let ch_instruments = by_dex.remove(&dex_key).unwrap_or_default();
+                let outcome = evaluate_dex_clearinghouse_state(
+                    &ch_label,
+                    raw_state,
+                    &ch_instruments,
+                    account_id,
+                    ts_init,
+                );
+                snapshot.positions.extend(outcome.positions);
+                snapshot.covered_instruments.extend(outcome.covered);
+                if let Some(failure) = outcome.failure {
+                    snapshot.failed_clearinghouses.push(failure);
                 }
             }
         }
 
-        let active_jobs: Vec<(Option<String>, Vec<InstrumentAny>)> = sweep_plan
-            .active
-            .into_iter()
-            .map(|dex| {
-                let ch_instruments = by_dex.remove(&dex).unwrap_or_default();
-                (dex, ch_instruments)
-            })
-            .collect();
+        if !by_dex.is_empty() {
+            let remaining_jobs: Vec<(Option<String>, Vec<InstrumentAny>)> =
+                by_dex.into_iter().collect();
+            let http_client = handle.http_client.clone();
+            let account_address = handle.account_address.clone();
 
-        let http_client = handle.http_client.clone();
-        let account_address = handle.account_address.clone();
-        let account_id = handle.account_id;
-
-        let dex_results = run_bounded_concurrent(
-            active_jobs,
-            MAX_DEX_QUERY_CONCURRENCY,
-            |(dex, ch_instruments)| {
-                let http_client = http_client.clone();
-                let account_address = account_address.clone();
-                async move {
-                    let ch_label = dex.clone().unwrap_or_else(|| "default".to_owned());
-                    let raw_res = match dex.as_deref() {
-                        Some(d) => {
-                            timeout(
-                                PER_DEX_QUERY_TIMEOUT,
-                                http_client
-                                    .info_clearinghouse_state_for_dex(&account_address, Some(d)),
-                            )
-                            .await
-                        }
-                        None => {
-                            timeout(
-                                PER_DEX_QUERY_TIMEOUT,
-                                http_client.info_clearinghouse_state(&account_address),
-                            )
-                            .await
-                        }
-                    };
-                    let raw_state = match raw_res {
-                        Ok(Ok(v)) => v,
-                        Ok(Err(err)) => {
-                            return Err(format!("{ch_label} ({err})"));
-                        }
-                        Err(_) => {
-                            return Err(format!(
-                                "{ch_label} (timed out after {}s)",
-                                PER_DEX_QUERY_TIMEOUT.as_secs()
-                            ));
-                        }
-                    };
-                    let state = match parse_valid_clearinghouse_state(raw_state) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            return Err(format!("{ch_label} ({err})"));
-                        }
-                    };
-                    match parse_clearinghouse_position_details(
-                        &state,
-                        None,
-                        &ch_instruments,
-                        account_id,
-                        ts_init,
-                    ) {
-                        Ok((details, true)) => {
-                            let covered: Vec<InstrumentId> =
-                                ch_instruments.iter().map(Instrument::id).collect();
-                            Ok((details, covered))
-                        }
-                        Ok((details, false)) => Err(format!(
-                            "{ch_label} (unknown non-zero position; parsed {} known)",
-                            details.len()
-                        )),
-                        Err(err) => Err(format!("{ch_label} ({err})")),
+            let dex_outcomes = run_bounded_concurrent(
+                remaining_jobs,
+                MAX_DEX_QUERY_CONCURRENCY,
+                |(dex, ch_instruments)| {
+                    let http_client = http_client.clone();
+                    let account_address = account_address.clone();
+                    async move {
+                        let ch_label = dex.clone().unwrap_or_else(|| "default".to_owned());
+                        let raw_res = match dex.as_deref() {
+                            Some(d) => {
+                                timeout(
+                                    PER_DEX_QUERY_TIMEOUT,
+                                    http_client.info_clearinghouse_state_for_dex(
+                                        &account_address,
+                                        Some(d),
+                                    ),
+                                )
+                                .await
+                            }
+                            None => {
+                                timeout(
+                                    PER_DEX_QUERY_TIMEOUT,
+                                    http_client.info_clearinghouse_state(&account_address),
+                                )
+                                .await
+                            }
+                        };
+                        let raw_state = match raw_res {
+                            Ok(Ok(v)) => v,
+                            Ok(Err(err)) => {
+                                return DexPositionOutcome {
+                                    positions: Vec::new(),
+                                    covered: Vec::new(),
+                                    failure: Some(format!("{ch_label} ({err})")),
+                                };
+                            }
+                            Err(_) => {
+                                return DexPositionOutcome {
+                                    positions: Vec::new(),
+                                    covered: Vec::new(),
+                                    failure: Some(format!(
+                                        "{ch_label} (timed out after {}s)",
+                                        PER_DEX_QUERY_TIMEOUT.as_secs()
+                                    )),
+                                };
+                            }
+                        };
+                        evaluate_dex_clearinghouse_state(
+                            &ch_label,
+                            raw_state,
+                            &ch_instruments,
+                            account_id,
+                            ts_init,
+                        )
                     }
-                }
-            },
-        )
-        .await;
+                },
+            )
+            .await;
 
-        for result in dex_results {
-            match result {
-                Ok((details, covered)) => {
-                    snapshot.positions.extend(details);
-                    snapshot.covered_instruments.extend(covered);
-                }
-                Err(failure) => {
+            for outcome in dex_outcomes {
+                snapshot.positions.extend(outcome.positions);
+                snapshot.covered_instruments.extend(outcome.covered);
+                if let Some(failure) = outcome.failure {
                     snapshot.failed_clearinghouses.push(failure);
                 }
             }
@@ -1686,13 +1604,55 @@ fn decimal_to_qty(dec: Decimal, precision: u8) -> VenueResult<Quantity> {
     })
 }
 
-/// Resolution of perpetual clearinghouse dexes to query during an account-wide sweep.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActiveDexSweepPlan {
-    /// Clearinghouse dexes that MUST be queried (`None` = default core perp dex).
-    pub(crate) active: Vec<Option<String>>,
-    /// Clearinghouse dexes provably untouched by the account (complete uncapped history).
-    pub(crate) skipped_inactive: Vec<Option<String>>,
+/// Per-DEX outcome of parsing an authoritative `clearinghouseState` snapshot.
+///
+/// Explicitly separates parsed mapped positions (`positions`) from completeness (`covered` /
+/// `failure`) so mixed DEX snapshots containing both known mapped positions and an unmapped
+/// non-zero position preserve the known venue quantities while keeping the DEX uncovered and
+/// flagging the failure fail-closed.
+struct DexPositionOutcome {
+    positions: Vec<VenuePositionDetails>,
+    covered: Vec<InstrumentId>,
+    failure: Option<String>,
+}
+
+fn evaluate_dex_clearinghouse_state(
+    ch_label: &str,
+    raw_state: Value,
+    ch_instruments: &[InstrumentAny],
+    account_id: AccountId,
+    ts_init: nautilus_core::UnixNanos,
+) -> DexPositionOutcome {
+    let state = match parse_valid_clearinghouse_state(raw_state) {
+        Ok(s) => s,
+        Err(err) => {
+            return DexPositionOutcome {
+                positions: Vec::new(),
+                covered: Vec::new(),
+                failure: Some(format!("{ch_label} ({err})")),
+            };
+        }
+    };
+    match parse_clearinghouse_position_details(&state, None, ch_instruments, account_id, ts_init) {
+        Ok((details, true)) => DexPositionOutcome {
+            positions: details,
+            covered: ch_instruments.iter().map(Instrument::id).collect(),
+            failure: None,
+        },
+        Ok((details, false)) => DexPositionOutcome {
+            failure: Some(format!(
+                "{ch_label} (unknown non-zero position; parsed {} known)",
+                details.len()
+            )),
+            positions: details,
+            covered: Vec::new(),
+        },
+        Err(err) => DexPositionOutcome {
+            positions: Vec::new(),
+            covered: Vec::new(),
+            failure: Some(format!("{ch_label} ({err})")),
+        },
+    }
 }
 
 /// Extracts the HIP-3 builder dex prefix from a raw Hyperliquid coin symbol (e.g. `"xyz:TSLA"` ->
@@ -1908,11 +1868,14 @@ mod tests {
         twap_requests: AtomicUsize,
         twap_saw_dex_param: AtomicBool,
         clearinghouse_requests: AtomicUsize,
+        history_requests: AtomicUsize,
         active_inflight: AtomicUsize,
         max_inflight: AtomicUsize,
         fail_dex: Mutex<Option<String>>,
-        fail_history: AtomicBool,
         active_hip3_dex: Mutex<Option<String>>,
+        /// When `true`, the default (`dex: None`) clearinghouse returns BOTH a mapped `BTC`
+        /// position (`szi: "0.25"`) AND an unmapped non-zero `UNKNOWN_COIN` position (`szi: "3.0"`).
+        mixed_default_unmapped: AtomicBool,
     }
 
     impl MockInfoServer {
@@ -1922,13 +1885,54 @@ mod tests {
                 twap_requests: AtomicUsize::new(0),
                 twap_saw_dex_param: AtomicBool::new(false),
                 clearinghouse_requests: AtomicUsize::new(0),
+                history_requests: AtomicUsize::new(0),
                 active_inflight: AtomicUsize::new(0),
                 max_inflight: AtomicUsize::new(0),
                 fail_dex: Mutex::new(None),
-                fail_history: AtomicBool::new(false),
                 active_hip3_dex: Mutex::new(None),
+                mixed_default_unmapped: AtomicBool::new(false),
             }
         }
+    }
+
+    fn ch_state_with_positions(positions: Vec<Value>) -> Value {
+        json!({
+            "assetPositions": positions,
+            "crossMaintenanceMarginUsed": "0.0",
+            "crossMarginSummary": {
+                "accountValue": "10000.0",
+                "totalMarginUsed": "100.0",
+                "totalNtlPos": "500.0",
+                "totalRawUsd": "10000.0"
+            },
+            "marginSummary": {
+                "accountValue": "10000.0",
+                "totalMarginUsed": "100.0",
+                "totalNtlPos": "500.0",
+                "totalRawUsd": "10000.0"
+            },
+            "time": 1_700_000_000_000u64,
+            "withdrawable": "9900.0"
+        })
+    }
+
+    fn one_way_pos(coin: &str, szi: &str, px: &str, pos_val: &str) -> Value {
+        json!({
+            "type": "oneWay",
+            "position": {
+                "coin": coin,
+                "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                "entryPx": px,
+                "leverage": { "type": "cross", "value": 5 },
+                "liquidationPx": "50.0",
+                "marginUsed": "100.0",
+                "maxLeverage": 10,
+                "positionValue": pos_val,
+                "returnOnEquity": "0.0",
+                "szi": szi,
+                "unrealizedPnl": "0.0"
+            }
+        })
     }
 
     async fn spawn_mock_info_server(
@@ -2035,47 +2039,9 @@ mod tests {
                                 ]),
                             )
                         }
-                        "historicalOrders" => {
-                            if state.fail_history.load(Ordering::SeqCst) {
-                                (
-                                    "HTTP/1.1 500 Internal Server Error",
-                                    json!({ "error": "simulated history outage" }),
-                                )
-                            } else {
-                                ("HTTP/1.1 200 OK", json!([]))
-                            }
-                        }
-                        "userFills" => {
-                            if state.fail_history.load(Ordering::SeqCst) {
-                                (
-                                    "HTTP/1.1 500 Internal Server Error",
-                                    json!({ "error": "simulated fills outage" }),
-                                )
-                            } else if let Some(active_dex) =
-                                state.active_hip3_dex.lock().unwrap().clone()
-                            {
-                                (
-                                    "HTTP/1.1 200 OK",
-                                    json!([{
-                                        "coin": format!("{active_dex}:ASSET"),
-                                        "px": "100.0",
-                                        "sz": "5.0",
-                                        "side": "B",
-                                        "time": 1_700_000_000_000u64,
-                                        "startPosition": "0.0",
-                                        "dir": "Open Long",
-                                        "closedPnl": "0.0",
-                                        "hash": "0x1",
-                                        "oid": 42,
-                                        "crossed": true,
-                                        "fee": "0.1",
-                                        "tid": 99,
-                                        "feeToken": "USDC"
-                                    }]),
-                                )
-                            } else {
-                                ("HTTP/1.1 200 OK", json!([]))
-                            }
+                        "historicalOrders" | "userFills" => {
+                            state.history_requests.fetch_add(1, Ordering::SeqCst);
+                            ("HTTP/1.1 200 OK", json!([]))
                         }
                         "clearinghouseState" => {
                             state.clearinghouse_requests.fetch_add(1, Ordering::SeqCst);
@@ -2086,68 +2052,31 @@ mod tests {
                                     "HTTP/1.1 200 OK",
                                     json!({ "error": "simulated dex clearinghouse error" }),
                                 )
+                            } else if req_dex.is_none()
+                                && state.mixed_default_unmapped.load(Ordering::SeqCst)
+                            {
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    ch_state_with_positions(vec![
+                                        one_way_pos("BTC", "0.25", "50000.0", "12500.0"),
+                                        one_way_pos("UNKNOWN_COIN", "3.0", "10.0", "30.0"),
+                                    ]),
+                                )
                             } else if let Some(active_dex) =
                                 state.active_hip3_dex.lock().unwrap().clone()
                                 && req_dex == Some(active_dex.as_str())
                             {
                                 (
                                     "HTTP/1.1 200 OK",
-                                    json!({
-                                        "assetPositions": [{
-                                            "type": "oneWay",
-                                            "position": {
-                                                "coin": format!("{active_dex}:ASSET"),
-                                                "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
-                                                "entryPx": "100.0",
-                                                "leverage": { "type": "cross", "value": 5 },
-                                                "liquidationPx": "50.0",
-                                                "marginUsed": "100.0",
-                                                "maxLeverage": 10,
-                                                "positionValue": "500.0",
-                                                "returnOnEquity": "0.0",
-                                                "szi": "5.0",
-                                                "unrealizedPnl": "0.0"
-                                            }
-                                        }],
-                                        "crossMaintenanceMarginUsed": "0.0",
-                                        "crossMarginSummary": {
-                                            "accountValue": "10000.0",
-                                            "totalMarginUsed": "100.0",
-                                            "totalNtlPos": "500.0",
-                                            "totalRawUsd": "10000.0"
-                                        },
-                                        "marginSummary": {
-                                            "accountValue": "10000.0",
-                                            "totalMarginUsed": "100.0",
-                                            "totalNtlPos": "500.0",
-                                            "totalRawUsd": "10000.0"
-                                        },
-                                        "time": 1_700_000_000_000u64,
-                                        "withdrawable": "9900.0"
-                                    }),
+                                    ch_state_with_positions(vec![one_way_pos(
+                                        &format!("{active_dex}:ASSET"),
+                                        "5.0",
+                                        "100.0",
+                                        "500.0",
+                                    )]),
                                 )
                             } else {
-                                (
-                                    "HTTP/1.1 200 OK",
-                                    json!({
-                                        "assetPositions": [],
-                                        "crossMaintenanceMarginUsed": "0.0",
-                                        "crossMarginSummary": {
-                                            "accountValue": "10000.0",
-                                            "totalMarginUsed": "0.0",
-                                            "totalNtlPos": "0.0",
-                                            "totalRawUsd": "10000.0"
-                                        },
-                                        "marginSummary": {
-                                            "accountValue": "10000.0",
-                                            "totalMarginUsed": "0.0",
-                                            "totalNtlPos": "0.0",
-                                            "totalRawUsd": "10000.0"
-                                        },
-                                        "time": 1_700_000_000_000u64,
-                                        "withdrawable": "10000.0"
-                                    }),
-                                )
+                                ("HTTP/1.1 200 OK", ch_state_with_positions(vec![]))
                             }
                         }
                         _ => ("HTTP/1.1 200 OK", json!([])),
@@ -2166,7 +2095,75 @@ mod tests {
         (format!("http://{addr}/info"), task)
     }
 
-    fn build_test_extension(info_url: &str) -> HyperliquidExtension {
+    async fn spawn_mock_all_dexs_ws_server(
+        states_payload: Arc<Mutex<Vec<Value>>>,
+        reject_subscription: Arc<AtomicBool>,
+        subscribe_count: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let states_payload = Arc::clone(&states_payload);
+                let reject_subscription = Arc::clone(&reject_subscription);
+                let subscribe_count = Arc::clone(&subscribe_count);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else {
+                            continue;
+                        };
+                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        if val.get("method").and_then(Value::as_str) == Some("subscribe") {
+                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                            if sub.get("type").and_then(Value::as_str)
+                                == Some("allDexsClearinghouseState")
+                            {
+                                subscribe_count.fetch_add(1, Ordering::SeqCst);
+                                if reject_subscription.load(Ordering::SeqCst) {
+                                    let err_msg = json!({
+                                        "channel": "error",
+                                        "data": "simulated allDexsClearinghouseState unsupported"
+                                    });
+                                    let _ =
+                                        ws.send(Message::Text(err_msg.to_string().into())).await;
+                                    continue;
+                                }
+                                let ack = json!({
+                                    "channel": "subscriptionResponse",
+                                    "data": { "method": "subscribe", "subscription": sub }
+                                });
+                                let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                let user = sub
+                                    .get("user")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x0000000000000000000000000000000000000001")
+                                    .to_ascii_uppercase();
+                                let snap = json!({
+                                    "channel": "allDexsClearinghouseState",
+                                    "data": {
+                                        "user": user,
+                                        "clearinghouseStates": states_payload.lock().unwrap().clone(),
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(snap.to_string().into())).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("ws://{addr}/ws"), task)
+    }
+
+    fn build_test_extension(info_url: &str, ws_url: &str) -> HyperliquidExtension {
         let mut http_client =
             HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 10, None).unwrap();
         http_client.set_base_info_url(info_url.to_owned());
@@ -2178,7 +2175,7 @@ mod tests {
 
         let account_id = AccountId::from("HYPERLIQUID-001");
         let ws_client = HyperliquidWebSocketClient::new(
-            None,
+            Some(ws_url.to_owned()),
             HyperliquidEnvironment::Testnet,
             Some(account_id),
             TransportBackend::default(),
@@ -2253,7 +2250,7 @@ mod tests {
     async fn query_all_twap_history_issues_single_account_wide_request_covering_default_and_hip3() {
         let state = Arc::new(MockInfoServer::new(Duration::from_millis(120)));
         let (url, server) = spawn_mock_info_server(Arc::clone(&state)).await;
-        let ext = build_test_extension(&url);
+        let ext = build_test_extension(&url, "ws://127.0.0.1:1/ws");
 
         let mut instruments = vec![make_perp("BTC")];
         for i in 0..30 {
@@ -2296,10 +2293,10 @@ mod tests {
         let state = Arc::new(MockInfoServer::new(Duration::from_millis(150)));
         *state.fail_dex.lock().unwrap() = Some("dex05".to_owned());
         let (url, server) = spawn_mock_info_server(Arc::clone(&state)).await;
-        let ext = build_test_extension(&url);
+        let ext = build_test_extension(&url, "ws://127.0.0.1:1/ws");
 
-        // 12 dexes (<= threshold 16): sweeps all dexes directly with bounded concurrency (8).
-        // Serial would take 12 * 150ms = 1800ms; bounded concurrency finishes in ~300ms.
+        // 12 dexes (<= threshold 16): sweeps all dexes directly with bounded concurrency (16).
+        // Serial would take 12 * 150ms = 1800ms; bounded concurrency finishes in ~150ms.
         let mut instruments = vec![make_perp("BTC")];
         for i in 0..11 {
             instruments.push(make_perp(&format!("dex{i:02}:ASSET")));
@@ -2313,6 +2310,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert_eq!(state.clearinghouse_requests.load(Ordering::SeqCst), 12);
+        assert_eq!(state.history_requests.load(Ordering::SeqCst), 0);
         assert!(
             elapsed < Duration::from_millis(1000),
             "12 slow dexes (150ms each) must run concurrently under 1s, took {elapsed:?}"
@@ -2339,65 +2337,171 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_all_position_snapshots_prunes_inactive_dexes_above_threshold_and_falls_back_fail_closed()
+    async fn query_all_position_snapshots_uses_all_dexs_ws_snapshot_above_threshold_and_falls_back_without_history_pruning()
      {
-        let state = Arc::new(MockInfoServer::new(Duration::from_millis(120)));
-        *state.active_hip3_dex.lock().unwrap() = Some("dex07".to_owned());
-        let (url, server) = spawn_mock_info_server(Arc::clone(&state)).await;
-        let ext = build_test_extension(&url);
+        let http_state = Arc::new(MockInfoServer::new(Duration::from_millis(80)));
+        *http_state.active_hip3_dex.lock().unwrap() = Some("dex21".to_owned());
+        let (http_url, http_server) = spawn_mock_info_server(Arc::clone(&http_state)).await;
 
-        // 31 dexes (> threshold 16): simulates Hyperliquid testnet HIP-3 fan-out.
         let mut instruments = vec![make_perp("BTC")];
+        let mut ws_entries = vec![json!(["", ch_state_with_positions(vec![])])];
         for i in 0..30 {
-            instruments.push(make_perp(&format!("dex{i:02}:ASSET")));
+            let dex = format!("dex{i:02}");
+            instruments.push(make_perp(&format!("{dex}:ASSET")));
+            let st = if dex == "dex21" {
+                ch_state_with_positions(vec![one_way_pos("dex21:ASSET", "5.0", "100.0", "500.0")])
+            } else {
+                ch_state_with_positions(vec![])
+            };
+            ws_entries.push(json!([dex, st]));
         }
 
-        // Sub-case A: Uncapped history -> queries ONLY default + active dex07 (2 clearinghouse calls)!
-        let start_a = Instant::now();
-        let snap_a = ext
+        let ws_states = Arc::new(Mutex::new(ws_entries));
+        let reject_ws = Arc::new(AtomicBool::new(false));
+        let ws_sub_count = Arc::new(AtomicUsize::new(0));
+        let (ws_url, ws_server) = spawn_mock_all_dexs_ws_server(
+            Arc::clone(&ws_states),
+            Arc::clone(&reject_ws),
+            Arc::clone(&ws_sub_count),
+        )
+        .await;
+        let ext = build_test_extension(&http_url, &ws_url);
+
+        // Sub-case A: Primary allDexsClearinghouseState WS path covers all 31 DEXes with 0 HTTP calls
+        // and detects a brand-new position on previously idle `dex21` without touching history.
+        let snap_ws = ext
             .query_all_position_snapshots(&instruments)
             .await
             .unwrap();
-        let elapsed_a = start_a.elapsed();
-
+        assert_eq!(ws_sub_count.load(Ordering::SeqCst), 1);
         assert_eq!(
-            state.clearinghouse_requests.load(Ordering::SeqCst),
-            2,
-            "activity pruning should query only default + dex07, not all 31 dexes"
+            http_state.clearinghouse_requests.load(Ordering::SeqCst),
+            0,
+            "complete allDexsClearinghouseState WS snapshot should require 0 HTTP clearinghouse calls"
         );
-        assert!(snap_a.failed_clearinghouses.is_empty());
-        assert_eq!(snap_a.covered_instruments.len(), instruments.len());
-        assert_eq!(snap_a.positions.len(), 1);
         assert_eq!(
-            snap_a.positions[0].position.instrument_id,
-            make_perp("dex07:ASSET").id()
+            http_state.history_requests.load(Ordering::SeqCst),
+            0,
+            "position snapshots must NEVER call historicalOrders/userFills"
+        );
+        assert!(snap_ws.failed_clearinghouses.is_empty());
+        assert_eq!(snap_ws.covered_instruments.len(), instruments.len());
+        assert_eq!(snap_ws.positions.len(), 1);
+        assert_eq!(
+            snap_ws.positions[0].position.instrument_id,
+            make_perp("dex21:ASSET").id()
+        );
+
+        // Sub-case B: Mixed mapped + unmapped position inside allDexsClearinghouseState WS snapshot
+        // MUST preserve mapped positions while leaving the mixed DEX uncovered and flagged failed.
+        {
+            let mut entries = ws_states.lock().unwrap();
+            entries[0] = json!([
+                "",
+                ch_state_with_positions(vec![
+                    one_way_pos("BTC", "0.25", "50000.0", "12500.0"),
+                    one_way_pos("UNMAPPED_PERP", "2.0", "10.0", "20.0"),
+                ])
+            ]);
+        }
+        let snap_ws_mixed = ext
+            .query_all_position_snapshots(&instruments)
+            .await
+            .unwrap();
+        assert_eq!(snap_ws_mixed.failed_clearinghouses.len(), 1);
+        assert!(snap_ws_mixed.failed_clearinghouses[0].starts_with("default ("));
+        assert!(
+            !snap_ws_mixed
+                .covered_instruments
+                .contains(&make_perp("BTC").id()),
+            "mixed DEX with unmapped nonzero position must NOT be marked covered"
         );
         assert!(
-            elapsed_a < Duration::from_secs(2),
-            "activity-pruned 31-dex snapshot should complete in ~2 RTTs, took {elapsed_a:?}"
+            snap_ws_mixed
+                .positions
+                .iter()
+                .any(|p| p.position.instrument_id == make_perp("BTC").id()),
+            "mapped BTC position on mixed DEX must be preserved alongside unmapped failure"
+        );
+        assert!(
+            snap_ws_mixed
+                .positions
+                .iter()
+                .any(|p| p.position.instrument_id == make_perp("dex21:ASSET").id()),
+            "healthy HIP-3 position on other DEX must also be preserved"
         );
 
-        // Sub-case B: History endpoint outage -> fails closed to sweeping ALL 31 dexes with
-        // bounded concurrency (8), completing far faster than 31 * 120ms = 3.72s serial!
-        state.clearinghouse_requests.store(0, Ordering::SeqCst);
-        state.fail_history.store(true, Ordering::SeqCst);
-        let start_b = Instant::now();
-        let snap_b = ext
+        // Sub-case C: WS error/rejection falls back to sweeping EVERY in-scope DEX via HTTP
+        // (ZERO history-based pruning!) and still observes the newly active `dex21` position.
+        reject_ws.store(true, Ordering::SeqCst);
+        let start_fb = Instant::now();
+        let snap_fb = ext
             .query_all_position_snapshots(&instruments)
             .await
             .unwrap();
-        let elapsed_b = start_b.elapsed();
-
+        let elapsed_fb = start_fb.elapsed();
         assert_eq!(
-            state.clearinghouse_requests.load(Ordering::SeqCst),
+            http_state.clearinghouse_requests.load(Ordering::SeqCst),
             31,
-            "history outage must fail closed and sweep all 31 clearinghouses"
+            "WS fallback must sweep ALL 31 in-scope clearinghouses authoritatively without history pruning"
         );
-        assert!(snap_b.failed_clearinghouses.is_empty());
-        assert_eq!(snap_b.positions.len(), 1);
+        assert_eq!(
+            http_state.history_requests.load(Ordering::SeqCst),
+            0,
+            "WS fallback must NEVER call historicalOrders/userFills"
+        );
+        assert!(snap_fb.failed_clearinghouses.is_empty());
+        assert_eq!(snap_fb.covered_instruments.len(), instruments.len());
+        assert_eq!(snap_fb.positions.len(), 1);
+        assert_eq!(
+            snap_fb.positions[0].position.instrument_id,
+            make_perp("dex21:ASSET").id()
+        );
         assert!(
-            elapsed_b < Duration::from_millis(1800),
-            "31x120ms fallback with concurrency 8 must finish far below 3.72s serial, took {elapsed_b:?}"
+            elapsed_fb < Duration::from_millis(1200),
+            "31x80ms HTTP fallback with concurrency 16 should finish in ~2 batches, took {elapsed_fb:?}"
+        );
+
+        ws_server.abort();
+        http_server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_all_position_snapshots_preserves_mapped_positions_on_mixed_http_dex() {
+        let state = Arc::new(MockInfoServer::new(Duration::ZERO));
+        state.mixed_default_unmapped.store(true, Ordering::SeqCst);
+        *state.active_hip3_dex.lock().unwrap() = Some("dex01".to_owned());
+        let (url, server) = spawn_mock_info_server(Arc::clone(&state)).await;
+        let ext = build_test_extension(&url, "ws://127.0.0.1:1/ws");
+
+        let instruments = vec![make_perp("BTC"), make_perp("dex01:ASSET")];
+        let snap = ext
+            .query_all_position_snapshots(&instruments)
+            .await
+            .unwrap();
+
+        assert_eq!(snap.failed_clearinghouses.len(), 1);
+        assert!(snap.failed_clearinghouses[0].starts_with("default ("));
+        assert!(
+            !snap.covered_instruments.contains(&make_perp("BTC").id()),
+            "default DEX containing an unmapped nonzero position must stay uncovered"
+        );
+        assert!(
+            snap.covered_instruments
+                .contains(&make_perp("dex01:ASSET").id()),
+            "clean HIP-3 DEX must remain covered"
+        );
+        let btc_pos = snap
+            .positions
+            .iter()
+            .find(|p| p.position.instrument_id == make_perp("BTC").id())
+            .expect("mapped BTC position must be preserved on mixed DEX");
+        assert_eq!(btc_pos.position.quantity.as_decimal(), Decimal::new(25, 2));
+        assert!(
+            snap.positions
+                .iter()
+                .any(|p| p.position.instrument_id == make_perp("dex01:ASSET").id()),
+            "HIP-3 position must also be preserved"
         );
 
         server.abort();

@@ -783,7 +783,7 @@ impl SmartOrderManager {
         let settings = ctx.risk_gate.settings();
         let account_blocked = settings.paused
             || ctx.is_nuke_in_progress()
-            || ctx.risk_gate.restored_reconcile_required();
+            || ctx.risk_gate.account_reconcile_blocking();
 
         let pending_intent_cids: HashSet<ClientOrderId> = db
             .list_order_intents()
@@ -842,6 +842,8 @@ impl SmartOrderManager {
                         "Halted on startup: emergency nuke in progress".to_owned()
                     } else if ctx.risk_gate.restored_reconcile_required() {
                         "Halted on startup: post-restore reconciliation required".to_owned()
+                    } else if ctx.risk_gate.account_reconcile_blocking() {
+                        "Halted on startup: account reconciliation pending".to_owned()
                     } else {
                         "Halted on startup: account is paused/latched".to_owned()
                     };
