@@ -219,6 +219,7 @@ pub struct BridgeTelemetry {
     pub book_deltas_seen: Arc<AtomicU64>,
     pub bars_seen: Arc<AtomicU64>,
     pub market_events_dropped: Arc<AtomicU64>,
+    pub bars_dropped: Arc<AtomicU64>,
     pub execution_events_seen: Arc<AtomicU64>,
     pub pending_unsubmitted_commands: Arc<AtomicU64>,
     pub fault: Arc<Mutex<Option<String>>>,
@@ -234,6 +235,11 @@ impl fmt::Debug for BridgeTelemetry {
                 &self.book_deltas_seen.load(Ordering::Relaxed),
             )
             .field("bars_seen", &self.bars_seen.load(Ordering::Relaxed))
+            .field(
+                "market_events_dropped",
+                &self.market_events_dropped.load(Ordering::Relaxed),
+            )
+            .field("bars_dropped", &self.bars_dropped.load(Ordering::Relaxed))
             .field(
                 "execution_events_seen",
                 &self.execution_events_seen.load(Ordering::Relaxed),
@@ -401,6 +407,7 @@ pub enum BridgeMode {
     /// Asynchronous live/paper mode hosted inside `LiveNode`.
     Live {
         market_tx: mpsc::Sender<BridgeMarketEvent>,
+        bar_tx: Option<mpsc::Sender<Bar>>,
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
     },
@@ -475,12 +482,60 @@ impl VeloStrategyBridge {
             subscriptions,
             mode: BridgeMode::Live {
                 market_tx,
+                bar_tx: None,
                 exec_tx,
                 waiters,
             },
             risk_gate,
             intent_db,
             telemetry,
+        }
+    }
+
+    /// Attaches a dedicated bounded channel for closed [`Bar`] events in `BridgeMode::Live` so
+    /// high-frequency quote/trade/L2 bursts on `market_tx` cannot displace or drop closed candles.
+    #[must_use]
+    pub fn with_live_bar_sender(mut self, bar_tx: mpsc::Sender<Bar>) -> Self {
+        if let BridgeMode::Live {
+            bar_tx: ref mut slot,
+            ..
+        } = self.mode
+        {
+            *slot = Some(bar_tx);
+        }
+        self
+    }
+
+    fn should_log_drop(count: u64) -> bool {
+        count == 1 || count.is_power_of_two() || count.is_multiple_of(1_000)
+    }
+
+    fn record_market_event_drop(&self, kind: &'static str) {
+        let total = self
+            .telemetry
+            .market_events_dropped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if Self::should_log_drop(total) {
+            eprintln!(
+                "velod bridge: strategy {} dropped {kind} due to backpressure (market_events_dropped={total})",
+                self.strategy_id
+            );
+        }
+    }
+
+    fn record_bar_drop(&self) {
+        let bars = self.telemetry.bars_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = self
+            .telemetry
+            .market_events_dropped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if Self::should_log_drop(bars) {
+            eprintln!(
+                "velod bridge: strategy {} dropped closed bar due to backpressure (bars_dropped={bars}, market_events_dropped={total})",
+                self.strategy_id
+            );
         }
     }
 
@@ -1204,9 +1259,7 @@ impl DataActor for VeloStrategyBridge {
                         .try_send(BridgeMarketEvent::BookDeltas(Box::new(deltas.clone())))
                         .is_err()
                 {
-                    self.telemetry
-                        .market_events_dropped
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.record_market_event_drop("book_deltas");
                 }
             }
             BridgeMode::Backtest {
@@ -1242,9 +1295,7 @@ impl DataActor for VeloStrategyBridge {
                         .try_send(BridgeMarketEvent::Quote(*quote))
                         .is_err()
                 {
-                    self.telemetry
-                        .market_events_dropped
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.record_market_event_drop("quote");
                 }
             }
             BridgeMode::Backtest {
@@ -1319,9 +1370,7 @@ impl DataActor for VeloStrategyBridge {
                 if self.subscriptions.trades
                     && market_tx.try_send(BridgeMarketEvent::Trade(*tick)).is_err()
                 {
-                    self.telemetry
-                        .market_events_dropped
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.record_market_event_drop("trade");
                 }
             }
             BridgeMode::Backtest { .. } => {
@@ -1374,11 +1423,16 @@ impl DataActor for VeloStrategyBridge {
         self.telemetry.bars_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
-                if market_tx.try_send(BridgeMarketEvent::Bar(*bar)).is_err() {
-                    self.telemetry
-                        .market_events_dropped
-                        .fetch_add(1, Ordering::Relaxed);
+            BridgeMode::Live {
+                market_tx, bar_tx, ..
+            } => {
+                let dropped = if let Some(tx) = bar_tx {
+                    tx.try_send(*bar).is_err()
+                } else {
+                    market_tx.try_send(BridgeMarketEvent::Bar(*bar)).is_err()
+                };
+                if dropped {
+                    self.record_bar_drop();
                 }
             }
             BridgeMode::Backtest { .. } => {
@@ -1617,5 +1671,151 @@ nautilus_strategy!(VeloStrategyBridge, {
 impl Drop for VeloStrategyBridge {
     fn drop(&mut self) {
         self.release_buffered_backtest_reservations();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_quote(inst: InstrumentId, ts: u64) -> QuoteTick {
+        QuoteTick::new(
+            inst,
+            Price::from("100.0"),
+            Price::from("101.0"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            ts.into(),
+            ts.into(),
+        )
+    }
+
+    fn sample_bar(bar_type: BarType, ts: u64) -> Bar {
+        Bar::new(
+            bar_type,
+            Price::from("100.0"),
+            Price::from("101.0"),
+            Price::from("99.0"),
+            Price::from("100.5"),
+            Quantity::from("1.5"),
+            ts.into(),
+            ts.into(),
+        )
+    }
+
+    #[test]
+    fn dedicated_bar_channel_isolates_bars_from_quote_backpressure_and_counts_bar_drops() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let (market_tx, mut market_rx) = mpsc::channel(2);
+        let (bar_tx, mut bar_rx) = mpsc::channel(3);
+        let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+        let telemetry = BridgeTelemetry::default();
+
+        let mut bridge = VeloStrategyBridge::new_live(
+            StrategyId::from("VELO-STRAT-TEST-1"),
+            BridgeSubscriptions {
+                instrument_id: inst,
+                quotes: true,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![bar_type],
+            },
+            market_tx,
+            exec_tx,
+            BridgeLiveWaiters::new(),
+            RiskAdmissionGate::in_memory(None, None),
+            None,
+            telemetry.clone(),
+        )
+        .with_live_bar_sender(bar_tx);
+
+        // Overflow market_tx (capacity 2) with 6 quotes -> 4 quotes dropped, 0 bars dropped.
+        for i in 0..6u64 {
+            bridge.on_quote(&sample_quote(inst, i + 1)).unwrap();
+        }
+        assert_eq!(telemetry.quotes_seen.load(Ordering::Relaxed), 6);
+        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 4);
+        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 0);
+
+        // Closed bars still queue cleanly onto dedicated bar_tx despite full market_tx.
+        for i in 0..3u64 {
+            bridge
+                .on_bar(&sample_bar(bar_type, (i + 1) * 60_000_000_000))
+                .unwrap();
+        }
+        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 3);
+        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 4);
+
+        // Exceeding dedicated bar_tx capacity (3) increments both bars_dropped and market_events_dropped.
+        for i in 3..5u64 {
+            bridge
+                .on_bar(&sample_bar(bar_type, (i + 1) * 60_000_000_000))
+                .unwrap();
+        }
+        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 5);
+        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 6);
+
+        // Verify the 3 queued bars arrive in FIFO order and market_rx holds the 2 queued quotes.
+        for i in 0..3u64 {
+            let bar = bar_rx.try_recv().expect("queued bar");
+            assert_eq!(bar.ts_event.as_u64(), (i + 1) * 60_000_000_000);
+        }
+        assert!(bar_rx.try_recv().is_err());
+        assert!(matches!(
+            market_rx.try_recv(),
+            Ok(BridgeMarketEvent::Quote(_))
+        ));
+        assert!(matches!(
+            market_rx.try_recv(),
+            Ok(BridgeMarketEvent::Quote(_))
+        ));
+        assert!(market_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn live_bridge_without_dedicated_bar_sender_counts_bar_drops_on_market_overflow() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let (market_tx, mut market_rx) = mpsc::channel(2);
+        let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+        let telemetry = BridgeTelemetry::default();
+
+        let mut bridge = VeloStrategyBridge::new_live(
+            StrategyId::from("VELO-STRAT-TEST-2"),
+            BridgeSubscriptions {
+                instrument_id: inst,
+                quotes: false,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![bar_type],
+            },
+            market_tx,
+            exec_tx,
+            BridgeLiveWaiters::new(),
+            RiskAdmissionGate::in_memory(None, None),
+            None,
+            telemetry.clone(),
+        );
+
+        for i in 0..4u64 {
+            bridge
+                .on_bar(&sample_bar(bar_type, (i + 1) * 60_000_000_000))
+                .unwrap();
+        }
+        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 4);
+        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            market_rx.try_recv(),
+            Ok(BridgeMarketEvent::Bar(_))
+        ));
+        assert!(matches!(
+            market_rx.try_recv(),
+            Ok(BridgeMarketEvent::Bar(_))
+        ));
+        assert!(market_rx.try_recv().is_err());
     }
 }

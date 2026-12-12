@@ -1484,6 +1484,8 @@ export default VeloStrategy({
         trades_processed: 0,
         book_updates_processed: 0,
         bars_processed: 0,
+        market_events_dropped: 0,
+        bars_dropped: 0,
         candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
