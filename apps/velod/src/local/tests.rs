@@ -682,18 +682,26 @@ fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
 // =========================================================================
 
 mod hot_swap_tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
     };
 
-    use nautilus_model::identifiers::{AccountId, TraderId};
+    use nautilus_model::{
+        data::QuoteTick,
+        identifiers::{AccountId, TraderId, Venue},
+        types::{Price, Quantity},
+    };
     use velo_command::{
         protocol::{DEFAULT_ORDER_RATE_LIMIT, ExchangeResult},
         strategy::StrategyState,
     };
     use velo_venues::{
-        BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
+        BookFeedMode, VenueCredentials, VenueEnvironment, VenueError, VenueExtension,
+        VenueLiveOptions, VenueRegistry, VenueResult,
     };
     use velod::{
         intent_db::VeloIntentDatabase,
@@ -1003,6 +1011,145 @@ mod hot_swap_tests {
             ws_action_inflight: Some(presets.ws_action_inflight),
             db_health: None,
         }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedQuoteVenue {
+        venue: Venue,
+        snapshots: Mutex<VecDeque<VenueResult<QuoteTick>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VenueExtension for ScriptedQuoteVenue {
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+
+        async fn query_quote(&self, instrument: &InstrumentAny) -> VenueResult<QuoteTick> {
+            let snapshot = self.snapshots.lock().unwrap().pop_front().unwrap()?;
+            assert_eq!(instrument.id(), snapshot.instrument_id);
+            Ok(snapshot)
+        }
+    }
+
+    fn test_quote(time_ns: u64, bid: &str, ask: &str, bid_size: &str, ask_size: &str) -> QuoteTick {
+        QuoteTick::new(
+            crate::command::instrument().unwrap().id(),
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(bid_size),
+            Quantity::from(ask_size),
+            time_ns.into(),
+            (time_ns + 1_000_000).into(),
+        )
+    }
+
+    fn read_only_cli_quote_after_first(refresh: VenueResult<QuoteTick>) -> Reply {
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(LocalSet::new().run_until(async move {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let mut host = LiveNodeHost::build_offline_live_for_test(
+                &registry,
+                TraderId::from("TRADER-TESTNET"),
+                venue,
+                AccountId::from(format!("{venue}-001").as_str()),
+                false,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            let instrument = InstrumentAny::CryptoPerpetual(crate::command::instrument().unwrap());
+            host.ctx
+                .cache
+                .borrow_mut()
+                .add_instrument(instrument)
+                .unwrap();
+            let first = test_quote(1_700_000_000_000_000_000, "49999", "50001", "2.0", "3.0");
+            host.ctx.extensions.insert(
+                venue,
+                Arc::new(ScriptedQuoteVenue {
+                    venue,
+                    snapshots: Mutex::new(VecDeque::from([Ok(first), refresh])),
+                }),
+            );
+
+            let env = Environment::Testnet;
+            let endpoint = Endpoint::with_namespace(env, &next_ns("readonly-quote")).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let backend = LocalBackend::Live {
+                state: new_shared_live_state(host.ctx.clone(), false, None),
+                hot_swap: None,
+            };
+            let server = tokio::task::spawn_local(async move {
+                run(
+                    &mut listener,
+                    env,
+                    std::future::pending(),
+                    backend,
+                    reports,
+                    initial_daemon_info(env, &default_presets()),
+                )
+                .await
+            });
+
+            let first_reply =
+                send_ipc_cmd_with_instrument(&endpoint, "query quote", Some("BTC")).await;
+            assert_quote_reply(first_reply, first);
+            let second_reply =
+                send_ipc_cmd_with_instrument(&endpoint, "query quote", Some("BTC")).await;
+            send_shutdown(&endpoint).await;
+            timeout(FRAME_TIMEOUT, server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            second_reply
+        }))
+    }
+
+    fn assert_quote_reply(reply: Reply, expected: QuoteTick) {
+        let Reply::CommandResult {
+            simulated: false,
+            result,
+        } = reply
+        else {
+            panic!("expected read-only quote, got {reply:?}");
+        };
+        assert_eq!(result.quote, Some(expected));
+    }
+
+    #[test]
+    fn read_only_cli_quote_returns_the_next_venue_snapshot() {
+        let next = test_quote(1_700_000_005_000_000_000, "49995", "49998", "4.0", "1.0");
+        assert_quote_reply(read_only_cli_quote_after_first(Ok(next)), next);
+    }
+
+    #[test]
+    fn read_only_cli_quote_reports_a_failed_refresh() {
+        let venue = VenueRegistry::with_defaults().default_venue();
+        let reply = read_only_cli_quote_after_first(Err(VenueError::Transport {
+            venue,
+            message: "simulated public L2 request failure".to_owned(),
+        }));
+        let Reply::CommandError { error } = reply else {
+            panic!("expected quote refresh error, got {reply:?}");
+        };
+        assert_eq!(error.code, "venue_transport_error");
     }
 
     #[tokio::test(flavor = "current_thread")]

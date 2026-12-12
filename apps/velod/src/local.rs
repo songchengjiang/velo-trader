@@ -1456,7 +1456,7 @@ async fn dispatch_request(
 
 async fn dispatch_readonly_live(
     ctx: &LiveNodeContext,
-    result: CommandResult,
+    mut result: CommandResult,
     environment: Environment,
     instrument_query: Option<&str>,
 ) -> Result<(bool, CommandResult), CommandError> {
@@ -1467,12 +1467,19 @@ async fn dispatch_readonly_live(
                 .await?;
             Ok((false, res))
         }
-        Action::Query { target, .. }
-            if matches!(target.as_str(), "instrument" | "instruments" | "quote") =>
-        {
-            if requires_explicit_instrument(&result.command) && instrument_query.is_none() {
-                return Err(instrument_required());
-            }
+        Action::Query {
+            target, instrument, ..
+        } if target == "quote" => {
+            let selected = instrument
+                .as_deref()
+                .or(instrument_query)
+                .ok_or_else(instrument_required)?;
+            let inst = ctx.resolve_instrument(selected)?;
+            // A cached one-shot snapshot may wait indefinitely for a stream update.
+            result.quote = Some(ctx.query_venue_quote(&inst).await?);
+            Ok((false, result))
+        }
+        Action::Query { target, .. } if matches!(target.as_str(), "instrument" | "instruments") => {
             let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
                 .await?;
