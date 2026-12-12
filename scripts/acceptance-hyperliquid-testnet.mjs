@@ -12,16 +12,20 @@ import { promisify, parseArgs } from "node:util";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const exec = promisify(execFile);
-const networks = {
+export const networks = {
   testnet: {
     name: "testnet", envFile: ".env",
     credentials: ["HYPERLIQUID_TESTNET_PK", "HYPERLIQUID_ACCOUNT_ADDRESS"],
-    infoUrl: "https://api.hyperliquid-testnet.xyz/info", evidencePrefix: "hl-acceptance-",
+    infoUrl: "https://api.hyperliquid-testnet.xyz/info",
+    httpOverrideEnv: "VELO_TESTNET_HTTP_URL",
+    evidencePrefix: "hl-acceptance-",
   },
   mainnet: {
     name: "mainnet", envFile: ".env.mainnet",
     credentials: ["HYPERLIQUID_PK", "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS"],
-    infoUrl: "https://api.hyperliquid.xyz/info", evidencePrefix: "hl-mainnet-acceptance-",
+    infoUrl: "https://api.hyperliquid.xyz/info",
+    httpOverrideEnv: "VELO_MAINNET_HTTP_URL",
+    evidencePrefix: "hl-mainnet-acceptance-",
   },
 };
 const credentialKeys = Object.values(networks).flatMap((network) => network.credentials);
@@ -60,18 +64,23 @@ function latestTwaps(rows) {
   return Array.from(latest.values());
 }
 
-const { values: args } = parseArgs({
-  options: {
-    execute: { type: "boolean", default: false },
-    help: { type: "boolean", default: false },
-    environment: { type: "string", default: "testnet" },
-    "bin-dir": { type: "string", default: join(repo, "target", "debug") },
-    "protection-wait-seconds": { type: "string", default: "180" },
-    case: { type: "string", default: "all" },
-    instrument: { type: "string" },
-    "verify-evidence": { type: "string" },
-  },
-});
+const isMainModule = Boolean(
+  process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]),
+);
+const { values: args } = isMainModule
+  ? parseArgs({
+    options: {
+      execute: { type: "boolean", default: false },
+      help: { type: "boolean", default: false },
+      environment: { type: "string", default: "testnet" },
+      "bin-dir": { type: "string", default: join(repo, "target", "debug") },
+      "protection-wait-seconds": { type: "string", default: "180" },
+      case: { type: "string", default: "all" },
+      instrument: { type: "string" },
+      "verify-evidence": { type: "string" },
+    },
+  })
+  : { values: {} };
 function redact(text) {
   return String(text).replace(/(?:0x)?(?:[a-f0-9]{64,}|[a-f0-9]{40})(?![a-f0-9])/gi, "[redacted]")
     .replace(/[\x00-\x1f]/g, " ").slice(0, 700);
@@ -379,7 +388,7 @@ async function main() {
       session.instrument = instrument.instrument;
       Object.assign(evidence, { instrument: instrument.instrument, venueSymbol: instrument.symbol,
         product: instrument.product });
-      await acceptMarket(session, instrument, recordedIntents, emit, guard);
+      await acceptMarket(session, instrument, recordedIntents, env[network.credentials[1]], env, emit, guard);
       return;
     }
     const baseline = await snapshot();
@@ -451,7 +460,10 @@ async function main() {
         } while (hrtime.bigint() < deadline);
         return null;
       };
-      const byId = (id) => session.marketQuery("order", "order_status", { id });
+      const accountAddress = env[network.credentials[1]];
+      const byId = (id) => queryVenueOrderStatus({
+        network, user: accountAddress, expectedCoin: "BTC", id, env,
+      });
       const twaps = () => session.query("query twap", "twap_history");
       const active = () => session.marketQuery("orders", "orders");
       const remember = (value, role = "unknown") => {
@@ -711,7 +723,7 @@ async function main() {
           passed = true;
         } else {
           // Use a marketable GTC entry to exercise the actual native linked group.
-          const mark = await btcMark(network);
+          const mark = await btcMark(network, env);
           const { ask } = await quote();
           const price = Math.ceil(ask * 1.0002);
           const quantity = sizeFor(mainnet ? 11 : 12, price, mainnet ? mainnetOrderCeiling : 30);
@@ -776,9 +788,13 @@ async function main() {
       }
 
       try {
-        // A dropped CLI reply may still have a venue CLOID in this run's isolated SQLite v3 intent DB.
+        // A dropped CLI reply may still have a client_order_id + CLOID in this run's isolated SQLite v3 intent DB.
         const terminalRequired = new Set();
+        const cloidToClientId = new Map();
         for (const intent of await recordedIntents()) {
+          if (intent.cloid && intent.client_order_id) {
+            cloidToClientId.set(String(intent.cloid).toLowerCase(), String(intent.client_order_id));
+          }
           if (!own.has(intent.cloid)) remember(intent.cloid);
           if (mainnet || name === "risk") terminalRequired.add(intent.cloid);
         }
@@ -812,9 +828,6 @@ async function main() {
           assert(final, `Unconfirmed TWAP termination for ${twapId}`);
           if (twapAttempt && !twapAttempt.reduceOnly) buySize = Math.max(buySize, numeric(final.executed_size));
         }
-        const ownedVenueIds = new Set();
-        const ownedBuys = new Map();
-        const unconfirmed = [];
         const dormantProtection = new Set();
         const linked = notes.advanced?.find((stage) => stage.phase === "linked_protection");
         if (mainnet && linked) {
@@ -829,31 +842,18 @@ async function main() {
             }
           }
         }
-        const neverActivated = [];
-        for (const [id, role] of own) {
-          let row = await byId(id);
-          if (!row && dormantProtection.has(id)) {
-            neverActivated.push(id);
-            continue;
-          }
-          const mustConfirm = terminalRequired.has(id);
-          if ((!row && mustConfirm) || (row && !closedStatuses.test(row.status))) {
-            await session.command(`cancel ${id}`).catch(() => {});
-            row = await byId(id);
-            for (let attempt = 0; mustConfirm && !closedStatuses.test(row?.status ?? "") && attempt < 5; attempt++) {
-              await sleep(700);
-              row = await byId(id);
-            }
-          }
-          if (mustConfirm && !closedStatuses.test(row?.status ?? "")) unconfirmed.push(id);
-          const venueId = identifier(row?.order?.oid);
-          if (venueId) {
-            ownedVenueIds.add(venueId);
-            if (role === "buy" || row.order?.side === "B") {
-              ownedBuys.set(venueId, Math.max(ownedBuys.get(venueId) ?? 0, filledQuantity(row)));
-            }
-          }
-        }
+        const { ownedVenueIds, ownedBuys, unconfirmed, neverActivated } = await recoverAndCancelOwnedOrders({
+          own,
+          cloidToClientId,
+          terminalRequired,
+          dormantProtection,
+          byId,
+          session,
+          network,
+          user: accountAddress,
+          coin: "BTC",
+          env,
+        });
         buySize = Math.max(buySize, Array.from(ownedBuys.values()).reduce((total, fill) => total + fill, 0));
         let settled = await snapshot();
         assert.equal(settled.active.length, 0, "An open BTC order remains after exact-ID cancellation");
@@ -864,8 +864,8 @@ async function main() {
         }
         if (settled.positions.length > 0 && twapId) {
           const slices = await venueInfo(network, JSON.stringify({
-            type: "userTwapSliceFills", user: env[network.credentials[1]],
-          }));
+            type: "userTwapSliceFills", user: accountAddress,
+          }), env);
           for (const { twapId: parentId, fill } of slices) {
             const id = identifier(fill?.oid);
             if (identifier(parentId) === twapId && fill?.coin === "BTC" && id) ownedVenueIds.add(id);
@@ -898,23 +898,13 @@ async function main() {
           const cleanupId = remember(cleanupOrder?.venue_order_id, "cleanup");
           if (cleanupId) ownedVenueIds.add(cleanupId);
           if (mainnet) {
-            const pending = (await recordedIntents()).filter((intent) => !prior.has(intent.cloid));
-            assert(pending.length <= 1, "Mainnet cleanup matched duplicate v3 intent entries");
-            let cloid = pending[0]?.cloid ? remember(pending[0].cloid, "cleanup") : null;
-            const lookupId = cloid ?? cleanupId;
-            assert(lookupId, "Cannot attribute the mainnet cleanup submission");
-            let row = await byId(lookupId);
-            for (let retry = 0; retry < 5 && !closedStatuses.test(row?.status ?? ""); retry++) {
-              await sleep(700);
-              row = await byId(lookupId);
-            }
-            cloid ??= remember(row?.order?.cloid, "cleanup");
-            assert(cloid?.startsWith("0x"), "Mainnet cleanup submission has no valid CLOID");
-            assert(closedStatuses.test(row?.status ?? "") && row.order.side === "A"
-              && row.order.reduceOnly === true && identifier(row.order.cloid) === cloid,
-            `Cannot confirm terminal reduce-only cleanup for ${cloid}`);
-            const oid = identifier(row.order.oid);
-            assert(oid && (!cleanupId || cleanupId === oid), "Mainnet cleanup OID did not match its CLOID");
+            const { oid } = await confirmMainnetCleanupOrder({
+              cleanupId,
+              priorCloids: prior,
+              recordedIntents,
+              remember,
+              byId,
+            });
             ownedVenueIds.add(oid);
           }
           await sleep(500);
@@ -944,8 +934,8 @@ async function main() {
   }
 }
 
-async function spotBaseCurrency(network, instrument, venueSymbol) {
-  const { universe, tokens } = await venueInfo(network, JSON.stringify({ type: "spotMeta" }));
+async function spotBaseCurrency(network, instrument, venueSymbol, envObj = process.env) {
+  const { universe, tokens } = await venueInfo(network, JSON.stringify({ type: "spotMeta" }), envObj);
   const pairs = universe.filter((pair) => `@${pair.index}` === venueSymbol || pair.name === venueSymbol);
   assert.equal(pairs.length, 1, "Cannot resolve the selected spot pair in venue metadata");
   const [base, quote] = pairs[0].tokens.map((index) => tokens.find((token) => token.index === index)?.name);
@@ -981,12 +971,12 @@ function passiveMarketOrder(instrument, bid, targetNotional, ceiling) {
   return { price, quantity, notional, expression: `limit buy ${quantity} at ${price} tif alo` };
 }
 
-async function acceptMarket(session, instrument, recordedIntents, emit, guard) {
+async function acceptMarket(session, instrument, recordedIntents, accountAddress, env, emit, guard) {
   const { network } = session;
   const mainnet = network.name === "mainnet";
   const ceiling = mainnet ? mainnetOrderCeiling : marketOrderCeiling;
   const base = instrument.product === "spot"
-    ? await spotBaseCurrency(network, instrument.instrument, instrument.symbol) : null;
+    ? await spotBaseCurrency(network, instrument.instrument, instrument.symbol, env) : null;
   const snapshot = async () => {
     const orders = await session.marketQuery("orders", "orders");
     const twaps = await session.query("query twap", "twap_history");
@@ -1002,11 +992,9 @@ async function acceptMarket(session, instrument, recordedIntents, emit, guard) {
       activeTwaps: latestTwaps(twaps).filter((row) => !twapTerminal.test(row.status)).length,
       quoteFree: numeric(cash?.free ?? 0), exposure };
   };
-  const byId = async (id) => {
-    const row = await session.marketQuery("order", "order_status", { id });
-    assert(!row || row.order.coin === instrument.symbol, "Order lookup returned a different market");
-    return row;
-  };
+  const byId = (id) => queryVenueOrderStatus({
+    network, user: accountAddress, expectedCoin: instrument.symbol, id, env,
+  });
   const waitFor = async (id, predicate) => {
     const deadline = Date.now() + 8_000;
     do {
@@ -1050,34 +1038,19 @@ async function acceptMarket(session, instrument, recordedIntents, emit, guard) {
   } catch (error) { failure = error; }
 
   try {
-    const intents = await recordedIntents();
-    assert(intents.length <= 1, "Cannot uniquely attribute the acceptance order");
-    const intent = intents[0];
-    notes.cloid ??= identifier(intent?.cloid);
-    const id = notes.oid ?? notes.cloid;
-    if (id) {
-      if (session.exit) await session.start();
-      const seen = await byId(id).catch(() => null);
-      let cancelError;
-      if (!seen || !closedStatuses.test(seen.status)) {
-        try {
-          const receipt = await session.query(`cancel ${id}`, "cancel");
-          assert.equal(identifier(receipt.order_id), id);
-        } catch (error) { cancelError = error; }
-      }
-      const final = await waitFor(notes.cloid ?? id, (row) => closedStatuses.test(row.status));
-      assert(final, `Terminal order state could not be confirmed for ${id}`);
-      notes.oid ??= identifier(final.order.oid);
-      notes.venueStatus = final.status;
-      notes.filledQuantity = filledQuantity(final);
-      notes.after = await snapshot();
-      assert.deepEqual(notes.after.openOrders, [], "An open order remains in the selected market");
-      assert.equal(notes.after.activeTwaps, 0, "An active TWAP appeared in the selected market");
-      assert.equal(notes.filledQuantity, 0, "The passive order unexpectedly filled");
-      assert.deepEqual(notes.after.exposure, before.exposure, "Selected-market exposure changed");
-      assert(/cancell?ed$/i.test(final.status), "The acceptance order was not canceled");
-      if (cancelError) throw cancelError;
-    }
+    await recoverAndCancelMarketOrder({
+      notes,
+      recordedIntents,
+      session,
+      byId,
+      waitFor,
+      snapshot,
+      before,
+      network,
+      user: accountAddress,
+      coin: instrument.symbol,
+      env,
+    });
   } catch (error) {
     failure = failure ? new Error(`${failure.message}; cleanup: ${error.message}`) : error;
   }
@@ -1090,8 +1063,15 @@ async function acceptMarket(session, instrument, recordedIntents, emit, guard) {
   if (failure) throw failure;
 }
 
-async function venueInfo(network, body) {
-  const response = await fetch(network.infoUrl, {
+export function resolveVenueInfoUrl(network, envObj = process.env) {
+  const override = network?.httpOverrideEnv ? String(envObj?.[network.httpOverrideEnv] ?? "").trim() : "";
+  if (!override) return network.infoUrl;
+  const trimmed = override.replace(/\/+$/, "");
+  return trimmed.endsWith("/info") ? trimmed : `${trimmed}/info`;
+}
+
+export async function venueInfo(network, body, envObj = process.env) {
+  const response = await fetch(resolveVenueInfoUrl(network, envObj), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
@@ -1101,8 +1081,215 @@ async function venueInfo(network, body) {
   return nativeJson(await response.text());
 }
 
-async function btcMark(network) {
-  const [meta, contexts] = await venueInfo(network, JSON.stringify({ type: "metaAndAssetCtxs" }));
+export async function queryVenueOrderStatus({
+  network, user, expectedCoin, id, fetchInfo = venueInfo, env = process.env,
+}) {
+  const lookup = identifier(id);
+  assert(lookup, `Invalid Hyperliquid order identifier: ${redact(id)}`);
+  const payload = JSON.stringify({ type: "orderStatus", user, oid: lookup })
+    .replace(/"oid":"([1-9][0-9]*)"\}$/, '"oid":$1}');
+  const response = await fetchInfo(network, payload, env);
+  if (response?.status !== "order") return null;
+  const row = response.order;
+  assert(row?.order, "Venue orderStatus payload missing nested order");
+  if (expectedCoin) {
+    assert.equal(row.order.coin, expectedCoin, "Order lookup returned a different market");
+  }
+  if (/^0x/i.test(lookup)) {
+    assert.equal(
+      identifier(row.order.cloid)?.toLowerCase(),
+      lookup.toLowerCase(),
+      "Venue orderStatus CLOID mismatch",
+    );
+  } else {
+    assert.equal(identifier(row.order.oid), lookup, "Venue orderStatus OID mismatch");
+  }
+  return row;
+}
+
+export async function fetchVenueOpenOrders({ network, user, coin = null, fetchInfo = venueInfo, env = process.env }) {
+  const rows = await fetchInfo(network, JSON.stringify({ type: "openOrders", user }), env);
+  assert(Array.isArray(rows), "Unexpected venue openOrders payload");
+  return coin ? rows.filter((row) => row?.coin === coin) : rows;
+}
+
+export function resolveCancelTargets(id, venueRow, clientOrderId = null) {
+  const targets = [];
+  const pushValid = (candidate) => {
+    const text = typeof candidate === "string" || typeof candidate === "number"
+      ? String(candidate).trim()
+      : "";
+    if (!text || /^0x/i.test(text) || targets.includes(text)) return;
+    targets.push(text);
+  };
+  const venueOid = identifier(venueRow?.order?.oid);
+  if (venueOid && !/^0x/i.test(venueOid)) pushValid(venueOid);
+  if (clientOrderId) pushValid(clientOrderId);
+  if (id && !/^0x/i.test(String(id))) pushValid(id);
+  return targets;
+}
+
+async function resolveCancelCandidatesWithOpenOrders({
+  id, venueRow, clientOrderId, network, user, coin, fetchInfo = venueInfo, env = process.env,
+}) {
+  let candidates = resolveCancelTargets(id, venueRow, clientOrderId);
+  if (!candidates.length && /^0x[0-9a-f]{32}$/i.test(String(id ?? ""))) {
+    const open = await fetchVenueOpenOrders({ network, user, coin, fetchInfo, env }).catch(() => []);
+    const matched = open.find((order) => String(order?.cloid ?? "").toLowerCase() === String(id).toLowerCase());
+    const openOid = identifier(matched?.oid);
+    if (openOid && !/^0x/i.test(openOid)) {
+      candidates = [openOid];
+    }
+  }
+  return candidates;
+}
+
+export async function recoverAndCancelOwnedOrders({
+  own,
+  cloidToClientId = new Map(),
+  terminalRequired = new Set(),
+  dormantProtection = new Set(),
+  byId,
+  session,
+  network,
+  user,
+  coin,
+  fetchInfo = venueInfo,
+  env = process.env,
+}) {
+  const ownedVenueIds = new Set();
+  const ownedBuys = new Map();
+  const unconfirmed = [];
+  const neverActivated = [];
+  for (const [id, role] of own) {
+    let row = await byId(id);
+    if (!row && dormantProtection.has(id)) {
+      neverActivated.push(id);
+      continue;
+    }
+    const mustConfirm = terminalRequired.has(id);
+    if ((!row && mustConfirm) || (row && !closedStatuses.test(row.status))) {
+      const clientOrderId = cloidToClientId.get(String(id).toLowerCase()) ?? null;
+      const targets = await resolveCancelCandidatesWithOpenOrders({
+        id, venueRow: row, clientOrderId, network, user, coin, fetchInfo, env,
+      });
+      for (const target of targets) {
+        assert(!/^0x/i.test(target), `Refusing to send raw CLOID to cancel: ${target}`);
+        try {
+          await session.command(`cancel ${target}`);
+          break;
+        } catch {
+          // Try next non-CLOID candidate if cache/venue rejected this identifier.
+        }
+      }
+      row = await byId(id);
+      for (let attempt = 0; (mustConfirm || targets.length > 0) && !closedStatuses.test(row?.status ?? "") && attempt < 5; attempt++) {
+        await sleep(700);
+        row = await byId(id);
+      }
+    }
+    if (mustConfirm && !closedStatuses.test(row?.status ?? "")) unconfirmed.push(id);
+    const venueId = identifier(row?.order?.oid);
+    if (venueId) {
+      ownedVenueIds.add(venueId);
+      if (role === "buy" || row.order?.side === "B") {
+        ownedBuys.set(venueId, Math.max(ownedBuys.get(venueId) ?? 0, filledQuantity(row)));
+      }
+    }
+  }
+  return { ownedVenueIds, ownedBuys, unconfirmed, neverActivated };
+}
+
+export async function recoverAndCancelMarketOrder({
+  notes,
+  recordedIntents,
+  session,
+  byId,
+  waitFor,
+  snapshot,
+  before,
+  network,
+  user,
+  coin,
+  fetchInfo = venueInfo,
+  env = process.env,
+}) {
+  const intents = await recordedIntents();
+  assert(intents.length <= 1, "Cannot uniquely attribute the acceptance order");
+  const intent = intents[0];
+  notes.cloid ??= identifier(intent?.cloid);
+  const clientOrderId = intent?.client_order_id ? String(intent.client_order_id) : null;
+  const id = notes.oid ?? notes.cloid;
+  if (!id) return;
+  if (session.exit) await session.start();
+  const seen = await byId(id).catch(() => null);
+  let cancelError;
+  if (!seen || !closedStatuses.test(seen.status)) {
+    const targets = await resolveCancelCandidatesWithOpenOrders({
+      id, venueRow: seen, clientOrderId, network, user, coin, fetchInfo, env,
+    });
+    assert(targets.length > 0, `Cannot resolve non-CLOID cancel target for ${id}`);
+    let accepted = false;
+    for (const target of targets) {
+      assert(!/^0x/i.test(target), `Refusing to send raw CLOID to cancel: ${target}`);
+      try {
+        const receipt = await session.query(`cancel ${target}`, "cancel");
+        const seenOid = identifier(seen?.order?.oid);
+        assert(
+          String(receipt.order_id) === target
+            || (seenOid && identifier(receipt.order_id) === seenOid),
+          `Unexpected cancel receipt order_id ${receipt.order_id} for ${target}`,
+        );
+        accepted = true;
+        cancelError = undefined;
+        break;
+      } catch (error) {
+        cancelError = error;
+      }
+    }
+    if (!accepted && !cancelError) {
+      cancelError = new Error(`Failed to cancel ${id}`);
+    }
+  }
+  const final = await waitFor(notes.cloid ?? notes.oid ?? id, (row) => closedStatuses.test(row.status));
+  assert(final, `Terminal order state could not be confirmed for ${id}`);
+  notes.oid ??= identifier(final.order.oid);
+  notes.venueStatus = final.status;
+  notes.filledQuantity = filledQuantity(final);
+  notes.after = await snapshot();
+  assert.deepEqual(notes.after.openOrders, [], "An open order remains in the selected market");
+  assert.equal(notes.after.activeTwaps, 0, "An active TWAP appeared in the selected market");
+  assert.equal(notes.filledQuantity, 0, "The passive order unexpectedly filled");
+  assert.deepEqual(notes.after.exposure, before.exposure, "Selected-market exposure changed");
+  assert(/cancell?ed$/i.test(final.status), "The acceptance order was not canceled");
+  if (cancelError) throw cancelError;
+}
+
+export async function confirmMainnetCleanupOrder({
+  cleanupId, priorCloids, recordedIntents, remember, byId,
+}) {
+  const pending = (await recordedIntents()).filter((intent) => !priorCloids.has(intent.cloid));
+  assert(pending.length <= 1, "Mainnet cleanup matched duplicate v3 intent entries");
+  let cloid = pending[0]?.cloid ? remember(pending[0].cloid, "cleanup") : null;
+  const lookupId = cloid ?? cleanupId;
+  assert(lookupId, "Cannot attribute the mainnet cleanup submission");
+  let row = await byId(lookupId);
+  for (let retry = 0; retry < 5 && !closedStatuses.test(row?.status ?? ""); retry++) {
+    await sleep(700);
+    row = await byId(lookupId);
+  }
+  cloid ??= remember(row?.order?.cloid, "cleanup");
+  assert(cloid?.startsWith("0x"), "Mainnet cleanup submission has no valid CLOID");
+  assert(closedStatuses.test(row?.status ?? "") && row.order.side === "A"
+    && row.order.reduceOnly === true && identifier(row.order.cloid) === cloid,
+  `Cannot confirm terminal reduce-only cleanup for ${cloid}`);
+  const oid = identifier(row.order.oid);
+  assert(oid && (!cleanupId || cleanupId === oid), "Mainnet cleanup OID did not match its CLOID");
+  return { oid, cloid, row };
+}
+
+async function btcMark(network, envObj = process.env) {
+  const [meta, contexts] = await venueInfo(network, JSON.stringify({ type: "metaAndAssetCtxs" }), envObj);
   const index = meta.universe.findIndex((asset) => asset.name === "BTC");
   const mark = numeric(contexts[index]?.markPx);
   assert(mark > 0 && Number.isFinite(mark), `${network.name} BTC mark price is unavailable`);
@@ -1122,12 +1309,7 @@ async function verifyEvidence() {
   const accountKey = network.credentials[1];
   const user = readEnvironment(network, [accountKey])[accountKey];
   const get = (type, params = {}) => venueInfo(network, JSON.stringify({ type, user, ...params }));
-  async function orderStatus(id) {
-    assert(identifier(id), "Evidence contains an invalid venue ID");
-    const payload = JSON.stringify({ type: "orderStatus", user, oid: id });
-    const response = await venueInfo(network, payload.replace(/"oid":"([1-9][0-9]*)"\}$/, '"oid":$1}'));
-    return response.status === "order" && response.order.order.coin === coin ? response.order : null;
-  }
+  const orderStatus = (id) => queryVenueOrderStatus({ network, user, expectedCoin: coin, id });
 
   const checks = [];
   const appendOrd = async (role, id, status, quantity) => {
@@ -1223,29 +1405,31 @@ async function verifyEvidence() {
   if (checks.some((check) => !check.matches) || !flat) process.exitCode = 1;
 }
 
-if (args.help || (!args.execute && !args["verify-evidence"])) {
-  console.log(
-    "Phase 1 Hyperliquid Online Regression Runner (UX-1 `connect` hot-swap + isolated SQLite v3 state)\n" +
-    "Note: `velod` starts read-only by default (no `--execute` flag on `velo`/`velod`); this runner\n" +
-    "activates live execution via DSL `connect` and stores its v3 SQLite DB under `<VELO_DATA_DIR>/state/`.\n\n" +
-    "Usage:\n" +
-    "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--bin-dir <path>] " +
-    "[--case all|lifecycle|twap|protection|risk] [--protection-wait-seconds <1..900>]\n" +
-    "  node scripts/acceptance-hyperliquid-testnet.mjs --execute --case market --instrument <symbol> [--bin-dir <path>]\n" +
-    "  node scripts/acceptance-hyperliquid-testnet.mjs --environment mainnet --execute " +
-    "--case lifecycle|risk|market|protection|advanced|position [--instrument <symbol>] [--bin-dir <path>]\n" +
-    "  node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json> [--environment testnet|mainnet]\n\n" +
-    "The default environment is testnet. The risk scenario runs separately from all.\n" +
-    "Phase 1 Testnet Regression Checklist (requires Owner credentials & authorized test window):\n" +
-    "  1. `--case all` (lifecycle restart/reconcile + native twap + linked protection)\n" +
-    "  2. `--case risk` (notional/exposure caps + halt/resume persistence + reduce-only close)\n" +
-    "  3. `--case market --instrument ETH` / `--instrument HYPE/USDC` (multi-market routing)\n" +
-    "  4. `--verify-evidence <acceptance.json>` (independent public Hyperliquid info verification)",
-  );
-  process.exitCode = args.help ? 0 : 1;
-} else {
-  await (args["verify-evidence"] ? verifyEvidence() : main()).catch((error) => {
-    console.error(redact(error.message));
-    process.exitCode = 1;
-  });
+if (isMainModule) {
+  if (args.help || (!args.execute && !args["verify-evidence"])) {
+    console.log(
+      "Phase 1 Hyperliquid Online Regression Runner (UX-1 `connect` hot-swap + isolated SQLite v3 state)\n" +
+      "Note: `velod` starts read-only by default (no `--execute` flag on `velo`/`velod`); this runner\n" +
+      "activates live execution via DSL `connect` and stores its v3 SQLite DB under `<VELO_DATA_DIR>/state/`.\n\n" +
+      "Usage:\n" +
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--bin-dir <path>] " +
+      "[--case all|lifecycle|twap|protection|risk] [--protection-wait-seconds <1..900>]\n" +
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute --case market --instrument <symbol> [--bin-dir <path>]\n" +
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --environment mainnet --execute " +
+      "--case lifecycle|risk|market|protection|advanced|position [--instrument <symbol>] [--bin-dir <path>]\n" +
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json> [--environment testnet|mainnet]\n\n" +
+      "The default environment is testnet. The risk scenario runs separately from all.\n" +
+      "Phase 1 Testnet Regression Checklist (requires Owner credentials & authorized test window):\n" +
+      "  1. `--case all` (lifecycle restart/reconcile + native twap + linked protection)\n" +
+      "  2. `--case risk` (notional/exposure caps + halt/resume persistence + reduce-only close)\n" +
+      "  3. `--case market --instrument ETH` / `--instrument HYPE/USDC` (multi-market routing)\n" +
+      "  4. `--verify-evidence <acceptance.json>` (independent public Hyperliquid info verification)",
+    );
+    process.exitCode = args.help ? 0 : 1;
+  } else {
+    await (args["verify-evidence"] ? verifyEvidence() : main()).catch((error) => {
+      console.error(redact(error.message));
+      process.exitCode = 1;
+    });
+  }
 }

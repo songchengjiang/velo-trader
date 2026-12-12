@@ -3,14 +3,15 @@
 //! `velo-runner` binaries from the same build in isolated temporary workspaces.
 //!
 //! Scenarios:
-//! 1. CLI Surface Hygiene, Binary Isolation & Diagnostics
-//! 2. Paper Trading Day (Multi-CLI Process Lifecycle + Manual Orders + Smart Orders)
-//! 3. Quant Research & Live Strategy Workflow (`bt run`, `bt opt`, `replay`, `strat start/set/cmd/handover`)
-//! 4. SQLite `v2 -> v3` Auto-Migration, Pre-Migration Backup, Read-Only Default Live & `connect`/`disconnect` Hot-Swap
-//! 5. Emergency `nuke --all`, Conservative External-Order Protection, Latch Persistence & Backup Restore Epoch Guard
+//! 1. CLI Surface Hygiene, Binary Isolation, Mainnet RO Default & Diagnostics
+//! 2. Paper Trading Day (Multi-CLI Process Lifecycle, Restart, Manual & Smart Orders)
+//! 3. Quant Research & Live Strategy Workflow (`bt run`, `bt opt` grid, failure exit propagation, `replay`, `strat start/set/cmd/handover`)
+//! 4. SQLite `v2 -> v3` Auto-Migration, Pre-Migration Backup, Restart Recovery, Read-Only Default Live & `connect`/`disconnect` Hot-Swap
+//! 5. Emergency `nuke --all`, Protected External Order & Position, Abrupt Crash-Restart Latch & Backup Restore Reconciliation + Epoch Guard
+//! 6. Owned Daemon & `velo-runner` Process-Tree Teardown When IPC Shutdown Is Unavailable
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{BufRead, BufReader, Write},
     net::SocketAddr,
@@ -146,14 +147,393 @@ fn clear_ambient_velo_env(cmd: &mut Command) {
     }
 }
 
-/// Isolated test environment owning a fresh `TempDir` (`data/`, `work/`) and RAII daemon cleanup.
+/// Minimal platform-native owned-process & job-object helpers (zero extra crate dependencies).
+#[cfg(windows)]
+mod proc_guard {
+    use std::{
+        ffi::c_void,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::apply_no_window;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> Bool;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> Bool;
+        fn OpenProcess(desired_access: u32, inherit_handle: Bool, pid: u32) -> Handle;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> Bool;
+        fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> Bool;
+        fn CloseHandle(handle: Handle) -> Bool;
+    }
+
+    /// Anonymous per-`TestEnv` Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    pub(super) struct OwnedJob {
+        handle: Handle,
+    }
+
+    // SAFETY: Windows kernel job handles are thread-safe OS handles.
+    unsafe impl Send for OwnedJob {}
+    unsafe impl Sync for OwnedJob {}
+
+    impl OwnedJob {
+        pub(super) fn new() -> Self {
+            // SAFETY: null security attributes and null name create a private anonymous job object.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if !handle.is_null() {
+                let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // SAFETY: `info` matches `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` layout.
+                unsafe {
+                    SetInformationJobObject(
+                        handle,
+                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                        (&raw const info).cast(),
+                        std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    );
+                }
+            }
+            Self { handle }
+        }
+
+        pub(super) fn assign_pid(&self, pid: u32) {
+            if self.handle.is_null() || pid == 0 {
+                return;
+            }
+            // SAFETY: requests only quota/terminate rights on our owned child PID and closes handle.
+            unsafe {
+                let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if !proc_handle.is_null() {
+                    let _ = AssignProcessToJobObject(self.handle, proc_handle);
+                    let _ = CloseHandle(proc_handle);
+                }
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            if !self.handle.is_null() {
+                // SAFETY: terminates only processes explicitly assigned to this test's job object.
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                }
+            }
+        }
+    }
+
+    impl Drop for OwnedJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: closes our owned job handle (`KILL_ON_JOB_CLOSE` reaps any stragglers).
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) fn pid_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: queries exit code on PID and closes handle immediately.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &raw mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+
+    pub(super) fn abrupt_kill_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        // SAFETY: abruptly terminates only the explicitly tracked test-owned PID.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    pub(super) fn kill_owned_tree(pid: u32, _expected_marker: &str) {
+        if !pid_is_alive(pid) {
+            return;
+        }
+        let mut cmd = Command::new("taskkill");
+        apply_no_window(&mut cmd);
+        let _ = cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        abrupt_kill_pid(pid);
+    }
+
+    pub(super) fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while pid_is_alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        true
+    }
+
+    pub(super) fn find_child_pids(parent_pid: u32) -> Vec<u32> {
+        let mut cmd = Command::new("powershell");
+        apply_no_window(&mut cmd);
+        let Ok(out) = cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "(Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent_pid}').ProcessId"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+mod proc_guard {
+    use std::{
+        fs,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    pub(super) struct OwnedJob;
+
+    impl OwnedJob {
+        pub(super) fn new() -> Self {
+            Self
+        }
+        pub(super) fn assign_pid(&self, _pid: u32) {}
+        pub(super) fn terminate(&self) {}
+    }
+
+    pub(super) fn pid_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn verify_owned_pid(pid: u32, expected_marker: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+            let text = String::from_utf8_lossy(&raw);
+            if text.contains("velod")
+                || text.contains("velo-runner")
+                || text.contains(expected_marker)
+            {
+                return true;
+            }
+        }
+        let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let cmdline = String::from_utf8_lossy(&out.stdout);
+        cmdline.contains("velod")
+            || cmdline.contains("velo-runner")
+            || cmdline.contains(expected_marker)
+    }
+
+    pub(super) fn abrupt_kill_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    pub(super) fn kill_owned_tree(pid: u32, expected_marker: &str) {
+        if !pid_is_alive(pid) || !verify_owned_pid(pid, expected_marker) {
+            return;
+        }
+        for child in find_child_pids(pid) {
+            abrupt_kill_pid(child);
+        }
+        let _ = Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        abrupt_kill_pid(pid);
+    }
+
+    pub(super) fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while pid_is_alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        true
+    }
+
+    pub(super) fn find_child_pids(parent_pid: u32) -> Vec<u32> {
+        let Ok(out) = Command::new("ps")
+            .args(["-o", "pid=,ppid="])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?.parse::<u32>().ok()?;
+                let ppid = parts.next()?.parse::<u32>().ok()?;
+                (ppid == parent_pid).then_some(pid)
+            })
+            .collect()
+    }
+}
+
+fn run_command_bounded(cmd: &mut Command, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn extract_pid_from_cli_stdout(stdout: &str) -> Option<u32> {
+    if let Some(val) = extract_kv(stdout, "PID")
+        && let Ok(pid) = val.parse::<u32>()
+    {
+        return Some(pid);
+    }
+    if let Some(idx) = stdout.find("pid=") {
+        let rest = &stdout[idx + 4..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(pid) = digits.parse::<u32>() {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Isolated test environment owning a fresh `TempDir` (`data/`, `work/`), a per-test Windows
+/// Job Object / tracked owned PIDs, and bounded RAII daemon + process-tree teardown.
 struct TestEnv {
-    _root: TempDir,
     data_dir: PathBuf,
     work_dir: PathBuf,
     namespace: String,
     environments: Vec<Environment>,
     extra_env: Vec<(String, String)>,
+    job: Option<proc_guard::OwnedJob>,
+    owned_pids: Mutex<Vec<u32>>,
+    root: Option<TempDir>,
 }
 
 impl TestEnv {
@@ -169,18 +549,41 @@ impl TestEnv {
         fs::create_dir_all(&data_dir).expect("create temp data_dir");
         fs::create_dir_all(&work_dir).expect("create temp work_dir");
         Self {
-            _root: root,
             data_dir,
             work_dir,
             namespace: next_namespace(prefix),
             environments: environments.to_vec(),
             extra_env: Vec::new(),
+            job: Some(proc_guard::OwnedJob::new()),
+            owned_pids: Mutex::new(Vec::new()),
+            root: Some(root),
         }
+    }
+
+    fn root_path(&self) -> PathBuf {
+        self.root
+            .as_ref()
+            .expect("TestEnv TempDir active")
+            .path()
+            .to_path_buf()
     }
 
     fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_env.push((key.into(), value.into()));
         self
+    }
+
+    fn record_owned_pid(&self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        if let Some(ref job) = self.job {
+            job.assign_pid(pid);
+        }
+        let mut pids = self.owned_pids.lock().unwrap();
+        if !pids.contains(&pid) {
+            pids.push(pid);
+        }
     }
 
     fn velo_cmd(&self) -> Command {
@@ -226,11 +629,19 @@ impl TestEnv {
     }
 
     fn run_velo(&self, args: &[&str]) -> Output {
-        self.velo_cmd()
+        let out = self
+            .velo_cmd()
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .expect("execute velo CLI")
+            .expect("execute velo CLI");
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(pid) = extract_pid_from_cli_stdout(&stdout) {
+                self.record_owned_pid(pid);
+            }
+        }
+        out
     }
 
     fn run_velo_ok(&self, args: &[&str]) -> String {
@@ -265,12 +676,64 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
+        let mut any_stop_failed = false;
         for &env in &self.environments {
             let mut cmd = self.velo_cmd();
-            let _ = cmd
-                .args(["stop", "--environment", env.as_str()])
-                .stdin(Stdio::null())
-                .output();
+            cmd.args(["stop", "--environment", env.as_str()]);
+            match run_command_bounded(&mut cmd, Duration::from_secs(5)) {
+                Some(status) if status.success() => {}
+                _ => {
+                    any_stop_failed = true;
+                }
+            }
+        }
+
+        let mut tracked: Vec<u32> = self
+            .owned_pids
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let any_alive = tracked.iter().any(|&pid| proc_guard::pid_is_alive(pid));
+        if any_stop_failed || any_alive {
+            // Snapshot child PIDs (e.g. `velo-runner`) before killing parents so we can wait for all of them.
+            let mut all_pids = tracked.clone();
+            for &pid in &tracked {
+                if proc_guard::pid_is_alive(pid) {
+                    for child_pid in proc_guard::find_child_pids(pid) {
+                        if !all_pids.contains(&child_pid) {
+                            all_pids.push(child_pid);
+                        }
+                    }
+                }
+            }
+            if let Some(ref job) = self.job {
+                job.terminate();
+            }
+            for &pid in &tracked {
+                proc_guard::kill_owned_tree(pid, &self.namespace);
+            }
+            for &pid in &all_pids {
+                let _ = proc_guard::wait_pid_dead(pid, Duration::from_secs(3));
+            }
+            tracked = all_pids;
+        }
+        // Close Job Object handle before removing TempDir.
+        drop(self.job.take());
+        for &pid in &tracked {
+            let _ = proc_guard::wait_pid_dead(pid, Duration::from_secs(1));
+        }
+
+        // Remove TempDir with bounded retry to absorb Windows async handle release after kill.
+        if let Some(root) = self.root.take() {
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while root_path.exists() && Instant::now() < deadline {
+                if fs::remove_dir_all(&root_path).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -526,6 +989,7 @@ struct MockVenueState {
     open_orders: Mutex<Vec<MockOpenOrder>>,
     positions: Mutex<BTreeMap<String, Decimal>>,
     received_actions: Mutex<Vec<Value>>,
+    fail_twap_history_times: AtomicU64,
 }
 
 impl MockVenueState {
@@ -536,6 +1000,7 @@ impl MockVenueState {
             open_orders: Mutex::new(Vec::new()),
             positions: Mutex::new(BTreeMap::new()),
             received_actions: Mutex::new(Vec::new()),
+            fail_twap_history_times: AtomicU64::new(0),
         })
     }
 
@@ -747,8 +1212,22 @@ async fn spawn_mock_http_server(
                     "orderStatus" => json!({ "status": "unknownOid" }),
                     "spotClearinghouseState" => json!({ "balances": [] }),
                     "userAbstraction" => json!("disabled"),
-                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding"
-                    | "twapHistory" => json!([]),
+                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
+                        json!([])
+                    }
+                    "twapHistory" => {
+                        let should_fail = state
+                            .fail_twap_history_times
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
+                            })
+                            .is_ok();
+                        if should_fail {
+                            json!({ "error": "simulated twapHistory outage" })
+                        } else {
+                            json!([])
+                        }
+                    }
                     "l2Book" => {
                         let coin = req_json
                             .get("coin")
@@ -1199,8 +1678,108 @@ fn seed_v2_intent_db(path: &Path, account_id: AccountId) -> (ClientOrderId, Stri
     (cid, cloid)
 }
 
+/// Parses workspace `Cargo.lock` into `package_name -> set of direct dependency names`
+/// and computes the transitive dependency closure for any root package without spawning cargo.
+fn cargo_lock_transitive_deps(root_pkg: &str) -> BTreeSet<String> {
+    let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let content = fs::read_to_string(&lock_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", lock_path.display()));
+
+    let mut graph: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut current_name: Option<String> = None;
+    let mut in_deps = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            current_name = None;
+            in_deps = false;
+            continue;
+        }
+        if in_deps {
+            if line == "]" {
+                in_deps = false;
+                continue;
+            }
+            if let Some(quoted) = line.strip_prefix('"')
+                && let Some(end_quote) = quoted.find('"')
+            {
+                let dep_spec = &quoted[..end_quote];
+                let dep_name = dep_spec.split_whitespace().next().unwrap_or("");
+                if !dep_name.is_empty()
+                    && let Some(ref pkg) = current_name
+                {
+                    graph
+                        .entry(pkg.clone())
+                        .or_default()
+                        .insert(dep_name.to_owned());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"")
+            && let Some(name) = rest.strip_suffix('"')
+        {
+            current_name = Some(name.to_owned());
+            graph.entry(name.to_owned()).or_default();
+        } else if line == "dependencies = [" {
+            in_deps = true;
+        }
+    }
+
+    assert!(
+        graph.contains_key(root_pkg),
+        "workspace Cargo.lock does not contain package `{root_pkg}`"
+    );
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_pkg.to_owned()];
+    while let Some(pkg) = stack.pop() {
+        if let Some(deps) = graph.get(&pkg) {
+            for dep in deps {
+                if visited.insert(dep.clone()) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn parse_help_commands_section(help: &str) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut cmds = BTreeSet::new();
+    let mut descriptions = BTreeMap::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        if line.trim() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            if line.trim().is_empty() {
+                if !cmds.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if !line.starts_with("  ") {
+                break;
+            }
+            let trimmed = line.trim();
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            if let Some(name) = parts.next().filter(|s| !s.is_empty()) {
+                cmds.insert(name.to_owned());
+                descriptions.insert(
+                    name.to_owned(),
+                    parts.next().unwrap_or("").trim().to_owned(),
+                );
+            }
+        }
+    }
+    (cmds, descriptions)
+}
+
 // ============================================================================
-// Scenario 1 — CLI Surface Hygiene, Binary Isolation & Diagnostics
+// Scenario 1 — CLI Surface Hygiene, Binary Isolation, Mainnet RO & Diagnostics
 // ============================================================================
 
 #[test]
@@ -1249,39 +1828,59 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
         "velod ({velod_ver}) and velo-runner ({runner_ver}) versions must match"
     );
 
-    // 1. `velo --help` strictly lists top-level subcommands start/stop/status/backtest (bt)
-    //    and does NOT expose top-level `velo opt`, `velo db`, or `velo connect`.
+    // 1. Parse the exact `Commands:` section of `velo --help`: MUST equal
+    //    `{"start", "stop", "status", "backtest", "help"}` with `bt` alias documented
+    //    and ZERO unexpected top-level commands (`opt`, `db`, `connect`).
     let help = env.run_velo_ok(&["--help"]);
-    for expected in ["start", "stop", "status", "backtest", "bt"] {
-        assert!(
-            help.contains(expected),
-            "velo --help must list `{expected}`:\n{help}"
-        );
-    }
-    for forbidden in ["velo opt", "velo db", "velo connect"] {
-        assert!(
-            !help.contains(forbidden),
-            "velo --help must NOT expose top-level `{forbidden}`:\n{help}"
-        );
-    }
+    let (help_commands, help_descriptions) = parse_help_commands_section(&help);
+    let expected_commands: BTreeSet<String> = ["start", "stop", "status", "backtest", "help"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        help_commands, expected_commands,
+        "velo --help Commands: section must strictly match {expected_commands:?}:\n{help}"
+    );
     assert!(
-        !help.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("opt ")
-                || trimmed.starts_with("db ")
-                || trimmed.starts_with("connect ")
-        }),
-        "velo --help must not list opt/db/connect as top-level subcommands:\n{help}"
+        help_descriptions
+            .get("backtest")
+            .is_some_and(|d| d.contains("bt")),
+        "velo --help `backtest` entry must document `bt` alias:\n{help}"
+    );
+    for forbidden in ["opt", "db", "connect"] {
+        assert!(
+            !help_commands.contains(forbidden),
+            "velo --help must NOT expose `{forbidden}` as a top-level command:\n{help}"
+        );
+    }
+
+    // 1b. Three-binary dependency isolation directly verified from workspace `Cargo.lock`.
+    let cli_deps = cargo_lock_transitive_deps("velo-cli");
+    assert!(
+        !cli_deps.contains("v8") && !cli_deps.contains("velo-engine"),
+        "velo-cli must have zero transitive v8 or velo-engine deps"
+    );
+    let velod_deps = cargo_lock_transitive_deps("velod");
+    assert!(
+        !velod_deps.contains("v8") && !velod_deps.contains("velo-ts-runtime"),
+        "velod must have zero transitive v8 or velo-ts-runtime deps"
+    );
+    let runner_deps = cargo_lock_transitive_deps("velo-runner");
+    assert!(
+        runner_deps.contains("velo-ts-runtime") && runner_deps.contains("v8"),
+        "velo-runner must carry velo-ts-runtime and v8"
     );
 
-    // 2. Removed `--execute` fails closed on both `velo start --execute` and `velod --execute`
-    //    with clear guidance pointing to DSL `connect`.
-    let (_, _, velo_exec_err) =
-        env.run_velo_err(&["start", "--environment", "testnet", "--execute"]);
-    assert!(
-        velo_exec_err.contains("connect"),
-        "velo start --execute must point to DSL `connect`, got:\n{velo_exec_err}"
-    );
+    // 2. Removed `--execute` fails closed on `velo start --execute` (testnet & mainnet)
+    //    and `velod --execute` with clear guidance pointing to DSL `connect`.
+    for target_env in ["testnet", "mainnet"] {
+        let (_, _, velo_exec_err) =
+            env.run_velo_err(&["start", "--environment", target_env, "--execute"]);
+        assert!(
+            velo_exec_err.contains("connect"),
+            "velo start --environment {target_env} --execute must point to DSL `connect`, got:\n{velo_exec_err}"
+        );
+    }
 
     let velod_exec = env
         .velod_cmd()
@@ -1298,6 +1897,65 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
         velod_exec_err.contains("connect"),
         "velod --execute must point to DSL `connect`, got:\n{velod_exec_err}"
     );
+
+    // 2b. Mainnet read-only default verified safely offline (zero external network traffic).
+    {
+        let mainnet_env = TestEnv::new("s1-mainnet-ro", &[Environment::Mainnet]);
+        let m_start =
+            mainnet_env.run_velo_ok(&["start", "--environment", "mainnet", "--offline", "-d"]);
+        assert!(
+            m_start.contains("started velod (mainnet)") && m_start.contains("mode=read-only"),
+            "mainnet must start read-only by default:\n{m_start}"
+        );
+        let m_status = mainnet_env.run_velo_ok(&["status", "--environment", "mainnet"]);
+        assert!(
+            has_kv_row(&m_status, "Environment", "mainnet")
+                && has_kv_row(&m_status, "Status", "running")
+                && has_kv_row(&m_status, "Execution", "read-only")
+                && has_kv_row(&m_status, "Offline", "true"),
+            "mainnet status must report read-only offline:\n{m_status}"
+        );
+        let (_, _, conn_err) = mainnet_env.run_velo_err(&["--environment", "mainnet", "connect"]);
+        assert!(
+            conn_err.contains("offline_mode_unsupported"),
+            "mainnet --offline `connect` must fail closed:\n{conn_err}"
+        );
+        for blocked in [
+            "query orders for BTC",
+            "query algos for BTC",
+            "query balance",
+        ] {
+            let (_, _, err) = mainnet_env.run_velo_err(&["--environment", "mainnet", blocked]);
+            assert!(
+                err.contains("account_not_configured"),
+                "mainnet read-only/offline `{blocked}` must fail closed with account_not_configured, got:\n{err}"
+            );
+        }
+        for blocked in ["leverage 5", "margin isolated"] {
+            let (_, _, err) = mainnet_env.run_velo_err(&[
+                "--environment",
+                "mainnet",
+                "--instrument",
+                "BTC",
+                blocked,
+            ]);
+            assert!(
+                err.contains("account_not_configured"),
+                "mainnet read-only/offline `{blocked}` must fail closed with account_not_configured, got:\n{err}"
+            );
+        }
+        let m_preview = mainnet_env.run_velo_ok(&[
+            "--environment",
+            "mainnet",
+            "limit buy 0.01 at 50000 for BTC",
+        ]);
+        assert!(
+            m_preview.contains("ok (simulated)"),
+            "mainnet read-only/offline plain limit must only preview as simulated:\n{m_preview}"
+        );
+        let m_stop = mainnet_env.run_velo_ok(&["stop", "--environment", "mainnet"]);
+        assert!(m_stop.contains("stopped velod (mainnet)"), "{m_stop}");
+    }
 
     // 3. `velo bt --help`, `velo bt opt --help`, and `velo help` work offline without spawning velod.
     let bt_help = env.run_velo_ok(&["bt", "--help"]);
@@ -1633,12 +2291,65 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     let exit_status = primary.close();
     assert!(exit_status.success(), "primary CLI exit: {exit_status}");
 
+    let first_paper_pid = extract_kv(&status_out, "PID").expect("initial paper PID");
     let stop_out = env.run_velo_ok(&["stop", "--environment", "paper"]);
     assert!(stop_out.contains("stopped velod (paper)"), "{stop_out}");
     let status_stopped = env.run_velo_ok(&["status", "--environment", "paper"]);
     assert!(
         status_stopped.contains("not running"),
         "status after stop must report not running:\n{status_stopped}"
+    );
+
+    // 4. Restart Paper daemon cleanly against the same isolated data dir & namespace,
+    //    verify new PID, healthy simulated execution, and responsive CLI orders across restart.
+    let restart_out = env.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+    assert!(
+        restart_out.contains("started velod (paper)") && restart_out.contains("mode=simulated"),
+        "unexpected paper restart output:\n{restart_out}"
+    );
+    let restart_status = env.run_velo_ok(&["status", "--environment", "paper"]);
+    let restarted_pid = extract_kv(&restart_status, "PID").expect("restarted paper PID");
+    assert_ne!(
+        restarted_pid, first_paper_pid,
+        "restarted paper daemon must have a new PID"
+    );
+    assert!(
+        has_kv_row(&restart_status, "Status", "running")
+            && has_kv_row(&restart_status, "Execution", "simulated"),
+        "restarted paper status must be healthy simulated:\n{restart_status}"
+    );
+    let post_restart_quote = env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        "query quote",
+    ]);
+    assert!(
+        post_restart_quote.contains("50000") && post_restart_quote.contains("50001"),
+        "quote after paper restart must be healthy:\n{post_restart_quote}"
+    );
+    let post_restart_order = env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        "limit buy 0.005 at 49000",
+    ]);
+    let post_restart_oid =
+        extract_kv(&post_restart_order, "Order ID").expect("Order ID after paper restart");
+    env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        &format!("cancel {post_restart_oid}"),
+    ]);
+    env.run_velo_ok(&["stop", "--environment", "paper"]);
+    let final_stopped = env.run_velo_ok(&["status", "--environment", "paper"]);
+    assert!(
+        final_stopped.contains("not running"),
+        "status after final stop must report not running:\n{final_stopped}"
     );
 }
 
@@ -1839,8 +2550,9 @@ export default VeloStrategy({
         "trigger_delta=500 must propagate and yield zero trades:\n{sum_high}"
     );
 
-    // 4. Unified Optimizer (`velo bt opt --json --param ... --split 60/20/20 --metric sharpe --jobs 2 --top 2`).
-    let opt_args = [
+    // 4. Unified Optimizer: multi-parameter grid expansion (`START..END:STEP` x list -> 6 trials),
+    //    full `--json` grid export, deterministic ranking, top-2 holdout, AND non-JSON summary table.
+    let opt_json_args = [
         "bt",
         "opt",
         "--json",
@@ -1853,9 +2565,9 @@ export default VeloStrategy({
         "--strategy",
         &alpha_str,
         "--param",
-        "trigger_delta=50,120,250",
+        "trigger_delta=50..250:100",
         "--param",
-        "qty=0.01",
+        "qty=0.01,0.02",
         "--split",
         "60/20/20",
         "--metric",
@@ -1867,15 +2579,17 @@ export default VeloStrategy({
         "--top",
         "2",
     ];
-    let opt_out_1 = env.run_velo_ok(&opt_args);
-    let opt_out_2 = env.run_velo_ok(&opt_args);
+    let opt_out_1 = env.run_velo_ok(&opt_json_args);
+    let opt_out_2 = env.run_velo_ok(&opt_json_args);
     let opt1: Value = serde_json::from_str(&opt_out_1)
         .unwrap_or_else(|e| panic!("invalid opt #1 JSON ({e}):\n{opt_out_1}"));
     let opt2: Value = serde_json::from_str(&opt_out_2)
         .unwrap_or_else(|e| panic!("invalid opt #2 JSON ({e}):\n{opt_out_2}"));
 
     assert_eq!(opt1["metric"], json!("sharpe"));
-    assert_eq!(opt1["total_trials"], json!(3));
+    assert_eq!(opt1["total_trials"], json!(6));
+    assert_eq!(opt1["completed_trials"], json!(6));
+    assert_eq!(opt1["failed_trials"], json!(0));
     assert!(
         opt1["windows"]["train"].is_object()
             && opt1["windows"]["validate"].is_object()
@@ -1884,18 +2598,153 @@ export default VeloStrategy({
     );
     let trials1 = opt1["trials"].as_array().expect("opt1 trials array");
     let trials2 = opt2["trials"].as_array().expect("opt2 trials array");
-    assert_eq!(trials1.len(), 3);
-    // Deterministic ranking order across runs.
+    assert_eq!(trials1.len(), 6);
+    assert_eq!(
+        opt1["top_trials"].as_array().map(Vec::len),
+        Some(2),
+        "top_trials must contain top 2 trials"
+    );
+    // Deterministic ranking order & complete train/validate metrics across all 6 grid trials.
     let ranks1: Vec<_> = trials1.iter().map(|t| (&t["rank"], &t["params"])).collect();
     let ranks2: Vec<_> = trials2.iter().map(|t| (&t["rank"], &t["params"])).collect();
     assert_eq!(ranks1, ranks2, "optimizer ranking must be deterministic");
-    // Top 2 trials evaluated on holdout with `holdout_status == "completed"`.
-    assert_eq!(trials1[0]["holdout_status"], json!("completed"));
-    assert_eq!(trials1[1]["holdout_status"], json!("completed"));
+    for (idx, trial) in trials1.iter().enumerate() {
+        assert!(
+            trial["params"]["trigger_delta"].is_string() && trial["params"]["qty"].is_string(),
+            "trial {idx} must include full grid params:\n{trial}"
+        );
+        assert!(
+            trial["train"].is_object() && trial["validate"].is_object(),
+            "trial {idx} must include train and validate metrics:\n{trial}"
+        );
+        if idx < 2 {
+            assert_eq!(trial["holdout_status"], json!("completed"));
+            assert!(trial["holdout"].is_object());
+        } else {
+            assert!(
+                trial["holdout_status"].is_null(),
+                "rank {} outside --top 2 should not run holdout:\n{trial}",
+                idx + 1
+            );
+        }
+    }
+
+    // Non-JSON human-readable summary table mode also succeeds cleanly.
+    let opt_table_out = env.run_velo_ok(&[
+        "bt",
+        "opt",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &alpha_str,
+        "--param",
+        "trigger_delta=50,150",
+        "--param",
+        "qty=0.01",
+        "--split",
+        "60/20/20",
+        "--metric",
+        "sharpe",
+        "--return-bucket-ms",
+        "600000",
+        "--jobs",
+        "2",
+        "--top",
+        "1",
+    ]);
     assert!(
-        trials1[2]["holdout_status"].is_null(),
-        "rank 3 outside --top 2 should not run holdout:\n{}",
-        trials1[2]
+        opt_table_out.contains("sharpe") && opt_table_out.contains("trigger_delta"),
+        "non-JSON bt opt must render human-readable summary table:\n{opt_table_out}"
+    );
+
+    // 4b. Runner failure exit-code propagation: compare direct `velo-runner run` vs `velo bt run`
+    //     on a deliberately throwing TS strategy, plus `velo bt opt` fault reporting.
+    let failing_path = write_strategy(
+        &env.work_dir,
+        "failing_strat",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  on_quote() {
+    throw new Error("deliberate_step10_runner_failure");
+  },
+});
+"#,
+    );
+    let failing_str = failing_path.to_string_lossy().into_owned();
+    let direct_runner = env
+        .velo_runner_cmd()
+        .args([
+            "run",
+            "--json",
+            "--parquet",
+            &parquet_str,
+            "--from",
+            &from_str,
+            "--to",
+            &to_str,
+            "--strategy",
+            &failing_str,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run direct velo-runner on failing strategy");
+    assert!(
+        !direct_runner.status.success(),
+        "direct velo-runner run on throwing strategy must exit non-zero"
+    );
+    let (bt_fail_code, bt_fail_stdout, bt_fail_stderr) = env.run_velo_err(&[
+        "bt",
+        "run",
+        "--json",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &failing_str,
+    ]);
+    assert_eq!(
+        bt_fail_code,
+        direct_runner.status.code(),
+        "velo bt run must propagate exact non-zero exit code from velo-runner"
+    );
+    let combined_diag = format!("{bt_fail_stdout}\n{bt_fail_stderr}");
+    assert!(
+        combined_diag.contains("deliberate_step10_runner_failure")
+            || combined_diag.contains("faulted"),
+        "failing bt run must emit strategy failure diagnostic:\n{combined_diag}"
+    );
+    let (opt_fail_code, opt_fail_stdout, opt_fail_stderr) = env.run_velo_err(&[
+        "bt",
+        "opt",
+        "--json",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &failing_str,
+        "--param",
+        "dummy=1,2",
+        "--jobs",
+        "2",
+    ]);
+    assert!(
+        opt_fail_code.is_some_and(|c| c != 0),
+        "bt opt with all failing trials must exit non-zero"
+    );
+    assert!(
+        !opt_fail_stdout.trim().is_empty() || !opt_fail_stderr.trim().is_empty(),
+        "failing bt opt must emit failure details"
     );
 
     // 5. Interactive Replay (`velo start --environment replay -d`):
@@ -2123,7 +2972,7 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
         has_kv_row(&ro_status, "Execution", "read-only"),
         "velo status must show read-only before connect:\n{ro_status}"
     );
-    let pid_before =
+    let initial_pid =
         extract_kv(&ro_status, "PID").expect("velo status must show daemon PID before connect");
 
     // 3. In read-only mode: `query quote` (for BTC) succeeds while private/mutating commands fail closed
@@ -2238,7 +3087,8 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
         "query status must show v3 DB health:\n{query_status}"
     );
 
-    // 5. Submit passive `chase` -> `disconnect` MUST reject fail-closed with `active_algos_present` ->
+    // 5. Submit passive `chase` -> verify SQLite v3 persistence across daemon stop + restart + connect ->
+    //    `disconnect` MUST reject fail-closed with `active_algos_present` ->
     //    `cancel algo <id>` -> `disconnect` succeeds and returns to read-only without dropping IPC!
     let chase_out = env.run_velo_ok(&[
         "--environment",
@@ -2248,6 +3098,32 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
     let chase_id = extract_kv(&chase_out, "Parent ID")
         .unwrap_or_else(|| panic!("missing chase Parent ID:\n{chase_out}"));
     assert!(has_kv_row(&chase_out, "Status", "active"), "{chase_out}");
+
+    // Stop & restart testnet daemon against same SQLite v3 DB and verify persisted smart order recovers!
+    env.run_velo_ok(&["stop", "--environment", "testnet"]);
+    let mid_stopped = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(mid_stopped.contains("not running"), "{mid_stopped}");
+    env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
+    env.run_velo_ok(&["--environment", "testnet", "connect"]);
+    let restarted_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(
+        has_kv_row(&restarted_status, "Execution", "LIVE")
+            && has_kv_row(&restarted_status, "DB Schema", "v3/v3")
+            && has_kv_row(&restarted_status, "DB Integrity", "ok")
+            && has_kv_row(&restarted_status, "DB Owner Epoch", "1"),
+        "restarted testnet daemon must show healthy SQLite v3 state:\n{restarted_status}"
+    );
+    let pid_before = extract_kv(&restarted_status, "PID").expect("restarted testnet PID");
+    assert_ne!(
+        pid_before, initial_pid,
+        "restarted testnet daemon must have a new PID"
+    );
+    let recovered_algos = env.run_velo_ok(&["--environment", "testnet", "query algos for BTC"]);
+    assert_eq!(
+        extract_column_for_matching_row(&recovered_algos, 0, &chase_id, 4).as_deref(),
+        Some("active"),
+        "persisted chase smart order must recover across daemon restart:\n{recovered_algos}"
+    );
 
     let (_, _, disc_err) = env.run_velo_err(&["--environment", "testnet", "disconnect"]);
     assert!(
@@ -2358,7 +3234,8 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             || (mock_state.open_orders.lock().unwrap().len() >= 2).then_some(()),
         );
 
-        // Inject an external non-Velo order (`cloid: None`) directly on the venue.
+        // Inject BOTH an external non-Velo resting order (`cloid: None`) AND an external
+        // non-Velo open position (`0.050 BTC`) directly on the mock venue.
         let external_oid: u64 = 888_888;
         mock_state.open_orders.lock().unwrap().push(MockOpenOrder {
             oid: external_oid,
@@ -2368,6 +3245,17 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             limit_px: "41000.0".to_owned(),
             sz: "0.0200".to_owned(),
         });
+        let external_pos_qty = Decimal::from_str_exact("0.050").unwrap();
+        mock_state
+            .positions
+            .lock()
+            .unwrap()
+            .insert("BTC".to_owned(), external_pos_qty);
+        let order_actions_before_nuke = mock_state
+            .actions()
+            .into_iter()
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+            .count();
 
         // Execute real `velo --environment testnet 'nuke --all'`.
         let nuke_out = env.run_velo_ok(&["--environment", "testnet", "nuke --all"]);
@@ -2375,11 +3263,13 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             has_kv_row(&nuke_out, "State", "Halted for Manual Review")
                 && has_kv_row(&nuke_out, "Mode", "Conservative (Velo-only)")
                 && has_kv_row(&nuke_out, "Account Latched", "true")
-                && has_kv_row(&nuke_out, "External Orders Untouched", "1"),
-            "nuke --all with external order must enter conservative HaltedForManualReview:\n{nuke_out}"
+                && has_kv_row(&nuke_out, "External Orders Untouched", "1")
+                && has_kv_row(&nuke_out, "Residual Positions", "1"),
+            "nuke --all with external order & external position must enter conservative HaltedForManualReview:\n{nuke_out}"
         );
 
-        // Verify on mock venue: ONLY Velo orders canceled; external order untouched!
+        // Verify on mock venue: ONLY Velo orders canceled; external order untouched AND ZERO
+        // close/reduce-only orders dispatched against the protected external position!
         {
             let remaining = mock_state.open_orders.lock().unwrap();
             assert_eq!(
@@ -2393,6 +3283,20 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
                 "resting Velo order {resting_oid} must be canceled"
             );
         }
+        assert_eq!(
+            mock_state.coin_szi("BTC"),
+            external_pos_qty,
+            "conservative nuke must NEVER flatten protected external position"
+        );
+        let order_actions_after_nuke = mock_state
+            .actions()
+            .into_iter()
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+            .count();
+        assert_eq!(
+            order_actions_after_nuke, order_actions_before_nuke,
+            "conservative nuke must dispatch ZERO close/order actions against external position"
+        );
         for action in mock_state.actions() {
             if matches!(
                 action.get("type").and_then(Value::as_str),
@@ -2430,16 +3334,39 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             "opening order while nuke-latched must fail closed:\n{latched_err}"
         );
 
-        // Restart velod (`velo stop` + `velo start -d` + `connect`) and verify latch persists!
-        env.run_velo_ok(&["stop", "--environment", "testnet"]);
+        // Abrupt crash-restart: kill the owned `velod` process abruptly (TerminateProcess / SIGKILL),
+        // then start fresh + `connect` and verify latch persists with ZERO venue dispatches!
+        let pre_crash_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+        let pre_crash_pid: u32 = extract_kv(&pre_crash_status, "PID")
+            .expect("pre-crash velod PID")
+            .parse()
+            .expect("numeric pre-crash PID");
+        assert!(proc_guard::pid_is_alive(pre_crash_pid));
+        proc_guard::abrupt_kill_pid(pre_crash_pid);
+        assert!(
+            proc_guard::wait_pid_dead(pre_crash_pid, Duration::from_secs(5)),
+            "abruptly killed velod PID {pre_crash_pid} did not exit"
+        );
+
         env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
         env.run_velo_ok(&["--environment", "testnet", "connect"]);
 
         let risk_after_restart = env.run_velo_ok(&["--environment", "testnet", "query risk"]);
         assert!(
             has_kv_row(&risk_after_restart, "Trading Pause", "On"),
-            "nuke latch must persist across daemon restart:\n{risk_after_restart}"
+            "nuke latch must persist across abrupt crash-restart:\n{risk_after_restart}"
         );
+        let status_after_crash = env.run_velo_ok(&["--environment", "testnet", "query status"]);
+        assert!(
+            status_after_crash.contains("Halted for Manual Review")
+                || status_after_crash.contains("true"),
+            "query status must reflect persisted nuke latch after crash:\n{status_after_crash}"
+        );
+        let orders_before_latched_attempt = mock_state
+            .actions()
+            .into_iter()
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+            .count();
         let (_, _, still_latched_err) = env.run_velo_err(&[
             "--environment",
             "testnet",
@@ -2448,7 +3375,16 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
         assert!(
             still_latched_err.contains("risk_paused")
                 || still_latched_err.to_lowercase().contains("paused"),
-            "opening order must still fail closed after restart before explicit resume:\n{still_latched_err}"
+            "opening order must still fail closed after abrupt crash before explicit resume:\n{still_latched_err}"
+        );
+        let orders_after_latched_attempt = mock_state
+            .actions()
+            .into_iter()
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+            .count();
+        assert_eq!(
+            orders_after_latched_attempt, orders_before_latched_attempt,
+            "latched opening order rejection must dispatch ZERO orders to venue"
         );
 
         // Explicit `resume` unlatches cleanly and restores opening orders.
@@ -2535,12 +3471,19 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             db.backup_to(&backup_path).expect("take online backup");
         }
 
-        // 2. Restore backup via `VeloIntentDatabase::restore_from_backup` -> owner_epoch 1 -> 2.
+        // 2. Restore backup via `VeloIntentDatabase::restore_from_backup` -> owner_epoch 1 -> 2,
+        //    restored_requires_reconcile = true.
         let restore_receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path)
             .expect("restore backup");
         assert_eq!(restore_receipt.new_owner_epoch, 2);
+        assert!(restore_receipt.restored_requires_reconcile);
 
-        // 3. Boot real `velod` + `velo connect` against restored DB.
+        // 3. Inject startup reconciliation outage (`twapHistory` fails) so `restored_requires_reconcile`
+        //    remains pending on connect, and verify BOTH order admission gating AND owner_epoch halt!
+        mock_state
+            .fail_twap_history_times
+            .store(100, Ordering::SeqCst);
+
         env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
         env.run_velo_ok(&["--environment", "testnet", "connect"]);
 
@@ -2548,8 +3491,9 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
         assert!(
             has_kv_row(&status_after_restore, "DB Owner Epoch", "2")
                 && has_kv_row(&status_after_restore, "DB Schema", "v3/v3")
-                && has_kv_row(&status_after_restore, "DB Integrity", "ok"),
-            "status after restore must report DB Owner Epoch = 2:\n{status_after_restore}"
+                && has_kv_row(&status_after_restore, "DB Integrity", "ok")
+                && has_kv_row(&status_after_restore, "DB Restored Reconcile", "required"),
+            "status after restore with pending reconciliation must report epoch 2 + reconcile required:\n{status_after_restore}"
         );
 
         let algos_after_restore =
@@ -2561,7 +3505,18 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             "pre-restore smart order must halt fail-closed on owner_epoch bump:\n{algos_after_restore}"
         );
 
-        // Assert ZERO order actions were dispatched to the mock venue!
+        // New opening order MUST fail closed (`reconciliation_required`) while restore reconcile is pending!
+        let (_, _, reconcile_err) = env.run_velo_err(&[
+            "--environment",
+            "testnet",
+            "limit buy 0.001 at 47000 for BTC",
+        ]);
+        assert!(
+            reconcile_err.contains("reconciliation_required"),
+            "opening order must fail closed while restore reconciliation is pending:\n{reconcile_err}"
+        );
+
+        // Assert ZERO order actions were dispatched to the mock venue (neither slices nor gated opening order)!
         let order_actions: Vec<_> = mock_state
             .actions()
             .into_iter()
@@ -2569,9 +3524,160 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             .collect();
         assert!(
             order_actions.is_empty(),
-            "restored owner_epoch bump must dispatch ZERO slices to venue, got: {order_actions:?}"
+            "restored owner_epoch bump & pending reconcile must dispatch ZERO orders to venue, got: {order_actions:?}"
+        );
+
+        // 4. Allow reconciliation to succeed -> retry clears `restored_requires_reconcile` and admits fresh order!
+        mock_state
+            .fail_twap_history_times
+            .store(0, Ordering::SeqCst);
+        let post_reconcile_order = env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            "limit buy 0.001 at 47000 for BTC",
+        ]);
+        let post_reconcile_oid = extract_kv(&post_reconcile_order, "Order ID")
+            .expect("Order ID admitted after restore reconciliation completes");
+        env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            &format!("cancel {post_reconcile_oid} for BTC"),
+        ]);
+        let status_cleared = env.run_velo_ok(&["status", "--environment", "testnet"]);
+        assert!(
+            !has_kv_row(&status_cleared, "DB Restored Reconcile", "required"),
+            "DB Restored Reconcile must clear after successful reconciliation:\n{status_cleared}"
         );
 
         env.run_velo_ok(&["stop", "--environment", "testnet"]);
     }
+}
+
+// ============================================================================
+// Scenario 6 — Owned Daemon & `velo-runner` Process-Tree Teardown When IPC
+// Shutdown Is Unavailable (Without Touching Sibling Unrelated Control Daemon)
+// ============================================================================
+
+#[test]
+fn scenario_6_teardown_reaps_owned_daemon_and_runner_when_ipc_unavailable() {
+    let mut env_a = TestEnv::new("s6-victim", &[Environment::Paper])
+        .with_env("VELO_PAPER_SIM", "1")
+        .with_env("VELO_PAPER_SIM_STATIC_QUOTES", "1");
+    let env_b = TestEnv::new("s6-control", &[Environment::Paper])
+        .with_env("VELO_PAPER_SIM", "1")
+        .with_env("VELO_PAPER_SIM_STATIC_QUOTES", "1");
+
+    // 1. Start victim `TestEnv` A with an active TS strategy (`velo-runner` child process)
+    //    AND sibling unrelated control `TestEnv` B.
+    write_strategy(
+        &env_a.work_dir,
+        "keepalive_strat",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  on_quote() {},
+});
+"#,
+    );
+
+    env_a.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+    let status_a = env_a.run_velo_ok(&["status", "--environment", "paper"]);
+    let velod_a_pid: u32 = extract_kv(&status_a, "PID")
+        .expect("victim velod PID")
+        .parse()
+        .expect("numeric victim velod PID");
+
+    let workdir_a = env_a.work_dir.to_string_lossy().into_owned();
+    let strat_out = env_a.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--workdir",
+        &workdir_a,
+        "strat start keepalive_strat for btc",
+    ]);
+    let run_id = extract_column_for_matching_row(&strat_out, 0, "keepalive_strat", 2)
+        .expect("keepalive_strat run_id");
+    wait_until(Duration::from_secs(15), "keepalive_strat running", || {
+        let out = env_a.run_velo_ok(&["--environment", "paper", &format!("strat status {run_id}")]);
+        let state = extract_column_for_matching_row(&out, 2, &run_id, 4);
+        (state.as_deref() == Some("running")).then_some(())
+    });
+
+    // Discover child `velo-runner` PID spawned by `velod_a_pid` and record it.
+    let runner_a_pids = wait_until(
+        Duration::from_secs(10),
+        "child velo-runner PID under victim velod",
+        || {
+            let children = proc_guard::find_child_pids(velod_a_pid);
+            (!children.is_empty()).then_some(children)
+        },
+    );
+    assert!(proc_guard::pid_is_alive(velod_a_pid));
+    for &rpid in &runner_a_pids {
+        assert!(
+            proc_guard::pid_is_alive(rpid),
+            "expected child velo-runner PID {rpid} alive before drop"
+        );
+    }
+    let root_a_path = env_a.root_path();
+
+    // Start sibling unrelated control `TestEnv` B.
+    env_b.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+    let status_b_before = env_b.run_velo_ok(&["status", "--environment", "paper"]);
+    let velod_b_pid: u32 = extract_kv(&status_b_before, "PID")
+        .expect("control velod PID")
+        .parse()
+        .expect("numeric control velod PID");
+    assert_ne!(velod_a_pid, velod_b_pid);
+    assert!(proc_guard::pid_is_alive(velod_b_pid));
+
+    // 2. Render A's IPC shutdown unreachable so graceful `velo stop` cannot reach A's daemon,
+    //    then drop A and verify bounded fallback teardown reaps BOTH `velod_a` and its `velo-runner`
+    //    child, cleans up A's TempDir, and leaves control `TestEnv` B completely untouched!
+    env_a.namespace = next_namespace("s6-unreachable");
+    let drop_start = Instant::now();
+    drop(env_a);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_secs(10),
+        "TestEnv drop took too long when IPC unavailable: {drop_elapsed:?}"
+    );
+
+    assert!(
+        !proc_guard::pid_is_alive(velod_a_pid),
+        "victim velod PID {velod_a_pid} must be dead after TestEnv drop"
+    );
+    for &rpid in &runner_a_pids {
+        assert!(
+            !proc_guard::pid_is_alive(rpid),
+            "victim child velo-runner PID {rpid} must be dead after TestEnv drop"
+        );
+    }
+    assert!(
+        !root_a_path.exists(),
+        "victim TempDir {} must be removed after owned processes exit",
+        root_a_path.display()
+    );
+
+    // Sibling unrelated control daemon B MUST still be alive and healthy!
+    assert!(
+        proc_guard::pid_is_alive(velod_b_pid),
+        "sibling control velod PID {velod_b_pid} must stay alive"
+    );
+    let status_b_after = env_b.run_velo_ok(&["status", "--environment", "paper"]);
+    assert!(
+        has_kv_row(&status_b_after, "PID", &velod_b_pid.to_string())
+            && has_kv_row(&status_b_after, "Status", "running"),
+        "sibling control daemon must remain healthy:\n{status_b_after}"
+    );
+    let quote_b = env_b.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        "query quote",
+    ]);
+    assert!(quote_b.contains("50000"), "{quote_b}");
+
+    env_b.run_velo_ok(&["stop", "--environment", "paper"]);
 }
