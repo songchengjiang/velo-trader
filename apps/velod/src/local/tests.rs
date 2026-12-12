@@ -182,6 +182,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                     }),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             })
             .await
             .unwrap();
@@ -360,6 +361,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                     }),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             })
             .await
             .unwrap();
@@ -511,6 +513,9 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
 
 #[test]
 fn effective_daemon_info_reads_live_risk_gate_settings() {
+    let _live_node_guard = velod::live_host::LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let registry = VenueRegistry::with_defaults();
     let venue = registry.default_venue();
     let host = velod::live_host::LiveNodeHost::build_paper_with_rates(

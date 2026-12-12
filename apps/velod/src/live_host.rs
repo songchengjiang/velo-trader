@@ -13,6 +13,7 @@
 
 use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc, time::Duration};
 
+use futures_util::future::join_all;
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
     cache::Cache,
@@ -32,7 +33,9 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, OrderStatus, PositionSide},
     events::{AccountState, OrderEventAny},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -41,7 +44,6 @@ use nautilus_model::{
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
 use nautilus_system::{controller::Controller, trader::Trader};
-use futures_util::future::join_all;
 use rust_decimal::Decimal;
 use tokio::{
     sync::oneshot,
@@ -67,7 +69,9 @@ use velo_venues::{
 
 use crate::{
     intent_db::{VeloIntentDatabase, VeloIntentDatabaseFactory},
-    manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualDeskWaiters, ManualOrderAck, VeloManualDesk},
+    manual_desk::{
+        MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualDeskWaiters, ManualOrderAck, VeloManualDesk,
+    },
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
     risk_gate::RiskAdmissionGate,
 };
@@ -132,6 +136,11 @@ pub struct LiveNodeContext {
     /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
+    /// Active accepted native TWAPs submitted by strategies (`(strategy_id, twap_id) -> instrument_id`).
+    strategy_native_twaps: Rc<RefCell<HashMap<(StrategyId, u64), InstrumentId>>>,
+    /// Pending strategy-submitted native TWAP attempts (`attempt_seq -> (strategy_id, instrument_id)`),
+    /// preserving ownership across `OutcomeUnknown` until `resolve twap` binds or dismisses them.
+    strategy_pending_native_twaps: Rc<RefCell<HashMap<i64, (StrategyId, InstrumentId)>>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
 }
@@ -203,10 +212,7 @@ impl LiveNodeHost {
     /// # Errors
     ///
     /// Returns an error if venue registration, intent DB opening, or `LiveNodeBuilder::build()` fails.
-    pub fn build(
-        registry: &VenueRegistry,
-        cfg: LiveNodeHostConfig,
-    ) -> anyhow::Result<Self> {
+    pub fn build(registry: &VenueRegistry, cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
         let intent_db = match &cfg.intent_db_path {
             Some(path) => {
                 let db = VeloIntentDatabase::open(path, cfg.account_id)?;
@@ -265,8 +271,8 @@ impl LiveNodeHost {
         let mut live_options = cfg.live_options;
         if let Some(db) = &intent_db {
             live_options.intent_persistence_fence = Some(db.persistence_fence());
-            builder =
-                builder.with_cache_database_factory(Box::new(VeloIntentDatabaseFactory::new(db.clone())));
+            builder = builder
+                .with_cache_database_factory(Box::new(VeloIntentDatabaseFactory::new(db.clone())));
         }
 
         let plugin = registry.get(&cfg.venue)?;
@@ -287,11 +293,8 @@ impl LiveNodeHost {
         };
 
         let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(
-            manual_waiters.clone(),
-            risk_gate.clone(),
-            intent_db.clone(),
-        );
+        let manual_desk =
+            VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), intent_db.clone());
         if let Err(err) = node.add_strategy(manual_desk) {
             node.dispose();
             return Err(err);
@@ -336,6 +339,8 @@ impl LiveNodeHost {
             market_gate: registration.market_gate,
             live_execution_enabled: live_options.connect_execution,
             paper_manual_quotes: false,
+            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
+            strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
         };
@@ -525,6 +530,8 @@ impl LiveNodeHost {
             market_gate,
             live_execution_enabled: false,
             paper_manual_quotes: true,
+            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
+            strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
         };
@@ -786,10 +793,7 @@ impl LiveNodeContext {
         let state = match self.node_handle.state() {
             NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
             NodeState::Running => {
-                let rec_ready = self
-                    .recovery_gate
-                    .as_ref()
-                    .is_none_or(|g| g.state().ready);
+                let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
                 if rec_ready && !self.risk_gate.restored_reconcile_required() {
                     RecoveryState::Ready
                 } else {
@@ -887,7 +891,9 @@ impl LiveNodeContext {
             .ok_or_else(|| {
                 CommandError::new(
                     "not_found",
-                    format!("No pending OutcomeUnknown native attempt found for sequence {attempt_seq}"),
+                    format!(
+                        "No pending OutcomeUnknown native attempt found for sequence {attempt_seq}"
+                    ),
                 )
             })?;
         if !attempt.intent.starts_with("twap ") {
@@ -925,12 +931,24 @@ impl LiveNodeContext {
                 };
                 db.resolve_native_accepted(attempt_seq, &tid.to_string())
                     .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                if let Some((owner_sid, _)) = self
+                    .strategy_pending_native_twaps
+                    .borrow_mut()
+                    .remove(&attempt_seq)
+                {
+                    self.strategy_native_twaps
+                        .borrow_mut()
+                        .insert((owner_sid, tid), inst.id());
+                }
                 self.risk_gate.bind_unknown_native_twap(&cid, tid);
                 self.reconcile_active_native_twaps(&inst).await;
             }
             None => {
                 db.resolve_native_rejected(attempt_seq, "operator_confirmed_not_accepted")
                     .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                self.strategy_pending_native_twaps
+                    .borrow_mut()
+                    .remove(&attempt_seq);
                 self.risk_gate.dismiss_unknown_native_twap(&cid);
             }
         }
@@ -973,6 +991,16 @@ impl LiveNodeContext {
         command: &CompiledCommand,
         instrument_query: Option<&str>,
     ) -> Result<CommandResult, CommandError> {
+        self.execute_manual_command_with_owner(command, instrument_query, None)
+            .await
+    }
+
+    async fn execute_manual_command_with_owner(
+        &self,
+        command: &CompiledCommand,
+        instrument_query: Option<&str>,
+        strategy_owner: Option<StrategyId>,
+    ) -> Result<CommandResult, CommandError> {
         let mut result = CommandResult {
             command: command.clone(),
             limit: None,
@@ -988,9 +1016,7 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::Halt => {
-                let status = self
-                    .risk_gate
-                    .set_paused(true, Some(&self.risk_engine))?;
+                let status = self.risk_gate.set_paused(true, Some(&self.risk_engine))?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
@@ -1001,16 +1027,12 @@ impl LiveNodeContext {
                 {
                     let _ = self.try_complete_restored_reconciliation().await;
                 }
-                let status = self
-                    .risk_gate
-                    .set_paused(false, Some(&self.risk_engine))?;
+                let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
             Action::Nuke { .. } => {
-                let _ = self
-                    .risk_gate
-                    .set_paused(true, Some(&self.risk_engine))?;
+                let _ = self.risk_gate.set_paused(true, Some(&self.risk_engine))?;
                 let close_batch = self.nuke_all().await?;
                 result.exchange = Some(ExchangeResult::CloseBatch(close_batch));
                 return Ok(result);
@@ -1033,7 +1055,8 @@ impl LiveNodeContext {
                             )
                         })?;
                         let inst = self.resolve_instrument(q)?;
-                        result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
+                        result.exchange =
+                            Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
                     }
                     "instruments" => {
                         let all: Vec<InstrumentInfo> = {
@@ -1051,7 +1074,11 @@ impl LiveNodeContext {
                         let pages = (total.div_ceil(per_page as usize)).max(1) as u32;
                         let requested = page.unwrap_or(1).clamp(1, pages);
                         let start = ((requested - 1) * per_page) as usize;
-                        let slice = all.into_iter().skip(start).take(per_page as usize).collect();
+                        let slice = all
+                            .into_iter()
+                            .skip(start)
+                            .take(per_page as usize)
+                            .collect();
                         result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
                             page: requested,
                             page_size: per_page,
@@ -1060,13 +1087,15 @@ impl LiveNodeContext {
                         }));
                     }
                     "status" | "recovery" => {
-                        result.exchange = Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
+                        result.exchange =
+                            Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
                     }
                     "risk" => {
                         result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
                     }
                     "pending" => {
-                        result.exchange = Some(ExchangeResult::PendingOrders(self.pending_orders()));
+                        result.exchange =
+                            Some(ExchangeResult::PendingOrders(self.pending_orders()));
                     }
                     "fills" => {
                         let inst = effective_inst
@@ -1083,7 +1112,8 @@ impl LiveNodeContext {
                         let inst = effective_inst
                             .map(|q| self.resolve_instrument(q))
                             .transpose()?;
-                        let history = self.query_order_history_from_cache(inst.as_ref().map(Instrument::id));
+                        let history =
+                            self.query_order_history_from_cache(inst.as_ref().map(Instrument::id));
                         result.exchange = Some(ExchangeResult::OrderHistory(history));
                     }
                     "quote" => {
@@ -1124,8 +1154,12 @@ impl LiveNodeContext {
                                             margin_used: d.margin_used,
                                             leverage: d.leverage,
                                             mode: d.mode.map(|m| match m {
-                                                velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
-                                                velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
+                                                velo_venues::VenueMarginMode::Cross => {
+                                                    MarginMode::Cross
+                                                }
+                                                velo_venues::VenueMarginMode::Isolated => {
+                                                    MarginMode::Isolated
+                                                }
                                             }),
                                         })
                                         .collect(),
@@ -1133,20 +1167,22 @@ impl LiveNodeContext {
                                 return Ok(result);
                             }
                         }
-                        let positions = self.query_positions_from_cache(inst.as_ref().map(Instrument::id));
+                        let positions =
+                            self.query_positions_from_cache(inst.as_ref().map(Instrument::id));
                         result.exchange = Some(ExchangeResult::Positions(positions));
                     }
                     "orders" => {
                         let inst = effective_inst
                             .map(|q| self.resolve_instrument(q))
                             .transpose()?;
-                        let orders = self.query_open_orders_from_cache(inst.as_ref().map(Instrument::id));
+                        let orders =
+                            self.query_open_orders_from_cache(inst.as_ref().map(Instrument::id));
                         result.exchange = Some(ExchangeResult::Orders(orders));
                     }
                     "order" => {
-                        let id_str = order_id
-                            .as_deref()
-                            .ok_or_else(|| CommandError::new("invalid_argument", "Order ID required"))?;
+                        let id_str = order_id.as_deref().ok_or_else(|| {
+                            CommandError::new("invalid_argument", "Order ID required")
+                        })?;
                         let report = self.query_order_from_cache(id_str);
                         result.exchange = Some(ExchangeResult::OrderStatus(report));
                     }
@@ -1155,7 +1191,12 @@ impl LiveNodeContext {
                         let ext = self.require_extension(inst.id().venue)?;
                         let data = timeout(VENUE_QUERY_TIMEOUT, ext.query_active_asset_data(&inst))
                             .await
-                            .map_err(|_| CommandError::new("exchange_query_timeout", "Leverage query timed out"))?
+                            .map_err(|_| {
+                                CommandError::new(
+                                    "exchange_query_timeout",
+                                    "Leverage query timed out",
+                                )
+                            })?
                             .map_err(venue_err_to_cmd)?;
                         result.exchange = Some(ExchangeResult::MarginSettings(MarginSettings {
                             leverage: data.leverage,
@@ -1177,7 +1218,9 @@ impl LiveNodeContext {
                             ext.query_funding_history(inst.as_ref(), *start_ms, *end_ms),
                         )
                         .await
-                        .map_err(|_| CommandError::new("exchange_query_timeout", "Funding query timed out"))?
+                        .map_err(|_| {
+                            CommandError::new("exchange_query_timeout", "Funding query timed out")
+                        })?
                         .map_err(venue_err_to_cmd)?;
                         result.exchange = Some(ExchangeResult::Funding(
                             rows.into_iter()
@@ -1193,11 +1236,18 @@ impl LiveNodeContext {
                     "twap" => {
                         let inst = self.resolve_instrument(effective_inst.unwrap_or("BTC"))?;
                         let ext = self.require_extension(inst.id().venue)?;
-                        let rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(&inst, None))
-                            .await
-                            .map_err(|_| CommandError::new("exchange_query_timeout", "TWAP query timed out"))?
-                            .map_err(venue_err_to_cmd)?;
+                        let rows =
+                            timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(&inst, None))
+                                .await
+                                .map_err(|_| {
+                                    CommandError::new(
+                                        "exchange_query_timeout",
+                                        "TWAP query timed out",
+                                    )
+                                })?
+                                .map_err(venue_err_to_cmd)?;
                         self.risk_gate.apply_native_twap_history_statuses(&rows);
+                        self.prune_terminal_strategy_native_twaps(&rows);
                         if self.risk_gate.has_position_sync_targets(inst.id()) {
                             self.sync_terminal_twap_positions(&inst).await;
                         }
@@ -1275,19 +1325,21 @@ impl LiveNodeContext {
             Action::Leverage { leverage, mode } => {
                 let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
                 let ext = self.require_extension(inst.id().venue)?;
-                let lev = std::num::NonZeroU32::new(*leverage)
-                    .ok_or_else(|| CommandError::new("invalid_leverage", "Leverage must be positive"))?;
+                let lev = std::num::NonZeroU32::new(*leverage).ok_or_else(|| {
+                    CommandError::new("invalid_leverage", "Leverage must be positive")
+                })?;
                 let cross = !matches!(mode, Some(MarginMode::Isolated));
                 ext.set_leverage(&inst, lev, cross)
                     .await
                     .map_err(venue_err_to_cmd)?;
-                result.exchange = Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
-                    requested: MarginSettings {
-                        leverage: *leverage,
-                        mode: mode.unwrap_or(MarginMode::Cross),
-                    },
-                    observed: None,
-                }));
+                result.exchange =
+                    Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
+                        requested: MarginSettings {
+                            leverage: *leverage,
+                            mode: mode.unwrap_or(MarginMode::Cross),
+                        },
+                        observed: None,
+                    }));
                 return Ok(result);
             }
             Action::Margin { mode } => {
@@ -1303,13 +1355,14 @@ impl LiveNodeContext {
                 ext.set_margin_mode(&inst, lev, cross)
                     .await
                     .map_err(venue_err_to_cmd)?;
-                result.exchange = Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
-                    requested: MarginSettings {
-                        leverage: current.leverage,
-                        mode: *mode,
-                    },
-                    observed: None,
-                }));
+                result.exchange =
+                    Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
+                        requested: MarginSettings {
+                            leverage: current.leverage,
+                            mode: *mode,
+                        },
+                        observed: None,
+                    }));
                 return Ok(result);
             }
             Action::IsolatedMargin { add, amount } => {
@@ -1365,9 +1418,8 @@ impl LiveNodeContext {
                 // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
                 // Uses optimistic in-memory check first and only reconciles `twapHistory` on
                 // demand if blocked by an active native TWAP reservation.
-                let twap_cid = ClientOrderId::from(
-                    format!("TWAP-{}", nautilus_core::UUID4::new()).as_str(),
-                );
+                let twap_cid =
+                    ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
                 let proposed = crate::risk_gate::ProposedRiskOrder {
                     client_order_id: twap_cid,
                     instrument_id: inst.id(),
@@ -1395,6 +1447,11 @@ impl LiveNodeContext {
                         return Err(CommandError::new("journal_error", e.to_string()));
                     }
                 };
+                if let (Some(owner), Some(seq)) = (strategy_owner, attempt_seq) {
+                    self.strategy_pending_native_twaps
+                        .borrow_mut()
+                        .insert(seq, (owner, inst.id()));
+                }
 
                 match ext
                     .submit_native_twap(
@@ -1410,6 +1467,14 @@ impl LiveNodeContext {
                     .await
                 {
                     Ok(twap_id) => {
+                        if let Some(seq) = attempt_seq {
+                            self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+                        }
+                        if let Some(owner) = strategy_owner {
+                            self.strategy_native_twaps
+                                .borrow_mut()
+                                .insert((owner, twap_id), inst.id());
+                        }
                         if !command.reduce_only {
                             // Conservatively reserve full opening TWAP quantity × live ref price
                             // until authoritative `twapHistory` confirms terminal status (and
@@ -1444,9 +1509,7 @@ impl LiveNodeContext {
                                 // resolves it via `resolve twap <seq> <twap-id|none>`.
                                 let unknown_cid = attempt_seq
                                     .map(|seq| {
-                                        ClientOrderId::from(
-                                            format!("TWAP-UNKNOWN-{seq}").as_str(),
-                                        )
+                                        ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str())
                                     })
                                     .unwrap_or(twap_cid);
                                 if unknown_cid != twap_cid {
@@ -1463,6 +1526,9 @@ impl LiveNodeContext {
                                 );
                             }
                         } else {
+                            if let Some(seq) = attempt_seq {
+                                self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+                            }
                             self.risk_gate.release(&twap_cid);
                             if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
                                 let _ = db.resolve_native_rejected(seq, &err.to_string());
@@ -1593,9 +1659,11 @@ impl LiveNodeContext {
                     .await?;
                 let receivers = self.submit_list_via_manual_desk(orders, params)?;
                 let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
-                let acks = join_all(receivers.into_iter().map(|(_, rx)| async move {
-                    timeout_at(deadline, rx).await
-                }))
+                let acks = join_all(
+                    receivers
+                        .into_iter()
+                        .map(|(_, rx)| async move { timeout_at(deadline, rx).await }),
+                )
                 .await;
                 let mut reports = Vec::with_capacity(acks.len());
                 for ack_res in acks {
@@ -1613,9 +1681,15 @@ impl LiveNodeContext {
                             )
                         })?;
                     match ack {
-                        ManualOrderAck::Accepted { report: Some(r), .. }
-                        | ManualOrderAck::Filled { report: Some(r), .. }
-                        | ManualOrderAck::Canceled { report: Some(r), .. } => reports.push(r),
+                        ManualOrderAck::Accepted {
+                            report: Some(r), ..
+                        }
+                        | ManualOrderAck::Filled {
+                            report: Some(r), ..
+                        }
+                        | ManualOrderAck::Canceled {
+                            report: Some(r), ..
+                        } => reports.push(r),
                         ManualOrderAck::Denied { reason, .. } => {
                             return Err(denial_reason_to_cmd(&reason));
                         }
@@ -1910,7 +1984,11 @@ impl LiveNodeContext {
             }
             Action::NativeTwap { .. } | Action::CancelTwap { .. } => {
                 return self
-                    .execute_manual_command(command, Some(instrument.raw_symbol().as_str()))
+                    .execute_manual_command_with_owner(
+                        command,
+                        Some(instrument.raw_symbol().as_str()),
+                        Some(strategy_id),
+                    )
                     .await;
             }
             _ => {}
@@ -2033,9 +2111,11 @@ impl LiveNodeContext {
                         .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
                 };
                 let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
-                let acks = join_all(receivers.into_iter().map(|(_, rx)| async move {
-                    timeout_at(deadline, rx).await
-                }))
+                let acks = join_all(
+                    receivers
+                        .into_iter()
+                        .map(|(_, rx)| async move { timeout_at(deadline, rx).await }),
+                )
                 .await;
                 let mut reports = Vec::with_capacity(acks.len());
                 for ack_res in acks {
@@ -2053,9 +2133,15 @@ impl LiveNodeContext {
                             )
                         })?;
                     match ack {
-                        ManualOrderAck::Accepted { report: Some(r), .. }
-                        | ManualOrderAck::Filled { report: Some(r), .. }
-                        | ManualOrderAck::Canceled { report: Some(r), .. } => reports.push(r),
+                        ManualOrderAck::Accepted {
+                            report: Some(r), ..
+                        }
+                        | ManualOrderAck::Filled {
+                            report: Some(r), ..
+                        }
+                        | ManualOrderAck::Canceled {
+                            report: Some(r), ..
+                        } => reports.push(r),
                         ManualOrderAck::Denied { reason, .. } => {
                             return Err(denial_reason_to_cmd(&reason));
                         }
@@ -2146,21 +2232,22 @@ impl LiveNodeContext {
         };
 
         let receivers = {
-            let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
-                &strategy_id.inner(),
-            )
-            .ok_or_else(|| {
-                CommandError::new("strategy_not_found", "Strategy bridge is not active")
-            })?;
+            let mut bridge =
+                try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(&strategy_id.inner())
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
             bridge
                 .submit_strategy_order_list(orders, pos_id, None, params)
                 .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
         };
 
         let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
-        let settled = join_all(receivers.into_iter().map(|(cid, rx)| async move {
-            (cid, timeout_at(deadline, rx).await)
-        }))
+        let settled = join_all(
+            receivers
+                .into_iter()
+                .map(|(cid, rx)| async move { (cid, timeout_at(deadline, rx).await) }),
+        )
         .await;
 
         let mut accepted = 0usize;
@@ -2187,9 +2274,7 @@ impl LiveNodeContext {
                             canceled += 1;
                             OrderBatchOutcome::Canceled(r)
                         }
-                        Some(r)
-                            if r.order_status == nautilus_model::enums::OrderStatus::Filled =>
-                        {
+                        Some(r) if r.order_status == nautilus_model::enums::OrderStatus::Filled => {
                             filled += 1;
                             OrderBatchOutcome::Filled(r)
                         }
@@ -2209,9 +2294,7 @@ impl LiveNodeContext {
                 Ok(Ok(ManualOrderAck::Filled { report, .. })) => {
                     let report = self.query_order_from_cache(&cid_str).or(report);
                     match report {
-                        Some(r)
-                            if r.order_status == nautilus_model::enums::OrderStatus::Filled =>
-                        {
+                        Some(r) if r.order_status == nautilus_model::enums::OrderStatus::Filled => {
                             filled += 1;
                             OrderBatchOutcome::Filled(r)
                         }
@@ -2365,7 +2448,9 @@ impl LiveNodeContext {
                         .find(|o| o.venue_order_id() == Some(vid))
                         .map(|o| (*o).clone())
                 })
-                .ok_or_else(|| CommandError::new("order_not_found", format!("Order {id} not found")))?
+                .ok_or_else(|| {
+                    CommandError::new("order_not_found", format!("Order {id} not found"))
+                })?
         };
 
         let rx = {
@@ -2533,6 +2618,459 @@ impl LiveNodeContext {
         result
     }
 
+    fn prune_terminal_strategy_native_twaps(&self, rows: &[velo_venues::VenueTwapHistoryEntry]) {
+        let mut tracked = self.strategy_native_twaps.borrow_mut();
+        if tracked.is_empty() {
+            return;
+        }
+        for entry in rows {
+            if let Some(tid) = entry.twap_id
+                && matches!(
+                    entry.status,
+                    velo_venues::VenueTwapStatus::Finished
+                        | velo_venues::VenueTwapStatus::Terminated
+                        | velo_venues::VenueTwapStatus::Error
+                )
+            {
+                tracked.retain(|(_, tracked_id), _| *tracked_id != tid);
+            }
+        }
+    }
+
+    /// Cancels all open orders and active native TWAPs belonging to `strategy_id` during a
+    /// strategy handover within `deadline`, and verifies zero open or `OutcomeUnknown` pending
+    /// orders remain before the target may start.
+    pub async fn cancel_strategy_orders_for_handover(
+        &self,
+        strategy_id: StrategyId,
+        instrument_id: Option<InstrumentId>,
+        deadline: tokio::time::Instant,
+    ) -> Result<usize, CommandError> {
+        let remaining_budget = |cap: Duration| -> Result<Duration, CommandError> {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(CommandError::new(
+                    "handover_unresolved_orders",
+                    "Handover timed out while canceling/verifying source strategy orders and native TWAPs; source strategy remains paused/frozen.",
+                ));
+            }
+            Ok((deadline - now).min(cap))
+        };
+        let _ = remaining_budget(Duration::from_secs(1))?;
+        let mut pending = HashMap::new();
+        let mut receivers = Vec::new();
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let cancels_by_instrument = {
+            let cache = self.cache.borrow();
+            let mut by_inst: HashMap<InstrumentId, Vec<CancelOrder>> = HashMap::new();
+            for order in
+                cache.orders_open(None, None, Some(&strategy_id), Some(&self.account_id), None)
+            {
+                let cid = order.client_order_id();
+                let command_id = nautilus_core::UUID4::new();
+                let (tx, rx) = oneshot::channel();
+                pending.insert(cid, (command_id, tx));
+                receivers.push((cid, rx));
+                by_inst
+                    .entry(order.instrument_id())
+                    .or_default()
+                    .push(CancelOrder::new(
+                        self.trader_id,
+                        None,
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        cid,
+                        order.venue_order_id(),
+                        command_id,
+                        now,
+                        None,
+                        None,
+                    ));
+            }
+            by_inst
+        };
+
+        let mut canceled_count = 0usize;
+        let mut unresolved = Vec::new();
+
+        // Deterministic paper-simulation fault-injection hook for handover unresolved-order tests
+        // (never active in live testnet/mainnet mode because `paper_manual_quotes` is paper-only).
+        let reject_paper_cancel = self.paper_manual_quotes
+            && std::env::var_os("VELO_PAPER_SIM_REJECT_CANCEL")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+        if !receivers.is_empty() && !reject_paper_cancel {
+            let pending = RefCell::new(pending);
+            let cache = Rc::clone(&self.cache);
+            let handler = TypedHandler::from(move |event: &OrderEventAny| {
+                let cid = event.client_order_id();
+                let mut pending = pending.borrow_mut();
+                let Some((command_id, _)) = pending.get(&cid) else {
+                    return;
+                };
+                let outcome = match event {
+                    OrderEventAny::CancelRejected(event)
+                        if event.causation_id == Some(*command_id) =>
+                    {
+                        (CancelBatchStatus::Rejected, Some(event.reason.to_string()))
+                    }
+                    OrderEventAny::CancelDenied(event)
+                        if event.causation_id == Some(*command_id) =>
+                    {
+                        (CancelBatchStatus::NotSent, Some(event.reason.to_string()))
+                    }
+                    OrderEventAny::Canceled(_)
+                    | OrderEventAny::Expired(_)
+                    | OrderEventAny::Filled(_)
+                    | OrderEventAny::Rejected(_)
+                    | OrderEventAny::Denied(_)
+                    | OrderEventAny::FillVoided(_) => {
+                        let cache = cache.borrow();
+                        let Some(order) = cache
+                            .order(&cid)
+                            .filter(|order| order.last_event() == event && order.is_closed())
+                        else {
+                            return;
+                        };
+                        match event {
+                            OrderEventAny::Canceled(canceled)
+                                if order.status() == OrderStatus::Canceled
+                                    && canceled.causation_id.is_none_or(|id| id == *command_id) =>
+                            {
+                                (CancelBatchStatus::Canceled, None)
+                            }
+                            _ if order.status() == OrderStatus::Canceled => return,
+                            _ => (CancelBatchStatus::Canceled, None),
+                        }
+                    }
+                    _ => return,
+                };
+                if let Some((_, sender)) = pending.remove(&cid) {
+                    let _ = sender.send(outcome);
+                }
+            });
+            msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+            let _subscription = CancelBatchSubscription(handler);
+            let cancel_deadline =
+                deadline.min(tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT);
+            for (inst_id, cancels) in cancels_by_instrument {
+                for chunk in cancels.chunks(MAX_NATIVE_CANCEL_ORDERS) {
+                    let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
+                        self.trader_id,
+                        None,
+                        strategy_id,
+                        inst_id,
+                        chunk.to_vec(),
+                        nautilus_core::UUID4::new(),
+                        now,
+                        None,
+                        None,
+                    ));
+                    msgbus::send_trading_command(
+                        MessagingSwitchboard::exec_engine_queue_execute(),
+                        command,
+                    );
+                }
+            }
+            for (cid, receiver) in receivers {
+                let (status, _) = match tokio::time::timeout_at(cancel_deadline, receiver).await {
+                    Ok(Ok(outcome)) => outcome,
+                    _ => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(CommandError::new(
+                                "handover_unresolved_orders",
+                                format!(
+                                    "Handover timed out waiting for cancel confirmation on order {cid}; source strategy remains paused/frozen."
+                                ),
+                            ));
+                        }
+                        (
+                            CancelBatchStatus::Unknown,
+                            Some("Cancel confirmation timed out".to_owned()),
+                        )
+                    }
+                };
+                match status {
+                    CancelBatchStatus::Canceled => canceled_count += 1,
+                    CancelBatchStatus::Unknown
+                    | CancelBatchStatus::Rejected
+                    | CancelBatchStatus::NotSent => {
+                        unresolved.push(cid.to_string());
+                    }
+                }
+            }
+        }
+
+        // Re-check Nautilus Cache for any orders belonging to this strategy that are still open.
+        {
+            let cache = self.cache.borrow();
+            for order in
+                cache.orders_open(None, None, Some(&strategy_id), Some(&self.account_id), None)
+            {
+                let cid = order.client_order_id().to_string();
+                if !unresolved.contains(&cid) {
+                    unresolved.push(cid);
+                }
+            }
+        }
+
+        // Cancel and verify terminal status for any accepted native TWAPs owned by `strategy_id`.
+        // Loop until a synchronous post-check (zero `.await` across it) confirms simultaneously
+        // that `strategy_native_twaps`, `strategy_pending_native_twaps`, `intent_db`, and
+        // `cache.orders_open` all have zero remaining unresolved source entries — catching any
+        // concurrent `resolve twap <seq> <id>` promotion that occurred while venue RPCs awaited.
+        let is_terminal = |rows: &[velo_venues::VenueTwapHistoryEntry], twap_id: u64| {
+            rows.iter().any(|entry| {
+                entry.twap_id == Some(twap_id)
+                    && matches!(
+                        entry.status,
+                        velo_venues::VenueTwapStatus::Finished
+                            | velo_venues::VenueTwapStatus::Terminated
+                            | velo_venues::VenueTwapStatus::Error
+                    )
+            })
+        };
+        let mut attempted_twaps: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        loop {
+            let mut twaps_by_instrument: std::collections::BTreeMap<InstrumentId, Vec<u64>> =
+                std::collections::BTreeMap::new();
+            for ((sid, twap_id), inst_id) in self.strategy_native_twaps.borrow().iter() {
+                if *sid == strategy_id && attempted_twaps.insert(*twap_id) {
+                    twaps_by_instrument
+                        .entry(*inst_id)
+                        .or_default()
+                        .push(*twap_id);
+                }
+            }
+            for (twap_inst_id, mut twap_ids) in twaps_by_instrument {
+                twap_ids.sort_unstable();
+                let inst = self.cache.borrow().instrument(&twap_inst_id).cloned();
+                let ext = self.extensions.get(&twap_inst_id.venue).cloned();
+                let (Some(inst), Some(ext)) = (inst, ext) else {
+                    for twap_id in twap_ids {
+                        let label = format!("TWAP-{twap_id}");
+                        if !unresolved.contains(&label) {
+                            unresolved.push(label);
+                        }
+                    }
+                    continue;
+                };
+
+                // Pass 1: Fetch full unbounded TWAP history once for this instrument and prune any
+                // already-terminal TWAPs before issuing cancellations.
+                let pre_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
+                let mut active_twap_ids = Vec::new();
+                match timeout(pre_budget, ext.query_twap_history(&inst, Some(usize::MAX))).await {
+                    Ok(Ok(rows)) => {
+                        self.risk_gate.apply_native_twap_history_statuses(&rows);
+                        self.prune_terminal_strategy_native_twaps(&rows);
+                        for twap_id in twap_ids {
+                            if !is_terminal(&rows, twap_id) {
+                                active_twap_ids.push(twap_id);
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        active_twap_ids.extend(twap_ids);
+                    }
+                    Err(_) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(CommandError::new(
+                                "handover_unresolved_orders",
+                                "Handover timed out querying native TWAP history; source strategy remains paused/frozen.",
+                            ));
+                        }
+                        active_twap_ids.extend(twap_ids);
+                    }
+                }
+                if active_twap_ids.is_empty() {
+                    continue;
+                }
+                if reject_paper_cancel {
+                    for twap_id in active_twap_ids {
+                        let label = format!("TWAP-{twap_id}");
+                        if !unresolved.contains(&label) {
+                            unresolved.push(label);
+                        }
+                    }
+                    continue;
+                }
+
+                // Pass 2: Cancel all remaining active TWAPs for this instrument concurrently under the
+                // remaining handover deadline.
+                let cancel_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
+                let cancel_futs = active_twap_ids.iter().map(|&twap_id| {
+                    let ext = Arc::clone(&ext);
+                    let inst = inst.clone();
+                    async move {
+                        (
+                            twap_id,
+                            timeout(cancel_budget, ext.cancel_native_twap(&inst, twap_id)).await,
+                        )
+                    }
+                });
+                let cancel_outcomes = futures_util::future::join_all(cancel_futs).await;
+                let mut cancel_requested = Vec::new();
+                let mut timed_out_ids = Vec::new();
+                for (twap_id, outcome) in cancel_outcomes {
+                    let twap_label = format!("TWAP-{twap_id}");
+                    match outcome {
+                        Ok(Ok(())) => {
+                            self.risk_gate.mark_native_twap_cancel_requested(twap_id);
+                            cancel_requested.push(twap_id);
+                        }
+                        Ok(Err(_)) => {
+                            if !unresolved.contains(&twap_label) {
+                                unresolved.push(twap_label);
+                            }
+                        }
+                        Err(_) => {
+                            timed_out_ids.push(twap_label.clone());
+                            if !unresolved.contains(&twap_label) {
+                                unresolved.push(twap_label);
+                            }
+                        }
+                    }
+                }
+                if !timed_out_ids.is_empty() && tokio::time::Instant::now() >= deadline {
+                    return Err(CommandError::new(
+                        "handover_unresolved_orders",
+                        format!(
+                            "Handover timed out canceling native TWAPs [{}]; source strategy remains paused/frozen.",
+                            timed_out_ids.join(", ")
+                        ),
+                    ));
+                }
+
+                // Pass 3: Fetch full unbounded TWAP history once for this instrument to prove
+                // terminal cancellation status for every cancel-requested TWAP.
+                if !cancel_requested.is_empty() {
+                    let verify_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
+                    match timeout(
+                        verify_budget,
+                        ext.query_twap_history(&inst, Some(usize::MAX)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(rows)) => {
+                            self.risk_gate.apply_native_twap_history_statuses(&rows);
+                            self.prune_terminal_strategy_native_twaps(&rows);
+                            for twap_id in cancel_requested {
+                                if is_terminal(&rows, twap_id) {
+                                    canceled_count += 1;
+                                } else {
+                                    let label = format!("TWAP-{twap_id}");
+                                    if !unresolved.contains(&label) {
+                                        unresolved.push(label);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            for twap_id in cancel_requested {
+                                let label = format!("TWAP-{twap_id}");
+                                if !unresolved.contains(&label) {
+                                    unresolved.push(label);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(CommandError::new(
+                                    "handover_unresolved_orders",
+                                    "Handover timed out verifying native TWAP cancellation; source strategy remains paused/frozen.",
+                                ));
+                            }
+                            for twap_id in cancel_requested {
+                                let label = format!("TWAP-{twap_id}");
+                                if !unresolved.contains(&label) {
+                                    unresolved.push(label);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check persisted intent DB for any pending/OutcomeUnknown records (strictly fail-closed).
+            // Note: `db.pending_native_attempts()` runs synchronously at the end of this call.
+            if let Some(db) = &self.intent_db {
+                let _ = remaining_budget(Duration::from_secs(1))?;
+                collect_unresolved_intent_db_orders(
+                    db,
+                    &self.cache,
+                    strategy_id,
+                    instrument_id,
+                    &mut unresolved,
+                )
+                .await?;
+            }
+
+            // Synchronous post-check barrier (ZERO `.await` across this block and return):
+            // verify `strategy_native_twaps`, `strategy_pending_native_twaps`, and `cache`
+            // simultaneously so no concurrent `resolve twap` promotion can escape handover.
+            let mut remaining_accepted = Vec::new();
+            let mut has_newly_promoted = false;
+            for ((sid, twap_id), _) in self.strategy_native_twaps.borrow().iter() {
+                if *sid == strategy_id {
+                    if !attempted_twaps.contains(twap_id) {
+                        has_newly_promoted = true;
+                    }
+                    remaining_accepted.push(*twap_id);
+                }
+            }
+            if has_newly_promoted && unresolved.is_empty() && tokio::time::Instant::now() < deadline
+            {
+                continue;
+            }
+            remaining_accepted.sort_unstable();
+            for twap_id in remaining_accepted {
+                let label = format!("TWAP-{twap_id}");
+                if !unresolved.contains(&label) {
+                    unresolved.push(label);
+                }
+            }
+            let mut remaining_pending: Vec<i64> = self
+                .strategy_pending_native_twaps
+                .borrow()
+                .iter()
+                .filter_map(|(&seq, (sid, _))| (*sid == strategy_id).then_some(seq))
+                .collect();
+            remaining_pending.sort_unstable();
+            for seq in remaining_pending {
+                let label = format!("TWAP-UNKNOWN-{seq}");
+                if !unresolved.contains(&label) {
+                    unresolved.push(label);
+                }
+            }
+            {
+                let cache = self.cache.borrow();
+                for order in
+                    cache.orders_open(None, None, Some(&strategy_id), Some(&self.account_id), None)
+                {
+                    let cid = order.client_order_id().to_string();
+                    if !unresolved.contains(&cid) {
+                        unresolved.push(cid);
+                    }
+                }
+            }
+            break;
+        }
+
+        if !unresolved.is_empty() {
+            return Err(CommandError::new(
+                "handover_unresolved_orders",
+                format!(
+                    "Handover held: source strategy remains paused with unresolved orders/trades: [{}]. Inspect and resolve them before retrying.",
+                    unresolved.join(", ")
+                ),
+            ));
+        }
+
+        let _ = remaining_budget(Duration::from_secs(1))?;
+        Ok(canceled_count)
+    }
+
     async fn amend_order_by_id(
         &self,
         id: &str,
@@ -2553,11 +3091,15 @@ impl LiveNodeContext {
                         .find(|o| o.venue_order_id() == Some(vid))
                         .map(|o| (*o).clone())
                 })
-                .ok_or_else(|| CommandError::new("order_not_found", format!("Order {id} not found")))?;
+                .ok_or_else(|| {
+                    CommandError::new("order_not_found", format!("Order {id} not found"))
+                })?;
             let inst = cache
                 .instrument(&order.instrument_id())
                 .cloned()
-                .ok_or_else(|| CommandError::new("unknown_instrument", "Instrument not in cache"))?;
+                .ok_or_else(|| {
+                    CommandError::new("unknown_instrument", "Instrument not in cache")
+                })?;
             (order, inst)
         };
 
@@ -2738,10 +3280,14 @@ impl LiveNodeContext {
         let Ok(ext) = self.require_extension(inst.id().venue) else {
             return;
         };
-        if let Ok(Ok(rows)) =
-            timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(inst, None)).await
+        if let Ok(Ok(rows)) = timeout(
+            VENUE_QUERY_TIMEOUT,
+            ext.query_twap_history(inst, Some(usize::MAX)),
+        )
+        .await
         {
             self.risk_gate.apply_native_twap_history_statuses(&rows);
+            self.prune_terminal_strategy_native_twaps(&rows);
             if self.risk_gate.has_position_sync_targets(inst.id()) {
                 self.sync_terminal_twap_positions(inst).await;
             }
@@ -2762,7 +3308,8 @@ impl LiveNodeContext {
         };
         let cache_before_signed_qty = {
             let cache = self.cache.borrow();
-            self.risk_gate.observed_signed_position_qty(&cache, inst.id())
+            self.risk_gate
+                .observed_signed_position_qty(&cache, inst.id())
         };
         let Ok(Ok(details)) = timeout(
             VENUE_QUERY_TIMEOUT,
@@ -2863,7 +3410,11 @@ impl LiveNodeContext {
                 ));
             }
         };
-        let rows = match timeout(VENUE_QUERY_TIMEOUT, ext.query_all_twap_history(&instruments)).await
+        let rows = match timeout(
+            VENUE_QUERY_TIMEOUT,
+            ext.query_all_twap_history(&instruments),
+        )
+        .await
         {
             Ok(Ok(rows)) => rows,
             Ok(Err(err)) => {
@@ -2901,10 +3452,7 @@ impl LiveNodeContext {
             let Some(twap_id) = row.twap_id else {
                 continue;
             };
-            if row.reduce_only
-                || terminal_ids.contains(&twap_id)
-                || !restored_ids.insert(twap_id)
-            {
+            if row.reduce_only || terminal_ids.contains(&twap_id) || !restored_ids.insert(twap_id) {
                 continue;
             }
             if matches!(
@@ -3026,7 +3574,9 @@ impl LiveNodeContext {
                     let lag_qty = (venue_qty - before_qty).abs();
                     let fallback_ref_px = cache
                         .quote(&id)
-                        .map(|q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO)
+                        .map(|q| {
+                            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+                        })
                         .or(venue_px)
                         .unwrap_or(Decimal::ONE);
                     position_lags.push(crate::risk_gate::StartupPositionLagInput {
@@ -3037,13 +3587,16 @@ impl LiveNodeContext {
                 }
             }
 
-            if self.risk_gate.complete_account_twap_position_reconciliation(
-                &cache,
-                &cache_before_by_inst,
-                &synced_captured_by_inst,
-                &position_lags,
-                complete_coverage,
-            ) {
+            if self
+                .risk_gate
+                .complete_account_twap_position_reconciliation(
+                    &cache,
+                    &cache_before_by_inst,
+                    &synced_captured_by_inst,
+                    &position_lags,
+                    complete_coverage,
+                )
+            {
                 if !complete_coverage {
                     // Partial/incomplete clearinghouse coverage: keep account-level reconciliation
                     // required fail-closed while retaining any lags discovered above.
@@ -3168,13 +3721,21 @@ impl LiveNodeContext {
                     match self.submit_via_manual_desk(order, params) {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
                             Ok(Ok(
-                                ManualOrderAck::Accepted { report: Some(r), .. }
-                                | ManualOrderAck::Filled { report: Some(r), .. }
-                                | ManualOrderAck::Canceled { report: Some(r), .. },
+                                ManualOrderAck::Accepted {
+                                    report: Some(r), ..
+                                }
+                                | ManualOrderAck::Filled {
+                                    report: Some(r), ..
+                                }
+                                | ManualOrderAck::Canceled {
+                                    report: Some(r), ..
+                                },
                             )) => {
                                 items.push(velo_command::protocol::CloseBatchItem {
                                     instrument: inst.id(),
-                                    outcome: velo_command::protocol::CloseBatchOutcome::Submitted(r),
+                                    outcome: velo_command::protocol::CloseBatchOutcome::Submitted(
+                                        r,
+                                    ),
                                 });
                             }
                             Ok(Ok(
@@ -3283,9 +3844,15 @@ fn amendment_total_quantity(
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {
     match ack {
-        ManualOrderAck::Accepted { report: Some(r), .. }
-        | ManualOrderAck::Filled { report: Some(r), .. }
-        | ManualOrderAck::Canceled { report: Some(r), .. } => Ok(ExchangeResult::Order(r)),
+        ManualOrderAck::Accepted {
+            report: Some(r), ..
+        }
+        | ManualOrderAck::Filled {
+            report: Some(r), ..
+        }
+        | ManualOrderAck::Canceled {
+            report: Some(r), ..
+        } => Ok(ExchangeResult::Order(r)),
         ManualOrderAck::Accepted {
             client_order_id,
             venue_order_id,
@@ -3361,6 +3928,82 @@ pub fn load_venue_credentials(
         .map_err(venue_err_to_cmd)
 }
 
+async fn collect_unresolved_intent_db_orders(
+    db: &VeloIntentDatabase,
+    cache: &RefCell<Cache>,
+    strategy_id: StrategyId,
+    instrument_id: Option<InstrumentId>,
+    unresolved: &mut Vec<String>,
+) -> Result<(), CommandError> {
+    use nautilus_common::cache::database::CacheDatabaseAdapter as _;
+
+    let rows = db.list_order_intents().map_err(|err| {
+        CommandError::new(
+            "handover_db_check_failed",
+            format!(
+                "Handover held: failed to read persisted order intents ({err}); source strategy remains paused."
+            ),
+        )
+    })?;
+    for row in rows {
+        let cached_owner = cache
+            .borrow()
+            .order(&row.client_order_id)
+            .map(|o| o.strategy_id());
+        let blocks_handover = match cached_owner {
+            Some(owner) => owner == strategy_id,
+            None => {
+                let matches_instrument = instrument_id.is_none_or(|inst| row.instrument_id == inst);
+                let persisted = db
+                    .load_order(&row.client_order_id)
+                    .await
+                    .map_err(|err| {
+                        CommandError::new(
+                            "handover_db_check_failed",
+                            format!(
+                                "Handover held: failed to inspect persisted intent {} ({err}); source strategy remains paused.",
+                                row.client_order_id
+                            ),
+                        )
+                    })?;
+                persisted.is_some_and(|order| order.strategy_id() == strategy_id)
+                    || matches_instrument
+            }
+        };
+        if blocks_handover {
+            let cid = row.client_order_id.to_string();
+            if !unresolved.contains(&cid) {
+                unresolved.push(cid);
+            }
+        }
+    }
+    let native_rows = db.pending_native_attempts().map_err(|err| {
+        CommandError::new(
+            "handover_db_check_failed",
+            format!(
+                "Handover held: failed to read pending native order attempts ({err}); source strategy remains paused."
+            ),
+        )
+    })?;
+    let inst_str = instrument_id.map(|id| id.to_string());
+    for row in native_rows {
+        if inst_str
+            .as_deref()
+            .is_none_or(|inst| row.instrument_id == inst)
+        {
+            let id = format!("TWAP-UNKNOWN-{}", row.sequence);
+            if !unresolved.contains(&id) {
+                unresolved.push(id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Process-wide test serialization lock because Nautilus enforces a single `LiveNode` per process.
+#[doc(hidden)]
+pub static LIVE_NODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3418,6 +4061,1023 @@ mod tests {
                 !opened_gate.load(Ordering::SeqCst),
                 "aborted watcher task must never run post-reconciliation gate opening"
             );
+        }));
+    }
+
+    #[test]
+    fn handover_intent_db_check_fails_closed_for_cache_absent_intents() {
+        use nautilus_common::cache::database::CacheDatabaseAdapter as _;
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            orders::MarketOrder,
+            types::Quantity,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents.sqlite");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let inst_btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let inst_eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let strat_a = StrategyId::from("VELO-STRAT-A");
+        let strat_b = StrategyId::from("VELO-STRAT-B");
+
+        let cid_a = ClientOrderId::from("O-UNRECONCILED-A");
+        let order_a = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-001"),
+            strat_a,
+            inst_btc,
+            cid_a,
+            OrderSide::Buy,
+            Quantity::from("0.01"),
+            TimeInForce::Ioc,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let cid_eth = ClientOrderId::from("O-OTHER-INST");
+        let order_eth = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-001"),
+            strat_b,
+            inst_eth,
+            cid_eth,
+            OrderSide::Buy,
+            Quantity::from("0.1"),
+            TimeInForce::Ioc,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        db.add_order(&order_a, None).unwrap();
+        db.add_order(&order_eth, None).unwrap();
+        let seq = db.record_native_attempt(inst_btc, "twap buy 0.1").unwrap();
+        db.flush_writes().unwrap();
+
+        // Empty Cache simulates persisted pre-submission intents absent from in-memory Cache.
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let cache = RefCell::new(Cache::default());
+        let mut unresolved = Vec::new();
+        rt.block_on(collect_unresolved_intent_db_orders(
+            &db,
+            &cache,
+            strat_a,
+            Some(inst_btc),
+            &mut unresolved,
+        ))
+        .unwrap();
+        assert!(
+            unresolved.contains(&cid_a.to_string()),
+            "cache-absent intent for strat_a/BTC must block handover: {unresolved:?}"
+        );
+        assert!(
+            unresolved.contains(&format!("TWAP-UNKNOWN-{seq}")),
+            "pending native attempt on BTC must block handover: {unresolved:?}"
+        );
+        assert!(
+            !unresolved.contains(&cid_eth.to_string()),
+            "unrelated ETH intent for strat_b should not block BTC strat_a: {unresolved:?}"
+        );
+
+        // Even when strat_b hands over on BTC, the cache-absent BTC intent fails closed!
+        let mut unresolved_b = Vec::new();
+        rt.block_on(collect_unresolved_intent_db_orders(
+            &db,
+            &cache,
+            strat_b,
+            Some(inst_btc),
+            &mut unresolved_b,
+        ))
+        .unwrap();
+        assert!(
+            unresolved_b.contains(&cid_a.to_string()),
+            "cache-absent intent on target instrument must fail closed: {unresolved_b:?}"
+        );
+    }
+
+    #[test]
+    fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cache() {
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Mutex as StdMutex;
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueError, VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry,
+            VenueTwapParams, VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct MockTwapExtension {
+            venue: Venue,
+            allow_cancel: AtomicBool,
+            status: StdMutex<VenueTwapStatus>,
+            canceled_ids: StdMutex<Vec<u64>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for MockTwapExtension {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                *self.status.lock().unwrap() = VenueTwapStatus::Activated;
+                Ok(4242)
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                twap_id: u64,
+            ) -> VenueResult<()> {
+                if !self.allow_cancel.load(Ordering::Acquire) {
+                    return Err(VenueError::rejected(
+                        "cancel_failed",
+                        "simulated venue cancel failure",
+                    ));
+                }
+                self.canceled_ids.lock().unwrap().push(twap_id);
+                *self.status.lock().unwrap() = VenueTwapStatus::Terminated;
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                Ok(vec![VenueTwapHistoryEntry {
+                    twap_id: Some(4242),
+                    instrument_id: instrument.id(),
+                    side: OrderSide::Buy,
+                    quantity: Quantity::from("0.01"),
+                    executed_qty: Quantity::from("0"),
+                    executed_notional: Decimal::ZERO,
+                    minutes: 10,
+                    reduce_only: false,
+                    randomize: false,
+                    status: *self.status.lock().unwrap(),
+                    ts_created: UnixNanos::from(1),
+                    ts_event: UnixNanos::from(2),
+                }])
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-HO"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("twap_handover.sqlite");
+            let account_id = host.ctx.account_id;
+            let mock_ext = Arc::new(MockTwapExtension {
+                venue,
+                allow_cancel: AtomicBool::new(false),
+                status: StdMutex::new(VenueTwapStatus::Activated),
+                canceled_ids: StdMutex::new(Vec::new()),
+            });
+            let mock_ext_ref = Arc::clone(&mock_ext);
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+                ctx.extensions.insert(venue, mock_ext_ref.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-TWAP-SRC");
+
+                // Submit accepted native TWAP via the strategy execution path (`:1858 -> :1367`).
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 10 for btc").unwrap();
+                let res = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    res.exchange,
+                    Some(ExchangeResult::TwapPlaced(ref placed)) if placed.twap_id == 4242
+                ));
+                // Standard order cache and `pending_native_attempts` are both empty!
+                assert!(
+                    ctx.cache
+                        .borrow()
+                        .orders_open(None, None, None, None, None)
+                        .is_empty()
+                );
+                assert!(
+                    ctx.intent_db
+                        .as_ref()
+                        .unwrap()
+                        .pending_native_attempts()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // 1. When TWAP cancel cannot succeed, handover MUST hold with `TWAP-4242`!
+                let held_err = ctx
+                    .cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst.id()),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(held_err.code, "handover_unresolved_orders");
+                assert!(
+                    held_err.message.contains("TWAP-4242"),
+                    "{}",
+                    held_err.message
+                );
+
+                // 2. Once venue cancels and `twapHistory` confirms `Terminated`, handover succeeds!
+                mock_ext_ref.allow_cancel.store(true, Ordering::Release);
+                let canceled = ctx
+                    .cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst.id()),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(canceled, 1);
+                assert_eq!(*mock_ext_ref.canceled_ids.lock().unwrap(), vec![4242]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_tracks_strategy_native_twap_across_outcome_unknown_and_resolve_twap() {
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Mutex as StdMutex;
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueError, VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry,
+            VenueTwapParams, VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct UnknownThenRecoverTwapExt {
+            venue: Venue,
+            allow_cancel: AtomicBool,
+            status: StdMutex<VenueTwapStatus>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for UnknownThenRecoverTwapExt {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                Err(VenueError::outcome_unknown(
+                    "twap_submit_unknown",
+                    "simulated network drop after submit",
+                ))
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _twap_id: u64,
+            ) -> VenueResult<()> {
+                if !self.allow_cancel.load(Ordering::Acquire) {
+                    return Err(VenueError::rejected("cancel_failed", "still active"));
+                }
+                *self.status.lock().unwrap() = VenueTwapStatus::Terminated;
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                Ok(vec![VenueTwapHistoryEntry {
+                    twap_id: Some(7777),
+                    instrument_id: instrument.id(),
+                    side: OrderSide::Buy,
+                    quantity: Quantity::from("0.01"),
+                    executed_qty: Quantity::from("0"),
+                    executed_notional: Decimal::ZERO,
+                    minutes: 10,
+                    reduce_only: false,
+                    randomize: false,
+                    status: *self.status.lock().unwrap(),
+                    ts_created: UnixNanos::from(1),
+                    ts_event: UnixNanos::from(2),
+                }])
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-UNK"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("twap_unknown_resolve.sqlite");
+            let account_id = host.ctx.account_id;
+            let mock_ext = Arc::new(UnknownThenRecoverTwapExt {
+                venue,
+                allow_cancel: AtomicBool::new(false),
+                status: StdMutex::new(VenueTwapStatus::Activated),
+            });
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+                ctx.extensions.insert(venue, mock_ext.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-UNK-TWAP");
+
+                // 1. Strategy submits native TWAP and gets `OutcomeUnknown`.
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 10 for btc").unwrap();
+                let submit_err = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap_err();
+                assert_eq!(submit_err.code, "twap_submit_unknown");
+
+                let pending = ctx
+                    .intent_db
+                    .as_ref()
+                    .unwrap()
+                    .pending_native_attempts()
+                    .unwrap();
+                assert_eq!(pending.len(), 1);
+                let seq = pending[0].sequence;
+
+                // 2. Operator resolves the unknown attempt as accepted venue TWAP ID 7777.
+                ctx.resolve_unknown_native_twap(seq, Some(7777), Some("btc"))
+                    .await
+                    .unwrap();
+                assert!(
+                    ctx.intent_db
+                        .as_ref()
+                        .unwrap()
+                        .pending_native_attempts()
+                        .unwrap()
+                        .is_empty(),
+                    "resolved row drops out of pending_native_attempts"
+                );
+                assert!(
+                    ctx.cache
+                        .borrow()
+                        .orders_open(None, None, None, None, None)
+                        .is_empty(),
+                    "standard order cache is empty"
+                );
+
+                // 3. Handover MUST still track recovered TWAP 7777 and hold while cancel fails!
+                let held = ctx
+                    .cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst.id()),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(held.code, "handover_unresolved_orders");
+                assert!(held.message.contains("TWAP-7777"), "{}", held.message);
+
+                // 4. Once cancel succeeds and history confirms Terminated, handover completes!
+                mock_ext.allow_cancel.store(true, Ordering::Release);
+                let canceled = ctx
+                    .cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst.id()),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(canceled, 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_sees_terminal_twap_beyond_default_50_row_history_limit() {
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::AtomicUsize;
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueError, VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry,
+            VenueTwapParams, VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct DeepHistoryTwapExt {
+            venue: Venue,
+            cancel_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for DeepHistoryTwapExt {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                Ok(1001)
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _twap_id: u64,
+            ) -> VenueResult<()> {
+                self.cancel_calls.fetch_add(1, Ordering::Relaxed);
+                Err(VenueError::rejected(
+                    "twap_already_finished",
+                    "cannot cancel terminal TWAP",
+                ))
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                // Mirror Hyperliquid's `limit.or(Some(50))` truncation with 60 newer rows ahead of 1001.
+                let mut rows = Vec::with_capacity(61);
+                for idx in 0..60u64 {
+                    rows.push(VenueTwapHistoryEntry {
+                        twap_id: Some(2000 + idx),
+                        instrument_id: instrument.id(),
+                        side: OrderSide::Buy,
+                        quantity: Quantity::from("0.01"),
+                        executed_qty: Quantity::from("0.01"),
+                        executed_notional: Decimal::ZERO,
+                        minutes: 5,
+                        reduce_only: false,
+                        randomize: false,
+                        status: VenueTwapStatus::Finished,
+                        ts_created: UnixNanos::from(1000 + idx),
+                        ts_event: UnixNanos::from(2000 + idx),
+                    });
+                }
+                rows.push(VenueTwapHistoryEntry {
+                    twap_id: Some(1001),
+                    instrument_id: instrument.id(),
+                    side: OrderSide::Buy,
+                    quantity: Quantity::from("0.01"),
+                    executed_qty: Quantity::from("0.01"),
+                    executed_notional: Decimal::ZERO,
+                    minutes: 5,
+                    reduce_only: false,
+                    randomize: false,
+                    status: VenueTwapStatus::Finished,
+                    ts_created: UnixNanos::from(10),
+                    ts_event: UnixNanos::from(20),
+                });
+                if let Some(cap) = limit.or(Some(50)) {
+                    rows.truncate(cap);
+                }
+                Ok(rows)
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-DEEP"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mock_ext = Arc::new(DeepHistoryTwapExt {
+                venue,
+                cancel_calls: AtomicUsize::new(0),
+            });
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.extensions.insert(venue, mock_ext.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-OLD-TWAP");
+
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+
+                // Even though 1001 sits at row index 60 (outside the default 50-row window) and
+                // cancel_native_twap rejects, handover queries unbounded history (`Some(usize::MAX)`),
+                // sees Finished, prunes 1001, skips cancel, and completes cleanly!
+                let canceled = ctx
+                    .cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst.id()),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(canceled, 0);
+                assert_eq!(mock_ext.cancel_calls.load(Ordering::Relaxed), 0);
+                assert!(ctx.strategy_native_twaps.borrow().is_empty());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_cancels_multiple_slow_twaps_concurrently_within_budget() {
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicU64, AtomicUsize},
+        };
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry, VenueTwapParams,
+            VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct SlowMultiTwapExt {
+            venue: Venue,
+            next_id: AtomicU64,
+            cancel_delay: Duration,
+            history_calls: AtomicUsize,
+            statuses: StdMutex<HashMap<u64, VenueTwapStatus>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for SlowMultiTwapExt {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .insert(id, VenueTwapStatus::Activated);
+                Ok(id)
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                twap_id: u64,
+            ) -> VenueResult<()> {
+                tokio::time::sleep(self.cancel_delay).await;
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .insert(twap_id, VenueTwapStatus::Terminated);
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                self.history_calls.fetch_add(1, Ordering::Relaxed);
+                let rows = self
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(&twap_id, &status)| VenueTwapHistoryEntry {
+                        twap_id: Some(twap_id),
+                        instrument_id: instrument.id(),
+                        side: OrderSide::Buy,
+                        quantity: Quantity::from("0.01"),
+                        executed_qty: Quantity::from("0"),
+                        executed_notional: Decimal::ZERO,
+                        minutes: 5,
+                        reduce_only: false,
+                        randomize: false,
+                        status,
+                        ts_created: UnixNanos::from(1),
+                        ts_event: UnixNanos::from(2),
+                    })
+                    .collect();
+                Ok(rows)
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-CONC"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mock_ext = Arc::new(SlowMultiTwapExt {
+                venue,
+                next_id: AtomicU64::new(8001),
+                cancel_delay: Duration::from_millis(250),
+                history_calls: AtomicUsize::new(0),
+                statuses: StdMutex::new(HashMap::new()),
+            });
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.extensions.insert(venue, mock_ext.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-MULTI-TWAP");
+
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+
+                // 2 cancels x 250ms = 500ms sequential, ~250ms concurrent.
+                // Tight 450ms deadline proves concurrent `join_all` cancellation AND batched
+                // per-instrument history lookup (1 before + 1 after = 2 calls, not 4!).
+                let started = tokio::time::Instant::now();
+                let canceled = ctx
+                    .cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst.id()),
+                        started + Duration::from_millis(450),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(canceled, 2);
+                assert_eq!(mock_ext.history_calls.load(Ordering::Relaxed), 2);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_catches_native_twap_resolved_during_in_flight_handover() {
+        use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueError, VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry,
+            VenueTwapParams, VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct ConcurrentResolveTwapExt {
+            venue: Venue,
+            submit_count: AtomicUsize,
+            allow_cancel_b: AtomicBool,
+            cancel_a_entered: Arc<tokio::sync::Notify>,
+            cancel_a_release: Arc<tokio::sync::Notify>,
+            statuses: StdMutex<HashMap<u64, VenueTwapStatus>>,
+            canceled_ids: StdMutex<Vec<u64>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for ConcurrentResolveTwapExt {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                match self.submit_count.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(4242, VenueTwapStatus::Activated);
+                        Ok(4242)
+                    }
+                    1 => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(7777, VenueTwapStatus::Activated);
+                        Err(VenueError::outcome_unknown(
+                            "twap_submit_unknown",
+                            "simulated network drop for TWAP B",
+                        ))
+                    }
+                    2 => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(5252, VenueTwapStatus::Activated);
+                        Ok(5252)
+                    }
+                    _ => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(8888, VenueTwapStatus::Activated);
+                        Err(VenueError::outcome_unknown(
+                            "twap_submit_unknown",
+                            "simulated network drop for TWAP C",
+                        ))
+                    }
+                }
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                twap_id: u64,
+            ) -> VenueResult<()> {
+                if twap_id == 4242 || twap_id == 5252 {
+                    self.cancel_a_entered.notify_one();
+                    self.cancel_a_release.notified().await;
+                }
+                if twap_id == 7777 && !self.allow_cancel_b.load(Ordering::Acquire) {
+                    return Err(VenueError::rejected("cancel_failed", "TWAP B still active"));
+                }
+                self.canceled_ids.lock().unwrap().push(twap_id);
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .insert(twap_id, VenueTwapStatus::Terminated);
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                let rows = self
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(&twap_id, &status)| VenueTwapHistoryEntry {
+                        twap_id: Some(twap_id),
+                        instrument_id: instrument.id(),
+                        side: OrderSide::Buy,
+                        quantity: Quantity::from("0.01"),
+                        executed_qty: Quantity::from("0"),
+                        executed_notional: Decimal::ZERO,
+                        minutes: 5,
+                        reduce_only: false,
+                        randomize: false,
+                        status,
+                        ts_created: UnixNanos::from(1),
+                        ts_event: UnixNanos::from(2),
+                    })
+                    .collect();
+                Ok(rows)
+            }
+        }
+
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-RACE"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("twap_concurrent_resolve.sqlite");
+            let account_id = host.ctx.account_id;
+            let cancel_a_entered = Arc::new(tokio::sync::Notify::new());
+            let cancel_a_release = Arc::new(tokio::sync::Notify::new());
+            let mock_ext = Arc::new(ConcurrentResolveTwapExt {
+                venue,
+                submit_count: AtomicUsize::new(0),
+                allow_cancel_b: AtomicBool::new(false),
+                cancel_a_entered: Arc::clone(&cancel_a_entered),
+                cancel_a_release: Arc::clone(&cancel_a_release),
+                statuses: StdMutex::new(HashMap::new()),
+                canceled_ids: StdMutex::new(Vec::new()),
+            });
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+                ctx.extensions.insert(venue, mock_ext.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
+
+                // Case 1: Submit TWAP A (4242, accepted) and TWAP B (OutcomeUnknown -> resolved to 7777
+                // while TWAP A's cancel RPC is blocked). TWAP B cannot be canceled, so handover MUST
+                // catch TWAP-7777 and hold fail-closed instead of returning Ok!
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                let _ = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap_err();
+                let seq_b = ctx
+                    .intent_db
+                    .as_ref()
+                    .unwrap()
+                    .pending_native_attempts()
+                    .unwrap()[0]
+                    .sequence;
+
+                let ctx_for_ho = ctx.clone();
+                let inst_id = inst.id();
+                let ho_task = tokio::task::spawn_local(async move {
+                    ctx_for_ho
+                        .cancel_strategy_orders_for_handover(
+                            strat_a,
+                            Some(inst_id),
+                            tokio::time::Instant::now() + Duration::from_secs(5),
+                        )
+                        .await
+                });
+
+                // Wait until handover is mid-flight canceling TWAP 4242, then resolve pending TWAP B!
+                cancel_a_entered.notified().await;
+                ctx.resolve_unknown_native_twap(seq_b, Some(7777), Some("btc"))
+                    .await
+                    .unwrap();
+                cancel_a_release.notify_one();
+
+                let held = ho_task.await.unwrap().unwrap_err();
+                assert_eq!(held.code, "handover_unresolved_orders");
+                assert!(
+                    held.message.contains("TWAP-7777"),
+                    "newly resolved TWAP-7777 must not escape handover: {}",
+                    held.message
+                );
+
+                // Clean up TWAP 7777 now that cancel is allowed.
+                mock_ext.allow_cancel_b.store(true, Ordering::Release);
+                assert_eq!(
+                    ctx.cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst_id),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap(),
+                    1
+                );
+
+                // Case 2: Repeat with TWAP 5252 (accepted) + TWAP C (OutcomeUnknown -> resolved to
+                // 8888 while 5252's cancel is blocked), where 8888 CAN be canceled: handover loops,
+                // cancels + verifies BOTH 5252 and 8888, and returns Ok(2)!
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                let _ = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap_err();
+                let seq_c = ctx
+                    .intent_db
+                    .as_ref()
+                    .unwrap()
+                    .pending_native_attempts()
+                    .unwrap()[0]
+                    .sequence;
+
+                let ctx_for_ho2 = ctx.clone();
+                let ho_task2 = tokio::task::spawn_local(async move {
+                    ctx_for_ho2
+                        .cancel_strategy_orders_for_handover(
+                            strat_a,
+                            Some(inst_id),
+                            tokio::time::Instant::now() + Duration::from_secs(5),
+                        )
+                        .await
+                });
+
+                cancel_a_entered.notified().await;
+                ctx.resolve_unknown_native_twap(seq_c, Some(8888), Some("btc"))
+                    .await
+                    .unwrap();
+                cancel_a_release.notify_one();
+
+                let canceled = ho_task2.await.unwrap().unwrap();
+                assert_eq!(canceled, 2);
+                assert!(ctx.strategy_native_twaps.borrow().is_empty());
+                assert!(ctx.strategy_pending_native_twaps.borrow().is_empty());
+                Ok(())
+            })
+            .await
+            .unwrap();
         }));
     }
 }

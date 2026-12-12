@@ -21,15 +21,15 @@ use nautilus_model::enums::OrderStatus;
 use tokio::{sync::oneshot, time::timeout};
 use velo_command::{
     dsl::{
-        Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand, compile,
-        help_for_expression,
+        Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand, StrategyCommand,
+        compile, help_for_expression,
     },
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
         AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, Environment,
         ExchangeResult, Reply, Request, ScaleOrderOutcome,
     },
-    strategy::STRATEGY_STOP_TIMEOUT,
+    strategy::{HANDOVER_CLI_TIMEOUT, STRATEGY_STOP_TIMEOUT},
     strategy_workspace::{resolve_workdir, strategy_names, workspace_subdirectory},
 };
 
@@ -1003,20 +1003,31 @@ fn confirmed_instrument(exchange: Option<&ExchangeResult>) -> io::Result<&str> {
 
 fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut command = expression.split_whitespace();
-    if command
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("strat"))
-        && command
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("stop"))
-    {
-        return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
+    match command.next() {
+        Some(word) if word.eq_ignore_ascii_case("handover") => {
+            return HANDOVER_CLI_TIMEOUT;
+        }
+        Some(word) if word.eq_ignore_ascii_case("strat") => match command.next() {
+            Some(sub) if sub.eq_ignore_ascii_case("stop") => {
+                return STRATEGY_STOP_TIMEOUT + Duration::from_secs(1);
+            }
+            Some(sub) if sub.eq_ignore_ascii_case("set") || sub.eq_ignore_ascii_case("cmd") => {
+                return EXCHANGE_COMMAND_TIMEOUT;
+            }
+            _ => {}
+        },
+        _ => {}
     }
-    if matches!(
-        compile(expression).map(|command| command.action),
-        Ok(Action::CancelAll)
-    ) {
-        return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5);
+    if let Ok(compiled) = compile(expression) {
+        match compiled.action {
+            Action::CancelAll => return CANCEL_BATCH_CONFIRM_TIMEOUT + Duration::from_secs(5),
+            Action::CustomStrategyCommand { .. }
+            | Action::Strategy {
+                command: StrategyCommand::Set { .. } | StrategyCommand::InvokeCommand { .. },
+            } => return EXCHANGE_COMMAND_TIMEOUT,
+            Action::Handover { .. } => return HANDOVER_CLI_TIMEOUT,
+            _ => {}
+        }
     }
     if environment == Environment::Paper {
         return PAPER_COMMAND_TIMEOUT;
@@ -1420,6 +1431,35 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "execution_unavailable: Risk controls require velod --environment testnet --execute"
+        );
+    }
+
+    #[test]
+    fn paper_custom_command_shorthand_shares_20s_timeout_with_strat_cmd() {
+        assert_eq!(
+            command_timeout(Environment::Paper, "rebalance size=0.1"),
+            EXCHANGE_COMMAND_TIMEOUT
+        );
+        assert_eq!(
+            command_timeout(Environment::Paper, "strat cmd run-1 rebalance size=0.1"),
+            EXCHANGE_COMMAND_TIMEOUT
+        );
+        assert_eq!(
+            command_timeout(Environment::Paper, "strat set run-1 spread=0.5"),
+            EXCHANGE_COMMAND_TIMEOUT
+        );
+        assert_eq!(
+            command_timeout(Environment::Paper, "handover s1 to s2"),
+            HANDOVER_CLI_TIMEOUT
+        );
+        assert!(
+            HANDOVER_CLI_TIMEOUT > velo_command::strategy::HANDOVER_DAEMON_TIMEOUT,
+            "CLI handover deadline must strictly exceed daemon handover budget"
+        );
+        // Normal paper commands keep the 5s default timeout.
+        assert_eq!(
+            command_timeout(Environment::Paper, "query quote for btc"),
+            PAPER_COMMAND_TIMEOUT
         );
     }
 }

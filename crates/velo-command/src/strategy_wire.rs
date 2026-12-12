@@ -26,8 +26,9 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::strategy::{
-    StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyQuery,
-    StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+    StrategyCustomCommandSpec, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
+    StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTrade,
+    StrategyTradeResult,
 };
 
 const _: () = assert!(
@@ -71,10 +72,14 @@ const TYPE_QUERY_RESULT: u8 = 0x22;
 const TYPE_TRADE_RESULT: u8 = 0x23;
 const TYPE_STOP: u8 = 0x24;
 const TYPE_FINISH_STOP: u8 = 0x25;
+const TYPE_UPDATE_PARAMS: u8 = 0x26;
+const TYPE_INVOKE_COMMAND: u8 = 0x27;
 const TYPE_READY: u8 = 0x30;
 const TYPE_QUERY: u8 = 0x31;
 const TYPE_TRADE: u8 = 0x32;
 const TYPE_FAILED: u8 = 0x33;
+const TYPE_PARAMS_UPDATED: u8 = 0x34;
+const TYPE_COMMAND_COMPLETED: u8 = 0x35;
 
 /// Encodes a 32-byte authentication token as lowercase hex.
 #[must_use]
@@ -180,6 +185,7 @@ pub enum WireRequest {
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
         bar_type_table: Vec<BarType>,
+        initial_params: BTreeMap<String, serde_json::Value>,
     },
     Quote(QuoteTick),
     TradeTick(TradeTick),
@@ -194,6 +200,15 @@ pub enum WireRequest {
         id: u32,
         result: StrategyTradeResult,
     },
+    UpdateParams {
+        updates: BTreeMap<String, serde_json::Value>,
+        expected_version: Option<u64>,
+    },
+    InvokeCommand {
+        command: String,
+        args: BTreeMap<String, serde_json::Value>,
+        allow_trades: bool,
+    },
     Stop,
     FinishStop,
 }
@@ -205,8 +220,20 @@ pub enum WireReply {
         callbacks: StrategyMarketCallbacks,
         indicators: StrategyIndicatorSubscriptions,
         execution_callbacks: bool,
+        param_schema: BTreeMap<String, StrategyParamSpec>,
+        initial_params: BTreeMap<String, serde_json::Value>,
+        commands: Vec<StrategyCustomCommandSpec>,
     },
     Completed {
+        logs: Vec<String>,
+    },
+    ParamsUpdated {
+        version: u64,
+        params: BTreeMap<String, serde_json::Value>,
+        logs: Vec<String>,
+    },
+    CommandCompleted {
+        data: serde_json::Value,
         logs: Vec<String>,
     },
     Failed {
@@ -269,6 +296,8 @@ struct WireStartPayload {
     indicator_bars: BTreeMap<String, BarType>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bar_type_table: Vec<BarType>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    initial_params: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -284,12 +313,51 @@ struct WireTradeResultPayload {
 }
 
 #[derive(Serialize, Deserialize)]
+struct WireUpdateParamsPayload {
+    updates: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_version: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireInvokeCommandPayload {
+    command: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    args: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    allow_trades: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 struct WireReadyPayload {
     callbacks: StrategyMarketCallbacks,
     #[serde(default)]
     indicators: StrategyIndicatorSubscriptions,
     #[serde(default)]
     execution_callbacks: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    param_schema: BTreeMap<String, StrategyParamSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    initial_params: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<StrategyCustomCommandSpec>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireParamsUpdatedPayload {
+    version: u64,
+    #[serde(default)]
+    params: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    logs: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireCommandCompletedPayload {
+    #[serde(default)]
+    data: serde_json::Value,
+    #[serde(default)]
+    logs: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,6 +396,7 @@ pub fn encode_request_frame(
             bar_type,
             indicator_bars,
             bar_type_table,
+            initial_params,
         } => {
             if bar_type_table.len() > usize::from(u16::MAX) {
                 return Err(WireError::Protocol("bar_type_table exceeds u16::MAX"));
@@ -337,6 +406,7 @@ pub fn encode_request_frame(
                 bar_type: *bar_type,
                 indicator_bars: indicator_bars.clone(),
                 bar_type_table: bar_type_table.clone(),
+                initial_params: initial_params.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             pending_bind = Some((*instrument_id, bar_type_table.clone()));
@@ -407,6 +477,30 @@ pub fn encode_request_frame(
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_TRADE_RESULT, FLAG_MSGPACK)
         }
+        WireRequest::UpdateParams {
+            updates,
+            expected_version,
+        } => {
+            let payload = WireUpdateParamsPayload {
+                updates: updates.clone(),
+                expected_version: *expected_version,
+            };
+            rmp_serde::encode::write_named(buf, &payload)?;
+            (TYPE_UPDATE_PARAMS, FLAG_MSGPACK)
+        }
+        WireRequest::InvokeCommand {
+            command,
+            args,
+            allow_trades,
+        } => {
+            let payload = WireInvokeCommandPayload {
+                command: command.clone(),
+                args: args.clone(),
+                allow_trades: *allow_trades,
+            };
+            rmp_serde::encode::write_named(buf, &payload)?;
+            (TYPE_INVOKE_COMMAND, FLAG_MSGPACK)
+        }
         WireRequest::Stop => (TYPE_STOP, FLAG_COMPACT),
         WireRequest::FinishStop => (TYPE_FINISH_STOP, FLAG_COMPACT),
     };
@@ -428,11 +522,17 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
             callbacks,
             indicators,
             execution_callbacks,
+            param_schema,
+            initial_params,
+            commands,
         } => {
             let payload = WireReadyPayload {
                 callbacks: *callbacks,
                 indicators: indicators.clone(),
                 execution_callbacks: *execution_callbacks,
+                param_schema: param_schema.clone(),
+                initial_params: initial_params.clone(),
+                commands: commands.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_READY, FLAG_MSGPACK)
@@ -441,6 +541,27 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
         WireReply::Completed { logs } => {
             rmp_serde::encode::write_named(buf, logs)?;
             (TYPE_COMPLETED_WITH_LOGS, FLAG_MSGPACK)
+        }
+        WireReply::ParamsUpdated {
+            version,
+            params,
+            logs,
+        } => {
+            let payload = WireParamsUpdatedPayload {
+                version: *version,
+                params: params.clone(),
+                logs: logs.clone(),
+            };
+            rmp_serde::encode::write_named(buf, &payload)?;
+            (TYPE_PARAMS_UPDATED, FLAG_MSGPACK)
+        }
+        WireReply::CommandCompleted { data, logs } => {
+            let payload = WireCommandCompletedPayload {
+                data: data.clone(),
+                logs: logs.clone(),
+            };
+            rmp_serde::encode::write_named(buf, &payload)?;
+            (TYPE_COMMAND_COMPLETED, FLAG_MSGPACK)
         }
         WireReply::Failed { message } => {
             let payload = WireFailedPayload {
@@ -582,6 +703,7 @@ pub fn decode_request_payload(
                 bar_type: parsed.bar_type,
                 indicator_bars: parsed.indicator_bars,
                 bar_type_table: parsed.bar_type_table,
+                initial_params: parsed.initial_params,
             })
         }
         TYPE_EXECUTION => {
@@ -603,6 +725,23 @@ pub fn decode_request_payload(
             Ok(WireRequest::TradeResult {
                 id: parsed.id,
                 result: parsed.result,
+            })
+        }
+        TYPE_UPDATE_PARAMS => {
+            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            let parsed: WireUpdateParamsPayload = decode_msgpack_exact(payload)?;
+            Ok(WireRequest::UpdateParams {
+                updates: parsed.updates,
+                expected_version: parsed.expected_version,
+            })
+        }
+        TYPE_INVOKE_COMMAND => {
+            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            let parsed: WireInvokeCommandPayload = decode_msgpack_exact(payload)?;
+            Ok(WireRequest::InvokeCommand {
+                command: parsed.command,
+                args: parsed.args,
+                allow_trades: parsed.allow_trades,
             })
         }
         TYPE_STOP => {
@@ -643,6 +782,26 @@ pub fn decode_reply_payload(
                 callbacks: parsed.callbacks,
                 indicators: parsed.indicators,
                 execution_callbacks: parsed.execution_callbacks,
+                param_schema: parsed.param_schema,
+                initial_params: parsed.initial_params,
+                commands: parsed.commands,
+            })
+        }
+        TYPE_PARAMS_UPDATED => {
+            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            let parsed: WireParamsUpdatedPayload = decode_msgpack_exact(payload)?;
+            Ok(WireReply::ParamsUpdated {
+                version: parsed.version,
+                params: parsed.params,
+                logs: parsed.logs,
+            })
+        }
+        TYPE_COMMAND_COMPLETED => {
+            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            let parsed: WireCommandCompletedPayload = decode_msgpack_exact(payload)?;
+            Ok(WireReply::CommandCompleted {
+                data: parsed.data,
+                logs: parsed.logs,
             })
         }
         TYPE_QUERY => {
@@ -1590,6 +1749,7 @@ mod tests {
             bar_type: Some(bt1),
             indicator_bars,
             bar_type_table: table,
+            initial_params: BTreeMap::new(),
         };
         let mut raw_start = Vec::new();
         encode_request_frame(&mut raw_start, &start, &mut writer_ctx).unwrap();
@@ -2114,6 +2274,9 @@ mod tests {
                     timeframes: vec!["1m".into(), "5m".into()],
                 },
                 execution_callbacks: true,
+                param_schema: BTreeMap::new(),
+                initial_params: BTreeMap::new(),
+                commands: Vec::new(),
             },
             WireReply::Completed {
                 logs: vec!["line 1".into(), "line 2".into()],
@@ -2173,6 +2336,7 @@ mod tests {
                     bar_type: None,
                     indicator_bars: BTreeMap::new(),
                     bar_type_table: vec![],
+                    initial_params: BTreeMap::new(),
                 })
                 .unwrap();
             writer
@@ -2219,6 +2383,7 @@ mod tests {
                         bar_type: None,
                         indicator_bars: BTreeMap::new(),
                         bar_type_table: vec![],
+                        initial_params: BTreeMap::new(),
                     })
                     .await
                     .unwrap();
@@ -2274,6 +2439,7 @@ mod tests {
             bar_type: Some(bt),
             indicator_bars,
             bar_type_table: vec![bt],
+            initial_params: BTreeMap::new(),
         };
 
         let mut buf = Vec::new();
@@ -2305,6 +2471,7 @@ mod tests {
             bar_type: Some(bt1),
             indicator_bars: indicator_bars.clone(),
             bar_type_table: vec![bt5, bt1],
+            initial_params: BTreeMap::new(),
         };
         let payload = rmp_serde::to_vec_named(&wrong_order).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2318,6 +2485,7 @@ mod tests {
             bar_type: Some(bt1),
             indicator_bars,
             bar_type_table: vec![bt1],
+            initial_params: BTreeMap::new(),
         };
         let payload = rmp_serde::to_vec_named(&missing_entry).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2333,6 +2501,7 @@ mod tests {
             bar_type: None,
             indicator_bars: foreign_bars,
             bar_type_table: vec![foreign_bt],
+            initial_params: BTreeMap::new(),
         };
         let payload = rmp_serde::to_vec_named(&foreign_start).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2384,6 +2553,7 @@ mod tests {
             bar_type: None,
             indicator_bars: BTreeMap::new(),
             bar_type_table: vec![],
+            initial_params: BTreeMap::new(),
         };
         encode_request_frame(&mut raw, &start, &mut ctx).unwrap();
         raw.push(0x00);
@@ -2534,5 +2704,148 @@ mod tests {
             async_reader.read_reply().await,
             Err(WireError::FrameTooLarge { length }) if length == MAX_WIRE_FRAME_BYTES + 1
         ));
+    }
+
+    #[test]
+    fn t1_2_ready_update_params_and_invoke_command_roundtrip_and_compat() {
+        use crate::strategy::{
+            StrategyCustomCommandArgSpec, StrategyCustomCommandSpec, StrategyParamSpec,
+            StrategyParamType,
+        };
+
+        let mut param_schema = BTreeMap::new();
+        param_schema.insert(
+            "size".to_owned(),
+            StrategyParamSpec {
+                param_type: StrategyParamType::Decimal,
+                default: json!("0.001234567890123456"),
+                min: Some(json!("0.0001")),
+                max: Some(json!("10")),
+                unit: Some("BTC".to_owned()),
+                allowed: None,
+                description: Some("Order size".to_owned()),
+            },
+        );
+        let mut initial_params = BTreeMap::new();
+        initial_params.insert("size".to_owned(), json!("0.001234567890123456"));
+
+        let mut cmd_args = BTreeMap::new();
+        cmd_args.insert(
+            "force".to_owned(),
+            StrategyCustomCommandArgSpec {
+                arg_type: StrategyParamType::Boolean,
+                required: false,
+                default: Some(json!(false)),
+                description: Some("Force rebalance".to_owned()),
+            },
+        );
+        let commands = vec![StrategyCustomCommandSpec {
+            name: "rebalance".to_owned(),
+            description: Some("Rebalance inventory".to_owned()),
+            args: cmd_args,
+        }];
+
+        let ready = WireReply::Ready {
+            callbacks: StrategyMarketCallbacks {
+                quote: true,
+                ..StrategyMarketCallbacks::default()
+            },
+            indicators: StrategyIndicatorSubscriptions::default(),
+            execution_callbacks: false,
+            param_schema,
+            initial_params: initial_params.clone(),
+            commands,
+        };
+        let mut buf = Vec::new();
+        encode_reply_frame(&mut buf, &ready).unwrap();
+        assert_eq!(buf[2], TYPE_READY);
+        assert_eq!(buf[3], FLAG_MSGPACK);
+        assert_eq!(
+            decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
+            ready
+        );
+
+        // Backwards compatibility: older Ready payload without new fields still decodes.
+        let legacy_ready_bytes = rmp_serde::to_vec_named(&json!({
+            "callbacks": {"quote": true, "trade": false, "book_deltas": false, "bar": false},
+            "indicators": {"inputs": {"quote": false, "trade": false, "book_deltas": false, "bar": false}, "timeframes": []},
+            "execution_callbacks": false
+        }))
+        .unwrap();
+        let decoded_legacy =
+            decode_reply_payload(TYPE_READY, FLAG_MSGPACK, &legacy_ready_bytes).unwrap();
+        assert!(matches!(
+            decoded_legacy,
+            WireReply::Ready {
+                ref param_schema,
+                ref initial_params,
+                ref commands,
+                ..
+            } if param_schema.is_empty() && initial_params.is_empty() && commands.is_empty()
+        ));
+
+        let mut ctx = WireContext::default();
+        let start = WireRequest::Start {
+            instrument_id: btc_id(),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: vec![],
+            initial_params: initial_params.clone(),
+        };
+        encode_request_frame(&mut buf, &start, &mut ctx).unwrap();
+        assert_eq!(
+            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut ctx).unwrap(),
+            start
+        );
+
+        let update = WireRequest::UpdateParams {
+            updates: BTreeMap::from([("size".to_owned(), json!("0.05"))]),
+            expected_version: Some(1),
+        };
+        encode_request_frame(&mut buf, &update, &mut ctx).unwrap();
+        assert_eq!(buf[2], TYPE_UPDATE_PARAMS);
+        assert_eq!(buf[3], FLAG_MSGPACK);
+        assert_eq!(
+            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut ctx).unwrap(),
+            update
+        );
+
+        let updated = WireReply::ParamsUpdated {
+            version: 2,
+            params: BTreeMap::from([("size".to_owned(), json!("0.05"))]),
+            logs: vec!["updated".to_owned()],
+        };
+        encode_reply_frame(&mut buf, &updated).unwrap();
+        assert_eq!(buf[2], TYPE_PARAMS_UPDATED);
+        assert_eq!(buf[3], FLAG_MSGPACK);
+        assert_eq!(
+            decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
+            updated
+        );
+
+        let invoke = WireRequest::InvokeCommand {
+            command: "rebalance".to_owned(),
+            args: BTreeMap::from([("force".to_owned(), json!(true))]),
+            allow_trades: true,
+        };
+        encode_request_frame(&mut buf, &invoke, &mut ctx).unwrap();
+        assert_eq!(buf[2], TYPE_INVOKE_COMMAND);
+        assert_eq!(buf[3], FLAG_MSGPACK);
+        assert_eq!(
+            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut ctx).unwrap(),
+            invoke
+        );
+
+        let completed = WireReply::CommandCompleted {
+            data: json!({"rebalanced": true, "orders": 2}),
+            logs: vec!["cmd done".to_owned()],
+        };
+        encode_reply_frame(&mut buf, &completed).unwrap();
+        assert_eq!(buf[2], TYPE_COMMAND_COMPLETED);
+        assert_eq!(buf[3], FLAG_MSGPACK);
+        assert_eq!(
+            decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
+            completed
+        );
     }
 }

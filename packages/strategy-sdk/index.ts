@@ -1244,6 +1244,129 @@ export function VeloIndicator(
   };
 }
 
+export type StrategyParamType = "number" | "integer" | "decimal" | "boolean" | "string";
+
+export interface NumberParamSpec {
+  readonly type: "number";
+  readonly default: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly unit?: string;
+  readonly enum?: readonly number[];
+  readonly description?: string;
+}
+
+export interface IntegerParamSpec {
+  readonly type: "integer";
+  readonly default: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly unit?: string;
+  readonly enum?: readonly number[];
+  readonly description?: string;
+}
+
+export interface DecimalParamSpec {
+  readonly type: "decimal";
+  readonly default: DecimalString;
+  readonly min?: DecimalString;
+  readonly max?: DecimalString;
+  readonly unit?: string;
+  readonly enum?: readonly DecimalString[];
+  readonly description?: string;
+}
+
+export interface BooleanParamSpec {
+  readonly type: "boolean";
+  readonly default: boolean;
+  readonly unit?: string;
+  readonly enum?: readonly boolean[];
+  readonly description?: string;
+}
+
+export interface StringParamSpec {
+  readonly type: "string";
+  readonly default: string;
+  readonly unit?: string;
+  readonly enum?: readonly string[];
+  readonly description?: string;
+}
+
+export type StrategyParamSpec =
+  | NumberParamSpec
+  | IntegerParamSpec
+  | DecimalParamSpec
+  | BooleanParamSpec
+  | StringParamSpec;
+
+export type StrategyParamsSchema = Readonly<Record<string, StrategyParamSpec>>;
+
+export type StrategyParamValue<Spec extends StrategyParamSpec> =
+  Spec extends { readonly type: "number" | "integer" } ? number
+  : Spec extends { readonly type: "decimal" | "string" } ? string
+  : Spec extends { readonly type: "boolean" } ? boolean
+  : never;
+
+export type StrategyParamValues<Params extends StrategyParamsSchema> = {
+  readonly [K in keyof Params]: StrategyParamValue<Params[K]>;
+};
+
+export interface StrategyCommandArgSpec {
+  readonly type: StrategyParamType;
+  readonly required?: boolean;
+  readonly default?: number | boolean | string;
+  readonly description?: string;
+}
+
+export type StrategyCommandArgsSchema = Readonly<Record<string, StrategyCommandArgSpec>>;
+
+type StrategyArgValueForType<T extends StrategyParamType> =
+  T extends "number" | "integer" ? number
+  : T extends "decimal" | "string" ? string
+  : T extends "boolean" ? boolean
+  : never;
+
+export type StrategyCommandArgValues<Args extends StrategyCommandArgsSchema> = {
+  readonly [K in keyof Args]:
+    Args[K]["required"] extends true
+      ? StrategyArgValueForType<Args[K]["type"]>
+      : Args[K] extends { readonly default: number | boolean | string }
+        ? StrategyArgValueForType<Args[K]["type"]>
+        : StrategyArgValueForType<Args[K]["type"]> | undefined;
+};
+
+export interface StrategyCommandDefinition<
+  Declarations extends StrategyIndicators = StrategyIndicators,
+  Params extends StrategyParamsSchema = StrategyParamsSchema,
+  Args extends StrategyCommandArgsSchema = StrategyCommandArgsSchema,
+> {
+  readonly name: string;
+  readonly description?: string;
+  readonly args?: Args;
+  execute(
+    ctx: StrategyContext<Declarations, Params>,
+    args: Readonly<StrategyCommandArgValues<Args>>,
+  ): unknown;
+}
+
+const REGISTER_COMMAND_HOOK = Symbol.for("velo.strategy.registerCommand");
+
+/** Register a custom strategy CLI command at module top-level before strategy initialization completes. */
+export function registerCommand<
+  Declarations extends StrategyIndicators = StrategyIndicators,
+  Params extends StrategyParamsSchema = StrategyParamsSchema,
+  const Args extends StrategyCommandArgsSchema = {},
+>(
+  command: StrategyCommandDefinition<Declarations, Params, Args>,
+): StrategyCommandDefinition<Declarations, Params, Args> {
+  const hook = (globalThis as Record<symbol, unknown>)[REGISTER_COMMAND_HOOK];
+  if (typeof hook !== "function") {
+    throw new TypeError("registerCommand is only available inside the Velo strategy runtime");
+  }
+  (hook as (cmd: unknown) => void)(command);
+  return command;
+}
+
 export type StrategyIndicators = Readonly<Record<string, IndicatorDeclaration>>;
 
 export type StrategyIndicatorHandles<Declarations extends StrategyIndicators> = {
@@ -1252,35 +1375,62 @@ export type StrategyIndicatorHandles<Declarations extends StrategyIndicators> = 
     : never;
 };
 
-export interface StrategyContext<Declarations extends StrategyIndicators = {}> {
+export interface StrategyContext<
+  Declarations extends StrategyIndicators = {},
+  Params extends StrategyParamsSchema = {},
+> {
   /** Access queries from within the current strategy callback. */
   readonly query: StrategyQueries;
   readonly trade: StrategyTrading;
   readonly indicators: StrategyIndicatorHandles<Declarations>;
+  /** Read-only frozen snapshot of the strategy's current parameter values. */
+  readonly params: Readonly<StrategyParamValues<Params>>;
+  /** Monotonic parameter version starting at 1 and incrementing on every accepted `strat set`. */
+  readonly paramVersion: number;
   log(message: string): void;
 }
 
-export interface StrategyStopContext<Declarations extends StrategyIndicators = {}>
-  extends Omit<StrategyContext<Declarations>, "trade"> {
+export interface StrategyParamChangeContext<
+  Declarations extends StrategyIndicators = {},
+  Params extends StrategyParamsSchema = {},
+> extends Omit<StrategyContext<Declarations, Params>, "trade"> {}
+
+export interface StrategyStopContext<
+  Declarations extends StrategyIndicators = {},
+  Params extends StrategyParamsSchema = {},
+> extends Omit<StrategyContext<Declarations, Params>, "trade"> {
   /** Submit a cancellation before the strategy host exits. */
   readonly trade: Pick<StrategyTrading, "cancel">;
 }
 
 /** Strategy hooks finish synchronously without a return value. */
-export interface Strategy<Declarations extends StrategyIndicators = {}> {
+export interface Strategy<
+  Declarations extends StrategyIndicators = {},
+  Params extends StrategyParamsSchema = {},
+> {
   readonly indicators?: Declarations;
-  on_start?(ctx: StrategyContext<Declarations>): void | undefined;
-  on_quote?(ctx: StrategyContext<Declarations>, quote: QuoteTick): void | undefined;
-  on_trade?(ctx: StrategyContext<Declarations>, trade: TradeTick): void | undefined;
-  on_book_deltas?(ctx: StrategyContext<Declarations>, deltas: OrderBookDeltas): void | undefined;
-  on_bar?(ctx: StrategyContext<Declarations>, bar: Bar): void | undefined;
-  on_order_event?(ctx: StrategyContext<Declarations>, event: OrderEvent): void | undefined;
-  on_position_event?(ctx: StrategyContext<Declarations>, event: PositionEvent): void | undefined;
-  on_stop?(ctx: StrategyStopContext<Declarations>): void | undefined;
+  readonly params?: Params;
+  readonly commands?: readonly StrategyCommandDefinition<Declarations, Params, any>[];
+  on_start?(ctx: StrategyContext<Declarations, Params>): void | undefined;
+  on_param_change?(
+    ctx: StrategyParamChangeContext<Declarations, Params>,
+    nextParams: Readonly<StrategyParamValues<Params>>,
+    version: number,
+  ): void | undefined;
+  on_quote?(ctx: StrategyContext<Declarations, Params>, quote: QuoteTick): void | undefined;
+  on_trade?(ctx: StrategyContext<Declarations, Params>, trade: TradeTick): void | undefined;
+  on_book_deltas?(ctx: StrategyContext<Declarations, Params>, deltas: OrderBookDeltas): void | undefined;
+  on_bar?(ctx: StrategyContext<Declarations, Params>, bar: Bar): void | undefined;
+  on_order_event?(ctx: StrategyContext<Declarations, Params>, event: OrderEvent): void | undefined;
+  on_position_event?(ctx: StrategyContext<Declarations, Params>, event: PositionEvent): void | undefined;
+  on_stop?(ctx: StrategyStopContext<Declarations, Params>): void | undefined;
 }
 
-export function VeloStrategy<const Declarations extends StrategyIndicators = {}>(
-  strategy: Strategy<Declarations>,
-): Strategy<Declarations> {
+export function VeloStrategy<
+  const Declarations extends StrategyIndicators = {},
+  const Params extends StrategyParamsSchema = {},
+>(
+  strategy: Strategy<Declarations, Params>,
+): Strategy<Declarations, Params> {
   return strategy;
 }

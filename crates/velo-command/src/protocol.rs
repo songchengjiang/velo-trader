@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use crate::{
     dsl::{CompiledCommand, DslError, MarginMode},
-    strategy::StrategyStatus,
+    strategy::{StrategyCustomCommandSpec, StrategyStatus},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -258,6 +258,9 @@ pub enum ExchangeResult {
     RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
+    StrategyCommands(Vec<RegisteredStrategyCommand>),
+    StrategyCommandResult(StrategyCommandExecution),
+    StrategyHandover(StrategyHandoverResult),
     ReplayStatus(ReplayStatus),
     Order(OrderStatusReport),
     OrderBatch(OrderBatchResult),
@@ -283,6 +286,34 @@ pub enum ExchangeResult {
     MarginAdjustment(MarginAdjustment),
     Account(AccountState),
     OrderStatus(Option<OrderStatusReport>),
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RegisteredStrategyCommand {
+    pub run_id: String,
+    pub strategy: String,
+    pub version: String,
+    pub command: StrategyCustomCommandSpec,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StrategyCommandExecution {
+    pub run_id: String,
+    pub version: String,
+    pub command: String,
+    pub data: serde_json::Value,
+    #[serde(default)]
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StrategyHandoverResult {
+    pub from_run_id: String,
+    pub to_run_id: String,
+    pub instrument_id: InstrumentId,
+    pub old_run_epoch: u64,
+    pub new_run_epoch: u64,
+    pub canceled_orders: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

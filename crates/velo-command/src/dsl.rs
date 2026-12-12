@@ -5,6 +5,8 @@ mod help;
 mod lex;
 mod parser;
 
+use std::collections::BTreeMap;
+
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
     identifiers::ClientOrderId,
@@ -12,6 +14,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::strategy::StrategyParamType;
 
 pub use help::{COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, help_for_expression};
 
@@ -197,8 +201,13 @@ pub enum Action {
         command: ReplayCommand,
     },
     Handover {
-        instrument: String,
-        strategy: String,
+        from: String,
+        to: String,
+    },
+    CustomStrategyCommand {
+        command: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        args: BTreeMap<String, StrategyArgValue>,
     },
     Nuke {
         all: bool,
@@ -248,13 +257,70 @@ pub enum StrategyCommand {
     Set {
         target: String,
         parameters: Vec<StrategyParameter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<u64>,
     },
+    Commands {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    InvokeCommand {
+        target: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        args: BTreeMap<String, StrategyArgValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StrategyArgValue {
+    /// Exact numeric literal text (preserves arbitrary precision for decimal/number/integer).
+    Number {
+        value: String,
+    },
+    Boolean {
+        value: bool,
+    },
+    String {
+        value: String,
+    },
+}
+
+impl StrategyArgValue {
+    /// Converts this parsed DSL argument into a JSON value for schema validation,
+    /// preserving full decimal string precision when `expected` is `StrategyParamType::Decimal`.
+    #[must_use]
+    pub fn to_json_value(&self, expected: Option<StrategyParamType>) -> serde_json::Value {
+        match self {
+            Self::Boolean { value } => serde_json::Value::Bool(*value),
+            Self::String { value } => serde_json::Value::String(value.clone()),
+            Self::Number { value } => {
+                if expected == Some(StrategyParamType::Decimal) {
+                    return serde_json::Value::String(value.clone());
+                }
+                if !value.contains('.')
+                    && let Ok(int_val) = value.parse::<i64>()
+                {
+                    return serde_json::Value::Number(int_val.into());
+                }
+                if let Ok(float_val) = value.parse::<f64>()
+                    && let Some(num) = serde_json::Number::from_f64(float_val)
+                {
+                    return serde_json::Value::Number(num);
+                }
+                serde_json::Value::String(value.clone())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StrategyParameter {
     pub name: String,
-    pub value: Expr,
+    pub value: StrategyArgValue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -283,6 +349,7 @@ pub enum ActionKind {
     Strategy,
     Replay,
     Handover,
+    CustomStrategyCommand,
     Nuke,
 }
 
@@ -357,6 +424,7 @@ impl Action {
             Self::Strategy { .. } => ActionKind::Strategy,
             Self::Replay { .. } => ActionKind::Replay,
             Self::Handover { .. } => ActionKind::Handover,
+            Self::CustomStrategyCommand { .. } => ActionKind::CustomStrategyCommand,
             Self::Nuke { .. } => ActionKind::Nuke,
         }
     }
@@ -395,6 +463,7 @@ impl ActionKind {
             Self::Strategy => "strat",
             Self::Replay => "replay",
             Self::Handover => "handover",
+            Self::CustomStrategyCommand => "custom_command",
             Self::Nuke => "nuke",
         }
     }
@@ -419,7 +488,7 @@ impl ActionKind {
             | Self::Take
             | Self::Trailing => &[Trade],
             Self::Chase | Self::Scale | Self::Swarm | Self::Twap => &[Trade, Algorithms],
-            Self::Strategy | Self::Handover => &[Strategy],
+            Self::Strategy | Self::Handover | Self::CustomStrategyCommand => &[Strategy],
             Self::Nuke => &[Trade, Emergency],
         }
     }

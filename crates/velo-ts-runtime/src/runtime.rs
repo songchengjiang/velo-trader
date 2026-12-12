@@ -30,9 +30,10 @@ use serde_json::Value;
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
-        StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyTrade,
-        StrategyTradeResult,
+        SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec, StrategyExecutionEvent,
+        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
+        StrategyQueryResult, StrategyTrade, StrategyTradeResult, validate_command_args,
+        validate_command_specs, validate_param_schema, validate_param_updates,
     },
 };
 
@@ -706,6 +707,11 @@ pub struct StrategyRuntime {
     market_cache: Option<V8MarketCache>,
     runtime: GuardedJsRuntime,
     native_declarations: BTreeMap<String, Value>,
+    param_schema: BTreeMap<String, StrategyParamSpec>,
+    params: BTreeMap<String, Value>,
+    param_version: u64,
+    commands: Vec<StrategyCustomCommandSpec>,
+    started: bool,
     pub execution_callbacks: bool,
 }
 
@@ -823,7 +829,16 @@ impl StrategyRuntime {
                 .call_with_args(&bootstrap, &args)
                 .await
                 .map_err(|error| error.to_string())?;
-            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) = {
+            let (
+                invoke,
+                callbacks,
+                subscriptions,
+                native_declarations,
+                execution_callbacks,
+                param_schema,
+                params,
+                commands,
+            ) = {
                 deno_core::scope!(scope, runtime.js());
                 let prepared = v8::Local::new(scope, prepared);
                 let prepared = v8::Local::<v8::Array>::try_from(prepared)
@@ -854,28 +869,85 @@ impl StrategyRuntime {
                 let execution_callbacks = prepared
                     .get_index(scope, 4)
                     .is_some_and(|value| value.is_true());
+                let raw_params_json = prepared
+                    .get_index(scope, 5)
+                    .ok_or("Missing strategy param declarations")?;
+                let raw_params_json = v8::Local::<v8::String>::try_from(raw_params_json)
+                    .map_err(|error| error.to_string())?
+                    .to_rust_string_lossy(scope);
+                let raw_param_schema: BTreeMap<String, StrategyParamSpec> =
+                    serde_json::from_str(&raw_params_json)
+                        .map_err(|error| format!("Invalid strategy params schema: {error}"))?;
+                let (param_schema, params) = validate_param_schema(raw_param_schema)?;
+
+                let raw_commands_json = prepared
+                    .get_index(scope, 6)
+                    .ok_or("Missing strategy command declarations")?;
+                let raw_commands_json = v8::Local::<v8::String>::try_from(raw_commands_json)
+                    .map_err(|error| error.to_string())?
+                    .to_rust_string_lossy(scope);
+                let raw_commands: Vec<StrategyCustomCommandSpec> =
+                    serde_json::from_str(&raw_commands_json)
+                        .map_err(|error| format!("Invalid strategy commands schema: {error}"))?;
+                let commands = validate_command_specs(raw_commands)?;
+
                 (
                     v8::Global::new(scope, invoke),
                     callbacks,
                     subscriptions,
                     native_declarations,
                     execution_callbacks,
+                    param_schema,
+                    params,
+                    commands,
                 )
             };
+            // Sync canonical default parameters into the JS context at version 1.
+            if !params.is_empty() {
+                let init_args = {
+                    deno_core::scope!(scope, runtime.js());
+                    let hook = v8::String::new(scope, "__init_params")
+                        .ok_or("Could not allocate param init hook name")?;
+                    let params_v8 =
+                        serde_v8::to_v8(scope, &params).map_err(|error| error.to_string())?;
+                    let ver_v8 = v8::Integer::new_from_unsigned(scope, 1);
+                    [
+                        v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                        v8::Global::new(scope, params_v8),
+                        v8::Global::new(scope, v8::Local::<v8::Value>::from(ver_v8)),
+                    ]
+                };
+                runtime
+                    .js()
+                    .call_with_args(&invoke, &init_args)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             Ok::<_, String>((
                 invoke,
                 callbacks,
                 subscriptions,
                 native_declarations,
                 execution_callbacks,
+                param_schema,
+                params,
+                commands,
             ))
         }
         .await;
         if let Some(fault) = runtime.leave(guard_token) {
             return Err(fault.message().to_owned());
         }
-        let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks) =
-            init_result?;
+        let (
+            invoke,
+            callbacks,
+            subscriptions,
+            native_declarations,
+            execution_callbacks,
+            param_schema,
+            params,
+            commands,
+        ) = init_result?;
         let market_cache = {
             deno_core::scope!(scope, runtime.js());
             V8MarketCache::new(scope)?
@@ -887,6 +959,11 @@ impl StrategyRuntime {
                 market_cache: Some(market_cache),
                 runtime,
                 native_declarations,
+                param_schema,
+                params,
+                param_version: 1,
+                commands,
+                started: false,
                 execution_callbacks,
             },
             callbacks,
@@ -907,12 +984,52 @@ impl StrategyRuntime {
         self.guard_fault() == Some(GuardFault::OutOfMemory)
     }
 
+    /// Returns the validated parameter schema declared by this strategy.
+    #[must_use]
+    pub fn param_schema(&self) -> &BTreeMap<String, StrategyParamSpec> {
+        &self.param_schema
+    }
+
+    /// Returns the current live parameter values for this strategy.
+    #[must_use]
+    pub fn params(&self) -> &BTreeMap<String, Value> {
+        &self.params
+    }
+
+    /// Returns the current monotonic parameter version (starts at `1`).
+    #[must_use]
+    pub fn param_version(&self) -> u64 {
+        self.param_version
+    }
+
+    /// Returns the validated custom CLI commands registered by this strategy.
+    #[must_use]
+    pub fn commands(&self) -> &[StrategyCustomCommandSpec] {
+        &self.commands
+    }
+
     pub async fn start(
         &mut self,
         instrument_id: InstrumentId,
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
     ) -> Result<Vec<String>, String> {
+        self.start_with_params(instrument_id, bar_type, indicator_bars, BTreeMap::new())
+            .await
+    }
+
+    pub async fn start_with_params(
+        &mut self,
+        instrument_id: InstrumentId,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        initial_params: BTreeMap<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        let resolved_params = if initial_params.is_empty() {
+            self.params.clone()
+        } else {
+            validate_param_updates(&self.param_schema, &self.params, &initial_params)?
+        };
         let mut indicators = NativeIndicators::default();
         for (name, declaration) in std::mem::take(&mut self.native_declarations) {
             let indicator_bar = if declaration.get("input").and_then(Value::as_str) == Some("bar") {
@@ -929,6 +1046,8 @@ impl StrategyRuntime {
                 .map_err(|error| format!("Indicator '{name}': {error}"))?;
             indicators.aliases.insert(name, id);
         }
+        self.params = resolved_params;
+        self.param_version = 1;
         self.runtime.enter();
         let res = async {
             self.runtime.js().op_state().borrow_mut().put(indicators);
@@ -944,6 +1063,8 @@ impl StrategyRuntime {
                     serde_json::json!({
                         "bar_type": bar_type,
                         "indicator_bars": indicator_bars,
+                        "params": self.params,
+                        "param_version": self.param_version,
                     }),
                 )
                 .map_err(|error| error.to_string())?;
@@ -954,6 +1075,147 @@ impl StrategyRuntime {
                 ]
             };
             self.call_logs_with_budget(&args, true).await
+        }
+        .await;
+        self.runtime.exit();
+        if res.is_ok() {
+            self.started = true;
+        }
+        res
+    }
+
+    /// Atomically validates and applies a batch of hot parameter updates.
+    /// If validation or `on_param_change` fails (throws, returns a Promise, rejects, times out,
+    /// or triggers OOM), live `params` and `param_version` remain unchanged.
+    pub async fn update_params(
+        &mut self,
+        updates: BTreeMap<String, Value>,
+        expected_version: Option<u64>,
+    ) -> Result<(u64, BTreeMap<String, Value>, Vec<String>), String> {
+        if let Some(expected) = expected_version
+            && expected != self.param_version
+        {
+            return Err(format!(
+                "Parameter version mismatch: expected {expected}, current is {}",
+                self.param_version
+            ));
+        }
+        let next_params = validate_param_updates(&self.param_schema, &self.params, &updates)?;
+        let next_version = self
+            .param_version
+            .checked_add(1)
+            .ok_or_else(|| "Parameter version overflow".to_owned())?;
+
+        self.runtime.enter();
+        let res = async {
+            self.runtime.check_preconditions()?;
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook = v8::String::new(scope, "__update_params")
+                    .ok_or("Could not allocate update_params hook name")?;
+                let params_v8 =
+                    serde_v8::to_v8(scope, &next_params).map_err(|error| error.to_string())?;
+                let version_v8 = v8::Number::new(scope, next_version as f64);
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, params_v8),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(version_v8)),
+                ]
+            };
+            let logs = match self.call_logs_with_budget(&args, false).await {
+                Ok(logs) => logs,
+                Err(err) => {
+                    if !self.is_oom() && self.guard_fault().is_none() {
+                        let rollback_args = {
+                            deno_core::scope!(scope, self.runtime.js());
+                            v8::String::new(scope, "__rollback_params").map(|hook| {
+                                [v8::Global::new(scope, v8::Local::<v8::Value>::from(hook))]
+                            })
+                        };
+                        if let Some(rollback_args) = rollback_args {
+                            let _ = self.call_logs_with_budget(&rollback_args, false).await;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+            // Commit the validated parameters in JS only AFTER callback + event-loop checks pass.
+            let commit_args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook = v8::String::new(scope, "__commit_params")
+                    .ok_or("Could not allocate commit_params hook name")?;
+                [v8::Global::new(scope, v8::Local::<v8::Value>::from(hook))]
+            };
+            let _ = self.call_logs_with_budget(&commit_args, false).await?;
+            Ok::<Vec<String>, String>(logs)
+        }
+        .await;
+        self.runtime.exit();
+
+        let logs = res?;
+        self.params = next_params;
+        self.param_version = next_version;
+        Ok((self.param_version, self.params.clone(), logs))
+    }
+
+    /// Synchronously invokes a registered custom strategy command under the execution guard.
+    /// Trade execution is permitted only after `start` completes AND `allow_trades == true`.
+    pub async fn invoke_command(
+        &mut self,
+        command: &str,
+        raw_args: BTreeMap<String, Value>,
+        allow_trades: bool,
+    ) -> Result<(Value, Vec<String>), String> {
+        let spec = self
+            .commands
+            .iter()
+            .find(|c| c.name == command)
+            .ok_or_else(|| format!("Unknown strategy command '{command}'"))?;
+        let validated_args = validate_command_args(spec, &raw_args)?;
+        let effective_allow_trades = self.started && allow_trades;
+
+        self.runtime.enter();
+        let res = async {
+            self.runtime.check_preconditions()?;
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook = v8::String::new(scope, "__invoke_command")
+                    .ok_or("Could not allocate invoke_command hook name")?;
+                let cmd_v8 =
+                    v8::String::new(scope, command).ok_or("Could not allocate command name")?;
+                let details_v8 = serde_v8::to_v8(
+                    scope,
+                    serde_json::json!({
+                        "args": validated_args,
+                        "allow_trades": effective_allow_trades,
+                    }),
+                )
+                .map_err(|error| error.to_string())?;
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(cmd_v8)),
+                    v8::Global::new(scope, details_v8),
+                ]
+            };
+            let raw = self.call_value_with_budget(&args, false).await?;
+            deno_core::scope!(scope, self.runtime.js());
+            let local = v8::Local::new(scope, raw);
+            let tuple =
+                v8::Local::<v8::Array>::try_from(local).map_err(|error| error.to_string())?;
+            let data_str = tuple
+                .get_index(scope, 0)
+                .ok_or("Missing strategy command return payload")?;
+            let data_str = v8::Local::<v8::String>::try_from(data_str)
+                .map_err(|error| error.to_string())?
+                .to_rust_string_lossy(scope);
+            let data: Value = serde_json::from_str(&data_str)
+                .map_err(|error| format!("Invalid strategy command JSON return value: {error}"))?;
+            let logs_v8 = tuple
+                .get_index(scope, 1)
+                .ok_or("Missing strategy command logs")?;
+            let logs = extract_logs_fast(scope, logs_v8)?;
+            Ok::<(Value, Vec<String>), String>((data, logs))
         }
         .await;
         self.runtime.exit();
@@ -1150,11 +1412,11 @@ impl StrategyRuntime {
         res
     }
 
-    async fn call_logs_with_budget(
+    async fn call_value_with_budget(
         &mut self,
         args: &[v8::Global<v8::Value>],
         is_start: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<v8::Global<v8::Value>, String> {
         self.runtime.check_preconditions()?;
         let invoke = self
             .invoke
@@ -1185,6 +1447,15 @@ impl StrategyRuntime {
         }
         let result = result?;
         event_loop_result?;
+        Ok(result)
+    }
+
+    async fn call_logs_with_budget(
+        &mut self,
+        args: &[v8::Global<v8::Value>],
+        is_start: bool,
+    ) -> Result<Vec<String>, String> {
+        let result = self.call_value_with_budget(args, is_start).await?;
         deno_core::scope!(scope, self.runtime.js());
         let logs = v8::Local::new(scope, result);
         extract_logs_fast(scope, logs)
@@ -1914,6 +2185,11 @@ mod tests {
             market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            params: BTreeMap::new(),
+            param_version: 1,
+            commands: Vec::new(),
+            started: false,
         };
 
         assert_eq!(
@@ -2014,6 +2290,11 @@ mod tests {
             market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            params: BTreeMap::new(),
+            param_version: 1,
+            commands: Vec::new(),
+            started: false,
         };
 
         let invalid = "Strategy trade after must be a Promise returned directly by ctx.trade";
@@ -2097,6 +2378,11 @@ mod tests {
             market_cache: None,
             runtime: GuardedJsRuntime::new(runtime, None).unwrap(),
             native_declarations: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            params: BTreeMap::new(),
+            param_version: 1,
+            commands: Vec::new(),
+            started: false,
         };
 
         assert_eq!(
@@ -2200,6 +2486,11 @@ mod tests {
             market_cache: None,
             runtime: GuardedJsRuntime::new(js, None).unwrap(),
             native_declarations: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            params: BTreeMap::new(),
+            param_version: 1,
+            commands: Vec::new(),
+            started: false,
         };
         let logs = runtime.invoke("on_start", None).await.unwrap();
         assert_eq!(
@@ -2791,5 +3082,516 @@ export default {
             err.contains("on_quote") && err.contains("velo:strategy.ts:"),
             "expected deno_core JsError stack frame with callback name and source line, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn params_schema_validation_rejects_invalid_declarations_at_load() {
+        let invalid_cases = [
+            (
+                "bad type",
+                r#"export default { params: { x: { type: "float", default: 1 } } };"#,
+            ),
+            (
+                "nan min",
+                r#"export default { params: { x: { type: "number", default: 1, min: NaN } } };"#,
+            ),
+            (
+                "inf max",
+                r#"export default { params: { x: { type: "number", default: 1, max: Infinity } } };"#,
+            ),
+            (
+                "min > max",
+                r#"export default { params: { x: { type: "number", default: 5, min: 10, max: 2 } } };"#,
+            ),
+            (
+                "decimal min > max",
+                r#"export default { params: { x: { type: "decimal", default: "0.5", min: "1.0", max: "0.1" } } };"#,
+            ),
+            (
+                "default out of bounds",
+                r#"export default { params: { x: { type: "integer", default: 10, min: 1, max: 5 } } };"#,
+            ),
+            (
+                "default fractional for integer",
+                r#"export default { params: { x: { type: "integer", default: 1.5 } } };"#,
+            ),
+            (
+                "default not in enum",
+                r#"export default { params: { m: { type: "string", default: "bad", enum: ["a", "b"] } } };"#,
+            ),
+            (
+                "invalid param name",
+                r#"export default { params: { "1bad": { type: "number", default: 1 } } };"#,
+            ),
+            (
+                "decimal float default rejected",
+                r#"export default { params: { qty: { type: "decimal", default: 0.1 } } };"#,
+            ),
+        ];
+        for (label, source) in invalid_cases {
+            let err = StrategyRuntime::new(Path::new("bad_params.ts"), source, None, None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected load failure for {label}"));
+            assert!(!err.is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn params_decimal_precision_and_atomic_on_param_change_rollback() {
+        let source = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                params: {
+                    spread: { type: "number", default: 0.5, min: 0.1, max: 5.0, unit: "bps" },
+                    levels: { type: "integer", default: 3, min: 1, max: 10 },
+                    qty: {
+                        type: "decimal",
+                        default: "0.000000001234567890",
+                        min: "0.000000000000000001",
+                        max: "100.000000000000000000",
+                    },
+                    enabled: { type: "boolean", default: true },
+                    mode: { type: "string", default: "passive", enum: ["passive", "aggressive"] },
+                },
+                on_start(ctx) {
+                    const frozen = Object.isFrozen(ctx.params) && Object.getPrototypeOf(ctx.params) === null;
+                    ctx.log(JSON.stringify({ frozen, version: ctx.paramVersion, params: ctx.params }));
+                },
+                on_param_change(ctx, nextParams, version) {
+                    if (nextParams.levels === 9) {
+                        return Promise.resolve();
+                    }
+                    if (nextParams.levels === 8) {
+                        Promise.reject(new Error("unhandled_param_rejection"));
+                        return;
+                    }
+                    if (nextParams.mode === "aggressive" && nextParams.levels > 5) {
+                        throw new Error("too_many_levels_for_aggressive");
+                    }
+                    ctx.log(JSON.stringify({
+                        prevVersion: ctx.paramVersion,
+                        prevQty: ctx.params.qty,
+                        nextVersion: version,
+                        nextQty: nextParams.qty,
+                        frozenNext: Object.isFrozen(nextParams) && Object.getPrototypeOf(nextParams) === null,
+                    }));
+                },
+                on_quote(ctx) {
+                    ctx.log(JSON.stringify({ version: ctx.paramVersion, params: ctx.params }));
+                },
+            });
+        "#;
+
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let tick = QuoteTick::new(
+            inst,
+            Price::from("50000.0"),
+            Price::from("50000.5"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            1u64.into(),
+            2u64.into(),
+        );
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("params_atomic.ts"), source, None, None)
+                .await
+                .unwrap();
+
+        // Start with initial param override (preserving exact 18-decimal precision)
+        let start_logs = runtime
+            .start_with_params(
+                inst,
+                None,
+                BTreeMap::new(),
+                BTreeMap::from([("qty".into(), json!("0.123456789012345678"))]),
+            )
+            .await
+            .unwrap();
+        let start_val: Value = serde_json::from_str(&start_logs[0]).unwrap();
+        assert_eq!(start_val["frozen"], json!(true));
+        assert_eq!(start_val["version"], json!(1));
+        assert_eq!(start_val["params"]["qty"], json!("0.123456789012345678"));
+
+        // 1. Valid atomic batch update with expected_version = Some(1)
+        let (ver, params, logs) = runtime
+            .update_params(
+                BTreeMap::from([
+                    ("spread".into(), json!(1.25)),
+                    ("qty".into(), json!("0.999999999999999999")),
+                    ("mode".into(), json!("aggressive")),
+                ]),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver, 2);
+        assert_eq!(params["spread"], json!(1.25));
+        assert_eq!(params["qty"], json!("0.999999999999999999"));
+        assert_eq!(params["mode"], json!("aggressive"));
+        let change_log: Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(change_log["prevVersion"], json!(1));
+        assert_eq!(change_log["nextVersion"], json!(2));
+        assert_eq!(change_log["frozenNext"], json!(true));
+
+        // 2. Stale expected_version rejected cleanly without mutating live params
+        let err = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(4))]), Some(1))
+            .await
+            .unwrap_err();
+        assert!(err.contains("version mismatch"), "{err}");
+        assert_eq!(runtime.param_version(), 2);
+
+        // 3. Partial invalid batch (valid spread + out-of-bounds decimal) rolls back completely
+        let err = runtime
+            .update_params(
+                BTreeMap::from([
+                    ("spread".into(), json!(2.0)),
+                    ("qty".into(), json!("100.000000000000000001")),
+                ]),
+                Some(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds max"), "{err}");
+        assert_eq!(runtime.param_version(), 2);
+        assert_eq!(runtime.params()["spread"], json!(1.25));
+
+        // 4. Synchronous throw in on_param_change rolls back live params and version
+        let err = runtime
+            .update_params(
+                BTreeMap::from([("spread".into(), json!(3.0)), ("levels".into(), json!(6))]),
+                Some(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("too_many_levels_for_aggressive"), "{err}");
+        assert_eq!(runtime.param_version(), 2);
+        assert_eq!(runtime.params()["spread"], json!(1.25));
+        assert_eq!(runtime.params()["levels"], json!(3));
+
+        // 5. Promise-returning on_param_change rejected and rolled back
+        let err = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(9))]), Some(2))
+            .await
+            .unwrap_err();
+        assert!(err.contains("must complete synchronously"), "{err}");
+        assert_eq!(runtime.param_version(), 2);
+        assert_eq!(runtime.params()["levels"], json!(3));
+
+        // 6. Unhandled rejection inside on_param_change rolls back live JS & Rust state
+        let err = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(8))]), Some(2))
+            .await
+            .unwrap_err();
+        assert!(err.contains("unhandled_param_rejection"), "{err}");
+        assert_eq!(runtime.param_version(), 2);
+        assert_eq!(runtime.params()["levels"], json!(3));
+
+        // Verify live JS ctx.params and ctx.paramVersion remain untouched on next quote!
+        let qlogs = runtime
+            .invoke_market(MarketEvent::Quote(&tick))
+            .await
+            .unwrap();
+        let qval: Value = serde_json::from_str(&qlogs[0]).unwrap();
+        assert_eq!(qval["version"], json!(2));
+        assert_eq!(qval["params"]["spread"], json!(1.25));
+        assert_eq!(qval["params"]["levels"], json!(3));
+        assert_eq!(qval["params"]["qty"], json!("0.999999999999999999"));
+    }
+
+    #[tokio::test]
+    async fn register_command_validation_warmup_readonly_execution_and_guards() {
+        // Reserved keyword rejection
+        for reserved in [
+            "buy", "strat", "handover", "help", "query", "cancel", "halt",
+        ] {
+            let src = format!(
+                r#"
+                import {{ registerCommand, VeloStrategy }} from '@velo/strategy-sdk';
+                registerCommand({{ name: "{reserved}", execute() {{ return null; }} }});
+                export default VeloStrategy({{}});
+                "#
+            );
+            let err = StrategyRuntime::new(Path::new("reserved.ts"), &src, None, None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected reserved keyword rejection for {reserved}"));
+            assert!(
+                err.contains("conflicts with a built-in"),
+                "{reserved}: {err}"
+            );
+        }
+
+        // Duplicate command rejection (across registerCommand and declarative commands)
+        let dup_src = r#"
+            import { registerCommand, VeloStrategy } from '@velo/strategy-sdk';
+            registerCommand({ name: "ping", execute() { return "a"; } });
+            export default VeloStrategy({
+                commands: [{ name: "ping", execute() { return "b"; } }],
+            });
+        "#;
+        let err = StrategyRuntime::new(Path::new("dup.ts"), dup_src, None, None)
+            .await
+            .err()
+            .expect("expected duplicate command failure");
+        assert!(err.contains("Duplicate strategy command"), "{err}");
+
+        // Warmup read-only safety: ctx.query works, ctx.trade throws exact sync error before start
+        // and when allow_trades == false; works when started && allow_trades == true.
+        struct MockCmdChannel {
+            trades: usize,
+        }
+        impl crate::StrategyHostChannel for MockCmdChannel {
+            fn pending_trade_limit(&self) -> usize {
+                8
+            }
+            fn query(
+                &mut self,
+                _query: velo_command::strategy::StrategyQuery,
+            ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
+                Ok(velo_command::strategy::StrategyQueryResult::Ok {
+                    data: json!({"paused": false}),
+                })
+            }
+            fn trade(
+                &mut self,
+                _trade: velo_command::strategy::StrategyTrade,
+                _after: Option<u32>,
+            ) -> std::io::Result<u32> {
+                self.trades += 1;
+                Ok(self.trades as u32)
+            }
+        }
+        let ch = std::rc::Rc::new(std::cell::RefCell::new(MockCmdChannel { trades: 0 }));
+        let src = r#"
+            import { registerCommand, VeloStrategy } from '@velo/strategy-sdk';
+            registerCommand({
+                name: "inspect",
+                description: "Inspect risk state",
+                args: {
+                    tag: { type: "string", default: "default-tag" },
+                    do_trade: { type: "boolean", default: false },
+                },
+                execute(ctx, args) {
+                    const risk = ctx.query.risk();
+                    ctx.log(`inspect:${args.tag}`);
+                    if (args.do_trade) {
+                        ctx.trade.market({ side: "BUY", amount: "0.01" });
+                    }
+                    return { tag: args.tag, paused: risk.paused, ver: ctx.paramVersion };
+                },
+            });
+            export default VeloStrategy({
+                commands: [
+                    {
+                        name: "spin",
+                        execute() { for (;;) {} },
+                    },
+                    {
+                        name: "oom",
+                        execute() {
+                            const junk = [];
+                            for (let i = 0; i < 10_000_000; i++) {
+                                junk.push("x".repeat(1024));
+                            }
+                            return junk.length;
+                        },
+                    },
+                ],
+            });
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("cmd.ts"), src, Some(ch.clone()), None)
+                .await
+                .unwrap();
+        assert_eq!(runtime.commands().len(), 3);
+
+        // Before start() (warmup): query works, trade throws exact synchronous error even if allow_trades = true!
+        let (data, logs) = runtime
+            .invoke_command("inspect", BTreeMap::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            data,
+            json!({"tag": "default-tag", "paused": false, "ver": 1})
+        );
+        assert_eq!(logs, ["inspect:default-tag"]);
+
+        let err = runtime
+            .invoke_command(
+                "inspect",
+                BTreeMap::from([("do_trade".into(), json!(true))]),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Strategy custom command is read-only until strategy is running with execution enabled"),
+            "{err}"
+        );
+        assert_eq!(ch.borrow().trades, 0);
+
+        // After start(): allow_trades = false still blocks trade synchronously; allow_trades = true submits trade!
+        runtime
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let err = runtime
+            .invoke_command(
+                "inspect",
+                BTreeMap::from([("do_trade".into(), json!(true))]),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Strategy custom command is read-only until strategy is running with execution enabled"),
+            "{err}"
+        );
+        assert_eq!(ch.borrow().trades, 0);
+
+        let (data, _) = runtime
+            .invoke_command(
+                "inspect",
+                BTreeMap::from([
+                    ("tag".into(), json!("live")),
+                    ("do_trade".into(), json!(true)),
+                ]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(data["tag"], json!("live"));
+        assert_eq!(ch.borrow().trades, 1);
+
+        // Watchdog timeout guard on custom command
+        let guard_cfg = RuntimeGuardConfig {
+            start_timeout: std::time::Duration::from_secs(2),
+            callback_timeout: std::time::Duration::from_millis(80),
+            heap_limit_bytes: 32 * 1024 * 1024,
+            ..RuntimeGuardConfig::default()
+        };
+        let (mut guarded_rt, _, _) = StrategyRuntime::new_with_guard(
+            Path::new("cmd_spin.ts"),
+            src,
+            None,
+            None,
+            Some(guard_cfg),
+        )
+        .await
+        .unwrap();
+        let timeout_err = guarded_rt
+            .invoke_command("spin", BTreeMap::new(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(guarded_rt.guard_fault(), Some(GuardFault::CallbackTimeout));
+        assert!(timeout_err.contains("time limit"), "{timeout_err}");
+
+        // OOM guard on custom command
+        let oom_cfg = RuntimeGuardConfig {
+            start_timeout: std::time::Duration::from_secs(2),
+            callback_timeout: std::time::Duration::from_secs(5),
+            heap_limit_bytes: 16 * 1024 * 1024,
+            ..RuntimeGuardConfig::default()
+        };
+        let (mut oom_rt, _, _) = StrategyRuntime::new_with_guard(
+            Path::new("cmd_oom.ts"),
+            src,
+            None,
+            None,
+            Some(oom_cfg),
+        )
+        .await
+        .unwrap();
+        let oom_err = oom_rt
+            .invoke_command("oom", BTreeMap::new(), false)
+            .await
+            .unwrap_err();
+        assert!(oom_rt.is_oom(), "expected OOM fault, got {oom_err}");
+    }
+
+    #[tokio::test]
+    async fn on_param_change_is_readonly_and_clears_pending_state_on_rollback() {
+        struct CountingChannel {
+            trades: usize,
+        }
+        impl crate::StrategyHostChannel for CountingChannel {
+            fn pending_trade_limit(&self) -> usize {
+                8
+            }
+            fn query(
+                &mut self,
+                _: velo_command::strategy::StrategyQuery,
+            ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
+                Ok(velo_command::strategy::StrategyQueryResult::Ok {
+                    data: json!({"paused": false}),
+                })
+            }
+            fn trade(
+                &mut self,
+                _: velo_command::strategy::StrategyTrade,
+                _: Option<u32>,
+            ) -> std::io::Result<u32> {
+                self.trades += 1;
+                Ok(self.trades as u32)
+            }
+        }
+        let ch = std::rc::Rc::new(std::cell::RefCell::new(CountingChannel { trades: 0 }));
+        let src = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                params: {
+                    levels: { type: "integer", default: 2, min: 1, max: 10 },
+                },
+                on_param_change(ctx, next) {
+                    if (next.levels === 4) {
+                        // Even if a JS strategy ignores TypeScript types and calls ctx.trade, it must throw synchronously.
+                        (ctx as any).trade.market({ side: "BUY", amount: "0.01" });
+                    }
+                    ctx.log(`changed:${next.levels}`);
+                },
+                on_quote(ctx) {
+                    ctx.log(`quote:v${ctx.paramVersion}:l${ctx.params.levels}`);
+                },
+            });
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("param_ro.ts"), src, Some(ch.clone()), None)
+                .await
+                .unwrap();
+        runtime
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let err = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(4))]), Some(1))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Strategy on_param_change is read-only and cannot submit trades"),
+            "{err}"
+        );
+        assert_eq!(ch.borrow().trades, 0, "no trade may be emitted");
+        assert_eq!(runtime.param_version(), 1);
+        assert_eq!(runtime.params()["levels"], json!(2));
+
+        // Strategy stays healthy and subsequent valid param updates + quotes work cleanly.
+        let (ver, params, logs) = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(5))]), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(ver, 2);
+        assert_eq!(params["levels"], json!(5));
+        assert_eq!(logs, ["changed:5"]);
     }
 }

@@ -114,12 +114,34 @@ impl ReplayJobManager {
 
     /// Mounts a TS strategy either into the pre-mount queue (before `replay start`, zero missed
     /// frames) or dynamically into an active/paused replay engine.
+    #[cfg(test)]
     pub async fn mount_strategy(
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
+        self.mount_strategy_with_gate(strategy, velod::bridge::MountActivationGate::committed())
+            .await
+    }
+
+    /// Mounts a TS strategy with a 3-state [`velod::bridge::MountActivationGate`] carried directly
+    /// inside [`MountedBacktestStrategy`] through both pre-mount storage and `BacktestEngine`.
+    pub async fn mount_strategy_with_gate(
+        &self,
+        mut strategy: MountedBacktestStrategy,
+        activation_gate: velod::bridge::MountActivationGate,
+    ) -> Result<(), CommandError> {
+        strategy.activation_gate = activation_gate;
         let active_handle = {
             let mut st = self.state.lock().await;
+            if strategy.activation_gate.is_cancelled() {
+                let _ = std::thread::Builder::new()
+                    .name("velo-replay-cancel-drop".into())
+                    .spawn(move || drop(strategy));
+                return Err(CommandError::new(
+                    "handover_timeout",
+                    "Replay strategy mount canceled before attachment",
+                ));
+            }
             if let Some(handle) = &st.active {
                 let status = handle.backtest_status();
                 if matches!(status.state, ReplayState::Running | ReplayState::Paused) {
@@ -135,6 +157,199 @@ impl ReplayJobManager {
         };
         if let Some(handle) = active_handle {
             handle.attach_strategy(strategy).await?;
+        }
+        Ok(())
+    }
+
+    /// Best-effort non-blocking cleanup for a timed-out replay mount: removes any pre-mounted entry
+    /// for `strategy_id` and enqueues a non-blocking detach on any active replay engine.
+    pub async fn enqueue_detach_strategy(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) {
+        let (removed_premount, active_handle) = {
+            let mut st = self.state.lock().await;
+            if let Some(idx) = st
+                .pre_mounted
+                .iter()
+                .position(|s| s.strategy_id == strategy_id)
+            {
+                (Some(st.pre_mounted.remove(idx)), None)
+            } else {
+                (None, st.active.clone())
+            }
+        };
+        if let Some(removed) = removed_premount {
+            let _ = std::thread::Builder::new()
+                .name("velo-replay-cancel-drop".into())
+                .spawn(move || drop(removed));
+        }
+        if let Some(handle) = active_handle {
+            handle.enqueue_detach_strategy(strategy_id);
+        }
+    }
+
+    /// Returns `true` when `strategy_id` is currently waiting in the pre-mount queue (not yet
+    /// attached to a running `BacktestEngine`, so custom commands must remain read-only).
+    pub async fn is_pre_mounted(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) -> bool {
+        self.state
+            .lock()
+            .await
+            .pre_mounted
+            .iter()
+            .any(|s| s.strategy_id == strategy_id)
+    }
+
+    /// Triggers out-of-band strategy control processing (`strat set` / `strat cmd`) for a
+    /// replay strategy, whether pre-mounted or attached to an active/paused replay engine.
+    pub async fn poll_strategy_controls(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) -> Result<(), CommandError> {
+        let active_handle = {
+            let mut st = self.state.lock().await;
+            if let Some(idx) = st
+                .pre_mounted
+                .iter()
+                .position(|s| s.strategy_id == strategy_id)
+            {
+                let mut strat = st.pre_mounted.remove(idx);
+                if strat.activation_gate.is_cancelled() {
+                    let _ = std::thread::Builder::new()
+                        .name("velo-replay-cancel-drop".into())
+                        .spawn(move || drop(strat));
+                    return Err(CommandError::new(
+                        "strategy_control_unavailable",
+                        "Replay strategy mount was cancelled",
+                    ));
+                }
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                // Pre-mounted subprocess handlers own a nested Tokio runtime (`block_on`), so
+                // execute `poll_controls` on a non-Tokio OS thread while keeping `st` locked
+                // to prevent `replay start` from racing past the strategy.
+                std::thread::Builder::new()
+                    .name("velo-replay-premount-ctrl".into())
+                    .spawn(move || {
+                        let out =
+                            if let velod::backtest_host::MountedHandler::Ready { handler, .. } =
+                                &mut strat.handler
+                            {
+                                let empty_cache = nautilus_common::cache::Cache::default();
+                                handler.poll_controls(&empty_cache, 0)
+                            } else {
+                                velod::bridge::BacktestStepOutput::default()
+                            };
+                        let _ = done_tx.send((strat, out));
+                    })
+                    .map_err(|err| {
+                        CommandError::new(
+                            "strategy_control_failed",
+                            format!("Failed to spawn replay control thread: {err}"),
+                        )
+                    })?;
+                let (strat, out) = done_rx.await.map_err(|_| {
+                    CommandError::new(
+                        "strategy_control_failed",
+                        "Replay pre-mount control thread exited unexpectedly",
+                    )
+                })?;
+                if let Some(faulted) = out.faulted {
+                    // Drop the faulted pre-mounted strategy on a non-Tokio thread instead of
+                    // leaving a dead handler in `pre_mounted`.
+                    let _ = std::thread::Builder::new()
+                        .name("velo-replay-premount-drop".into())
+                        .spawn(move || drop(strat));
+                    return Err(CommandError::new("strategy_control_failed", faulted));
+                }
+                let pos = idx.min(st.pre_mounted.len());
+                st.pre_mounted.insert(pos, strat);
+                return Ok(());
+            }
+            st.active.clone()
+        };
+        if let Some(handle) = active_handle {
+            let state = handle.backtest_status().state;
+            if matches!(state, ReplayState::Running | ReplayState::Paused) {
+                return handle.poll_strategy_controls(strategy_id).await;
+            }
+        }
+        Err(CommandError::new(
+            "replay_not_active",
+            "Replay engine is not active; strategy cannot process controls",
+        ))
+    }
+
+    /// Cancels all open orders belonging to `strategy_id` in replay mode (zero if pre-mounted).
+    pub async fn cancel_strategy_orders(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+        instrument_id: nautilus_model::identifiers::InstrumentId,
+    ) -> Result<usize, CommandError> {
+        let active_handle = {
+            let st = self.state.lock().await;
+            if st.pre_mounted.iter().any(|s| s.strategy_id == strategy_id) {
+                return Ok(0);
+            }
+            st.active.clone()
+        };
+        if let Some(handle) = active_handle
+            && matches!(
+                handle.backtest_status().state,
+                ReplayState::Running | ReplayState::Paused
+            )
+        {
+            return handle
+                .cancel_strategy_orders(strategy_id, instrument_id)
+                .await;
+        }
+        Ok(0)
+    }
+
+    /// Detaches and cleanly stops a replay strategy (either pre-mounted or running/paused).
+    pub async fn detach_strategy(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) -> Result<(), CommandError> {
+        let (removed_premount, active_handle) = {
+            let mut st = self.state.lock().await;
+            if let Some(idx) = st
+                .pre_mounted
+                .iter()
+                .position(|s| s.strategy_id == strategy_id)
+            {
+                (Some(st.pre_mounted.remove(idx)), None)
+            } else {
+                (None, st.active.clone())
+            }
+        };
+        if let Some(mut removed) = removed_premount {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            // Run `on_finish_with_context` and `Drop` on a non-Tokio OS thread so the
+            // subprocess handler's internal Tokio runtime can `block_on` cleanly.
+            let _ = std::thread::Builder::new()
+                .name("velo-replay-premount-stop".into())
+                .spawn(move || {
+                    if let velod::backtest_host::MountedHandler::Ready { handler, .. } =
+                        &mut removed.handler
+                    {
+                        handler.on_finish_with_context(Vec::new(), Vec::new());
+                    }
+                    drop(removed);
+                    let _ = done_tx.send(());
+                });
+            let _ = done_rx.await;
+            return Ok(());
+        }
+        if let Some(handle) = active_handle
+            && matches!(
+                handle.backtest_status().state,
+                ReplayState::Running | ReplayState::Paused
+            )
+        {
+            handle.detach_strategy(strategy_id).await?;
         }
         Ok(())
     }
@@ -278,9 +493,31 @@ impl ReplayJobManager {
                     "Configure an input Parquet file with `replay input <path> from <ms> to <ms>` first",
                 )
             })?;
-            let strategies = std::mem::take(&mut st.pre_mounted);
+            let raw_strategies = std::mem::take(&mut st.pre_mounted);
+            let mut strategies = Vec::with_capacity(raw_strategies.len());
+            let mut cancelled = Vec::new();
+            for strat in raw_strategies {
+                if strat.activation_gate.is_cancelled() {
+                    cancelled.push(strat);
+                } else {
+                    strategies.push(strat);
+                }
+            }
+            if !cancelled.is_empty() {
+                let _ = std::thread::Builder::new()
+                    .name("velo-replay-cancel-drop".into())
+                    .spawn(move || drop(cancelled));
+            }
             (input, st.initial_balance, strategies)
         };
+
+        let started_gates: Vec<(
+            nautilus_model::identifiers::StrategyId,
+            velod::bridge::MountActivationGate,
+        )> = strategies
+            .iter()
+            .map(|s| (s.strategy_id, s.activation_gate.clone()))
+            .collect();
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let decoder = velo_replay::default_decoder_for_venue(self.venue)
@@ -310,6 +547,13 @@ impl ReplayJobManager {
             st.active = Some(Arc::clone(&handle));
             st.last_status = Some(initial_status.clone());
             st.last_snapshot = Some(handle.snapshot());
+        }
+        // If any pre-mounted handover strategy's activation gate was cancelled concurrently while
+        // `replay start` was spawning (before `st.active` was published), enqueue detach now.
+        for (sid, gate) in started_gates {
+            if gate.is_cancelled() {
+                handle.enqueue_detach_strategy(sid);
+            }
         }
 
         // Spawn a lightweight completion watcher to report `replay_finished`.

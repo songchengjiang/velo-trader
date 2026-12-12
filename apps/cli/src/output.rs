@@ -261,6 +261,82 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             Ok(())
         }
         ExchangeResult::StrategyRuns(runs) => write_strategy_runs(output, runs),
+        ExchangeResult::StrategyCommands(commands) => table(
+            output,
+            "Strategy Commands",
+            [
+                "Run ID",
+                "Strategy",
+                "Version",
+                "Command",
+                "Args",
+                "Description",
+            ],
+            commands.iter().map(|entry| {
+                let args = if entry.command.args.is_empty() {
+                    "-".to_owned()
+                } else {
+                    entry
+                        .command
+                        .args
+                        .iter()
+                        .map(|(k, v)| {
+                            let req = if v.required { "*" } else { "" };
+                            format!("{k}{req}:{:?}", v.arg_type).to_ascii_lowercase()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                [
+                    entry.run_id.clone(),
+                    entry.strategy.clone(),
+                    entry.version.clone(),
+                    entry.command.name.clone(),
+                    args,
+                    optional(entry.command.description.as_deref()),
+                ]
+            }),
+            "No registered strategy commands",
+        ),
+        ExchangeResult::StrategyCommandResult(exec) => {
+            let rendered_data = serde_json::to_string(&exec.data).unwrap_or_else(|_| "null".into());
+            table(
+                output,
+                "Strategy Command Result",
+                ["Field", "Value"],
+                [
+                    field("Run ID", &exec.run_id),
+                    field("Version", &exec.version),
+                    field("Command", &exec.command),
+                    field("Data", rendered_data),
+                ],
+                "",
+            )?;
+            if !exec.logs.is_empty() {
+                table(
+                    output,
+                    "Command Logs",
+                    ["Log"],
+                    exec.logs.iter().map(|line| [line.clone()]),
+                    "",
+                )?;
+            }
+            Ok(())
+        }
+        ExchangeResult::StrategyHandover(handover) => table(
+            output,
+            "Strategy Handover",
+            ["Field", "Value"],
+            [
+                field("From Run ID", &handover.from_run_id),
+                field("To Run ID", &handover.to_run_id),
+                field("Instrument", handover.instrument_id),
+                field("Old Epoch", handover.old_run_epoch),
+                field("New Epoch", handover.new_run_epoch),
+                field("Canceled Orders", handover.canceled_orders),
+            ],
+            "",
+        ),
         ExchangeResult::ReplayStatus(status) => write_replay_status(output, status),
         ExchangeResult::Order(report) => write_order(output, "Order Receipt", report),
         ExchangeResult::OrderBatch(batch) => table(
@@ -1139,6 +1215,11 @@ mod tests {
                 candle_interval: Some("5m".into()),
                 recent_logs: vec!["received\nquote".into()],
                 last_error: Some("on_quote failed".into()),
+                param_version: 1,
+                params: std::collections::BTreeMap::new(),
+                param_schema: std::collections::BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 1,
             }]),
         )
         .unwrap();

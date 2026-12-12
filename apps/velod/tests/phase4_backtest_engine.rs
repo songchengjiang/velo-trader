@@ -370,6 +370,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
                     handler: Box::new(handler),
                 },
                 telemetry: telemetry.clone(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             }],
         },
     )
@@ -580,6 +581,7 @@ fn run_drawdown_fixture(
                     handler: Box::new(handler),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             }],
         },
     )
@@ -813,6 +815,7 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
                     handler: Box::new(handler),
                 },
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velod::bridge::MountActivationGate::committed(),
             }],
         },
     )

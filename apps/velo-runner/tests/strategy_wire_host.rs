@@ -144,6 +144,7 @@ export default VeloStrategy({
             bar_type: Some(bt_1m),
             indicator_bars,
             bar_type_table,
+            initial_params: BTreeMap::new(),
         })
         .await
         .unwrap();

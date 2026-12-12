@@ -262,9 +262,17 @@ fn validate_command(command: &str) -> io::Result<()> {
     if crate::strategy_watch::command(command)?.is_some() {
         return Ok(());
     }
-    compile(command)
-        .map(|_| ())
-        .map_err(|error| invalid(format!("Invalid alias command: {error}")))
+    let compiled =
+        compile(command).map_err(|error| invalid(format!("Invalid alias command: {error}")))?;
+    if matches!(
+        compiled.action,
+        velo_command::dsl::Action::CustomStrategyCommand { .. }
+    ) {
+        return Err(invalid(
+            "Invalid alias command: aliases must target a built-in DSL command (use `strat cmd <target> <command>` for strategy commands)",
+        ));
+    }
+    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

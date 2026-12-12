@@ -12,7 +12,7 @@ use tokio::{
     time::timeout,
 };
 use velo_command::{
-    dsl::{Action, CompiledCommand},
+    dsl::{Action, CompiledCommand, StrategyCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
         CancelBatchResult, CancelBatchStatus, CommandError, CommandResult, ControlRequest,
@@ -315,7 +315,7 @@ async fn dispatch_request(
         return Ok((false, result));
     }
 
-    // 3. Strategy lifecycle commands (`strat start/status/pause/resume/stop/set`)
+    // 3. Strategy lifecycle, hot params, custom commands, and handover controls
     if let Action::Strategy { command } = &result.command.action {
         if result.command.edge || result.command.condition.is_some() {
             return Err(CommandError::new(
@@ -323,15 +323,65 @@ async fn dispatch_request(
                 "Strategy controls require a local command without conditions",
             ));
         }
-        let runs = supervisor
-            .handle(
-                command,
+        match command {
+            StrategyCommand::Commands { target } => {
+                let cmds = supervisor.list_commands(target.as_deref()).await?;
+                result.exchange = Some(ExchangeResult::StrategyCommands(cmds));
+            }
+            StrategyCommand::InvokeCommand {
+                target,
+                command: cmd_name,
+                args,
+                expected_version,
+            } => {
+                let exec = supervisor
+                    .invoke_command(target, cmd_name, args, expected_version.as_deref())
+                    .await?;
+                result.exchange = Some(ExchangeResult::StrategyCommandResult(exec));
+            }
+            _ => {
+                let runs = supervisor
+                    .handle(
+                        command,
+                        result.command.instrument.as_deref(),
+                        request.instrument.as_deref(),
+                        request.workdir.as_deref(),
+                    )
+                    .await?;
+                result.exchange = Some(ExchangeResult::StrategyRuns(runs));
+            }
+        }
+        return Ok((environment == Environment::Paper, result));
+    }
+
+    if let Action::Handover { from, to } = &result.command.action {
+        if result.command.edge || result.command.condition.is_some() {
+            return Err(CommandError::new(
+                "unsupported_strategy_control",
+                "Strategy handover requires a local command without conditions",
+            ));
+        }
+        let report = supervisor
+            .handover(
+                from,
+                to,
                 result.command.instrument.as_deref(),
-                request.instrument.as_deref(),
                 request.workdir.as_deref(),
             )
             .await?;
-        result.exchange = Some(ExchangeResult::StrategyRuns(runs));
+        result.exchange = Some(ExchangeResult::StrategyHandover(report));
+        return Ok((environment == Environment::Paper, result));
+    }
+
+    if let Action::CustomStrategyCommand { command, args } = &result.command.action {
+        if result.command.edge || result.command.condition.is_some() {
+            return Err(CommandError::new(
+                "unsupported_strategy_control",
+                "Strategy custom commands require a local command without conditions",
+            ));
+        }
+        let exec = supervisor.invoke_shorthand_command(command, args).await?;
+        result.exchange = Some(ExchangeResult::StrategyCommandResult(exec));
         return Ok((environment == Environment::Paper, result));
     }
 

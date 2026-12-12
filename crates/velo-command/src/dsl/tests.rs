@@ -1706,19 +1706,215 @@ fn parses_strategy_parameters_and_reduction_flags() {
     let swarm = compile("swarm sell 100% into 40 irregular reduce").unwrap();
     assert_eq!(swarm.action.kind(), ActionKind::Swarm);
     assert!(swarm.reduce_only);
-    let strategy = compile("strat set hl_grid @skew=0.35 @max_inv=20000$").unwrap();
+    let strategy = compile(
+        r#"strat set hl_grid skew=0.35 qty=0.00000000123456789 enabled=true mode="maker" version 2"#,
+    )
+    .unwrap();
     assert!(strategy.dependencies.is_empty());
     let Action::Strategy {
-        command: StrategyCommand::Set { target, parameters },
+        command:
+            StrategyCommand::Set {
+                target,
+                parameters,
+                expected_version,
+            },
     } = strategy.action
     else {
         panic!("expected strategy parameter update");
     };
     assert_eq!(target, "hl_grid");
-    assert_eq!(parameters[0].name, "skew");
-    assert_eq!(parameters[0].value.literal(), Some("0.35"));
-    assert_eq!(parameters[1].name, "max_inv");
-    assert_eq!(parameters[1].value.unit, Unit::QuoteAmount);
+    assert_eq!(expected_version, Some(2));
+    assert_eq!(parameters.len(), 4);
+    assert_eq!(
+        parameters[0],
+        StrategyParameter {
+            name: "skew".into(),
+            value: StrategyArgValue::Number {
+                value: "0.35".into()
+            },
+        }
+    );
+    assert_eq!(
+        parameters[1],
+        StrategyParameter {
+            name: "qty".into(),
+            value: StrategyArgValue::Number {
+                value: "0.00000000123456789".into()
+            },
+        }
+    );
+    assert_eq!(
+        parameters[2],
+        StrategyParameter {
+            name: "enabled".into(),
+            value: StrategyArgValue::Boolean { value: true },
+        }
+    );
+    assert_eq!(
+        parameters[3],
+        StrategyParameter {
+            name: "mode".into(),
+            value: StrategyArgValue::String {
+                value: "maker".into()
+            },
+        }
+    );
+    // Exact decimal preservation when coerced for Decimal param type:
+    assert_eq!(
+        parameters[1]
+            .value
+            .to_json_value(Some(crate::strategy::StrategyParamType::Decimal)),
+        serde_json::json!("0.00000000123456789")
+    );
+
+    // Run ID target + negative numbers + legacy @prefix still supported.
+    let by_run_id = compile("strat set 14380-1796555430999770200 @skew=-0.25 levels=5").unwrap();
+    let Action::Strategy {
+        command:
+            StrategyCommand::Set {
+                target,
+                parameters,
+                expected_version,
+            },
+    } = by_run_id.action
+    else {
+        panic!("expected strategy set");
+    };
+    assert_eq!(target, "14380-1796555430999770200");
+    assert_eq!(expected_version, None);
+    assert_eq!(
+        parameters[0],
+        StrategyParameter {
+            name: "skew".into(),
+            value: StrategyArgValue::Number {
+                value: "-0.25".into()
+            },
+        }
+    );
+    assert_eq!(
+        parameters[1],
+        StrategyParameter {
+            name: "levels".into(),
+            value: StrategyArgValue::Number { value: "5".into() },
+        }
+    );
+
+    // Reject missing assignments, duplicates, invalid version, unit suffixes.
+    for bad in [
+        "strat set hl_grid",
+        "strat set hl_grid version 1",
+        "strat set hl_grid skew=1 skew=2",
+        "strat set hl_grid skew=1 version 0",
+        "strat set hl_grid skew=1 version 1 version 2",
+        "strat set hl_grid max_inv=20000$",
+    ] {
+        assert!(compile(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn parses_strategy_commands_cmd_handover_and_custom_shorthand() {
+    assert_eq!(
+        compile("strat commands").unwrap().action,
+        Action::Strategy {
+            command: StrategyCommand::Commands { target: None },
+        }
+    );
+    assert_eq!(
+        compile("strat commands 14380-1796555430999770200")
+            .unwrap()
+            .action,
+        Action::Strategy {
+            command: StrategyCommand::Commands {
+                target: Some("14380-1796555430999770200".into()),
+            },
+        }
+    );
+
+    let cmd = compile(
+        r#"strat cmd observe_btc rebalance size=0.05 force=true note="manual" version a1b2c3d4"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cmd.action,
+        Action::Strategy {
+            command: StrategyCommand::InvokeCommand {
+                target: "observe_btc".into(),
+                command: "rebalance".into(),
+                args: BTreeMap::from([
+                    (
+                        "size".into(),
+                        StrategyArgValue::Number {
+                            value: "0.05".into()
+                        }
+                    ),
+                    ("force".into(), StrategyArgValue::Boolean { value: true }),
+                    (
+                        "note".into(),
+                        StrategyArgValue::String {
+                            value: "manual".into()
+                        }
+                    ),
+                ]),
+                expected_version: Some("a1b2c3d4".into()),
+            },
+        }
+    );
+
+    // Direct custom command shorthand
+    let short = compile("rebalance size=0.05 force=false").unwrap();
+    assert_eq!(short.action.kind(), ActionKind::CustomStrategyCommand);
+    assert_eq!(
+        short.action,
+        Action::CustomStrategyCommand {
+            command: "rebalance".into(),
+            args: BTreeMap::from([
+                (
+                    "size".into(),
+                    StrategyArgValue::Number {
+                        value: "0.05".into()
+                    }
+                ),
+                ("force".into(), StrategyArgValue::Boolean { value: false }),
+            ]),
+        }
+    );
+
+    // Reserved CLI keywords that are not DSL builtins must still fail as unknown_action.
+    for reserved in [
+        "help", "alias", "exit", "quit", "backtest", "bt", "opt", "status", "start",
+    ] {
+        assert_eq!(
+            compile(reserved).unwrap_err().code,
+            "unknown_action",
+            "{reserved}"
+        );
+        assert!(
+            compile(&format!("strat cmd s {reserved}")).is_err(),
+            "{reserved}"
+        );
+    }
+
+    // Handover with and without `for <symbol>`
+    let ho1 = compile("handover observe_btc to trailing_atr_exit").unwrap();
+    assert_eq!(
+        ho1.action,
+        Action::Handover {
+            from: "observe_btc".into(),
+            to: "trailing_atr_exit".into(),
+        }
+    );
+    assert_eq!(ho1.instrument, None);
+
+    let ho2 = compile("handover 14380-1796555430999770200 to trailing_atr_exit for ETH").unwrap();
+    assert_eq!(
+        ho2.action,
+        Action::Handover {
+            from: "14380-1796555430999770200".into(),
+            to: "trailing_atr_exit".into(),
+        }
+    );
+    assert_eq!(ho2.instrument.as_deref(), Some("ETH"));
 }
 
 #[test]

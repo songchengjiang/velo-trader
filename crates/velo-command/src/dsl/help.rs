@@ -257,8 +257,8 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Strategy.as_str(),
-        syntax: "strat start <strategy|run-id> [candle <period>] [for <symbol>] | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] [--watch] | strat set <strategy> <@name=value>...",
-        description: "Start a strategy by name with 'for <symbol>' or a session instrument selected with 'use <symbol>'. Use 'candle' to select one period for this run. Omit 'candle' when starting by name to leave candles unsubscribed. The period '1m' is one minute and '1M' is one month. Restarting a stopped or faulted run ID inherits its original instrument and candle period. Add 'for <symbol>' or 'candle <period>' to override those settings. Status shows a snapshot and can filter by strategy name or run ID. Add '--watch' to refresh every second. In fullscreen watch, press 'q' to quit immediately or ':' to open a command prompt with a blinking cursor. Press Esc to return to watch, or type ':q' and press Enter to quit. In line mode, type 'q' and press Enter when stdin is available. Ctrl+C also quits watch. For pause, resume, and stop, use a run ID, a strategy name that matches one active run, or '*' for all eligible runs. The parameter update syntax is reserved.",
+        syntax: "strat start <strategy|run-id> [candle <period>] [for <symbol>] | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] [--watch] | strat set <target> <key=value>... [version <n>] | strat commands [target] | strat cmd <target> <command> [key=value...] [version <hash>]",
+        description: "Start a strategy by name with 'for <symbol>' or a session instrument selected with 'use <symbol>'. Use 'candle' to select one period for this run. Omit 'candle' when starting by name to leave candles unsubscribed. The period '1m' is one minute and '1M' is one month. Restarting a stopped or faulted run ID inherits its original instrument and candle period. Add 'for <symbol>' or 'candle <period>' to override those settings. Status shows a snapshot and can filter by strategy name or run ID. Add '--watch' to refresh every second. For pause, resume, and stop, use a run ID, a strategy name that matches one active run, or '*' for all eligible runs. Use 'strat set' to atomically update hot parameters (optionally guarded by 'version <n>'). Use 'strat commands' to list custom commands registered by active strategies and 'strat cmd' (or direct '<command> [key=value...]' shorthand) to invoke them.",
         examples: &[
             "strat start observe_btc for btc",
             "strat start observe_btc candle 1m for btc",
@@ -267,6 +267,9 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
             "strat status",
             "strat resume 14380-1796555430999770200",
             "strat stop 14380-1796555430999770200",
+            "strat set observe_btc spread=0.35 enabled=true version 1",
+            "strat commands",
+            "strat cmd observe_btc rebalance size=0.05",
         ],
     },
     CommandHelp {
@@ -286,9 +289,12 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Handover.as_str(),
-        syntax: "handover <instrument> to <strategy>",
-        description: "Hand over an instrument to another strategy.",
-        examples: &["handover BTC-USDC to trailing_atr_exit"],
+        syntax: "handover <from-target> to <to-strategy-name> [for <symbol>]",
+        description: "Safely hand over execution control from an active strategy run to a target strategy. Stages and validates the target first, freezes the source run and advances run_epoch, cancels source open orders (holding safely if any remain unresolved), then stops the source and starts the target.",
+        examples: &[
+            "handover observe_btc to trailing_atr_exit",
+            "handover 14380-1796555430999770200 to trailing_atr_exit for BTC",
+        ],
     },
     CommandHelp {
         name: ActionKind::Nuke.as_str(),

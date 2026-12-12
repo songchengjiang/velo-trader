@@ -413,6 +413,9 @@ mod tests {
                     callbacks: crate::strategy::StrategyMarketCallbacks::default(),
                     indicators: crate::strategy::StrategyIndicatorSubscriptions::default(),
                     execution_callbacks: false,
+                    param_schema: std::collections::BTreeMap::new(),
+                    initial_params: std::collections::BTreeMap::new(),
+                    commands: Vec::new(),
                 })
                 .unwrap();
             assert_eq!(reader.read_request().unwrap(), Some(WireRequest::Stop));

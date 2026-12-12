@@ -542,6 +542,11 @@ export default {
         candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
+        param_version: 1,
+        params: BTreeMap::new(),
+        param_schema: BTreeMap::new(),
+        commands: Vec::new(),
+        run_epoch: 1,
     });
 
     let guard_cfg = RuntimeGuardConfig {
@@ -580,6 +585,7 @@ export default {
                 strategy_id: StrategyId::from("VELO-BT-CANCEL"),
                 handler: MountedHandler::Factory(Box::new(factory)),
                 telemetry: BridgeTelemetry::default(),
+                activation_gate: velo_engine::bridge::MountActivationGate::committed(),
             }],
         },
         Arc::clone(&stop_flag),
@@ -818,6 +824,11 @@ export default VeloStrategy({
         candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
+        param_version: 1,
+        params: BTreeMap::new(),
+        param_schema: BTreeMap::new(),
+        commands: Vec::new(),
+        run_epoch: 1,
     });
     let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
         staged,
@@ -1141,6 +1152,11 @@ export default VeloStrategy({
         candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
+        param_version: 1,
+        params: BTreeMap::new(),
+        param_schema: BTreeMap::new(),
+        commands: Vec::new(),
+        run_epoch: 1,
     });
 
     let mut handler = SubprocessWireStepHandler {
@@ -1164,6 +1180,7 @@ export default VeloStrategy({
             bar_type: Some(bar_type),
             indicator_bars: BTreeMap::new(),
             bar_type_table: bar_type_table.clone(),
+            initial_params: BTreeMap::new(),
         },
         None,
     );
@@ -1364,6 +1381,11 @@ export default VeloStrategy({
         candle_interval: None,
         recent_logs: Vec::new(),
         last_error: None,
+        param_version: 1,
+        params: BTreeMap::new(),
+        param_schema: BTreeMap::new(),
+        commands: Vec::new(),
+        run_epoch: 1,
     });
     let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
         staged,
