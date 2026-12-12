@@ -65,7 +65,7 @@ use velo_venues::{
 use crate::{
     bridge::{
         BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry,
-        VeloStrategyBridge,
+        MountActivationGate, VeloStrategyBridge,
     },
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
@@ -155,7 +155,7 @@ pub enum BacktestControl {
     },
     AttachStrategy {
         strategy: MountedBacktestStrategy,
-        cancelled: Arc<AtomicBool>,
+        activation_gate: MountActivationGate,
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
     PollStrategyControls {
@@ -355,20 +355,20 @@ impl BacktestHostHandle {
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
-        self.attach_strategy_with_cancel(strategy, Arc::new(AtomicBool::new(false)))
+        self.attach_strategy_with_gate(strategy, MountActivationGate::committed())
             .await
     }
 
-    pub async fn attach_strategy_with_cancel(
+    pub async fn attach_strategy_with_gate(
         &self,
         strategy: MountedBacktestStrategy,
-        cancelled: Arc<AtomicBool>,
+        activation_gate: MountActivationGate,
     ) -> Result<(), CommandError> {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(BacktestControl::AttachStrategy {
                 strategy,
-                cancelled,
+                activation_gate,
                 reply: tx,
             })
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
@@ -717,10 +717,10 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                         }
                         BacktestControl::AttachStrategy {
                             strategy,
-                            cancelled,
+                            activation_gate,
                             reply,
                         } => {
-                            if cancelled.load(Ordering::Acquire) {
+                            if activation_gate.is_cancelled() {
                                 drop(strategy);
                                 let _ = reply.send(Err(CommandError::new(
                                     "handover_timeout",
@@ -752,14 +752,16 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             };
                             let res = match built {
                                 Ok((handler, subscriptions)) => {
-                                    let bridge = VeloStrategyBridge::new_backtest(
-                                        id,
-                                        subscriptions,
-                                        handler,
-                                        cfg.latency_ms,
-                                        cfg.risk_gate.clone(),
-                                        telemetry.clone(),
-                                    );
+                                    let bridge =
+                                        VeloStrategyBridge::new_backtest_with_activation_gate(
+                                            id,
+                                            subscriptions,
+                                            handler,
+                                            cfg.latency_ms,
+                                            cfg.risk_gate.clone(),
+                                            telemetry.clone(),
+                                            activation_gate,
+                                        );
                                     engine.add_strategy(bridge).map_err(|e| {
                                         CommandError::new("strategy_attach_failed", e.to_string())
                                     })

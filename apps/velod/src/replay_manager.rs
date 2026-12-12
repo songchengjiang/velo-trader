@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -119,20 +119,20 @@ impl ReplayJobManager {
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
-        self.mount_strategy_with_cancel(strategy, Arc::new(AtomicBool::new(false)))
+        self.mount_strategy_with_gate(strategy, velod::bridge::MountActivationGate::committed())
             .await
     }
 
-    /// Mounts a TS strategy with an atomic cancellation flag checked both before pre-mount queue
-    /// insertion and on the `BacktestEngine` thread right before attachment.
-    pub async fn mount_strategy_with_cancel(
+    /// Mounts a TS strategy with a 3-state [`velod::bridge::MountActivationGate`] checked both
+    /// before pre-mount queue insertion and on the `BacktestEngine` thread / `VeloStrategyBridge`.
+    pub async fn mount_strategy_with_gate(
         &self,
         strategy: MountedBacktestStrategy,
-        cancelled: Arc<AtomicBool>,
+        activation_gate: velod::bridge::MountActivationGate,
     ) -> Result<(), CommandError> {
         let active_handle = {
             let mut st = self.state.lock().await;
-            if cancelled.load(Ordering::Acquire) {
+            if activation_gate.is_cancelled() {
                 let _ = std::thread::Builder::new()
                     .name("velo-replay-cancel-drop".into())
                     .spawn(move || drop(strategy));
@@ -156,7 +156,7 @@ impl ReplayJobManager {
         };
         if let Some(handle) = active_handle {
             handle
-                .attach_strategy_with_cancel(strategy, cancelled)
+                .attach_strategy_with_gate(strategy, activation_gate)
                 .await?;
         }
         Ok(())

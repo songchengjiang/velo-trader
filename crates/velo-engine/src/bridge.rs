@@ -30,7 +30,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -321,6 +321,77 @@ pub struct ScheduledCommand {
     pub command: BufferedStrategyCommand,
 }
 
+/// 3-state atomic mount activation gate for deterministic backtest/replay handover attachment.
+///
+/// Eliminates any check-then-act gap between `BacktestControl::AttachStrategy` checking
+/// cancellation and the daemon timing out: a `Pending` bridge remains strictly inert for
+/// order dispatch and market stepping until the daemon explicitly commits it (`Pending -> Committed`).
+/// If the deadline expires first, the daemon transitions `Pending -> Cancelled`, and the bridge
+/// immediately freezes, discards any buffered/startup commands, and releases risk reservations
+/// even if subsequent replay frames run before `DetachStrategy` arrives.
+#[derive(Clone, Debug)]
+pub struct MountActivationGate {
+    state: Arc<AtomicU8>,
+}
+
+impl MountActivationGate {
+    pub const PENDING: u8 = 0;
+    pub const COMMITTED: u8 = 1;
+    pub const CANCELLED: u8 = 2;
+
+    /// Gate initialized directly to `Committed` (used by ordinary non-handover mounts).
+    #[must_use]
+    pub fn committed() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(Self::COMMITTED)),
+        }
+    }
+
+    /// Gate initialized to `Pending` (used by deadline-bounded handover replay mounts).
+    #[must_use]
+    pub fn pending() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(Self::PENDING)),
+        }
+    }
+
+    #[must_use]
+    pub fn is_committed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::COMMITTED
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    /// Atomically transitions `Pending -> Committed`. Returns `true` if committed.
+    pub fn try_commit(&self) -> bool {
+        matches!(
+            self.state.compare_exchange(
+                Self::PENDING,
+                Self::COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Ok(_) | Err(Self::COMMITTED)
+        )
+    }
+
+    /// Atomically transitions `Pending -> Cancelled`. Returns `true` if cancelled.
+    pub fn cancel(&self) -> bool {
+        matches!(
+            self.state.compare_exchange(
+                Self::PENDING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Ok(_) | Err(Self::CANCELLED)
+        )
+    }
+}
+
 /// Execution mode distinguishing Live (`LiveNode`) vs Backtest/Replay (`BacktestEngine`).
 pub enum BridgeMode {
     /// Asynchronous live/paper mode hosted inside `LiveNode`.
@@ -346,6 +417,8 @@ pub enum BridgeMode {
         faulted: bool,
         /// Whether this strategy has been frozen for handover (blocks Phase A flush & callbacks).
         frozen: bool,
+        /// 3-state mount activation gate (`Pending`/`Committed`/`Cancelled`).
+        activation_gate: MountActivationGate,
     },
 }
 
@@ -413,6 +486,29 @@ impl VeloStrategyBridge {
         risk_gate: RiskAdmissionGate,
         telemetry: BridgeTelemetry,
     ) -> Self {
+        Self::new_backtest_with_activation_gate(
+            strategy_id,
+            subscriptions,
+            handler,
+            latency_ms,
+            risk_gate,
+            telemetry,
+            MountActivationGate::committed(),
+        )
+    }
+
+    /// Creates a new deterministic backtest/replay `VeloStrategyBridge` with an explicit 3-state
+    /// [`MountActivationGate`].
+    #[must_use]
+    pub fn new_backtest_with_activation_gate(
+        strategy_id: StrategyId,
+        subscriptions: BridgeSubscriptions,
+        handler: Box<dyn BacktestStepHandler>,
+        latency_ms: u64,
+        risk_gate: RiskAdmissionGate,
+        telemetry: BridgeTelemetry,
+        activation_gate: MountActivationGate,
+    ) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(strategy_id),
             order_id_tag: None,
@@ -431,6 +527,7 @@ impl VeloStrategyBridge {
                 pending_command_rejections: Vec::new(),
                 faulted: false,
                 frozen: false,
+                activation_gate,
             },
             risk_gate,
             intent_db: None,
@@ -653,15 +750,67 @@ impl VeloStrategyBridge {
         }
     }
 
+    /// Checks whether this backtest bridge is committed and active.
+    ///
+    /// - `Committed`: returns `true`.
+    /// - `Pending`: remains strictly inert (returns `false`) without touching startup/buffered commands.
+    /// - `Cancelled`: immediately freezes the bridge, discards any buffered/startup commands,
+    ///   releases their `RiskAdmissionGate` reservations, and returns `false`.
+    fn is_backtest_activated(&mut self) -> bool {
+        let state = match &self.mode {
+            BridgeMode::Backtest {
+                activation_gate, ..
+            } => activation_gate.state.load(Ordering::Acquire),
+            BridgeMode::Live { .. } => return true,
+        };
+        match state {
+            MountActivationGate::COMMITTED => true,
+            MountActivationGate::CANCELLED => {
+                self.freeze_and_discard_buffered_for_handover();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Drains any startup commands emitted by the strategy's `on_start` once the bridge is committed.
+    fn drain_committed_startup_commands(&mut self) {
+        if !self.is_backtest_activated() {
+            return;
+        }
+        let startup_cmds = match &mut self.mode {
+            BridgeMode::Backtest {
+                handler,
+                faulted: false,
+                frozen: false,
+                ..
+            } => handler.take_startup_commands(),
+            _ => Vec::new(),
+        };
+        if !startup_cmds.is_empty() {
+            self.enqueue_backtest_output(
+                0,
+                BacktestStepOutput {
+                    commands: startup_cmds,
+                    faulted: None,
+                },
+            );
+        }
+    }
+
     /// Phase A helper for `BridgeMode::Backtest`: flushes every command in `next_frame_buffer`
     /// whose `eligible_ts_ns <= current_ts_ns` against frame `k`'s newly applied order book.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
+        if !self.is_backtest_activated() {
+            return;
+        }
         if matches!(
             &self.mode,
             BridgeMode::Backtest { faulted: true, .. } | BridgeMode::Backtest { frozen: true, .. }
         ) {
             return;
         }
+        self.drain_committed_startup_commands();
         let mut due = Vec::new();
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
@@ -799,6 +948,10 @@ impl VeloStrategyBridge {
             return;
         }
 
+        if !self.is_backtest_activated() {
+            return;
+        }
+
         let cache_rc = DataActorNative::cache_rc(self);
         let latency_ns = match &self.mode {
             BridgeMode::Backtest {
@@ -913,6 +1066,9 @@ impl VeloStrategyBridge {
     /// Runs any pending out-of-band controls (such as `strat set` or `strat cmd`) on a mounted
     /// backtest/replay strategy strictly between frames.
     pub fn poll_backtest_controls(&mut self, ts_ns: u64) {
+        if !self.is_backtest_activated() {
+            return;
+        }
         let cache_rc = self.core.cache_rc();
         let output = match &mut self.mode {
             BridgeMode::Backtest {
@@ -980,19 +1136,7 @@ impl DataActor for VeloStrategyBridge {
         for bar_type in self.subscriptions.bar_types.clone() {
             self.subscribe_bars(bar_type, None, None);
         }
-        let startup_cmds = match &mut self.mode {
-            BridgeMode::Backtest { handler, .. } => handler.take_startup_commands(),
-            BridgeMode::Live { .. } => Vec::new(),
-        };
-        if !startup_cmds.is_empty() {
-            self.enqueue_backtest_output(
-                0,
-                BacktestStepOutput {
-                    commands: startup_cmds,
-                    faulted: None,
-                },
-            );
-        }
+        self.drain_committed_startup_commands();
         Ok(())
     }
 
@@ -1063,6 +1207,9 @@ impl DataActor for VeloStrategyBridge {
                 if *faulted || *frozen {
                     return Ok(());
                 }
+                if !self.is_backtest_activated() {
+                    return Ok(());
+                }
                 // Phase A: flush prior-frame commands against frame k's newly applied book!
                 let ts_ns = deltas.ts_event.as_u64();
                 self.flush_backtest_next_frame_buffer(ts_ns);
@@ -1096,6 +1243,9 @@ impl DataActor for VeloStrategyBridge {
                 faulted, frozen, ..
             } => {
                 if *faulted || *frozen {
+                    return Ok(());
+                }
+                if !self.is_backtest_activated() {
                     return Ok(());
                 }
                 let ts_ns = quote.ts_event.as_u64();
@@ -1170,6 +1320,9 @@ impl DataActor for VeloStrategyBridge {
                 if !self.subscriptions.trades {
                     return Ok(());
                 }
+                if !self.is_backtest_activated() {
+                    return Ok(());
+                }
                 let ts_ns = tick.ts_event.as_u64();
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
@@ -1221,6 +1374,9 @@ impl DataActor for VeloStrategyBridge {
                 }
             }
             BridgeMode::Backtest { .. } => {
+                if !self.is_backtest_activated() {
+                    return Ok(());
+                }
                 let ts_ns = bar.ts_event.as_u64();
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
