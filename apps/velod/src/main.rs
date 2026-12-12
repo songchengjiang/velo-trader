@@ -189,7 +189,7 @@ fn resolve_ws_action_inflight(cli_value: Option<u16>) -> Result<usize, RunError>
 
 fn resolve_rate_limit(cli_value: Option<String>, env_var: &str) -> Result<String, RunError> {
     if let Some(value) = cli_value {
-        return Ok(value);
+        return validate_order_rate_limit(&value).map_err(RunError::InvalidConfig);
     }
     if let Ok(raw) = std::env::var(env_var)
         && !raw.trim().is_empty()
@@ -738,7 +738,7 @@ mod tests {
             validate_order_rate_limit(DEFAULT_ORDER_RATE_LIMIT).unwrap(),
             DEFAULT_ORDER_RATE_LIMIT
         );
-        // Preserve baseline acceptance of 60s/60m intervals whose summed duration is > 0.
+        // Canonicalize 60s/60m intervals whose summed duration is > 0.
         let args = Args::try_parse_from([
             "velod",
             "--environment",
@@ -749,8 +749,16 @@ mod tests {
             "100/00:60:00",
         ])
         .unwrap();
-        assert_eq!(args.max_order_submit_rate.as_deref(), Some("100/00:00:60"));
-        assert_eq!(args.max_order_modify_rate.as_deref(), Some("100/00:60:00"));
+        assert_eq!(args.max_order_submit_rate.as_deref(), Some("100/00:01:00"));
+        assert_eq!(args.max_order_modify_rate.as_deref(), Some("100/01:00:00"));
+        assert_eq!(
+            resolve_rate_limit(
+                Some("100/00:00:60".to_owned()),
+                "VELO_MAX_ORDER_SUBMIT_RATE"
+            )
+            .unwrap(),
+            "100/00:01:00"
+        );
     }
 
     #[test]

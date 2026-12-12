@@ -1575,3 +1575,179 @@ async fn failed_ipc_bind_does_not_create_empty_intent_db_or_bypass_legacy_guard(
     );
     assert!(!expected_db.exists());
 }
+
+#[test]
+fn paper_sim_startup_normalizes_and_enforces_60s_submit_rate_limit() {
+    let data_dir = TempDir::new().unwrap();
+    let ns = next_namespace("paper-rate-60s");
+    let _cleanup = DaemonCleanup::new(&ns, data_dir.path(), &[Environment::Paper]);
+
+    // 1. Exact reproduction path: `velo start --offline --max-order-submit-rate 100/00:00:60`
+    //    with `VELO_PAPER_SIM=1`, fresh `VELO_DATA_DIR`, and unique `VELO_IPC_NAMESPACE`.
+    let start_100 = velo_cmd(&ns, data_dir.path())
+        .env("VELO_PAPER_SIM", "1")
+        .args([
+            "start",
+            "--offline",
+            "--max-order-submit-rate",
+            "100/00:00:60",
+            "--max-order-modify-rate",
+            "100/00:60:00",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        start_100.status.success(),
+        "60s paper sim start failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&start_100.stdout),
+        String::from_utf8_lossy(&start_100.stderr)
+    );
+
+    let info = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
+    assert_eq!(info.max_order_submit_rate.as_deref(), Some("100/00:01:00"));
+    assert_eq!(info.max_order_modify_rate.as_deref(), Some("100/01:00:00"));
+
+    let status = run_velo(&ns, data_dir.path(), &["status"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_stdout.contains("Max Order Submit Rate") && status_stdout.contains("100/00:01:00"),
+        "expected canonical submit rate in `velo status`, got:\n{status_stdout}"
+    );
+    assert!(
+        status_stdout.contains("Max Order Modify Rate") && status_stdout.contains("100/01:00:00"),
+        "expected canonical modify rate in `velo status`, got:\n{status_stdout}"
+    );
+
+    // 2. Equivalent rate limits (`100/00:01:00` and `100/00:00:60`) converge idempotently on the
+    //    running daemon without false conflict errors.
+    for equiv_args in [
+        [
+            "start",
+            "--offline",
+            "--max-order-submit-rate",
+            "100/00:01:00",
+            "--max-order-modify-rate",
+            "100/01:00:00",
+        ],
+        [
+            "start",
+            "--offline",
+            "--max-order-submit-rate",
+            "100/00:00:60",
+            "--max-order-modify-rate",
+            "100/00:60:00",
+        ],
+    ] {
+        let repeat = velo_cmd(&ns, data_dir.path())
+            .env("VELO_PAPER_SIM", "1")
+            .args(equiv_args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            repeat.status.success(),
+            "equivalent rate start {:?} failed:\nstdout={}\nstderr={}",
+            equiv_args,
+            String::from_utf8_lossy(&repeat.stdout),
+            String::from_utf8_lossy(&repeat.stderr)
+        );
+        assert_eq!(
+            query_daemon_info_blocking(Environment::Paper, &ns)
+                .unwrap()
+                .pid,
+            info.pid
+        );
+    }
+
+    // Genuine mismatch must still be rejected cleanly.
+    let conflict = velo_cmd(&ns, data_dir.path())
+        .env("VELO_PAPER_SIM", "1")
+        .args([
+            "start",
+            "--offline",
+            "--max-order-submit-rate",
+            "200/00:00:60",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("running=100/00:01:00, requested=200/00:01:00"),
+        "expected canonical conflict diagnostic, got:\n{conflict_stderr}"
+    );
+
+    let stop_100 = run_velo(&ns, data_dir.path(), &["stop"]);
+    assert!(
+        stop_100.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_100.stderr)
+    );
+    assert!(query_daemon_info_blocking(Environment::Paper, &ns).is_none());
+
+    // 3. Prove the 60-second order submit window is actually enforced by the running paper daemon
+    //    when configured with non-canonical `1/00:00:60`.
+    let start_1 = velo_cmd(&ns, data_dir.path())
+        .env("VELO_PAPER_SIM", "1")
+        .args([
+            "start",
+            "--offline",
+            "--max-order-submit-rate",
+            "1/00:00:60",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        start_1.status.success(),
+        "1/00:00:60 paper sim start failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&start_1.stdout),
+        String::from_utf8_lossy(&start_1.stderr)
+    );
+    let info_1 = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
+    assert_eq!(info_1.max_order_submit_rate.as_deref(), Some("1/00:01:00"));
+
+    let first_order = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--instrument", "btc", "limit", "buy", "0.01", "at", "48000"],
+    );
+    assert!(
+        first_order.status.success(),
+        "first order within 1/00:01:00 window must succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&first_order.stdout),
+        String::from_utf8_lossy(&first_order.stderr)
+    );
+
+    let second_order = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--instrument", "btc", "limit", "buy", "0.01", "at", "48010"],
+    );
+    assert!(
+        !second_order.status.success(),
+        "second order within 60s window must be denied:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&second_order.stdout),
+        String::from_utf8_lossy(&second_order.stderr)
+    );
+    let second_stderr = String::from_utf8_lossy(&second_order.stderr);
+    assert!(
+        second_stderr.contains("order_denied") && second_stderr.contains("1/00:01:00"),
+        "expected rate-limit denial citing canonical 1/00:01:00, got:\n{second_stderr}"
+    );
+
+    let stop_1 = run_velo(&ns, data_dir.path(), &["stop"]);
+    assert!(
+        stop_1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_1.stderr)
+    );
+    assert!(query_daemon_info_blocking(Environment::Paper, &ns).is_none());
+}

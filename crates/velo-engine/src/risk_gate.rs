@@ -184,9 +184,9 @@ struct OrderSubmitRateLimiter {
 
 impl OrderSubmitRateLimiter {
     fn new(spec: &str) -> Result<Self, String> {
-        let (limit, window) = parse_order_rate_limit(spec)?;
+        let (limit, window, canonical) = velo_command::protocol::parse_order_rate_limit(spec)?;
         Ok(Self {
-            spec: spec.trim().to_owned(),
+            spec: canonical,
             limit,
             window,
             timestamps: VecDeque::with_capacity(limit.min(4096)),
@@ -221,55 +221,14 @@ impl OrderSubmitRateLimiter {
     }
 }
 
-/// Parses a Nautilus-format rate limit string (`<limit>/<HH:MM:SS>`) into `(limit, window)`.
+/// Parses a Nautilus-format rate limit string (`<limit>/<HH:MM:SS>`) into `(limit, window)`
+/// using the shared `velo_command::protocol::parse_order_rate_limit` parser.
 ///
 /// # Errors
 ///
-/// Returns an error string if the format, count, or duration is invalid.
+/// Returns an error string if the format, count, or duration is invalid or overflows.
 pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration), String> {
-    let trimmed = input.trim();
-    let Some((limit_str, interval_str)) = trimmed.split_once('/') else {
-        return Err(format!(
-            "Invalid rate limit {trimmed:?}: expected `<limit>/<HH:MM:SS>`, e.g. `100/00:00:01`"
-        ));
-    };
-    let limit = limit_str
-        .parse::<usize>()
-        .ok()
-        .filter(|&v| v > 0)
-        .ok_or_else(|| {
-            format!("Invalid rate limit count in {trimmed:?}: expected positive integer")
-        })?;
-    let parts: Vec<&str> = interval_str.split(':').collect();
-    if parts.len() != 3 {
-        return Err(format!(
-            "Invalid rate limit interval in {trimmed:?}: expected `HH:MM:SS`, e.g. `00:00:01`"
-        ));
-    }
-    let hours: u64 = parts[0]
-        .parse()
-        .map_err(|_| format!("Invalid hours in rate limit {trimmed:?}"))?;
-    let mins: u64 = parts[1]
-        .parse()
-        .map_err(|_| format!("Invalid minutes in rate limit {trimmed:?}"))?;
-    let secs: u64 = parts[2]
-        .parse()
-        .map_err(|_| format!("Invalid seconds in rate limit {trimmed:?}"))?;
-    if mins >= 60 || secs >= 60 {
-        return Err(format!(
-            "Invalid minutes/seconds in rate limit {trimmed:?}: expected 00..59"
-        ));
-    }
-    let total_secs = hours
-        .saturating_mul(3600)
-        .saturating_add(mins.saturating_mul(60))
-        .saturating_add(secs);
-    if total_secs == 0 {
-        return Err(format!(
-            "Invalid rate limit interval in {trimmed:?}: duration must be > 00:00:00"
-        ));
-    }
-    Ok((limit, Duration::from_secs(total_secs)))
+    velo_command::protocol::parse_order_rate_limit(input).map(|(limit, window, _)| (limit, window))
 }
 
 impl RiskAdmissionGate {
@@ -1213,6 +1172,64 @@ mod tests {
         limiter
             .try_acquire(2, t0 + Duration::from_millis(1_015))
             .unwrap();
+    }
+
+    #[test]
+    fn rate_limiter_accepts_canonicalizes_and_enforces_60s_and_60m_windows() {
+        assert_eq!(
+            parse_order_rate_limit("100/00:00:60").unwrap(),
+            (100, Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_order_rate_limit("100/00:60:00").unwrap(),
+            (100, Duration::from_secs(3_600))
+        );
+        assert_eq!(
+            parse_order_rate_limit("100/00:01:00").unwrap(),
+            (100, Duration::from_secs(60))
+        );
+
+        let mut limiter = OrderSubmitRateLimiter::new("2/00:00:60").unwrap();
+        assert_eq!(limiter.spec, "2/00:01:00");
+        assert_eq!(limiter.window, Duration::from_secs(60));
+        let t0 = Instant::now();
+        limiter.try_acquire(2, t0).unwrap();
+
+        let denied = limiter
+            .try_acquire(1, t0 + Duration::from_secs(59))
+            .expect_err("3rd leg within 60s window must be denied");
+        assert_eq!(denied.code, "order_denied");
+        assert!(
+            denied.message.contains("2/00:01:00"),
+            "expected canonical rate spec in error message, got: {}",
+            denied.message
+        );
+
+        // At t0 + 60s the full 60-second window has elapsed and quota recovers.
+        limiter
+            .try_acquire(2, t0 + Duration::from_secs(60))
+            .unwrap();
+
+        for bad in [
+            "bogus",
+            "0/00:00:01",
+            "100/00:00:00",
+            "100/00:01",
+            "100/00:00:01:00",
+            "-1/00:00:01",
+            "+100/00:00:01",
+            "100/5124095:34:34",
+            "100/18446744073709551615:00:00",
+        ] {
+            assert!(
+                parse_order_rate_limit(bad).is_err(),
+                "expected risk_gate parse_order_rate_limit to reject {bad:?}"
+            );
+            assert!(
+                OrderSubmitRateLimiter::new(bad).is_err(),
+                "expected OrderSubmitRateLimiter::new to reject {bad:?}"
+            );
+        }
     }
 
     #[test]

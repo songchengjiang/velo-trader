@@ -86,51 +86,7 @@ impl Drop for CancelBatchSubscription {
     }
 }
 
-/// Default Nautilus `RiskEngine` order submit / modify rate limit (`limit/HH:MM:SS`).
-pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
-
-/// Validates a Nautilus `RiskEngine` rate limit string formatted as `<limit>/<HH:MM:SS>`.
-///
-/// # Errors
-///
-/// Returns a descriptive error string if the rate limit syntax or values are invalid.
-pub fn validate_order_rate_limit(input: &str) -> Result<String, String> {
-    let trimmed = input.trim();
-    let invalid = || {
-        format!(
-            "Invalid rate limit '{trimmed}' (expected <limit>/<HH:MM:SS> with positive limit and interval, e.g. {DEFAULT_ORDER_RATE_LIMIT})"
-        )
-    };
-    let (limit_str, interval) = trimmed.split_once('/').ok_or_else(invalid)?;
-    let limit = limit_str.parse::<usize>().map_err(|_| invalid())?;
-    if limit == 0 {
-        return Err(invalid());
-    }
-    let mut parts = interval.split(':');
-    let hours = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-    let minutes = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-    let seconds = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
-    let interval_secs = hours
-        .checked_mul(3_600)
-        .and_then(|h| minutes.checked_mul(60).and_then(|m| h.checked_add(m)))
-        .and_then(|hm| hm.checked_add(seconds))
-        .filter(|&total| total > 0)
-        .ok_or_else(invalid)?;
-    let _ = interval_secs;
-    Ok(trimmed.to_owned())
-}
+pub use velo_command::protocol::{DEFAULT_ORDER_RATE_LIMIT, validate_order_rate_limit};
 
 /// Configuration for building a [`LiveNodeHost`].
 #[derive(Clone, Debug)]
