@@ -1967,6 +1967,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
         RunningService::start_with_stdout(|stdout| lines_with_pause(stdout, Some(paused)));
     let endpoint = Endpoint::with_namespace(Environment::Paper, &service.namespace).unwrap();
     let target = "x".repeat(4_000);
+    let expected_error = format!("Unsupported query target {target:?} in paper");
     let request = Request {
         expression: format!("query {target}"),
         instrument: Some("BTC".into()),
@@ -1974,15 +1975,15 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
     };
 
     timeout(WAIT, async {
-        // The reader pauses after process_ready, leaving over 2 MiB of JSON destined for the pipe.
+        // The reader pauses after process_ready, leaving over 2 MiB of error JSON destined for the pipe.
         for _ in 0..512 {
             let mut stream = ipc::connect(&endpoint).await.unwrap();
             write_frame(&mut stream, &request).await.unwrap();
             let reply: Value = read_frame(&mut stream).await.unwrap().unwrap();
-            assert_eq!(reply["simulated"], true);
+            assert_eq!(reply["error"]["code"], "unsupported_query");
             assert_eq!(
-                reply["result"]["command"]["action"]["target"].as_str(),
-                Some(target.as_str())
+                reply["error"]["message"].as_str(),
+                Some(expected_error.as_str())
             );
         }
 
