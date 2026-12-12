@@ -1,0 +1,1806 @@
+//! Unified headless parallel parameter optimizer (`velo backtest opt` / `velo bt opt`).
+//!
+//! Spawns a bounded pool of sibling `velo-runner run` processes without linking V8,
+//! `deno_core`, `velo-ts-runtime`, or `parquet`/`arrow` into `velo-cli`.
+//! Enforces deterministic grid expansion (`rust_decimal::Decimal`), strict two-phase
+//! holdout isolation, per-trial fault isolation, deterministic stable ranking, and
+//! zero-orphan Ctrl+C cancellation across Windows and Unix.
+
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    error::Error,
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+    },
+    thread,
+    time::Duration,
+};
+
+use clap::{Args, Parser, ValueEnum, error::ErrorKind};
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use serde::{Deserialize, Serialize};
+use velo_command::{protocol::BacktestSummary, strategy::StrategyStatus};
+
+const DEFAULT_BALANCE_USDC: &str = "10000";
+const DEFAULT_MAX_TRIALS: usize = 1000;
+const DEFAULT_RETURN_BUCKET_MS: u64 = 3_600_000;
+const DEFAULT_TOP: usize = 5;
+const SHARPE_BASIS: &str = "24x7_365d_simple_bucket_returns";
+const CANCEL_EXIT_CODE: i32 = 130;
+
+static OPT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptMetric {
+    #[default]
+    #[value(name = "net_pnl")]
+    NetPnl,
+    #[value(name = "return_pct")]
+    ReturnPct,
+    #[value(name = "sharpe")]
+    Sharpe,
+    #[value(name = "calmar")]
+    Calmar,
+    #[value(name = "max_drawdown")]
+    MaxDrawdown,
+}
+
+impl OptMetric {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NetPnl => "net_pnl",
+            Self::ReturnPct => "return_pct",
+            Self::Sharpe => "sharpe",
+            Self::Calmar => "calmar",
+            Self::MaxDrawdown => "max_drawdown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct SharedBacktestArgs {
+    /// Path to historical L2 Parquet dataset.
+    #[arg(long, value_name = "PATH")]
+    pub parquet: PathBuf,
+
+    /// Inclusive start timestamp in Unix milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub from: Option<u64>,
+
+    /// Exclusive end timestamp in Unix milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub to: Option<u64>,
+
+    /// Starting USDC balance (default 10000).
+    #[arg(long, default_value = DEFAULT_BALANCE_USDC, value_parser = positive_decimal, value_name = "USDC")]
+    pub balance: Decimal,
+
+    /// Simulated submission latency in milliseconds (default 0).
+    #[arg(long = "latency-ms", default_value_t = 0, value_name = "MS")]
+    pub latency_ms: u64,
+
+    /// Optional instrument symbol check against the dataset (e.g. BTC).
+    #[arg(long, value_name = "SYM")]
+    pub symbol: Option<String>,
+
+    /// Optional directory containing custom `@velo/indicators/*` `.ts` modules.
+    #[arg(long, value_name = "DIR")]
+    pub indicators: Option<PathBuf>,
+
+    /// Optional per-order opening notional cap in USDC.
+    #[arg(long = "max-order-notional", value_parser = positive_decimal, value_name = "DECIMAL")]
+    pub max_order_notional: Option<Decimal>,
+
+    /// Optional per-market gross opening exposure cap in USDC.
+    #[arg(long = "max-market-exposure", value_parser = positive_decimal, value_name = "DECIMAL")]
+    pub max_market_exposure: Option<Decimal>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "velo backtest opt",
+    version,
+    about = "Run a bounded parallel parameter optimization over historical L2 Parquet data via velo-runner"
+)]
+pub struct OptArgs {
+    #[command(flatten)]
+    pub shared: SharedBacktestArgs,
+
+    /// Strategy TypeScript file to optimize (single strategy file required).
+    #[arg(long = "strategy", required = true, value_name = "FILE")]
+    pub strategies: Vec<PathBuf>,
+
+    /// Parameter search specification (`KEY=VALUE`, `KEY=V1,V2,...`, or `KEY=START..END:STEP`; repeatable).
+    #[arg(long = "param", required = true, value_name = "KEY=SPEC")]
+    pub params: Vec<String>,
+
+    /// Maximum allowed grid size before refusing to spawn (default 1000).
+    #[arg(long = "max-trials", default_value_t = DEFAULT_MAX_TRIALS, value_parser = positive_usize, value_name = "N")]
+    pub max_trials: usize,
+
+    /// Optional chronological split ratios `TRAIN/VAL` or `TRAIN/VAL/HOLDOUT` summing to 100 (e.g. `60/20/20`).
+    #[arg(long, value_name = "TRAIN/VAL[/HOLDOUT]")]
+    pub split: Option<String>,
+
+    /// Ranking metric for selection (default `net_pnl`).
+    #[arg(long, value_enum, default_value_t = OptMetric::NetPnl)]
+    pub metric: OptMetric,
+
+    /// Periodic return bucket size in milliseconds for Sharpe statistics (default 3600000 = 1h).
+    #[arg(long = "return-bucket-ms", default_value_t = DEFAULT_RETURN_BUCKET_MS, value_parser = positive_u64, value_name = "MS")]
+    pub return_bucket_ms: u64,
+
+    /// Maximum concurrent `velo-runner` worker processes (default min(CPUs, 4)).
+    #[arg(long, value_parser = positive_usize, value_name = "N")]
+    pub jobs: Option<usize>,
+
+    /// Number of top-ranked trials to evaluate on holdout and display prominently (default 5).
+    #[arg(long, default_value_t = DEFAULT_TOP, value_parser = positive_usize, value_name = "K")]
+    pub top: usize,
+
+    /// Emit deterministic structured JSON report to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
+    parse_exact_decimal(input)
+        .ok()
+        .filter(|amount| *amount > Decimal::ZERO)
+        .ok_or("Enter a positive decimal amount")
+}
+
+fn positive_u64(input: &str) -> Result<u64, &'static str> {
+    input
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or("Enter a positive integer")
+}
+
+fn positive_usize(input: &str) -> Result<usize, &'static str> {
+    input
+        .parse::<usize>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or("Enter a positive integer")
+}
+
+fn default_jobs() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2)
+}
+
+fn norm_decimal(d: Decimal) -> Decimal {
+    if d.is_zero() {
+        Decimal::ZERO
+    } else {
+        d.normalize()
+    }
+}
+
+fn parse_exact_decimal(text: &str) -> Result<Decimal, String> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Err("Decimal value cannot be empty".to_owned());
+    }
+    let mut i = 0;
+    if bytes[0] == b'-' {
+        i = 1;
+        if i >= bytes.len() {
+            return Err(format!("Invalid decimal {text:?}"));
+        }
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return Err(format!("Invalid decimal {text:?}"));
+    }
+    if i < bytes.len() {
+        if bytes[i] != b'.' {
+            return Err(format!("Invalid decimal {text:?}"));
+        }
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start || i != bytes.len() {
+            return Err(format!("Invalid decimal {text:?}"));
+        }
+    }
+    Decimal::from_str_exact(text)
+        .map(norm_decimal)
+        .map_err(|err| format!("Invalid decimal {text:?}: {err}"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TimeWindow {
+    pub from_ms: u64,
+    pub to_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SplitWindows {
+    pub train: TimeWindow,
+    pub validate: Option<TimeWindow>,
+    pub holdout: Option<TimeWindow>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SplitRatios {
+    Two(u64, u64),
+    Three(u64, u64, u64),
+}
+
+fn parse_split_ratios(spec: &str) -> Result<SplitRatios, String> {
+    let parts: Vec<&str> = spec.split('/').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(format!(
+            "Invalid --split {spec:?}: expected TRAIN/VAL or TRAIN/VAL/HOLDOUT (e.g. 70/30 or 60/20/20)"
+        ));
+    }
+    let mut weights = Vec::with_capacity(parts.len());
+    let mut sum = 0u64;
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "Invalid --split {spec:?}: weights must be positive integers"
+            ));
+        }
+        let weight = part
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid --split {spec:?}: weight overflow"))?;
+        if weight == 0 {
+            return Err(format!(
+                "Invalid --split {spec:?}: every split weight must be greater than 0"
+            ));
+        }
+        sum = sum
+            .checked_add(weight)
+            .ok_or_else(|| format!("Invalid --split {spec:?}: weight sum overflow"))?;
+        weights.push(weight);
+    }
+    if sum != 100 {
+        return Err(format!(
+            "Invalid --split {spec:?}: weights must sum to 100 (got {sum})"
+        ));
+    }
+    match weights.as_slice() {
+        [train, val] => Ok(SplitRatios::Two(*train, *val)),
+        [train, val, holdout] => Ok(SplitRatios::Three(*train, *val, *holdout)),
+        _ => unreachable!(),
+    }
+}
+
+pub fn resolve_windows(
+    from: Option<u64>,
+    to: Option<u64>,
+    split: Option<&str>,
+) -> Result<SplitWindows, String> {
+    match split {
+        Some(spec) => {
+            let ratios = parse_split_ratios(spec)?;
+            let (Some(from_ms), Some(to_ms)) = (from, to) else {
+                return Err(
+                    "--split requires both --from and --to timestamps in milliseconds".to_owned(),
+                );
+            };
+            if from_ms >= to_ms {
+                return Err(format!(
+                    "--from ({from_ms}) must be strictly less than --to ({to_ms}) when using --split"
+                ));
+            }
+            let total_span = u128::from(to_ms - from_ms);
+            match ratios {
+                SplitRatios::Two(w_train, _w_val) => {
+                    let t1 = from_ms + ((total_span * u128::from(w_train)) / 100) as u64;
+                    if !(from_ms < t1 && t1 < to_ms) {
+                        return Err(format!(
+                            "Range [{from_ms}, {to_ms}) is too narrow for --split {spec} to produce non-empty train and validate windows"
+                        ));
+                    }
+                    Ok(SplitWindows {
+                        train: TimeWindow { from_ms, to_ms: t1 },
+                        validate: Some(TimeWindow { from_ms: t1, to_ms }),
+                        holdout: None,
+                    })
+                }
+                SplitRatios::Three(w_train, w_val, _w_holdout) => {
+                    let t1 = from_ms + ((total_span * u128::from(w_train)) / 100) as u64;
+                    let t2 = from_ms + ((total_span * u128::from(w_train + w_val)) / 100) as u64;
+                    if !(from_ms < t1 && t1 < t2 && t2 < to_ms) {
+                        return Err(format!(
+                            "Range [{from_ms}, {to_ms}) is too narrow for --split {spec} to produce non-empty train, validate, and holdout windows"
+                        ));
+                    }
+                    Ok(SplitWindows {
+                        train: TimeWindow { from_ms, to_ms: t1 },
+                        validate: Some(TimeWindow {
+                            from_ms: t1,
+                            to_ms: t2,
+                        }),
+                        holdout: Some(TimeWindow { from_ms: t2, to_ms }),
+                    })
+                }
+            }
+        }
+        None => {
+            let (Some(from_ms), Some(to_ms)) = (from, to) else {
+                return Err(
+                    "Both --from and --to timestamps in milliseconds are required".to_owned(),
+                );
+            };
+            if to_ms < from_ms {
+                return Err(format!(
+                    "End timestamp `--to` ({to_ms}) must be at or after `--from` ({from_ms})"
+                ));
+            }
+            Ok(SplitWindows {
+                train: TimeWindow { from_ms, to_ms },
+                validate: None,
+                holdout: None,
+            })
+        }
+    }
+}
+
+fn expand_single_param_spec(
+    key: &str,
+    spec: &str,
+    max_trials: usize,
+) -> Result<Vec<String>, String> {
+    if spec.is_empty() {
+        return Err(format!(
+            "Invalid --param '{key}=': value specification cannot be empty"
+        ));
+    }
+    if spec.contains(',') {
+        let mut items = Vec::new();
+        for item in spec.split(',') {
+            if item.is_empty() {
+                return Err(format!(
+                    "Invalid --param '{key}={spec}': enum list contains an empty item"
+                ));
+            }
+            items.push(item.to_owned());
+            if items.len() > max_trials {
+                return Err(format!(
+                    "Parameter '{key}' has more than --max-trials ({max_trials}) values"
+                ));
+            }
+        }
+        return Ok(items);
+    }
+    if let Some((start_str, rest)) = spec.split_once("..") {
+        if rest.contains("..") {
+            return Err(format!(
+                "Invalid range --param '{key}={spec}': expected START..END:STEP"
+            ));
+        }
+        let Some((end_str, step_str)) = rest.split_once(':') else {
+            return Err(format!(
+                "Invalid range --param '{key}={spec}': expected START..END:STEP"
+            ));
+        };
+        if step_str.contains(':') {
+            return Err(format!(
+                "Invalid range --param '{key}={spec}': expected START..END:STEP"
+            ));
+        }
+        let start = parse_exact_decimal(start_str)
+            .map_err(|err| format!("Invalid range start for '{key}': {err}"))?;
+        let end = parse_exact_decimal(end_str)
+            .map_err(|err| format!("Invalid range end for '{key}': {err}"))?;
+        let step = parse_exact_decimal(step_str)
+            .map_err(|err| format!("Invalid range step for '{key}': {err}"))?;
+        if step <= Decimal::ZERO {
+            return Err(format!(
+                "Invalid range for '{key}': step must be positive (got {step})"
+            ));
+        }
+        if start > end {
+            return Err(format!(
+                "Invalid range for '{key}': start ({start}) must be <= end ({end})"
+            ));
+        }
+        let mut values = Vec::new();
+        let mut idx: u64 = 0;
+        loop {
+            let offset = step
+                .checked_mul(Decimal::from(idx))
+                .ok_or_else(|| format!("Range arithmetic overflow for parameter '{key}'"))?;
+            let current = start
+                .checked_add(offset)
+                .ok_or_else(|| format!("Range arithmetic overflow for parameter '{key}'"))?;
+            if current > end {
+                break;
+            }
+            values.push(norm_decimal(current).to_string());
+            if values.len() > max_trials {
+                return Err(format!(
+                    "Parameter grid for '{key}' exceeds --max-trials ({max_trials})"
+                ));
+            }
+            idx = idx
+                .checked_add(1)
+                .ok_or_else(|| format!("Range index overflow for parameter '{key}'"))?;
+        }
+        return Ok(values);
+    }
+    Ok(vec![spec.to_owned()])
+}
+
+pub fn expand_param_grid(
+    entries: &[String],
+    max_trials: usize,
+) -> Result<Vec<BTreeMap<String, String>>, String> {
+    if entries.is_empty() {
+        return Err("At least one --param KEY=SPEC argument is required".to_owned());
+    }
+    if max_trials == 0 {
+        return Err("--max-trials must be at least 1".to_owned());
+    }
+    let mut axes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        let Some((key, spec)) = entry.split_once('=') else {
+            return Err(format!("Invalid --param {entry:?}: expected KEY=SPEC"));
+        };
+        if key.is_empty() {
+            return Err(format!(
+                "Invalid --param {entry:?}: parameter key cannot be empty"
+            ));
+        }
+        if axes.contains_key(key) {
+            return Err(format!("Duplicate --param key '{key}'"));
+        }
+        let values = expand_single_param_spec(key, spec, max_trials)?;
+        axes.insert(key.to_owned(), values);
+    }
+
+    let mut total_trials: usize = 1;
+    for (key, values) in &axes {
+        total_trials = total_trials.checked_mul(values.len()).ok_or_else(|| {
+            format!(
+                "Parameter grid size overflows while adding '{key}' (exceeds --max-trials {max_trials})"
+            )
+        })?;
+        if total_trials > max_trials {
+            return Err(format!(
+                "Parameter grid has {total_trials} trials, exceeding --max-trials ({max_trials})"
+            ));
+        }
+    }
+
+    let keys: Vec<String> = axes.keys().cloned().collect();
+    let mut grid = vec![BTreeMap::new()];
+    for key in keys {
+        let values = &axes[&key];
+        let mut next = Vec::with_capacity(grid.len() * values.len());
+        for existing in &grid {
+            for val in values {
+                let mut combo = existing.clone();
+                combo.insert(key.clone(), val.clone());
+                next.push(combo);
+            }
+        }
+        grid = next;
+    }
+    Ok(grid)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct RunnerReturnStats {
+    bucket_ms: u64,
+    sample_count: u64,
+    mean_return: Option<f64>,
+    std_dev: Option<f64>,
+    annualization_periods_per_year: f64,
+    sharpe: Option<f64>,
+    #[serde(default)]
+    sharpe_unavailable_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RunnerJsonOutput {
+    status: String,
+    summary: BacktestSummary,
+    #[serde(default)]
+    strategies: Vec<StrategyStatus>,
+    #[serde(default)]
+    return_stats: Option<RunnerReturnStats>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowMetrics {
+    pub net_pnl: Decimal,
+    pub return_pct: Decimal,
+    pub fees: Decimal,
+    pub max_drawdown: Decimal,
+    pub max_drawdown_pct: Decimal,
+    pub trades: u64,
+    pub frames: u64,
+    pub sample_count: u64,
+    pub sharpe: Option<f64>,
+    pub sharpe_unavailable_reason: Option<String>,
+    pub calmar: Option<f64>,
+}
+
+fn metrics_from_runner(
+    summary: &BacktestSummary,
+    return_stats: Option<&RunnerReturnStats>,
+    fallback_balance: Decimal,
+) -> WindowMetrics {
+    let initial_balance = summary
+        .initial_balance
+        .map(|m| m.as_decimal())
+        .unwrap_or(fallback_balance);
+    let net_pnl = match (summary.final_equity, summary.initial_balance) {
+        (Some(eq), Some(init)) => norm_decimal(eq.as_decimal() - init.as_decimal()),
+        _ => norm_decimal(summary.realized_pnl + summary.unrealized_pnl - summary.total_fees),
+    };
+    let return_pct = if initial_balance > Decimal::ZERO {
+        norm_decimal((net_pnl / initial_balance) * Decimal::from(100))
+    } else {
+        Decimal::ZERO
+    };
+    let fees = norm_decimal(summary.total_fees);
+    let max_drawdown = norm_decimal(summary.max_drawdown);
+    let max_drawdown_pct = if initial_balance > Decimal::ZERO {
+        norm_decimal((max_drawdown / initial_balance) * Decimal::from(100))
+    } else {
+        Decimal::ZERO
+    };
+    let calmar = if max_drawdown > Decimal::ZERO && max_drawdown_pct > Decimal::ZERO {
+        (return_pct / max_drawdown_pct)
+            .to_f64()
+            .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    let sample_count = return_stats.map_or(0, |r| r.sample_count);
+    let sharpe = return_stats
+        .and_then(|r| r.sharpe)
+        .filter(|v| v.is_finite());
+    let sharpe_unavailable_reason = if sharpe.is_some() {
+        None
+    } else {
+        return_stats.and_then(|r| r.sharpe_unavailable_reason.clone())
+    };
+    WindowMetrics {
+        net_pnl,
+        return_pct,
+        fees,
+        max_drawdown,
+        max_drawdown_pct,
+        trades: summary.fill_count,
+        frames: summary.frames,
+        sample_count,
+        sharpe,
+        sharpe_unavailable_reason,
+        calmar,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrialReport {
+    pub rank: usize,
+    pub trial_id: usize,
+    pub params: BTreeMap<String, String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub train: Option<WindowMetrics>,
+    pub validate: Option<WindowMetrics>,
+    pub holdout: Option<WindowMetrics>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharpeMethodology {
+    pub bucket_ms: u64,
+    pub annualization_periods_per_year: f64,
+    pub basis: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OptReport {
+    pub status: String,
+    pub strategy: String,
+    pub parquet: String,
+    pub metric: String,
+    pub selection_window: String,
+    pub jobs: usize,
+    pub top: usize,
+    pub total_trials: usize,
+    pub completed_trials: usize,
+    pub failed_trials: usize,
+    pub windows: SplitWindows,
+    pub sharpe_methodology: SharpeMethodology,
+    pub trials: Vec<TrialReport>,
+    pub top_trials: Vec<TrialReport>,
+}
+
+fn cmp_opt_f64_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
+    let norm = |opt: Option<f64>| {
+        opt.filter(|v| v.is_finite())
+            .map(|v| if v == 0.0 { 0.0 } else { v })
+    };
+    match (norm(a), norm(b)) {
+        (Some(av), Some(bv)) => bv.total_cmp(&av),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+pub fn compare_trials(
+    a: &TrialReport,
+    b: &TrialReport,
+    metric: OptMetric,
+    use_validate: bool,
+) -> Ordering {
+    let a_ok = a.status == "completed";
+    let b_ok = b.status == "completed";
+    match (a_ok, b_ok) {
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        (false, false) => return a.params.cmp(&b.params),
+        (true, true) => {}
+    }
+
+    let sel_a = if use_validate {
+        a.validate.as_ref()
+    } else {
+        a.train.as_ref()
+    };
+    let sel_b = if use_validate {
+        b.validate.as_ref()
+    } else {
+        b.train.as_ref()
+    };
+    let (Some(ma), Some(mb)) = (sel_a, sel_b) else {
+        return a.params.cmp(&b.params);
+    };
+
+    let primary = match metric {
+        OptMetric::NetPnl => mb.net_pnl.cmp(&ma.net_pnl),
+        OptMetric::ReturnPct => mb.return_pct.cmp(&ma.return_pct),
+        OptMetric::MaxDrawdown => ma.max_drawdown.cmp(&mb.max_drawdown),
+        OptMetric::Sharpe => cmp_opt_f64_desc(ma.sharpe, mb.sharpe),
+        OptMetric::Calmar => cmp_opt_f64_desc(ma.calmar, mb.calmar),
+    };
+
+    primary
+        .then_with(|| mb.net_pnl.cmp(&ma.net_pnl))
+        .then_with(|| ma.max_drawdown.cmp(&mb.max_drawdown))
+        .then_with(|| a.params.cmp(&b.params))
+}
+
+pub fn rank_trials(trials: &mut [TrialReport], metric: OptMetric, use_validate: bool) {
+    trials.sort_by(|a, b| compare_trials(a, b, metric, use_validate));
+    for (idx, trial) in trials.iter_mut().enumerate() {
+        trial.rank = idx + 1;
+    }
+}
+
+#[cfg(windows)]
+mod platform_cancel {
+    use std::{io, os::windows::io::AsRawHandle, process::Child, ptr, sync::atomic::Ordering};
+
+    use windows_sys::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::{
+                Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
+                JobObjects::{
+                    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                    SetInformationJobObject, TerminateJobObject,
+                },
+            },
+        },
+        core::BOOL,
+    };
+
+    use super::OPT_CANCELLED;
+
+    unsafe extern "system" fn handle_ctrl_c(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_C_EVENT {
+            OPT_CANCELLED.store(true, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+
+    pub struct CancelGuard {
+        installed: bool,
+    }
+
+    impl CancelGuard {
+        pub fn install() -> io::Result<Self> {
+            OPT_CANCELLED.store(false, Ordering::SeqCst);
+            // SAFETY: `handle_ctrl_c` matches `PHANDLER_ROUTINE` and only performs an atomic store.
+            let installed = unsafe { SetConsoleCtrlHandler(Some(handle_ctrl_c), 1) } != 0;
+            Ok(Self { installed })
+        }
+    }
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if self.installed {
+                // SAFETY: Removes the exact handler installed by `CancelGuard::install`.
+                unsafe { SetConsoleCtrlHandler(Some(handle_ctrl_c), 0) };
+            }
+            OPT_CANCELLED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub struct ChildPoolJob {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Win32 Job Object kernel handles are safe to share across threads.
+    unsafe impl Send for ChildPoolJob {}
+    unsafe impl Sync for ChildPoolJob {}
+
+    impl ChildPoolJob {
+        pub fn new() -> Option<Self> {
+            // SAFETY: Creates an anonymous private Win32 Job Object.
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: POD struct safe to zero-initialize.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `handle` is a valid job handle and `info` matches the expected struct size.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `handle` is an owned non-null handle.
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(Self { handle })
+        }
+
+        pub fn assign(&self, child: &Child) {
+            // SAFETY: `self.handle` is a valid job handle and `child.as_raw_handle()` is live.
+            let _ = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) };
+        }
+
+        pub fn terminate_all(&self) {
+            // SAFETY: `self.handle` is a valid job handle.
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+
+    impl Drop for ChildPoolJob {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` is an owned non-null handle.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod platform_cancel {
+    use std::{
+        io,
+        mem::{self, MaybeUninit},
+        process::Child,
+        ptr,
+        sync::atomic::Ordering,
+    };
+
+    use super::OPT_CANCELLED;
+
+    extern "C" fn handle_sigint(_: libc::c_int) {
+        OPT_CANCELLED.store(true, Ordering::SeqCst);
+    }
+
+    pub struct CancelGuard {
+        prev: Option<libc::sigaction>,
+    }
+
+    impl CancelGuard {
+        pub fn install() -> io::Result<Self> {
+            OPT_CANCELLED.store(false, Ordering::SeqCst);
+            let mut prev = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: Querying current `SIGINT` disposition.
+            if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), prev.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `sigaction` succeeded and initialized `prev`.
+            let prev = unsafe { prev.assume_init() };
+            if (prev.sa_flags & libc::SA_SIGINFO) == 0 && prev.sa_sigaction == libc::SIG_IGN {
+                return Ok(Self { prev: None });
+            }
+
+            // SAFETY: Zero-initializing `libc::sigaction` is valid across Unix targets.
+            let mut action: libc::sigaction = unsafe { mem::zeroed() };
+            // SAFETY: `action.sa_mask` points to valid `sigset_t` storage.
+            if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            action.sa_flags = libc::SA_RESTART;
+            action.sa_sigaction = handle_sigint as *const () as libc::sighandler_t;
+            // SAFETY: `action` is fully initialized and `handle_sigint` is async-signal-safe.
+            if unsafe { libc::sigaction(libc::SIGINT, &action, ptr::null_mut()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { prev: Some(prev) })
+        }
+    }
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = &self.prev {
+                // SAFETY: Restores the exact `sigaction` captured during `install`.
+                unsafe { libc::sigaction(libc::SIGINT, prev, ptr::null_mut()) };
+            }
+            OPT_CANCELLED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub struct ChildPoolJob;
+
+    impl ChildPoolJob {
+        pub fn new() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn assign(&self, _child: &Child) {}
+
+        pub fn terminate_all(&self) {}
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod platform_cancel {
+    use std::{io, process::Child, sync::atomic::Ordering};
+
+    use super::OPT_CANCELLED;
+
+    pub struct CancelGuard;
+
+    impl CancelGuard {
+        pub fn install() -> io::Result<Self> {
+            OPT_CANCELLED.store(false, Ordering::SeqCst);
+            Ok(Self)
+        }
+    }
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            OPT_CANCELLED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub struct ChildPoolJob;
+
+    impl ChildPoolJob {
+        pub fn new() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn assign(&self, _child: &Child) {}
+
+        pub fn terminate_all(&self) {}
+    }
+}
+
+struct RunnerSpec {
+    runner_bin: PathBuf,
+    strategy: PathBuf,
+    shared: SharedBacktestArgs,
+    return_bucket_ms: u64,
+}
+
+fn spawn_and_collect_window(
+    spec: &RunnerSpec,
+    window: TimeWindow,
+    params: &BTreeMap<String, String>,
+    job: Option<&platform_cancel::ChildPoolJob>,
+) -> Result<WindowMetrics, String> {
+    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+        return Err("cancelled".to_owned());
+    }
+
+    let mut cmd = Command::new(&spec.runner_bin);
+    cmd.arg("run")
+        .arg("--parquet")
+        .arg(&spec.shared.parquet)
+        .arg("--from")
+        .arg(window.from_ms.to_string())
+        .arg("--to")
+        .arg(window.to_ms.to_string())
+        .arg("--balance")
+        .arg(spec.shared.balance.to_string())
+        .arg("--latency-ms")
+        .arg(spec.shared.latency_ms.to_string())
+        .arg("--strategy")
+        .arg(&spec.strategy)
+        .arg("--return-bucket-ms")
+        .arg(spec.return_bucket_ms.to_string())
+        .arg("--json");
+
+    if let Some(symbol) = &spec.shared.symbol {
+        cmd.arg("--symbol").arg(symbol);
+    }
+    if let Some(indicators) = &spec.shared.indicators {
+        cmd.arg("--indicators").arg(indicators);
+    }
+    if let Some(cap) = spec.shared.max_order_notional {
+        cmd.arg("--max-order-notional").arg(cap.to_string());
+    }
+    if let Some(cap) = spec.shared.max_market_exposure {
+        cmd.arg("--max-market-exposure").arg(cap.to_string());
+    }
+    for (key, value) in params {
+        cmd.arg("--param").arg(format!("{key}={value}"));
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to spawn {}: {err}", spec.runner_bin.display()))?;
+    if let Some(pool_job) = job {
+        pool_job.assign(&child);
+    }
+
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture velo-runner stdout".to_owned())?;
+    let mut child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture velo-runner stderr".to_owned())?;
+
+    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_stdout = Arc::clone(&wake_pair);
+
+    let (status, stdout_bytes, stderr_bytes, was_cancelled) = thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = child_stdout.read_to_end(&mut buf);
+            let (lock, cv) = &*wake_stdout;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cv.notify_all();
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = child_stderr.read_to_end(&mut buf);
+            buf
+        });
+
+        let mut cancelled = false;
+        let wait_status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {}
+                Err(err) => break Err(format!("Failed waiting for velo-runner: {err}")),
+            }
+            if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+                cancelled = true;
+                let _ = child.kill();
+                break child
+                    .wait()
+                    .map_err(|err| format!("Failed reaping cancelled velo-runner: {err}"));
+            }
+            let (lock, cv) = &*wake_pair;
+            if let Ok(done) = lock.lock()
+                && !*done
+            {
+                let _ = cv.wait_timeout(done, Duration::from_millis(25));
+            }
+        };
+
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+        (wait_status, stdout_bytes, stderr_bytes, cancelled)
+    });
+
+    if was_cancelled || OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+        return Err("cancelled".to_owned());
+    }
+
+    let status = status?;
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    let parsed = serde_json::from_slice::<RunnerJsonOutput>(&stdout_bytes);
+
+    match (status.success(), parsed) {
+        (true, Ok(payload)) if payload.status == "completed" => Ok(metrics_from_runner(
+            &payload.summary,
+            payload.return_stats.as_ref(),
+            spec.shared.balance,
+        )),
+        (_, Ok(payload)) => {
+            let fault_msg = payload
+                .strategies
+                .iter()
+                .find_map(|s| s.last_error.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let detail = match (fault_msg, stderr_text.is_empty()) {
+                (Some(fault), true) => fault.to_owned(),
+                (Some(fault), false) if stderr_text.contains(fault) => stderr_text,
+                (Some(fault), false) => format!("{fault} ({stderr_text})"),
+                (None, false) => stderr_text,
+                (None, true) => format!("velo-runner failed with status {status}"),
+            };
+            Err(detail)
+        }
+        (_, Err(parse_err)) => {
+            if !stderr_text.is_empty() {
+                Err(stderr_text)
+            } else {
+                Err(format!(
+                    "velo-runner exited with status {status} and invalid JSON output: {parse_err}"
+                ))
+            }
+        }
+    }
+}
+
+fn run_phase1_pool(
+    spec: &RunnerSpec,
+    grid: &[BTreeMap<String, String>],
+    windows: &SplitWindows,
+    jobs: usize,
+    pool_job: Option<&platform_cancel::ChildPoolJob>,
+) -> Vec<TrialReport> {
+    let total = grid.len();
+    let results: Vec<Mutex<Option<TrialReport>>> = (0..total).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = jobs.min(total).max(1);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let next_idx = &next_idx;
+            let results = &results;
+            scope.spawn(move || {
+                loop {
+                    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let params = &grid[idx];
+                    let train_res = spawn_and_collect_window(spec, windows.train, params, pool_job);
+                    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let report = match train_res {
+                        Ok(train_metrics) => {
+                            if let Some(val_win) = windows.validate {
+                                match spawn_and_collect_window(spec, val_win, params, pool_job) {
+                                    Ok(val_metrics) => TrialReport {
+                                        rank: 0,
+                                        trial_id: idx + 1,
+                                        params: params.clone(),
+                                        status: "completed".to_owned(),
+                                        error: None,
+                                        train: Some(train_metrics),
+                                        validate: Some(val_metrics),
+                                        holdout: None,
+                                    },
+                                    Err(err) => TrialReport {
+                                        rank: 0,
+                                        trial_id: idx + 1,
+                                        params: params.clone(),
+                                        status: "failed".to_owned(),
+                                        error: Some(format!("validate window failed: {err}")),
+                                        train: Some(train_metrics),
+                                        validate: None,
+                                        holdout: None,
+                                    },
+                                }
+                            } else {
+                                TrialReport {
+                                    rank: 0,
+                                    trial_id: idx + 1,
+                                    params: params.clone(),
+                                    status: "completed".to_owned(),
+                                    error: None,
+                                    train: Some(train_metrics),
+                                    validate: None,
+                                    holdout: None,
+                                }
+                            }
+                        }
+                        Err(err) => TrialReport {
+                            rank: 0,
+                            trial_id: idx + 1,
+                            params: params.clone(),
+                            status: "failed".to_owned(),
+                            error: Some(err),
+                            train: None,
+                            validate: None,
+                            holdout: None,
+                        },
+                    };
+                    *results[idx].lock().unwrap() = Some(report);
+                }
+            });
+        }
+    });
+
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.into_inner().unwrap().unwrap_or_else(|| TrialReport {
+                rank: 0,
+                trial_id: idx + 1,
+                params: grid[idx].clone(),
+                status: "failed".to_owned(),
+                error: Some("cancelled".to_owned()),
+                train: None,
+                validate: None,
+                holdout: None,
+            })
+        })
+        .collect()
+}
+
+fn run_phase2_holdout_pool(
+    spec: &RunnerSpec,
+    trials: &mut [TrialReport],
+    top_indices: &[usize],
+    holdout_window: TimeWindow,
+    jobs: usize,
+    pool_job: Option<&platform_cancel::ChildPoolJob>,
+) {
+    if top_indices.is_empty() {
+        return;
+    }
+    let count = top_indices.len();
+    let params_list: Vec<BTreeMap<String, String>> = top_indices
+        .iter()
+        .map(|&idx| trials[idx].params.clone())
+        .collect();
+    let outcomes: Vec<Mutex<Option<Result<WindowMetrics, String>>>> =
+        (0..count).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = jobs.min(count).max(1);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let next_idx = &next_idx;
+            let outcomes = &outcomes;
+            let params_list = &params_list;
+            scope.spawn(move || {
+                loop {
+                    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let pos = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                    if pos >= count {
+                        break;
+                    }
+                    let res =
+                        spawn_and_collect_window(spec, holdout_window, &params_list[pos], pool_job);
+                    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    *outcomes[pos].lock().unwrap() = Some(res);
+                }
+            });
+        }
+    });
+
+    for (pos, &trial_idx) in top_indices.iter().enumerate() {
+        if let Some(outcome) = outcomes[pos].lock().unwrap().take() {
+            match outcome {
+                Ok(metrics) => {
+                    trials[trial_idx].holdout = Some(metrics);
+                }
+                Err(err) => {
+                    trials[trial_idx].error = Some(format!("holdout window failed: {err}"));
+                }
+            }
+        }
+    }
+}
+
+fn format_params_inline(params: &BTreeMap<String, String>) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fmt_opt_f64(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |v| format!("{v:.4}"))
+}
+
+fn write_human_report(report: &OptReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "Parameter Optimization Summary ({})", report.status)?;
+    writeln!(out, "  {:<24} {}", "Strategy", report.strategy)?;
+    writeln!(out, "  {:<24} {}", "Parquet", report.parquet)?;
+    writeln!(
+        out,
+        "  {:<24} {} (selection window: {})",
+        "Metric", report.metric, report.selection_window
+    )?;
+    writeln!(
+        out,
+        "  {:<24} total={} completed={} failed={} jobs={}",
+        "Trials", report.total_trials, report.completed_trials, report.failed_trials, report.jobs
+    )?;
+    writeln!(
+        out,
+        "  {:<24} [{} .. {})",
+        "Train Window (ms)", report.windows.train.from_ms, report.windows.train.to_ms
+    )?;
+    if let Some(v) = report.windows.validate {
+        writeln!(
+            out,
+            "  {:<24} [{} .. {})",
+            "Validate Window (ms)", v.from_ms, v.to_ms
+        )?;
+    }
+    if let Some(h) = report.windows.holdout {
+        writeln!(
+            out,
+            "  {:<24} [{} .. {}) (top {} evaluated after selection)",
+            "Holdout Window (ms)",
+            h.from_ms,
+            h.to_ms,
+            report.top_trials.len()
+        )?;
+    }
+
+    let use_validate = report.windows.validate.is_some();
+    let has_holdout = report.windows.holdout.is_some();
+
+    if !report.top_trials.is_empty() {
+        writeln!(
+            out,
+            "\nTop Trials (ranked by {} on {})",
+            report.metric, report.selection_window
+        )?;
+        if has_holdout {
+            writeln!(
+                out,
+                "  {:>4}  {:<28} {:>12} {:>9} {:>10} {:>8} {:>8} {:>6} | {:>12} {:>9} {:>8}",
+                "Rank",
+                "Params",
+                "Sel PnL",
+                "Sel Ret%",
+                "Sel MaxDD",
+                "Sel Shp",
+                "Sel Cal",
+                "Trades",
+                "Hold PnL",
+                "Hold Ret%",
+                "Hold Shp"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "  {:>4}  {:<28} {:>12} {:>9} {:>10} {:>8} {:>8} {:>6}",
+                "Rank",
+                "Params",
+                "Sel PnL",
+                "Sel Ret%",
+                "Sel MaxDD",
+                "Sel Shp",
+                "Sel Cal",
+                "Trades"
+            )?;
+        }
+        for trial in &report.top_trials {
+            let sel = if use_validate {
+                trial.validate.as_ref()
+            } else {
+                trial.train.as_ref()
+            };
+            let params_str = format_params_inline(&trial.params);
+            if let Some(m) = sel {
+                if has_holdout {
+                    let (h_pnl, h_ret, h_shp) = match trial.holdout.as_ref() {
+                        Some(hm) => (
+                            hm.net_pnl.to_string(),
+                            format!("{:.2}%", hm.return_pct),
+                            fmt_opt_f64(hm.sharpe),
+                        ),
+                        None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+                    };
+                    writeln!(
+                        out,
+                        "  {:>4}  {:<28} {:>12} {:>8.2}% {:>10} {:>8} {:>8} {:>6} | {:>12} {:>9} {:>8}",
+                        trial.rank,
+                        params_str,
+                        m.net_pnl,
+                        m.return_pct,
+                        m.max_drawdown,
+                        fmt_opt_f64(m.sharpe),
+                        fmt_opt_f64(m.calmar),
+                        m.trades,
+                        h_pnl,
+                        h_ret,
+                        h_shp
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "  {:>4}  {:<28} {:>12} {:>8.2}% {:>10} {:>8} {:>8} {:>6}",
+                        trial.rank,
+                        params_str,
+                        m.net_pnl,
+                        m.return_pct,
+                        m.max_drawdown,
+                        fmt_opt_f64(m.sharpe),
+                        fmt_opt_f64(m.calmar),
+                        m.trades
+                    )?;
+                }
+            }
+        }
+    }
+
+    if report.failed_trials > 0 {
+        writeln!(out, "\nFailed Trials ({})", report.failed_trials)?;
+        for trial in report.trials.iter().filter(|t| t.status != "completed") {
+            writeln!(
+                out,
+                "  #{:<3} [{}] {}",
+                trial.trial_id,
+                format_params_inline(&trial.params),
+                trial.error.as_deref().unwrap_or("failed")
+            )?;
+        }
+    }
+
+    writeln!(
+        out,
+        "\nSharpe methodology: bucket_ms={}, annualization_periods_per_year={:.2}, basis={}",
+        report.sharpe_methodology.bucket_ms,
+        report.sharpe_methodology.annualization_periods_per_year,
+        report.sharpe_methodology.basis
+    )?;
+    out.flush()
+}
+
+pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> {
+    let mut argv = vec![OsString::from("velo backtest opt")];
+    argv.extend(args);
+    let parsed = match OptArgs::try_parse_from(argv) {
+        Ok(args) => args,
+        Err(err) => {
+            let kind = err.kind();
+            let _ = err.print();
+            return Ok(
+                if matches!(kind, ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                    0
+                } else {
+                    2
+                },
+            );
+        }
+    };
+
+    if parsed.strategies.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "`velo backtest opt` requires a single --strategy file; multiple --strategy arguments were provided",
+        )
+        .into());
+    }
+    let strategy = parsed.strategies[0].clone();
+    if !strategy.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Strategy file not found: {}", strategy.display()),
+        )
+        .into());
+    }
+    if !parsed.shared.parquet.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Input Parquet file not found: {}",
+                parsed.shared.parquet.display()
+            ),
+        )
+        .into());
+    }
+
+    let windows = resolve_windows(
+        parsed.shared.from,
+        parsed.shared.to,
+        parsed.split.as_deref(),
+    )
+    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+
+    let grid = expand_param_grid(&parsed.params, parsed.max_trials)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+
+    let runner_bin = crate::resolve_velo_runner()?;
+    let jobs = parsed.jobs.unwrap_or_else(default_jobs);
+
+    let _cancel_guard = platform_cancel::CancelGuard::install()?;
+    let pool_job = platform_cancel::ChildPoolJob::new();
+
+    let spec = RunnerSpec {
+        runner_bin,
+        strategy: strategy.clone(),
+        shared: parsed.shared.clone(),
+        return_bucket_ms: parsed.return_bucket_ms,
+    };
+
+    // Phase 1: Evaluate all parameter combinations on train (and validate if configured).
+    // Holdout is strictly never executed or inspected during Phase 1 selection.
+    let mut trials = run_phase1_pool(&spec, &grid, &windows, jobs, pool_job.as_ref());
+
+    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+        if let Some(ref job) = pool_job {
+            job.terminate_all();
+        }
+        eprintln!("velo: optimization cancelled by user");
+        return Ok(CANCEL_EXIT_CODE);
+    }
+
+    let use_validate = windows.validate.is_some();
+    rank_trials(&mut trials, parsed.metric, use_validate);
+
+    // Phase 2: Evaluate ONLY the top min(top, completed_trials) trials once on holdout.
+    // Ranking from Phase 1 is finalized and never re-sorted by holdout.
+    let top_indices: Vec<usize> = trials
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.status == "completed")
+        .take(parsed.top)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if let Some(holdout_window) = windows.holdout {
+        run_phase2_holdout_pool(
+            &spec,
+            &mut trials,
+            &top_indices,
+            holdout_window,
+            jobs,
+            pool_job.as_ref(),
+        );
+    }
+
+    if OPT_CANCELLED.load(AtomicOrdering::Acquire) {
+        if let Some(ref job) = pool_job {
+            job.terminate_all();
+        }
+        eprintln!("velo: optimization cancelled by user");
+        return Ok(CANCEL_EXIT_CODE);
+    }
+
+    let completed_trials = trials.iter().filter(|t| t.status == "completed").count();
+    let failed_trials = trials.len() - completed_trials;
+    let top_trials: Vec<TrialReport> = top_indices
+        .into_iter()
+        .map(|idx| trials[idx].clone())
+        .collect();
+
+    let status = if completed_trials > 0 {
+        "completed"
+    } else {
+        "failed"
+    };
+
+    let report = OptReport {
+        status: status.to_owned(),
+        strategy: strategy.display().to_string(),
+        parquet: parsed.shared.parquet.display().to_string(),
+        metric: parsed.metric.as_str().to_owned(),
+        selection_window: if use_validate { "validate" } else { "full" }.to_owned(),
+        jobs,
+        top: parsed.top,
+        total_trials: trials.len(),
+        completed_trials,
+        failed_trials,
+        windows,
+        sharpe_methodology: SharpeMethodology {
+            bucket_ms: parsed.return_bucket_ms,
+            annualization_periods_per_year: (365.0 * 86_400_000.0)
+                / (parsed.return_bucket_ms as f64),
+            basis: SHARPE_BASIS.to_owned(),
+        },
+        trials,
+        top_trials,
+    };
+
+    if parsed.json {
+        let encoded = serde_json::to_string_pretty(&report)?;
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{encoded}")?;
+        stdout.flush()?;
+    } else {
+        write_human_report(&report)?;
+    }
+
+    Ok(if completed_trials > 0 { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_metrics(
+        net_pnl: &str,
+        return_pct: &str,
+        max_drawdown: &str,
+        sharpe: Option<f64>,
+        calmar: Option<f64>,
+    ) -> WindowMetrics {
+        WindowMetrics {
+            net_pnl: Decimal::from_str_exact(net_pnl).unwrap(),
+            return_pct: Decimal::from_str_exact(return_pct).unwrap(),
+            fees: Decimal::ZERO,
+            max_drawdown: Decimal::from_str_exact(max_drawdown).unwrap(),
+            max_drawdown_pct: Decimal::ZERO,
+            trades: 1,
+            frames: 10,
+            sample_count: 2,
+            sharpe,
+            sharpe_unavailable_reason: None,
+            calmar,
+        }
+    }
+
+    fn mk_trial(
+        trial_id: usize,
+        params: &[(&str, &str)],
+        status: &str,
+        train: Option<WindowMetrics>,
+        validate: Option<WindowMetrics>,
+    ) -> TrialReport {
+        TrialReport {
+            rank: 0,
+            trial_id,
+            params: params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            status: status.to_owned(),
+            error: (status != "completed").then(|| "fault".to_owned()),
+            train,
+            validate,
+            holdout: None,
+        }
+    }
+
+    #[test]
+    fn exact_decimal_range_expansion_has_zero_float_drift() {
+        let grid = expand_param_grid(&["spread=0.01..0.05:0.01".to_owned()], 100).unwrap();
+        let vals: Vec<&str> = grid.iter().map(|m| m["spread"].as_str()).collect();
+        assert_eq!(vals, vec!["0.01", "0.02", "0.03", "0.04", "0.05"]);
+
+        let grid_int = expand_param_grid(&["fast=5..30:5".to_owned()], 100).unwrap();
+        let vals_int: Vec<&str> = grid_int.iter().map(|m| m["fast"].as_str()).collect();
+        assert_eq!(vals_int, vec!["5", "10", "15", "20", "25", "30"]);
+
+        let grid_neg = expand_param_grid(&["bias=-0.02..0.02:0.02".to_owned()], 100).unwrap();
+        let vals_neg: Vec<&str> = grid_neg.iter().map(|m| m["bias"].as_str()).collect();
+        assert_eq!(vals_neg, vec!["-0.02", "0", "0.02"]);
+    }
+
+    #[test]
+    fn grid_cartesian_product_is_lexicographical_by_param_name() {
+        let grid = expand_param_grid(
+            &[
+                "z_mode=fast,slow".to_owned(),
+                "a_fast=5..10:5".to_owned(),
+                "m_fixed=20".to_owned(),
+            ],
+            100,
+        )
+        .unwrap();
+        assert_eq!(grid.len(), 4);
+        let tuples: Vec<(&str, &str, &str)> = grid
+            .iter()
+            .map(|m| {
+                (
+                    m["a_fast"].as_str(),
+                    m["m_fixed"].as_str(),
+                    m["z_mode"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tuples,
+            vec![
+                ("5", "20", "fast"),
+                ("5", "20", "slow"),
+                ("10", "20", "fast"),
+                ("10", "20", "slow"),
+            ]
+        );
+    }
+
+    #[test]
+    fn grid_expansion_rejects_malformed_duplicate_step_zero_and_max_trials() {
+        assert!(expand_param_grid(&[], 10).is_err());
+        assert!(expand_param_grid(&["bad_no_eq".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["=5".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1,,2".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1,".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1..5".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1..5:0".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1..5:-1".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=10..5:1".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1".to_owned(), "a=2".to_owned()], 10).is_err());
+        assert!(expand_param_grid(&["a=1..5:1".to_owned(), "b=1..5:1".to_owned()], 20).is_err());
+        // Huge range should fail cleanly against max_trials without OOM
+        assert!(expand_param_grid(&["a=0..1000000:0.0001".to_owned()], 50).is_err());
+    }
+
+    #[test]
+    fn split_parsing_and_disjoint_window_partitioning() {
+        let w3 = resolve_windows(Some(1000), Some(2000), Some("60/20/20")).unwrap();
+        assert_eq!(
+            w3.train,
+            TimeWindow {
+                from_ms: 1000,
+                to_ms: 1600
+            }
+        );
+        assert_eq!(
+            w3.validate,
+            Some(TimeWindow {
+                from_ms: 1600,
+                to_ms: 1800
+            })
+        );
+        assert_eq!(
+            w3.holdout,
+            Some(TimeWindow {
+                from_ms: 1800,
+                to_ms: 2000
+            })
+        );
+
+        let w2 = resolve_windows(Some(1000), Some(2000), Some("70/30")).unwrap();
+        assert_eq!(
+            w2.train,
+            TimeWindow {
+                from_ms: 1000,
+                to_ms: 1700
+            }
+        );
+        assert_eq!(
+            w2.validate,
+            Some(TimeWindow {
+                from_ms: 1700,
+                to_ms: 2000
+            })
+        );
+        assert_eq!(w2.holdout, None);
+
+        // Missing from/to or invalid bounds
+        assert!(resolve_windows(None, Some(2000), Some("70/30")).is_err());
+        assert!(resolve_windows(Some(1000), None, Some("70/30")).is_err());
+        assert!(resolve_windows(Some(2000), Some(2000), Some("70/30")).is_err());
+        assert!(resolve_windows(Some(2000), Some(1000), Some("70/30")).is_err());
+        // Narrow range cannot produce 3 non-empty intervals
+        assert!(resolve_windows(Some(1000), Some(1002), Some("60/20/20")).is_err());
+        // Invalid weights
+        assert!(resolve_windows(Some(1000), Some(2000), Some("50/40")).is_err());
+        assert!(resolve_windows(Some(1000), Some(2000), Some("100/0")).is_err());
+        assert!(resolve_windows(Some(1000), Some(2000), Some("25/25/25/25")).is_err());
+        assert!(resolve_windows(Some(1000), Some(2000), Some("abc/def")).is_err());
+    }
+
+    #[test]
+    fn ranking_and_deterministic_tie_breakers_across_all_metrics() {
+        // Sharpe ranking: Some(score) > None; tie-breakers net_pnl desc -> max_dd asc -> params asc
+        let mut trials = vec![
+            mk_trial(1, &[("k", "b")], "failed", None, None),
+            mk_trial(
+                2,
+                &[("k", "c")],
+                "completed",
+                Some(mk_metrics("50", "5", "10", None, None)),
+                None,
+            ),
+            mk_trial(
+                3,
+                &[("k", "d")],
+                "completed",
+                Some(mk_metrics("100", "10", "20", Some(1.5), Some(0.5))),
+                None,
+            ),
+            mk_trial(
+                4,
+                &[("k", "a")],
+                "completed",
+                Some(mk_metrics("100", "10", "10", Some(1.5), Some(1.0))),
+                None,
+            ),
+            mk_trial(
+                5,
+                &[("k", "e")],
+                "completed",
+                Some(mk_metrics("20", "2", "5", Some(2.0), Some(0.4))),
+                None,
+            ),
+        ];
+
+        rank_trials(&mut trials, OptMetric::Sharpe, false);
+        let ids: Vec<usize> = trials.iter().map(|t| t.trial_id).collect();
+        // #5 (sharpe 2.0) -> #4 (sharpe 1.5, pnl 100, dd 10) -> #3 (sharpe 1.5, pnl 100, dd 20)
+        // -> #2 (sharpe None) -> #1 (failed)
+        assert_eq!(ids, vec![5, 4, 3, 2, 1]);
+        assert_eq!(trials[0].rank, 1);
+        assert_eq!(trials[4].rank, 5);
+
+        // MaxDrawdown: ascending (lower drawdown better), failed last
+        rank_trials(&mut trials, OptMetric::MaxDrawdown, false);
+        let ids_dd: Vec<usize> = trials.iter().map(|t| t.trial_id).collect();
+        // dd=5 (#5), dd=10 pnl=100 (#4), dd=10 pnl=50 (#2), dd=20 (#3), failed (#1)
+        assert_eq!(ids_dd, vec![5, 4, 2, 3, 1]);
+
+        // Calmar: Some desc > None, failed last
+        rank_trials(&mut trials, OptMetric::Calmar, false);
+        let ids_cal: Vec<usize> = trials.iter().map(|t| t.trial_id).collect();
+        // calmar=1.0 (#4), 0.5 (#3), 0.4 (#5), None (#2), failed (#1)
+        assert_eq!(ids_cal, vec![4, 3, 5, 2, 1]);
+
+        // ReturnPct & NetPnl: desc, tie-break dd asc -> params asc
+        let mut tie_trials = vec![
+            mk_trial(
+                1,
+                &[("k", "b")],
+                "completed",
+                Some(mk_metrics("100", "10", "5", None, None)),
+                None,
+            ),
+            mk_trial(
+                2,
+                &[("k", "a")],
+                "completed",
+                Some(mk_metrics("100", "10", "5", None, None)),
+                None,
+            ),
+        ];
+        rank_trials(&mut tie_trials, OptMetric::NetPnl, false);
+        assert_eq!(tie_trials[0].params["k"], "a");
+        assert_eq!(tie_trials[1].params["k"], "b");
+
+        rank_trials(&mut tie_trials, OptMetric::ReturnPct, false);
+        assert_eq!(tie_trials[0].params["k"], "a");
+        assert_eq!(tie_trials[1].params["k"], "b");
+    }
+}

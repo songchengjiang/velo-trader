@@ -1,6 +1,7 @@
 mod aliases;
 mod daemon;
 mod indicators;
+mod opt;
 mod output;
 mod strategy_watch;
 
@@ -117,15 +118,19 @@ fn try_backtest_passthrough(
             let status = backtest_runner::run(&runner, args)?;
             Ok(Some(child_exit_code(status)))
         }
+        Some(sub) if sub == "opt" => {
+            let code = opt::run(args)?;
+            Ok(Some(code))
+        }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
-                "Run a stateless headless parallel backtest via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n\nRun `velo backtest run --help` for full option details."
+                "Run a stateless headless backtest or parallel parameter optimization via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n\nRun `velo backtest run --help` or `velo backtest opt --help` for full option details."
             );
             Ok(Some(0))
         }
         _ => {
             eprintln!(
-                "velo: interactive backtest mode has been removed; use `velo backtest run ...` (or `velo bt run ...`). Run `velo backtest run --help` for options."
+                "velo: interactive backtest mode has been removed; use `velo backtest run ...` or `velo backtest opt ...` (or `velo bt run ...` / `velo bt opt ...`). Run `velo backtest --help` for options."
             );
             Ok(Some(1))
         }
@@ -502,7 +507,7 @@ mod backtest_runner {
     }
 }
 
-fn resolve_velo_runner() -> io::Result<PathBuf> {
+pub(crate) fn resolve_velo_runner() -> io::Result<PathBuf> {
     if let Some(explicit) = env::var_os("VELO_RUNNER").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         if path.is_file() {
