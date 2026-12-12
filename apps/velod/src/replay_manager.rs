@@ -139,6 +139,20 @@ impl ReplayJobManager {
         Ok(())
     }
 
+    /// Returns `true` when `strategy_id` is currently waiting in the pre-mount queue (not yet
+    /// attached to a running `BacktestEngine`, so custom commands must remain read-only).
+    pub async fn is_pre_mounted(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) -> bool {
+        self.state
+            .lock()
+            .await
+            .pre_mounted
+            .iter()
+            .any(|s| s.strategy_id == strategy_id)
+    }
+
     /// Triggers out-of-band strategy control processing (`strat set` / `strat cmd`) for a
     /// replay strategy, whether pre-mounted or attached to an active/paused replay engine.
     pub async fn poll_strategy_controls(
@@ -160,13 +174,16 @@ impl ReplayJobManager {
                 std::thread::Builder::new()
                     .name("velo-replay-premount-ctrl".into())
                     .spawn(move || {
-                        if let velod::backtest_host::MountedHandler::Ready { handler, .. } =
-                            &mut strat.handler
-                        {
-                            let empty_cache = nautilus_common::cache::Cache::default();
-                            let _ = handler.poll_controls(&empty_cache);
-                        }
-                        let _ = done_tx.send(strat);
+                        let out =
+                            if let velod::backtest_host::MountedHandler::Ready { handler, .. } =
+                                &mut strat.handler
+                            {
+                                let empty_cache = nautilus_common::cache::Cache::default();
+                                handler.poll_controls(&empty_cache, 0)
+                            } else {
+                                velod::bridge::BacktestStepOutput::default()
+                            };
+                        let _ = done_tx.send((strat, out));
                     })
                     .map_err(|err| {
                         CommandError::new(
@@ -174,10 +191,22 @@ impl ReplayJobManager {
                             format!("Failed to spawn replay control thread: {err}"),
                         )
                     })?;
-                if let Ok(strat) = done_rx.await {
-                    let pos = idx.min(st.pre_mounted.len());
-                    st.pre_mounted.insert(pos, strat);
+                let (strat, out) = done_rx.await.map_err(|_| {
+                    CommandError::new(
+                        "strategy_control_failed",
+                        "Replay pre-mount control thread exited unexpectedly",
+                    )
+                })?;
+                if let Some(faulted) = out.faulted {
+                    // Drop the faulted pre-mounted strategy on a non-Tokio thread instead of
+                    // leaving a dead handler in `pre_mounted`.
+                    let _ = std::thread::Builder::new()
+                        .name("velo-replay-premount-drop".into())
+                        .spawn(move || drop(strat));
+                    return Err(CommandError::new("strategy_control_failed", faulted));
                 }
+                let pos = idx.min(st.pre_mounted.len());
+                st.pre_mounted.insert(pos, strat);
                 return Ok(());
             }
             st.active.clone()
@@ -188,7 +217,10 @@ impl ReplayJobManager {
                 return handle.poll_strategy_controls(strategy_id).await;
             }
         }
-        Ok(())
+        Err(CommandError::new(
+            "replay_not_active",
+            "Replay engine is not active; strategy cannot process controls",
+        ))
     }
 
     /// Cancels all open orders belonging to `strategy_id` in replay mode (zero if pre-mounted).

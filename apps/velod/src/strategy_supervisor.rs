@@ -238,8 +238,34 @@ struct RunRegistry {
     finished: VecDeque<u128>,
     pending_replay_starts: BTreeMap<u128, PendingReplayStart>,
     instrument_epochs: BTreeMap<InstrumentId, u64>,
+    active_handovers: HashSet<String>,
     last_started: u128,
     closing: bool,
+}
+
+struct HandoverGuard {
+    runs: Rc<Mutex<RunRegistry>>,
+    run_id: String,
+}
+
+impl HandoverGuard {
+    fn new(runs: Rc<Mutex<RunRegistry>>, run_id: String) -> Self {
+        Self { runs, run_id }
+    }
+}
+
+impl Drop for HandoverGuard {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = self.runs.try_lock() {
+            runs.active_handovers.remove(&self.run_id);
+        } else {
+            let runs = Rc::clone(&self.runs);
+            let run_id = self.run_id.clone();
+            tokio::task::spawn_local(async move {
+                runs.lock().await.active_handovers.remove(&run_id);
+            });
+        }
+    }
 }
 
 impl RunRegistry {
@@ -327,18 +353,27 @@ enum Control {
 }
 
 type ControlReply = oneshot::Sender<Result<StrategyStatus, CommandError>>;
+type SharedReply<T> = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<T, CommandError>>>>>;
+
+fn send_shared_reply<T>(slot: &SharedReply<T>, value: Result<T, CommandError>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(value);
+    }
+}
 
 enum ReplayHostControl {
     UpdateParams {
         updates: BTreeMap<String, Value>,
         expected_version: Option<u64>,
-        reply: ControlReply,
+        reply: SharedReply<StrategyStatus>,
     },
     InvokeCommand {
         command: String,
         args: BTreeMap<String, Value>,
         allow_trades: bool,
-        reply: oneshot::Sender<Result<StrategyCommandExecution, CommandError>>,
+        reply: SharedReply<StrategyCommandExecution>,
     },
 }
 
@@ -717,7 +752,7 @@ impl VeloStrategySupervisor {
         explicit_instrument: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyHandoverResult, CommandError> {
-        // Step 1: Resolve source strategy uniquely.
+        // Step 1: Resolve source strategy uniquely and guard against concurrent handovers.
         let (
             from_run_id,
             from_instrument_id,
@@ -726,8 +761,9 @@ impl VeloStrategySupervisor {
             from_workdir,
             from_tx,
             from_epoch_gate,
+            _handover_guard,
         ) = {
-            let runs = self.runs.lock().await;
+            let mut runs = self.runs.lock().await;
             let run = select_run(&runs.entries, from)?;
             let status = run.status.borrow();
             if !matches!(status.state, StrategyState::Running | StrategyState::Paused) {
@@ -740,6 +776,15 @@ impl VeloStrategySupervisor {
                     ),
                 ));
             }
+            if runs.active_handovers.contains(&status.run_id) {
+                return Err(error(
+                    "handover_in_progress",
+                    format!(
+                        "Handover is already in progress for strategy run {}",
+                        status.run_id
+                    ),
+                ));
+            }
             let inst_id = status.instrument_id.ok_or_else(|| {
                 error(
                     "invalid_strategy_state",
@@ -749,14 +794,24 @@ impl VeloStrategySupervisor {
                     ),
                 )
             })?;
+            let run_id = status.run_id.clone();
+            let old_epoch = status.run_epoch.max(1);
+            let candle_interval = run.candle_interval.clone();
+            let workdir = run.workdir.clone();
+            let tx = run.commands.clone();
+            let epoch_gate = Arc::clone(&run.epoch_gate);
+            drop(status);
+            runs.active_handovers.insert(run_id.clone());
+            let guard = HandoverGuard::new(Rc::clone(&self.runs), run_id.clone());
             (
-                status.run_id.clone(),
+                run_id,
                 inst_id,
-                status.run_epoch.max(1),
-                run.candle_interval.clone(),
-                run.workdir.clone(),
-                run.commands.clone(),
-                Arc::clone(&run.epoch_gate),
+                old_epoch,
+                candle_interval,
+                workdir,
+                tx,
+                epoch_gate,
+                guard,
             )
         };
         let from_strategy_id = StrategyId::from(format!("VELO-STRAT-{from_run_id}").as_str());
@@ -1154,26 +1209,38 @@ impl VeloStrategySupervisor {
         hash: String,
         resolved_workdir: Option<PathBuf>,
         host_bin: PathBuf,
-        pre_handshake: Option<WireHostHandshake>,
+        mut pre_handshake: Option<WireHostHandshake>,
         run_epoch: u64,
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instrument.id();
-        let (started, run_id) = {
+        let started_res = {
             let mut runs = self.runs.lock().await;
             if runs.closing {
-                return Err(error(
+                Err(error(
                     "strategy_control_unavailable",
                     "The service is shutting down",
-                ));
+                ))
+            } else {
+                match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(dur) => {
+                        let now_ns = dur.as_nanos();
+                        runs.last_started = now_ns.max(runs.last_started.saturating_add(1));
+                        let started = runs.last_started;
+                        let run_id = format!("{}-{started}", std::process::id());
+                        Ok((started, run_id))
+                    }
+                    Err(failure) => Err(error("strategy_clock_failed", failure.to_string())),
+                }
             }
-            let now_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|failure| error("strategy_clock_failed", failure.to_string()))?
-                .as_nanos();
-            runs.last_started = now_ns.max(runs.last_started.saturating_add(1));
-            let started = runs.last_started;
-            let run_id = format!("{}-{started}", std::process::id());
-            (started, run_id)
+        };
+        let (started, run_id) = match started_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(mut probe) = pre_handshake.take() {
+                    kill_child(&mut probe.child).await;
+                }
+                return Err(err);
+            }
         };
 
         let initial = StrategyStatus {
@@ -1470,9 +1537,23 @@ impl VeloStrategySupervisor {
                                 let _ = reply.send(Ok(status_ctrl.borrow().clone()));
                             }
                             Control::Lifecycle { action: ControlAction::Resume, reply } if cur == StrategyState::Paused => {
-                                paused_ctrl.store(false, Ordering::Release);
-                                status_ctrl.send_modify(|s| s.state = StrategyState::Running);
-                                let _ = reply.send(Ok(status_ctrl.borrow().clone()));
+                                let (run_id, run_epoch) = {
+                                    let snap = status_ctrl.borrow();
+                                    (snap.run_id.clone(), snap.run_epoch.max(1))
+                                };
+                                let gate_epoch = epoch_gate_ctrl.load(Ordering::Acquire);
+                                if gate_epoch != run_epoch {
+                                    let _ = reply.send(Err(error(
+                                        "handover_frozen",
+                                        format!(
+                                            "Strategy run {run_id} is frozen by an incomplete handover (run_epoch={run_epoch}, current_epoch={gate_epoch}); resolve any pending orders and retry `handover` or run `strat stop`"
+                                        ),
+                                    )));
+                                } else {
+                                    paused_ctrl.store(false, Ordering::Release);
+                                    status_ctrl.send_modify(|s| s.state = StrategyState::Running);
+                                    let _ = reply.send(Ok(status_ctrl.borrow().clone()));
+                                }
                             }
                             Control::Lifecycle { action: ControlAction::Stop, reply } => {
                                 paused_ctrl.store(true, Ordering::Release);
@@ -1497,8 +1578,34 @@ impl VeloStrategySupervisor {
                                 if matches!(cur, StrategyState::Running | StrategyState::Paused) =>
                             {
                                 if let Some(tx) = &replay_ctrl_tx {
-                                    if tx.send(ReplayHostControl::UpdateParams { updates, expected_version, reply }).is_ok() {
-                                        let _ = jobs_ctrl.poll_strategy_controls(strategy_id).await;
+                                    let shared_reply: SharedReply<StrategyStatus> =
+                                        Arc::new(std::sync::Mutex::new(Some(reply)));
+                                    if tx
+                                        .send(ReplayHostControl::UpdateParams {
+                                            updates,
+                                            expected_version,
+                                            reply: Arc::clone(&shared_reply),
+                                        })
+                                        .is_ok()
+                                    {
+                                        match jobs_ctrl.poll_strategy_controls(strategy_id).await {
+                                            Ok(()) => send_shared_reply(
+                                                &shared_reply,
+                                                Err(error(
+                                                    "strategy_control_unavailable",
+                                                    "Replay strategy is no longer active",
+                                                )),
+                                            ),
+                                            Err(err) => send_shared_reply(&shared_reply, Err(err)),
+                                        }
+                                    } else {
+                                        send_shared_reply(
+                                            &shared_reply,
+                                            Err(error(
+                                                "strategy_control_unavailable",
+                                                "Replay strategy stopped before confirming the parameter update",
+                                            )),
+                                        );
                                     }
                                 } else {
                                     let _ = reply.send(Err(error(
@@ -1511,9 +1618,40 @@ impl VeloStrategySupervisor {
                                 if matches!(cur, StrategyState::Running | StrategyState::Paused) =>
                             {
                                 if let Some(tx) = &replay_ctrl_tx {
-                                    let effective = allow_trades && cur == StrategyState::Running;
-                                    if tx.send(ReplayHostControl::InvokeCommand { command, args, allow_trades: effective, reply }).is_ok() {
-                                        let _ = jobs_ctrl.poll_strategy_controls(strategy_id).await;
+                                    let pre_mounted = jobs_ctrl.is_pre_mounted(strategy_id).await;
+                                    // Pre-mounted replay strategies are not attached to an active
+                                    // BacktestEngine yet and remain read-only until `replay start`.
+                                    let effective =
+                                        allow_trades && cur == StrategyState::Running && !pre_mounted;
+                                    let shared_reply: SharedReply<StrategyCommandExecution> =
+                                        Arc::new(std::sync::Mutex::new(Some(reply)));
+                                    if tx
+                                        .send(ReplayHostControl::InvokeCommand {
+                                            command,
+                                            args,
+                                            allow_trades: effective,
+                                            reply: Arc::clone(&shared_reply),
+                                        })
+                                        .is_ok()
+                                    {
+                                        match jobs_ctrl.poll_strategy_controls(strategy_id).await {
+                                            Ok(()) => send_shared_reply(
+                                                &shared_reply,
+                                                Err(error(
+                                                    "strategy_control_unavailable",
+                                                    "Replay strategy is no longer active",
+                                                )),
+                                            ),
+                                            Err(err) => send_shared_reply(&shared_reply, Err(err)),
+                                        }
+                                    } else {
+                                        send_shared_reply(
+                                            &shared_reply,
+                                            Err(error(
+                                                "strategy_control_unavailable",
+                                                "Replay strategy stopped before completing the custom command",
+                                            )),
+                                        );
                                     }
                                 } else {
                                     let _ = reply.send(Err(error(
@@ -1905,6 +2043,18 @@ async fn supervise_async(
                                     StrategyState::Paused
                                 }
                                 ControlAction::Resume if state == StrategyState::Paused => {
+                                    let gate_epoch = host.epoch_gate.load(Ordering::Acquire);
+                                    if gate_epoch != host.run_epoch {
+                                        let run_id = status.borrow().run_id.clone();
+                                        let _ = reply.send(Err(error(
+                                            "handover_frozen",
+                                            format!(
+                                                "Strategy run {run_id} is frozen by an incomplete handover (run_epoch={}, current_epoch={gate_epoch}); resolve any pending orders and retry `handover` or run `strat stop`",
+                                                host.run_epoch
+                                            ),
+                                        )));
+                                        continue;
+                                    }
                                     feed.on_resume();
                                     StrategyState::Running
                                 }
@@ -2550,19 +2700,12 @@ impl AsyncHost {
                     logs,
                 } => return Ok(Ok((version, params, logs))),
                 WireReply::Failed { message } => {
-                    return Ok(Err(classify_param_error(message)));
-                }
-                WireReply::Trade { id, trade, after } => {
-                    if id <= self.last_trade_id || after.is_some_and(|dep| dep >= id || dep == 0) {
-                        return Err(io::Error::other("Invalid strategy trade request ID"));
+                    if is_fatal_guard_fault(&message)
+                        || matches!(self.child.try_wait(), Ok(Some(_)))
+                    {
+                        return Err(io::Error::other(message));
                     }
-                    self.last_trade_id = id;
-                    self.outstanding_trades.insert(id);
-                    self.pending_trades.push_back(QueuedTrade {
-                        id,
-                        after,
-                        trade: Ok(trade),
-                    });
+                    return Ok(Err(classify_param_error(message)));
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
@@ -2591,6 +2734,7 @@ impl AsyncHost {
                     .map_err(callback_timed_out)??;
                 }
                 WireReply::Ready { .. }
+                | WireReply::Trade { .. }
                 | WireReply::Completed { .. }
                 | WireReply::CommandCompleted { .. } => {
                     return Err(io::Error::other("Invalid strategy param update response"));
@@ -2629,6 +2773,36 @@ impl AsyncHost {
                     return Ok(Ok((data, logs, emitted_trade_ids)));
                 }
                 WireReply::Failed { message } => {
+                    let fatal = is_fatal_guard_fault(&message)
+                        || matches!(self.child.try_wait(), Ok(Some(_)));
+                    if !emitted_trade_ids.is_empty() {
+                        let emitted: HashSet<u32> = emitted_trade_ids.iter().copied().collect();
+                        self.pending_trades.retain(|req| !emitted.contains(&req.id));
+                        if fatal {
+                            for id in &emitted {
+                                self.outstanding_trades.remove(id);
+                            }
+                        } else {
+                            let cancel_err = error(
+                                "strategy_command_failed",
+                                "Canceled because custom command failed before returning",
+                            );
+                            for id in emitted_trade_ids {
+                                let _ = self
+                                    .trade_result(
+                                        id,
+                                        StrategyTradeResult::Error {
+                                            error: cancel_err.clone(),
+                                        },
+                                        true,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    if fatal {
+                        return Err(io::Error::other(message));
+                    }
                     return Ok(Err(classify_command_error(message)));
                 }
                 WireReply::Trade { id, trade, after } => {
@@ -3154,6 +3328,11 @@ impl SubprocessWireHost {
                         logs,
                     } => return Ok(Ok((version, params, logs))),
                     WireReply::Failed { message } => {
+                        if is_fatal_guard_fault(&message)
+                            || matches!(conn.child.try_wait(), Ok(Some(_)))
+                        {
+                            return Err(io::Error::other(message));
+                        }
                         return Ok(Err(classify_param_error(message)));
                     }
                     WireReply::Query { id, query } => {
@@ -3218,6 +3397,75 @@ impl SubprocessWireHost {
                         return Ok(Ok((data, logs, queued_trades)));
                     }
                     WireReply::Failed { message } => {
+                        let fatal = is_fatal_guard_fault(&message)
+                            || matches!(conn.child.try_wait(), Ok(Some(_)));
+                        if fatal {
+                            return Err(io::Error::other(message));
+                        }
+                        if !queued_trades.is_empty() {
+                            let cancel_err = error(
+                                "strategy_command_failed",
+                                "Canceled because custom command failed before returning",
+                            );
+                            let mut to_cancel: VecDeque<u32> =
+                                queued_trades.into_iter().map(|(id, _, _)| id).collect();
+                            while let Some(id) = to_cancel.pop_front() {
+                                conn.writer
+                                    .write_request(&WireRequest::TradeResult {
+                                        id,
+                                        result: StrategyTradeResult::Error {
+                                            error: cancel_err.clone(),
+                                        },
+                                    })
+                                    .await
+                                    .map_err(io::Error::other)?;
+                                loop {
+                                    let settle_reply = conn
+                                        .reader
+                                        .read_reply()
+                                        .await
+                                        .map_err(io::Error::other)?
+                                        .ok_or_else(|| {
+                                            io::Error::other(
+                                                "Strategy host exited while canceling custom command trade",
+                                            )
+                                        })?;
+                                    match settle_reply {
+                                        WireReply::Completed { .. } => break,
+                                        WireReply::Trade { id: follow_id, .. } => {
+                                            to_cancel.push_back(follow_id);
+                                        }
+                                        WireReply::Query { id: qid, query } => {
+                                            let result =
+                                                match answer_backtest_query(instrument, query, cache)
+                                                {
+                                                    Ok(data) => StrategyQueryResult::Ok { data },
+                                                    Err(error) => {
+                                                        StrategyQueryResult::Error { error }
+                                                    }
+                                                };
+                                            conn.writer
+                                                .write_request(&WireRequest::QueryResult {
+                                                    id: qid,
+                                                    result,
+                                                })
+                                                .await
+                                                .map_err(io::Error::other)?;
+                                        }
+                                        WireReply::Failed {
+                                            message: settle_err,
+                                        } => {
+                                            return Err(io::Error::other(settle_err));
+                                        }
+                                        _ => {
+                                            return Err(io::Error::other(
+                                                "Unexpected reply while canceling failed custom command trade",
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return Ok(Err(classify_command_error(message)));
                     }
                     WireReply::Trade { id, trade, after } => {
@@ -3763,8 +4011,26 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         self.on_finish_with_context(trailing_exec_events, Vec::new());
     }
 
-    fn poll_controls(&mut self, cache: &Cache) -> BacktestStepOutput {
+    fn poll_controls(&mut self, cache: &Cache, ts_ns: u64) -> BacktestStepOutput {
         if self.finished {
+            while let Some(ctrl) = self.control_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+                match ctrl {
+                    ReplayHostControl::UpdateParams { reply, .. } => send_shared_reply(
+                        &reply,
+                        Err(error(
+                            "strategy_control_unavailable",
+                            "Replay strategy has already finished",
+                        )),
+                    ),
+                    ReplayHostControl::InvokeCommand { reply, .. } => send_shared_reply(
+                        &reply,
+                        Err(error(
+                            "strategy_control_unavailable",
+                            "Replay strategy has already finished",
+                        )),
+                    ),
+                }
+            }
             return BacktestStepOutput::default();
         }
         let mut all_commands = Vec::new();
@@ -3783,10 +4049,10 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                             s.param_version = version;
                             s.params = params;
                         });
-                        let _ = reply.send(Ok(self.status_tx.borrow().clone()));
+                        send_shared_reply(&reply, Ok(self.status_tx.borrow().clone()));
                     }
                     Ok(Err(cmd_err)) => {
-                        let _ = reply.send(Err(cmd_err));
+                        send_shared_reply(&reply, Err(cmd_err));
                     }
                     Err(io_err) => {
                         let msg = io_err.to_string();
@@ -3795,7 +4061,10 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                             s.state = StrategyState::Faulted;
                             s.last_error = Some(bounded_message(&msg));
                         });
-                        let _ = reply.send(Err(error("strategy_control_failed", msg.clone())));
+                        send_shared_reply(
+                            &reply,
+                            Err(error("strategy_control_failed", msg.clone())),
+                        );
                         return BacktestStepOutput {
                             commands: all_commands,
                             faulted: Some(msg),
@@ -3820,7 +4089,7 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                                 let host = &mut self.host;
                                 match self.core.drain_queued_trades(
                                     Some(cache),
-                                    0,
+                                    ts_ns,
                                     &mut |id, result| {
                                         host.exchange_frame(
                                             WireRequest::TradeResult { id, result },
@@ -3839,10 +4108,10 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                                             s.state = StrategyState::Faulted;
                                             s.last_error = Some(bounded_message(&msg));
                                         });
-                                        let _ = reply.send(Err(error(
-                                            "strategy_control_failed",
-                                            msg.clone(),
-                                        )));
+                                        send_shared_reply(
+                                            &reply,
+                                            Err(error("strategy_control_failed", msg.clone())),
+                                        );
                                         return BacktestStepOutput {
                                             commands: all_commands,
                                             faulted: Some(msg),
@@ -3853,16 +4122,19 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                             self.core
                                 .publish_status(&self.status_tx, logs.clone(), |_| {});
                             let snap = self.status_tx.borrow();
-                            let _ = reply.send(Ok(StrategyCommandExecution {
-                                run_id: snap.run_id.clone(),
-                                version: snap.version.clone(),
-                                command,
-                                data,
-                                logs,
-                            }));
+                            send_shared_reply(
+                                &reply,
+                                Ok(StrategyCommandExecution {
+                                    run_id: snap.run_id.clone(),
+                                    version: snap.version.clone(),
+                                    command,
+                                    data,
+                                    logs,
+                                }),
+                            );
                         }
                         Ok(Err(cmd_err)) => {
-                            let _ = reply.send(Err(cmd_err));
+                            send_shared_reply(&reply, Err(cmd_err));
                         }
                         Err(io_err) => {
                             let msg = io_err.to_string();
@@ -3871,7 +4143,10 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                                 s.state = StrategyState::Faulted;
                                 s.last_error = Some(bounded_message(&msg));
                             });
-                            let _ = reply.send(Err(error("strategy_control_failed", msg.clone())));
+                            send_shared_reply(
+                                &reply,
+                                Err(error("strategy_control_failed", msg.clone())),
+                            );
                             return BacktestStepOutput {
                                 commands: all_commands,
                                 faulted: Some(msg),
@@ -4495,6 +4770,13 @@ fn check_run_epoch(intent_epoch: u64, epoch_gate: &AtomicU64) -> Result<(), Comm
         return Err(stale_run_epoch_error(intent_epoch, current));
     }
     Ok(())
+}
+
+fn is_fatal_guard_fault(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("exceeded v8 heap limit")
+        || lower.contains("exceeded execution time limit")
+        || lower.contains("strategy execution cancelled")
 }
 
 fn classify_param_error(message: String) -> CommandError {

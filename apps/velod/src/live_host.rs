@@ -286,11 +286,8 @@ impl LiveNodeHost {
         };
 
         let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(
-            manual_waiters.clone(),
-            risk_gate.clone(),
-            intent_db.clone(),
-        );
+        let manual_desk =
+            VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), intent_db.clone());
         if let Err(err) = node.add_strategy(manual_desk) {
             node.dispose();
             return Err(err);
@@ -2643,36 +2640,16 @@ impl LiveNodeContext {
             }
         }
 
-        // Check persisted intent DB for any pending/OutcomeUnknown records.
+        // Check persisted intent DB for any pending/OutcomeUnknown records (strictly fail-closed).
         if let Some(db) = &self.intent_db {
-            if let Ok(rows) = db.list_order_intents() {
-                let cache = self.cache.borrow();
-                for row in rows {
-                    let owned_by_strategy = cache
-                        .order(&row.client_order_id)
-                        .is_some_and(|o| o.strategy_id() == strategy_id);
-                    if owned_by_strategy {
-                        let cid = row.client_order_id.to_string();
-                        if !unresolved.contains(&cid) {
-                            unresolved.push(cid);
-                        }
-                    }
-                }
-            }
-            if let Ok(native_rows) = db.pending_native_attempts() {
-                let inst_str = instrument_id.map(|id| id.to_string());
-                for row in native_rows {
-                    if inst_str
-                        .as_deref()
-                        .is_none_or(|inst| row.instrument_id == inst)
-                    {
-                        let id = format!("TWAP-UNKNOWN-{}", row.sequence);
-                        if !unresolved.contains(&id) {
-                            unresolved.push(id);
-                        }
-                    }
-                }
-            }
+            collect_unresolved_intent_db_orders(
+                db,
+                &self.cache,
+                strategy_id,
+                instrument_id,
+                &mut unresolved,
+            )
+            .await?;
         }
 
         if !unresolved.is_empty() {
@@ -3412,6 +3389,78 @@ pub fn load_venue_credentials(
         .map_err(venue_err_to_cmd)
 }
 
+async fn collect_unresolved_intent_db_orders(
+    db: &VeloIntentDatabase,
+    cache: &RefCell<Cache>,
+    strategy_id: StrategyId,
+    instrument_id: Option<InstrumentId>,
+    unresolved: &mut Vec<String>,
+) -> Result<(), CommandError> {
+    use nautilus_common::cache::database::CacheDatabaseAdapter as _;
+
+    let rows = db.list_order_intents().map_err(|err| {
+        CommandError::new(
+            "handover_db_check_failed",
+            format!(
+                "Handover held: failed to read persisted order intents ({err}); source strategy remains paused."
+            ),
+        )
+    })?;
+    for row in rows {
+        let cached_owner = cache
+            .borrow()
+            .order(&row.client_order_id)
+            .map(|o| o.strategy_id());
+        let blocks_handover = match cached_owner {
+            Some(owner) => owner == strategy_id,
+            None => {
+                let matches_instrument = instrument_id.is_none_or(|inst| row.instrument_id == inst);
+                let persisted = db
+                    .load_order(&row.client_order_id)
+                    .await
+                    .map_err(|err| {
+                        CommandError::new(
+                            "handover_db_check_failed",
+                            format!(
+                                "Handover held: failed to inspect persisted intent {} ({err}); source strategy remains paused.",
+                                row.client_order_id
+                            ),
+                        )
+                    })?;
+                persisted.is_some_and(|order| order.strategy_id() == strategy_id)
+                    || matches_instrument
+            }
+        };
+        if blocks_handover {
+            let cid = row.client_order_id.to_string();
+            if !unresolved.contains(&cid) {
+                unresolved.push(cid);
+            }
+        }
+    }
+    let native_rows = db.pending_native_attempts().map_err(|err| {
+        CommandError::new(
+            "handover_db_check_failed",
+            format!(
+                "Handover held: failed to read pending native order attempts ({err}); source strategy remains paused."
+            ),
+        )
+    })?;
+    let inst_str = instrument_id.map(|id| id.to_string());
+    for row in native_rows {
+        if inst_str
+            .as_deref()
+            .is_none_or(|inst| row.instrument_id == inst)
+        {
+            let id = format!("TWAP-UNKNOWN-{}", row.sequence);
+            if !unresolved.contains(&id) {
+                unresolved.push(id);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3470,5 +3519,113 @@ mod tests {
                 "aborted watcher task must never run post-reconciliation gate opening"
             );
         }));
+    }
+
+    #[test]
+    fn handover_intent_db_check_fails_closed_for_cache_absent_intents() {
+        use nautilus_common::cache::database::CacheDatabaseAdapter as _;
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            orders::MarketOrder,
+            types::Quantity,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents.sqlite");
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let mut db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let inst_btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let inst_eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let strat_a = StrategyId::from("VELO-STRAT-A");
+        let strat_b = StrategyId::from("VELO-STRAT-B");
+
+        let cid_a = ClientOrderId::from("O-UNRECONCILED-A");
+        let order_a = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-001"),
+            strat_a,
+            inst_btc,
+            cid_a,
+            OrderSide::Buy,
+            Quantity::from("0.01"),
+            TimeInForce::Ioc,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let cid_eth = ClientOrderId::from("O-OTHER-INST");
+        let order_eth = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-001"),
+            strat_b,
+            inst_eth,
+            cid_eth,
+            OrderSide::Buy,
+            Quantity::from("0.1"),
+            TimeInForce::Ioc,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        db.add_order(&order_a, None).unwrap();
+        db.add_order(&order_eth, None).unwrap();
+        let seq = db.record_native_attempt(inst_btc, "twap buy 0.1").unwrap();
+        db.flush_writes().unwrap();
+
+        // Empty Cache simulates persisted pre-submission intents absent from in-memory Cache.
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let cache = RefCell::new(Cache::default());
+        let mut unresolved = Vec::new();
+        rt.block_on(collect_unresolved_intent_db_orders(
+            &db,
+            &cache,
+            strat_a,
+            Some(inst_btc),
+            &mut unresolved,
+        ))
+        .unwrap();
+        assert!(
+            unresolved.contains(&cid_a.to_string()),
+            "cache-absent intent for strat_a/BTC must block handover: {unresolved:?}"
+        );
+        assert!(
+            unresolved.contains(&format!("TWAP-UNKNOWN-{seq}")),
+            "pending native attempt on BTC must block handover: {unresolved:?}"
+        );
+        assert!(
+            !unresolved.contains(&cid_eth.to_string()),
+            "unrelated ETH intent for strat_b should not block BTC strat_a: {unresolved:?}"
+        );
+
+        // Even when strat_b hands over on BTC, the cache-absent BTC intent fails closed!
+        let mut unresolved_b = Vec::new();
+        rt.block_on(collect_unresolved_intent_db_orders(
+            &db,
+            &cache,
+            strat_b,
+            Some(inst_btc),
+            &mut unresolved_b,
+        ))
+        .unwrap();
+        assert!(
+            unresolved_b.contains(&cid_a.to_string()),
+            "cache-absent intent on target instrument must fail closed: {unresolved_b:?}"
+        );
     }
 }

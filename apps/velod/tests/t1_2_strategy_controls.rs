@@ -726,6 +726,25 @@ export default VeloStrategy({ on_quote() {} });
     assert_eq!(all_runs[0].run_id, source_run_id);
     assert_eq!(all_runs[0].state, StrategyState::Paused);
 
+    // Fix 4 invariant: `strat resume` MUST be rejected with `handover_frozen` so a stale-epoch
+    // strategy can never be resurrected as a zombie!
+    let (resume_code, resume_msg) = daemon
+        .send_err(&format!("strat resume {source_run_id}"))
+        .await;
+    assert_eq!(resume_code, "handover_frozen", "{resume_msg}");
+    assert!(
+        resume_msg.contains("handover") && resume_msg.contains("strat stop"),
+        "expected actionable handover_frozen guidance, got: {resume_msg}"
+    );
+
+    // Operator can still cleanly `strat stop` the frozen source.
+    let ExchangeResult::StrategyRuns(stopped) =
+        daemon.send_ok(&format!("strat stop {source_run_id}")).await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    assert_eq!(stopped[0].state, StrategyState::Stopped);
+
     daemon.shutdown().await;
 }
 
@@ -809,6 +828,14 @@ registerCommand({
   },
 });
 
+registerCommand({
+  name: "try_trade",
+  execute(ctx) {
+    ctx.trade.limit({ side: "BUY", amount: "0.01", price: "10000.0", tif: "gtc" });
+    return { submitted: true };
+  },
+});
+
 export default VeloStrategy({
   params: {
     threshold: { type: "decimal", default: "1.25", min: "0.1", max: "10" },
@@ -861,6 +888,15 @@ export default VeloStrategy({
     assert_eq!(check.data["ver"], json!(2));
     assert_eq!(check.data["threshold"], json!("2.75"));
 
+    // Fix 5 invariant: pre-mounted Replay strategies (before `replay start`) are read-only for
+    // custom commands so trades are never silently dropped.
+    let (ro_code, ro_msg) = daemon.send_err("try_trade").await;
+    assert_eq!(ro_code, "strategy_command_read_only", "{ro_msg}");
+    assert!(
+        ro_msg.contains("read-only until strategy is running with execution enabled"),
+        "{ro_msg}"
+    );
+
     let ExchangeResult::StrategyHandover(ho) = daemon
         .send_ok(&format!("handover {src_run} to replay_dst"))
         .await
@@ -875,6 +911,239 @@ export default VeloStrategy({
     };
     assert_eq!(ping.run_id, ho.to_run_id);
     assert_eq!(ping.data["ok"], json!(true));
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn on_param_change_trade_attempt_rolls_back_and_emits_zero_orders() {
+    let workdir = tempfile::tempdir().unwrap();
+    write_strategy(
+        workdir.path(),
+        "param_trade_guard",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+
+export default VeloStrategy({
+  params: {
+    levels: { type: "integer", default: 2, min: 1, max: 10 },
+  },
+  on_param_change(ctx, next) {
+    if (next.levels === 5) {
+      (ctx as any).trade.limit({ side: "BUY", amount: "0.01", price: "10000.0", tif: "gtc" });
+    }
+  },
+  on_quote() {},
+});
+"#,
+    );
+
+    let daemon = RunningVelod::spawn(Environment::Paper, workdir.path(), &[]);
+    let ExchangeResult::StrategyRuns(started) = daemon
+        .send_ok("strat start param_trade_guard for btc")
+        .await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let run_id = started[0].run_id.clone();
+    daemon
+        .wait_strategy(&run_id, |s| s.state == StrategyState::Running)
+        .await;
+
+    let (code, msg) = daemon
+        .send_err(&format!("strat set {run_id} levels=5 version 1"))
+        .await;
+    assert_eq!(code, "invalid_strategy_param", "{msg}");
+    assert!(
+        msg.contains("Strategy on_param_change is read-only and cannot submit trades"),
+        "{msg}"
+    );
+
+    // Zero orders submitted, params rolled back, and strategy remains Running and healthy.
+    let ExchangeResult::Orders(open_orders) = daemon.send_ok("query orders for BTC").await else {
+        panic!("expected Orders");
+    };
+    assert!(
+        open_orders.is_empty(),
+        "on_param_change must never emit orders: {open_orders:?}"
+    );
+
+    let status = daemon
+        .wait_strategy(&run_id, |s| s.state == StrategyState::Running)
+        .await;
+    assert_eq!(status.param_version, 1);
+    assert_eq!(status.params["levels"], json!(2));
+
+    let ExchangeResult::StrategyRuns(updated) = daemon
+        .send_ok(&format!("strat set {run_id} levels=6 version 1"))
+        .await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    assert_eq!(updated[0].param_version, 2);
+    assert_eq!(updated[0].params["levels"], json!(6));
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failing_custom_command_cancels_emitted_trades_without_pending_leak() {
+    let workdir = tempfile::tempdir().unwrap();
+    write_strategy(
+        workdir.path(),
+        "throw_after_trade",
+        r#"
+import { VeloStrategy, registerCommand } from "@velo/strategy-sdk";
+
+registerCommand({
+  name: "trade_then_throw",
+  execute(ctx) {
+    ctx.trade.limit({ side: "BUY", amount: "0.01", price: "10000.0", tif: "gtc" });
+    throw new Error("boom after trade");
+  },
+});
+
+registerCommand({
+  name: "clean_limit",
+  execute(ctx) {
+    ctx.trade.limit({ side: "BUY", amount: "0.01", price: "10000.0", tif: "gtc" });
+    return { ok: true };
+  },
+});
+
+export default VeloStrategy({
+  on_quote() {},
+});
+"#,
+    );
+
+    let daemon = RunningVelod::spawn(Environment::Paper, workdir.path(), &[]);
+    let ExchangeResult::StrategyRuns(started) = daemon
+        .send_ok("strat start throw_after_trade for btc")
+        .await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let run_id = started[0].run_id.clone();
+    daemon
+        .wait_strategy(&run_id, |s| s.state == StrategyState::Running)
+        .await;
+
+    // Repeatedly invoke failing trade command (> pending_trade_limit = 8) to verify zero ghost
+    // orders AND zero V8 `pendingTrades` counter leak.
+    for _ in 0..10 {
+        let (code, msg) = daemon.send_err("trade_then_throw").await;
+        assert_eq!(code, "strategy_command_failed", "{msg}");
+        assert!(msg.contains("boom after trade"), "{msg}");
+    }
+
+    let ExchangeResult::Orders(open_orders) = daemon.send_ok("query orders for BTC").await else {
+        panic!("expected Orders");
+    };
+    assert!(
+        open_orders.is_empty(),
+        "trades emitted by a throwing custom command must never execute: {open_orders:?}"
+    );
+
+    // Strategy stays Running and subsequent clean trading command succeeds immediately!
+    let status = daemon
+        .wait_strategy(&run_id, |s| s.state == StrategyState::Running)
+        .await;
+    assert_eq!(status.state, StrategyState::Running);
+
+    let ExchangeResult::StrategyCommandResult(ok_res) = daemon.send_ok("clean_limit").await else {
+        panic!("expected StrategyCommandResult");
+    };
+    assert_eq!(ok_res.data["ok"], json!(true));
+
+    let ExchangeResult::Orders(after_clean) = daemon.send_ok("query orders for BTC").await else {
+        panic!("expected Orders");
+    };
+    assert_eq!(after_clean.len(), 1);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_handover_for_same_source_rejects_overlap_cleanly() {
+    let workdir = tempfile::tempdir().unwrap();
+    write_strategy(
+        workdir.path(),
+        "conc_src",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+    );
+    write_strategy(
+        workdir.path(),
+        "conc_dst",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+    );
+
+    let daemon = RunningVelod::spawn(Environment::Paper, workdir.path(), &[]);
+    let ExchangeResult::StrategyRuns(started) =
+        daemon.send_ok("strat start conc_src for btc").await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let source_run_id = started[0].run_id.clone();
+    daemon
+        .wait_strategy(&source_run_id, |s| s.state == StrategyState::Running)
+        .await;
+
+    // Fire two concurrent handovers for the exact same source run.
+    let expr = format!("handover {source_run_id} to conc_dst");
+    let (r1, r2) = tokio::join!(daemon.send(&expr), daemon.send(&expr));
+
+    let mut successes = Vec::new();
+    let mut errors = Vec::new();
+    for reply in [r1, r2] {
+        match reply {
+            Reply::CommandResult { result, .. } => match result.exchange {
+                Some(ExchangeResult::StrategyHandover(ho)) => successes.push(ho),
+                other => panic!("unexpected exchange result: {other:?}"),
+            },
+            Reply::CommandError { error } => errors.push((error.code, error.message)),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert_eq!(
+        successes.len(),
+        1,
+        "exactly one concurrent handover must succeed; successes={successes:?}, errors={errors:?}"
+    );
+    assert_eq!(errors.len(), 1, "second concurrent handover must fail");
+    assert!(
+        matches!(
+            errors[0].0.as_str(),
+            "handover_in_progress" | "strategy_not_found" | "invalid_strategy_state"
+        ),
+        "unexpected error code for overlapping handover: {:?}",
+        errors[0]
+    );
+    assert_eq!(
+        (successes[0].old_run_epoch, successes[0].new_run_epoch),
+        (1, 2)
+    );
+
+    daemon
+        .wait_strategy(&successes[0].to_run_id, |s| {
+            s.state == StrategyState::Running
+        })
+        .await;
+    let ExchangeResult::StrategyRuns(all_runs) = daemon.send_ok("strat status").await else {
+        panic!("expected StrategyRuns");
+    };
+    assert_eq!(
+        all_runs.len(),
+        1,
+        "only one target run should remain active"
+    );
+    assert_eq!(all_runs[0].run_id, successes[0].to_run_id);
 
     daemon.shutdown().await;
 }

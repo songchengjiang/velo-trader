@@ -177,7 +177,7 @@ pub trait BacktestStepHandler: 'static {
 
     /// Processes any queued out-of-band strategy controls (such as `strat set` or `strat cmd`)
     /// strictly between frames on the `BacktestEngine` thread.
-    fn poll_controls(&mut self, _cache: &Cache) -> BacktestStepOutput {
+    fn poll_controls(&mut self, _cache: &Cache, _ts_ns: u64) -> BacktestStepOutput {
         BacktestStepOutput::default()
     }
 }
@@ -905,7 +905,7 @@ impl VeloStrategyBridge {
                 handler, faulted, ..
             } if !*faulted => {
                 let cache_ref = cache_rc.borrow();
-                handler.poll_controls(&cache_ref)
+                handler.poll_controls(&cache_ref, ts_ns)
             }
             _ => return,
         };

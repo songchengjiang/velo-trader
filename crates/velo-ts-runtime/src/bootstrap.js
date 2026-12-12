@@ -63,25 +63,30 @@
   const paramSpecFields = ["type", "default", "min", "max", "unit", "enum", "description"];
   const commandArgSpecFields = ["type", "required", "default", "description"];
   const readOnlyTradeMessage = "Strategy custom command is read-only until strategy is running with execution enabled";
-  const throwReadOnlyTrade = () => {
-    throw new StrategyError(readOnlyTradeMessage);
-  };
-  const readOnlyTrade = freeze({
-    market: throwReadOnlyTrade,
-    limit: throwReadOnlyTrade,
-    stop: throwReadOnlyTrade,
-    take: throwReadOnlyTrade,
-    scale: throwReadOnlyTrade,
-    batch: throwReadOnlyTrade,
-    twap: throwReadOnlyTrade,
-    trailing: throwReadOnlyTrade,
-    cancel: throwReadOnlyTrade,
-    amend: throwReadOnlyTrade,
-    cancelAll: throwReadOnlyTrade,
-    cancelTwap: throwReadOnlyTrade,
-    close: throwReadOnlyTrade,
-    protect: throwReadOnlyTrade,
-  });
+  const paramChangeReadOnlyTradeMessage = "Strategy on_param_change is read-only and cannot submit trades";
+  function makeReadOnlyTrade(message) {
+    const deny = () => {
+      throw new StrategyError(message);
+    };
+    return freeze({
+      market: deny,
+      limit: deny,
+      stop: deny,
+      take: deny,
+      scale: deny,
+      batch: deny,
+      twap: deny,
+      trailing: deny,
+      cancel: deny,
+      amend: deny,
+      cancelAll: deny,
+      cancelTwap: deny,
+      close: deny,
+      protect: deny,
+    });
+  }
+  const readOnlyTrade = makeReadOnlyTrade(readOnlyTradeMessage);
+  const paramChangeReadOnlyTrade = makeReadOnlyTrade(paramChangeReadOnlyTradeMessage);
   const maxLogLines = 16;
   const maxLogLength = 512;
 
@@ -593,6 +598,11 @@
         }
         return setPrototypeOf([], null);
       }
+      if (name === "__rollback_params") {
+        pendingParams = undefined;
+        pendingParamVersion = undefined;
+        return setPrototypeOf([], null);
+      }
       if (name === "execution") {
         const { type, data } = event;
         name = executionHooks[type];
@@ -705,7 +715,11 @@
         risk: () => request({ kind: "risk" }),
       });
       const isReadOnlyCommand = name === "__invoke_command" && details?.allow_trades !== true;
-      ctx.trade = isReadOnlyCommand ? readOnlyTrade : freeze({
+      ctx.trade = name === "__update_params"
+        ? paramChangeReadOnlyTrade
+        : isReadOnlyCommand
+          ? readOnlyTrade
+          : freeze({
         market: (options) => submitTrade("market", ["side", "amount", "slippage_bps", "sl", "tp", "reduce_only"], options),
         limit: (options) => submitTrade("limit", ["side", "amount", "price", "tif", "sl", "tp", "reduce_only"], options),
         stop: (options) => submitTrade("stop", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
@@ -727,15 +741,21 @@
           const nextParamsObj = freezeNullRecord(event);
           pendingParams = nextParamsObj;
           pendingParamVersion = details;
-          const hook = hooks.on_param_change;
-          if (hook !== undefined) {
-            const result = apply(hook, strategy, [ctx, nextParamsObj, details]);
+          try {
+            const hook = hooks.on_param_change;
+            if (hook !== undefined) {
+              const result = apply(hook, strategy, [ctx, nextParamsObj, details]);
+              active = false;
+              synchronous(result, "Strategy on_param_change");
+            }
             active = false;
-            synchronous(result, "Strategy on_param_change");
+            runMicrotasks();
+            return logs;
+          } catch (err) {
+            pendingParams = undefined;
+            pendingParamVersion = undefined;
+            throw err;
           }
-          active = false;
-          runMicrotasks();
-          return logs;
         }
         if (name === "__invoke_command") {
           const handler = commands.handlers[event];

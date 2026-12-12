@@ -1390,6 +1390,11 @@ export interface StrategyContext<
   log(message: string): void;
 }
 
+export interface StrategyParamChangeContext<
+  Declarations extends StrategyIndicators = {},
+  Params extends StrategyParamsSchema = {},
+> extends Omit<StrategyContext<Declarations, Params>, "trade"> {}
+
 export interface StrategyStopContext<
   Declarations extends StrategyIndicators = {},
   Params extends StrategyParamsSchema = {},
@@ -1408,7 +1413,7 @@ export interface Strategy<
   readonly commands?: readonly StrategyCommandDefinition<Declarations, Params, any>[];
   on_start?(ctx: StrategyContext<Declarations, Params>): void | undefined;
   on_param_change?(
-    ctx: StrategyContext<Declarations, Params>,
+    ctx: StrategyParamChangeContext<Declarations, Params>,
     nextParams: Readonly<StrategyParamValues<Params>>,
     version: number,
   ): void | undefined;

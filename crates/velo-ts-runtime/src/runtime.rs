@@ -1122,7 +1122,23 @@ impl StrategyRuntime {
                     v8::Global::new(scope, v8::Local::<v8::Value>::from(version_v8)),
                 ]
             };
-            let logs = self.call_logs_with_budget(&args, false).await?;
+            let logs = match self.call_logs_with_budget(&args, false).await {
+                Ok(logs) => logs,
+                Err(err) => {
+                    if !self.is_oom() && self.guard_fault().is_none() {
+                        let rollback_args = {
+                            deno_core::scope!(scope, self.runtime.js());
+                            v8::String::new(scope, "__rollback_params").map(|hook| {
+                                [v8::Global::new(scope, v8::Local::<v8::Value>::from(hook))]
+                            })
+                        };
+                        if let Some(rollback_args) = rollback_args {
+                            let _ = self.call_logs_with_budget(&rollback_args, false).await;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
 
             // Commit the validated parameters in JS only AFTER callback + event-loop checks pass.
             let commit_args = {
@@ -3497,5 +3513,85 @@ export default {
             .await
             .unwrap_err();
         assert!(oom_rt.is_oom(), "expected OOM fault, got {oom_err}");
+    }
+
+    #[tokio::test]
+    async fn on_param_change_is_readonly_and_clears_pending_state_on_rollback() {
+        struct CountingChannel {
+            trades: usize,
+        }
+        impl crate::StrategyHostChannel for CountingChannel {
+            fn pending_trade_limit(&self) -> usize {
+                8
+            }
+            fn query(
+                &mut self,
+                _: velo_command::strategy::StrategyQuery,
+            ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
+                Ok(velo_command::strategy::StrategyQueryResult::Ok {
+                    data: json!({"paused": false}),
+                })
+            }
+            fn trade(
+                &mut self,
+                _: velo_command::strategy::StrategyTrade,
+                _: Option<u32>,
+            ) -> std::io::Result<u32> {
+                self.trades += 1;
+                Ok(self.trades as u32)
+            }
+        }
+        let ch = std::rc::Rc::new(std::cell::RefCell::new(CountingChannel { trades: 0 }));
+        let src = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                params: {
+                    levels: { type: "integer", default: 2, min: 1, max: 10 },
+                },
+                on_param_change(ctx, next) {
+                    if (next.levels === 4) {
+                        // Even if a JS strategy ignores TypeScript types and calls ctx.trade, it must throw synchronously.
+                        (ctx as any).trade.market({ side: "BUY", amount: "0.01" });
+                    }
+                    ctx.log(`changed:${next.levels}`);
+                },
+                on_quote(ctx) {
+                    ctx.log(`quote:v${ctx.paramVersion}:l${ctx.params.levels}`);
+                },
+            });
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("param_ro.ts"), src, Some(ch.clone()), None)
+                .await
+                .unwrap();
+        runtime
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let err = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(4))]), Some(1))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Strategy on_param_change is read-only and cannot submit trades"),
+            "{err}"
+        );
+        assert_eq!(ch.borrow().trades, 0, "no trade may be emitted");
+        assert_eq!(runtime.param_version(), 1);
+        assert_eq!(runtime.params()["levels"], json!(2));
+
+        // Strategy stays healthy and subsequent valid param updates + quotes work cleanly.
+        let (ver, params, logs) = runtime
+            .update_params(BTreeMap::from([("levels".into(), json!(5))]), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(ver, 2);
+        assert_eq!(params["levels"], json!(5));
+        assert_eq!(logs, ["changed:5"]);
     }
 }
