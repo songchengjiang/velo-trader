@@ -916,6 +916,7 @@ pub fn answer_backtest_query(
             account_configured: true,
             execution_connected: true,
             last_error: None,
+            db: None,
         }),
         StrategyQuery::Pending => serde_json::to_value(PendingOrders {
             total: 0,

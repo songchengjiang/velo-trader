@@ -354,6 +354,7 @@ fn run(args: Args) -> Result<(), RunError> {
         max_order_submit_rate: uses_live_node.then(|| max_order_submit_rate.clone()),
         max_order_modify_rate: uses_live_node.then(|| max_order_modify_rate.clone()),
         ws_action_inflight: (live_env.is_some() && args.execute).then_some(ws_action_limit),
+        db_health: None,
     };
 
     let runtime = Builder::new_current_thread()

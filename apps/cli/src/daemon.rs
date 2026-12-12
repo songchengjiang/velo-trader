@@ -2000,6 +2000,7 @@ mod tests {
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
+            db_health: None,
         };
 
         let mut base = auto_start_spec(Environment::Testnet);
@@ -2054,6 +2055,7 @@ mod tests {
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
+            db_health: None,
         };
         let mut repeat_replay = auto_start_spec(Environment::Replay);
         repeat_replay.max_order_submit_rate = Some("100/00:00:60".into());
@@ -2295,6 +2297,7 @@ mod tests {
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
+            db_health: None,
         };
 
         let server_info = expected.clone();
@@ -2439,6 +2442,7 @@ mod tests {
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
+            db_health: None,
         };
         let mut clear_args = auto_start_spec(Environment::Testnet);
         clear_args.execute = true;
@@ -2489,6 +2493,7 @@ mod tests {
                     max_order_submit_rate: None,
                     max_order_modify_rate: None,
                     ws_action_inflight: None,
+                    db_health: None,
                 },
             };
             let mut saw_info = false;
@@ -2576,6 +2581,7 @@ mod tests {
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
+            db_health: None,
         };
 
         // 1. Transient ConnectionRefused while endpoint_in_use == true retries until Ready.

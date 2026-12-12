@@ -2770,6 +2770,7 @@ fn evaluate_offline_paper_query(
                 account_configured: false,
                 execution_connected: false,
                 last_error: None,
+                db: None,
             }));
         }
         "pending" => {

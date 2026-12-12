@@ -966,6 +966,7 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
         max_order_submit_rate: None,
         max_order_modify_rate: None,
         ws_action_inflight: None,
+        db_health: None,
     };
     let server_ok = spawn_delayed_server(endpoint_ok, info_ok).await;
     let ns_ok_cli = ns_ok.clone();
@@ -1007,6 +1008,7 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
         max_order_submit_rate: None,
         max_order_modify_rate: None,
         ws_action_inflight: None,
+        db_health: None,
     };
     let server_bad = spawn_delayed_server(endpoint_bad, info_bad).await;
     let ns_bad_cli = ns_bad.clone();
@@ -1048,6 +1050,7 @@ async fn delayed_bound_listener_converges_for_velo_start_and_enforces_compatibil
                 max_order_submit_rate: None,
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
+                db_health: None,
             },
         };
         let deadline = Instant::now() + Duration::from_secs(10);

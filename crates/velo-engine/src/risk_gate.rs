@@ -162,6 +162,11 @@ struct RiskGateState {
     /// Set if startup TWAP history reconciliation is pending or failed while `max_market_exposure`
     /// is active (blocks new openings fail-closed until reconciled, while `reduce_only` remains allowed).
     twap_reconcile_required: bool,
+    /// Monotonic owner epoch loaded from `db_meta.owner_epoch` (defaults to `1` for in-memory).
+    owner_epoch: u64,
+    /// Set when the live intent DB was restored from backup (`db_meta.restored_requires_reconcile = 1`);
+    /// blocks new opening orders fail-closed until startup reconciliation completes cleanly.
+    restored_reconcile_required: bool,
     /// Optional per-order-leg sliding-window submit rate limiter shared across single orders,
     /// brackets/scales, and batch `SubmitOrderList` submissions.
     submit_rate_limiter: Option<OrderSubmitRateLimiter>,
@@ -232,17 +237,22 @@ pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration), String> 
 }
 
 impl RiskAdmissionGate {
-    /// Creates a DB-backed risk gate (for `mainnet` / `testnet`), loading persisted settings.
+    /// Creates a DB-backed risk gate (for `mainnet` / `testnet`), loading persisted settings,
+    /// `owner_epoch`, and the `restored_requires_reconcile` startup latch.
     ///
     /// # Errors
     ///
     /// Returns an error if loading persisted settings fails.
     pub fn with_database(db: VeloIntentDatabase) -> anyhow::Result<Self> {
         let settings = db.load_risk_settings()?;
+        let owner_epoch = db.owner_epoch();
+        let restored_reconcile_required = db.restored_requires_reconcile();
         Ok(Self {
             db: Some(db),
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
+                owner_epoch,
+                restored_reconcile_required,
                 ..RiskGateState::default()
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
@@ -263,10 +273,75 @@ impl RiskAdmissionGate {
                     max_order_notional,
                     max_market_exposure,
                 },
+                owner_epoch: 1,
                 ..RiskGateState::default()
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Returns the recorded `owner_epoch` from `db_meta` (or `1` for in-memory gates).
+    #[must_use]
+    pub fn owner_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .owner_epoch
+    }
+
+    /// Returns `true` when new opening orders are blocked pending post-restore reconciliation.
+    #[must_use]
+    pub fn restored_reconcile_required(&self) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .restored_reconcile_required
+    }
+
+    /// Sets the in-memory post-restore reconciliation latch (primarily for tests).
+    pub fn set_restored_reconcile_required(&self, required: bool) {
+        let paused = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.restored_reconcile_required = required;
+            guard.settings.paused
+        };
+        let gates = self.opening_gates.lock().expect("opening gates poisoned");
+        for gate in gates.iter() {
+            if paused || required {
+                gate.close();
+            } else {
+                gate.open(gate.state().generation);
+            }
+        }
+    }
+
+    /// Clears `db_meta.restored_requires_reconcile = 0` once startup reconciliation completes
+    /// cleanly, releasing the post-restore opening-order block (unless explicitly `paused`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if persisting the cleared flag to SQLite fails.
+    pub fn complete_restored_reconcile(&self) -> Result<(), CommandError> {
+        if let Some(db) = &self.db {
+            db.clear_restored_reconcile_flag()
+                .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
+        }
+        let paused = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.restored_reconcile_required = false;
+            guard.settings.paused
+        };
+        if !paused {
+            for gate in self
+                .opening_gates
+                .lock()
+                .expect("opening gates poisoned")
+                .iter()
+            {
+                gate.open(gate.state().generation);
+            }
+        }
+        Ok(())
     }
 
     /// Configures the shared per-order-leg submit rate limit (`<limit>/<HH:MM:SS>`).
@@ -286,10 +361,13 @@ impl RiskAdmissionGate {
         Ok(())
     }
 
-    /// Registers a venue `opening_gate` that will mirror `halt` / `resume`.
+    /// Registers a venue `opening_gate` that will mirror `halt` / `resume` and restore-reconcile gating.
     pub fn register_opening_gate(&self, gate: OrderGate) {
-        let paused = self.status().paused;
-        if paused {
+        let blocked = {
+            let guard = self.state.lock().expect("risk gate state poisoned");
+            guard.settings.paused || guard.restored_reconcile_required
+        };
+        if blocked {
             gate.close();
         } else {
             gate.open(gate.state().generation);
@@ -300,15 +378,19 @@ impl RiskAdmissionGate {
             .push(gate);
     }
 
-    /// Synchronizes current persisted `paused` and `max_order_notional` into Nautilus `RiskEngine`.
+    /// Synchronizes current persisted `paused`, `restored_reconcile_required`, and
+    /// `max_order_notional` into Nautilus `RiskEngine`.
     pub fn sync_to_risk_engine(
         &self,
         risk_engine: &Rc<RefCell<RiskEngine>>,
         instruments: &[InstrumentId],
     ) {
-        let settings = self.settings();
+        let (settings, restored_reconcile_required) = {
+            let guard = self.state.lock().expect("risk gate state poisoned");
+            (guard.settings.clone(), guard.restored_reconcile_required)
+        };
         let mut engine = risk_engine.borrow_mut();
-        let target_state = if settings.paused {
+        let target_state = if settings.paused || restored_reconcile_required {
             TradingState::Reducing
         } else {
             TradingState::Active
@@ -370,20 +452,22 @@ impl RiskAdmissionGate {
                 .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
         }
 
-        {
+        let restored_reconcile_required = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.settings.paused = paused;
-        }
+            guard.restored_reconcile_required
+        };
 
+        let opening_blocked = paused || restored_reconcile_required;
         if let Some(engine) = risk_engine {
-            engine.borrow_mut().set_trading_state(if paused {
+            engine.borrow_mut().set_trading_state(if opening_blocked {
                 TradingState::Reducing
             } else {
                 TradingState::Active
             });
         }
 
-        if !paused {
+        if !opening_blocked {
             for gate in self
                 .opening_gates
                 .lock()
@@ -827,6 +911,12 @@ impl RiskAdmissionGate {
                 return Err(CommandError::new(
                     "risk_paused",
                     "Opening orders are paused for this account. Use 'resume' to resume opening.",
+                ));
+            }
+            if guard.restored_reconcile_required {
+                return Err(CommandError::new(
+                    "reconciliation_required",
+                    "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
                 ));
             }
 
