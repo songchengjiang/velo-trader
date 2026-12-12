@@ -4952,11 +4952,12 @@ fn transient_slow_startup_reconcile_preserves_opening_chase_and_resumes_on_ready
                 state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_006_000);
                 timeout(Duration::from_secs(5), async {
                     loop {
-                        let orders = state_s2.open_orders.lock().unwrap();
-                        if orders.len() == 1 && orders[0].limit_px == "50020" {
-                            break;
+                        {
+                            let orders = state_s2.open_orders.lock().unwrap();
+                            if orders.len() == 1 && orders[0].limit_px == "50020" {
+                                break;
+                            }
                         }
-                        drop(orders);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 })
@@ -5265,11 +5266,12 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
             state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_006_000);
             timeout(Duration::from_secs(5), async {
                 loop {
-                    let orders = state_s2.open_orders.lock().unwrap();
-                    if orders.len() == 1 && orders[0].limit_px == "50020" {
-                        break;
+                    {
+                        let orders = state_s2.open_orders.lock().unwrap();
+                        if orders.len() == 1 && orders[0].limit_px == "50020" {
+                            break;
+                        }
                     }
-                    drop(orders);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
@@ -5509,11 +5511,12 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_007_000);
             timeout(Duration::from_secs(5), async {
                 loop {
-                    let orders = state_s2.open_orders.lock().unwrap();
-                    if orders.len() == 1 && orders[0].limit_px == "50020" {
-                        break;
+                    {
+                        let orders = state_s2.open_orders.lock().unwrap();
+                        if orders.len() == 1 && orders[0].limit_px == "50020" {
+                            break;
+                        }
                     }
-                    drop(orders);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })

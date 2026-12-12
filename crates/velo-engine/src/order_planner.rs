@@ -54,6 +54,10 @@ pub struct PlanContext<'a> {
 
 /// Output of [`OrderPlanner::plan`]: either a single order or an atomic order list.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep order planner output source-compatible"
+)]
 pub enum PlannedSubmission {
     Single {
         order: OrderAny,

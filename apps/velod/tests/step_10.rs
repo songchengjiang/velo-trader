@@ -74,13 +74,14 @@ fn next_namespace(prefix: &str) -> String {
     )
 }
 
+#[cfg(windows)]
 fn apply_no_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NO_WINDOW);
 }
+
+#[cfg(not(windows))]
+fn apply_no_window(_: &mut Command) {}
 
 fn velod_bin() -> PathBuf {
     let path = PathBuf::from(env!("CARGO_BIN_EXE_velod"));
@@ -479,8 +480,9 @@ mod proc_guard {
 
 #[cfg(unix)]
 mod proc_guard {
+    #[cfg(target_os = "linux")]
+    use std::fs;
     use std::{
-        fs,
         path::Path,
         process::{Command, Stdio},
         thread,
@@ -507,7 +509,7 @@ mod proc_guard {
             let rparen = stat.rfind(')')?;
             let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
             // Field 22 overall (`starttime`) is index 19 after `)` (field 3 is index 0).
-            return fields.get(19).map(|s| (*s).to_owned());
+            fields.get(19).map(|s| (*s).to_owned())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -571,12 +573,15 @@ mod proc_guard {
         expected_tmp_dir: &str,
     ) -> Vec<u32> {
         let Ok(out) = Command::new("ps")
-            .args(["-o", "pid=,ppid="])
+            .args(["-A", "-o", "pid=,ppid="])
             .stdin(Stdio::null())
             .output()
         else {
             return Vec::new();
         };
+        if !out.status.success() {
+            return Vec::new();
+        }
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| {

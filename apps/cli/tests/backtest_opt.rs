@@ -848,7 +848,7 @@ mod windows_ctrl_c_descendant_pipe {
             System::{
                 Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler},
                 Threading::{
-                    CREATE_NEW_CONSOLE, GetExitCodeProcess, OpenProcess,
+                    CREATE_NO_WINDOW, GetExitCodeProcess, OpenProcess,
                     PROCESS_QUERY_LIMITED_INFORMATION,
                 },
             },
@@ -913,7 +913,7 @@ mod windows_ctrl_c_descendant_pipe {
             .env("VELO_OPT_TEST_EXIT_FILE", &exit_file)
             .env("VELO_OPT_TEST_STDOUT_FILE", &stdout_file)
             .env("VELO_OPT_TEST_STDERR_FILE", &stderr_file)
-            .creation_flags(CREATE_NEW_CONSOLE)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -986,7 +986,7 @@ mod windows_ctrl_c_descendant_pipe {
             .env("VELO_OPT_TEST_EXIT_FILE", &exit_file)
             .env("VELO_OPT_TEST_STDOUT_FILE", &stdout_file)
             .env("VELO_OPT_TEST_STDERR_FILE", &stderr_file)
-            .creation_flags(CREATE_NEW_CONSOLE)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

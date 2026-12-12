@@ -194,7 +194,7 @@ pub enum ControlCommand {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum DaemonProbe {
-    Ready(DaemonInfo),
+    Ready(Box<DaemonInfo>),
     LegacyReady,
     NotRunning,
 }
@@ -596,7 +596,7 @@ pub async fn run_start(args: StartArgs) -> Result<DaemonInfo, Box<dyn Error>> {
             let mut stdout = io::stdout().lock();
             write_start_status(&mut stdout, &existing, false)?;
             stdout.flush()?;
-            return Ok(existing);
+            return Ok(*existing);
         }
         DaemonProbe::LegacyReady => {
             return Err(io::Error::new(
@@ -613,7 +613,7 @@ pub async fn run_start(args: StartArgs) -> Result<DaemonInfo, Box<dyn Error>> {
 
     let (probe, spawned_pid) = spawn_or_converge(&endpoint, &args).await?;
     let info = match probe {
-        DaemonProbe::Ready(info) => info,
+        DaemonProbe::Ready(info) => *info,
         DaemonProbe::LegacyReady => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -650,7 +650,7 @@ pub async fn probe_daemon_status(environment: Environment) -> Option<DaemonProbe
 #[allow(dead_code)]
 pub async fn probe_daemon_info(environment: Environment) -> Option<DaemonInfo> {
     match probe_daemon_status(environment).await? {
-        DaemonProbe::Ready(info) => Some(info),
+        DaemonProbe::Ready(info) => Some(*info),
         DaemonProbe::LegacyReady | DaemonProbe::NotRunning => None,
     }
 }
@@ -1112,6 +1112,7 @@ async fn spawn_or_converge_with_timeout(
                     Ok(status) => exited = status,
                     Err(error) => {
                         terminate_and_reap_child(&mut child, child_job.as_ref());
+                        #[cfg(windows)]
                         drop(child_job);
                         drop(lock);
                         return Err(error);
@@ -1138,6 +1139,7 @@ async fn spawn_or_converge_with_timeout(
                 // Terminate and reap the entire still-pre-bind child tree BEFORE dropping
                 // `child_job` and BEFORE releasing `lock` so no descendant can bind IPC later.
                 terminate_and_reap_child(&mut child, child_job.as_ref());
+                #[cfg(windows)]
                 drop(child_job);
                 drop(lock);
                 return Err(startup_timeout_error(
@@ -1176,6 +1178,7 @@ async fn spawn_or_converge_with_timeout(
         };
         // Healthy startup: close the Job Object handle (without KILL_ON_JOB_CLOSE) leaving
         // `velod` completely alive.
+        #[cfg(windows)]
         drop(child_job);
         return Ok((info, resolved_spawned_pid));
     }
@@ -1407,7 +1410,7 @@ pub async fn query_daemon_info(
         .await
         .map_err(frame_to_io)?;
         match read_frame::<_, Reply>(&mut stream).await {
-            Ok(Some(Reply::DaemonInfo { info })) => Ok(DaemonProbe::Ready(info)),
+            Ok(Some(Reply::DaemonInfo { info })) => Ok(DaemonProbe::Ready(Box::new(info))),
             Ok(Some(Reply::CommandError { error })) if is_legacy_daemon_protocol_error(&error) => {
                 Ok(DaemonProbe::LegacyReady)
             }
@@ -1704,12 +1707,14 @@ fn spawn_detached_velod_in(
 
     detach_child(&mut command);
 
-    let mut child = command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("failed to spawn {}: {error}", velod_bin.display()),
         )
     })?;
+    #[cfg(windows)]
+    let mut child = child;
     #[cfg(windows)]
     let child_job = match ChildJob::create_and_assign(&child) {
         Ok(job) => Some(job),
@@ -2435,7 +2440,7 @@ mod tests {
         let DaemonProbe::Ready(info) = resolved else {
             panic!("expected Ready, got {resolved:?}");
         };
-        assert_eq!(info, expected);
+        assert_eq!(*info, expected);
         assert!(
             started.elapsed() >= Duration::from_millis(700),
             "should have waited through delayed bind window: {:?}",
@@ -2704,7 +2709,7 @@ mod tests {
                     if n < 2 {
                         Err(io::Error::from(io::ErrorKind::ConnectionRefused))
                     } else {
-                        Ok(DaemonProbe::Ready(info))
+                        Ok(DaemonProbe::Ready(Box::new(info)))
                     }
                 }
             },
@@ -2712,7 +2717,7 @@ mod tests {
         )
         .await
         .expect("should retry ConnectionRefused when endpoint_in_use is true");
-        assert_eq!(resolved, DaemonProbe::Ready(expected));
+        assert_eq!(resolved, DaemonProbe::Ready(Box::new(expected)));
         assert!(attempts.load(Ordering::Relaxed) >= 3);
 
         // 2. Persistent ConnectionRefused while endpoint_in_use stays true MUST time out and

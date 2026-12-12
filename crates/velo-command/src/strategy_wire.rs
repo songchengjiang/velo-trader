@@ -102,10 +102,8 @@ pub fn decode_token_hex(hex: &str) -> io::Result<[u8; WIRE_TOKEN_BYTES]> {
         ));
     }
     let mut out = [0u8; WIRE_TOKEN_BYTES];
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
-        let hi = decode_hex_nibble(chunk[0])?;
-        let lo = decode_hex_nibble(chunk[1])?;
-        out[idx] = (hi << 4) | lo;
+    for (byte, &[hi, lo]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *byte = (decode_hex_nibble(hi)? << 4) | decode_hex_nibble(lo)?;
     }
     Ok(out)
 }

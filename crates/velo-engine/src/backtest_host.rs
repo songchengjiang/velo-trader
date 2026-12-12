@@ -373,6 +373,10 @@ pub struct BacktestSnapshot {
 }
 
 /// Control request sent to an active [`BacktestHostHandle`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep backtest control commands source-compatible"
+)]
 pub enum BacktestControl {
     Pause {
         reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
@@ -1623,7 +1627,7 @@ fn capture_snapshot(
                 ts_now,
                 None,
                 Some(p.id),
-                Some(Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO)),
+                Some(p.avg_px_open),
             )
         })
         .collect();
@@ -2444,9 +2448,10 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
-            let _ = desk
-                .cancel_manual_order(&order, None)
-                .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+            drop(
+                desk.cancel_manual_order(&order, None)
+                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
+            );
             result.exchange = Some(ExchangeResult::Cancel(CancelResult {
                 order_id: order_id.to_string(),
             }));
@@ -2544,9 +2549,10 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
-            let _ = desk
-                .submit_manual_order(order, None, None, params)
-                .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
+            drop(
+                desk.submit_manual_order(order, None, None, params)
+                    .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?,
+            );
             drop(desk);
 
             let cache = kernel.cache.borrow();

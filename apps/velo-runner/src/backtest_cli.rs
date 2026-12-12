@@ -447,8 +447,8 @@ fn write_human_summary(
         writeln!(out, "\nStrategies")?;
         writeln!(
             out,
-            "  {:<20} {:<10} {:>8} {:>8} {:>8} {:>8}  {}",
-            "Name", "State", "Quotes", "Trades", "Books", "Bars", "Error"
+            "  {:<20} {:<10} {:>8} {:>8} {:>8} {:>8}  Error",
+            "Name", "State", "Quotes", "Trades", "Books", "Bars"
         )?;
         for s in strategies {
             writeln!(

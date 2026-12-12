@@ -256,6 +256,10 @@ pub struct Request {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep Reply payloads source-compatible"
+)]
 pub enum Reply {
     CommandResult {
         simulated: bool,
@@ -837,6 +841,10 @@ pub struct ScaleOrderResult {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep scale order receipts source-compatible"
+)]
 pub enum ScaleOrderOutcome {
     Accepted(OrderStatusReport),
     Rejected(CommandError),
@@ -971,6 +979,10 @@ pub struct CloseBatchItem {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep close batch receipts source-compatible"
+)]
 pub enum CloseBatchOutcome {
     Flat,
     Submitted(OrderStatusReport),

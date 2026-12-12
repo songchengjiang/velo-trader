@@ -542,7 +542,8 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
     };
     let mut first = start();
     let mut second = start();
-    let steps: &[(bool, &[&str], Option<&str>, Option<&str>)] = &[
+    type SessionStep<'a> = (bool, &'a [&'a str], Option<&'a str>, Option<&'a str>);
+    let steps: &[SessionStep<'_>] = &[
         (true, &["use eth"], None, Some("ETH")),
         (true, &["strat start observe_btc"], Some("ETH"), Some("ETH")),
         (

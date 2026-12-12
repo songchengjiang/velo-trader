@@ -1341,6 +1341,19 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     let original_target_bytes = fs::read(&target_path).unwrap();
     let original_journal_bytes = fs::read(&target_journal).unwrap();
 
+    // Restore repairs the parent directory permissions. A directory at the
+    // lock-file path still blocks lock acquisition before SQLite opens the target.
+    let mut lock_path = target_path.as_os_str().to_os_string();
+    lock_path.push(".velo.lock");
+    fs::create_dir(&lock_path).unwrap();
+    let err = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path)
+        .expect_err("restore with a blocked lock file must fail closed");
+    assert_eq!(err.code(), "db_restore_failed");
+    assert!(err.to_string().contains("lock file"), "{err}");
+    assert_eq!(fs::read(&target_path).unwrap(), original_target_bytes);
+    assert_eq!(fs::read(&target_journal).unwrap(), original_journal_bytes);
+    fs::remove_dir(&lock_path).unwrap();
+
     // Sub-case A: Lock `<target>-journal` without `FILE_SHARE_DELETE` (allowing read-only staging
     // so `read_target_owner_epoch_strict` succeeds, then blocking `EvacuatedSidecars::evacuate`
     // rename/delete!), and also verify full `share_mode(0)` fails closed untouched.
@@ -1390,17 +1403,16 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     }
 
     // Sub-case B: `backup_to` targeting an existing backup whose `-journal` is locked.
-    let live_db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
-    let dest_backup = scratch.path().join("existing-backup.sqlite3");
-    let dest_journal = PathBuf::from(format!("{}-journal", dest_backup.display()));
-    live_db.backup_to(&dest_backup).unwrap();
-    fs::write(&dest_journal, b"locked-stale-backup-journal").unwrap();
-    let original_backup_bytes = fs::read(&dest_backup).unwrap();
-    let original_dest_journal_bytes = fs::read(&dest_journal).unwrap();
-
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        let live_db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
+        let dest_backup = scratch.path().join("existing-backup.sqlite3");
+        let dest_journal = PathBuf::from(format!("{}-journal", dest_backup.display()));
+        live_db.backup_to(&dest_backup).unwrap();
+        fs::write(&dest_journal, b"locked-stale-backup-journal").unwrap();
+        let original_backup_bytes = fs::read(&dest_backup).unwrap();
+        let original_dest_journal_bytes = fs::read(&dest_journal).unwrap();
         let locked_handle = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1423,22 +1435,6 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
             original_dest_journal_bytes,
             "failed backup_to MUST preserve destination -journal on rollback"
         );
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let ro_dir = scratch.path().join("ro-dir");
-        fs::create_dir_all(&ro_dir).unwrap();
-        let ro_target = ro_dir.join("target.sqlite3");
-        fs::copy(&target_path, &ro_target).unwrap();
-        let ro_orig = fs::read(&ro_target).unwrap();
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let err = VeloIntentDatabase::restore_from_backup(&backup_path, &ro_target)
-            .expect_err("restore into read-only dir must fail closed");
-        assert_eq!(err.code(), "db_restore_failed");
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(fs::read(&ro_target).unwrap(), ro_orig);
     }
 }
 
@@ -1926,6 +1922,7 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     let os_lock_path = PathBuf::from(format!("{}.velo.lock", os_locked_target.display()));
     let os_lock_file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&os_lock_path)
@@ -2195,6 +2192,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         let os_lock_path = state_dir.join("state.sqlite3.velo.lock");
         let os_lock_file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&os_lock_path)

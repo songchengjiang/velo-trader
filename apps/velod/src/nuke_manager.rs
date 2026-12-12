@@ -915,10 +915,8 @@ impl<'a> NukeManager<'a> {
 
         // Cancel selected open order-book orders and wait for terminal outcomes.
         if !cancel_targets.is_empty() {
-            let mut pending: HashMap<
-                ClientOrderId,
-                (UUID4, oneshot::Sender<(CancelBatchStatus, Option<String>)>),
-            > = HashMap::new();
+            type PendingCancel = (UUID4, oneshot::Sender<(CancelBatchStatus, Option<String>)>);
+            let mut pending: HashMap<ClientOrderId, PendingCancel> = HashMap::new();
             let mut receivers = Vec::with_capacity(cancel_targets.len());
             let mut cancels_by_inst: HashMap<InstrumentId, Vec<CancelOrder>> = HashMap::new();
             let now = get_atomic_clock_realtime().get_time_ns();

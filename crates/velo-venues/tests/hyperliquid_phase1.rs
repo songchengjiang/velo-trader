@@ -11,7 +11,10 @@
 //! - `CryptoPerpetual.info["maxLeverage"]` population and enforcement.
 //! - `VenueRegistry`, `CredentialsStore`, and `HyperliquidDataGates`.
 
-use std::{cell::RefCell, collections::HashSet, num::NonZeroU32, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell, collections::HashSet, env, num::NonZeroU32, process::Command, rc::Rc,
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
@@ -29,15 +32,18 @@ use nautilus_hyperliquid::{
     config::HyperliquidExecutionClientConfig,
     execution::HyperliquidExecutionClient,
     http::{
-        client::HyperliquidHttpClient,
-        models::{PerpAsset, PerpMeta},
+        client::{HyperliquidHttpClient, HyperliquidRawHttpClient},
+        error::Error as HyperliquidHttpError,
+        models::{HyperliquidExchangeAction, PerpAsset, PerpMeta},
         parse::{create_instrument_from_def, parse_perp_instruments},
+        query::{ExchangeAction, InfoRequest},
     },
     velo::{
         HyperliquidDataGates, HyperliquidDataHandleSlot, HyperliquidExecutionGates,
         HyperliquidExecutionHandleSlot, HyperliquidExecutionVeloConfig,
         parse_frontend_position_tpsl_orders,
     },
+    websocket::client::HyperliquidWebSocketClient,
 };
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
@@ -61,9 +67,9 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
@@ -76,6 +82,174 @@ use velo_venues::{
 
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const TEST_ACCOUNT_ADDR: &str = "0x1111111111111111111111111111111111111111";
+
+#[tokio::test]
+async fn ci_exchange_transports_reject_dns_hosts_before_connecting() {
+    if option_env!("VELO_CI_LOOPBACK_ONLY").is_none() {
+        return;
+    }
+
+    // The rejected host resolves locally even if the guard regresses.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let expected = "CI exchange transport requires a loopback IP endpoint";
+    for environment in [
+        HyperliquidEnvironment::Mainnet,
+        HyperliquidEnvironment::Testnet,
+    ] {
+        let mut http = HyperliquidRawHttpClient::new(environment, 1, None).unwrap();
+        http.set_base_info_url(format!("http://localhost:{port}/info"));
+        http.set_base_exchange_url(format!("http://localhost:{port}/exchange"));
+        let info_error = http
+            .send_info_request_raw(&InfoRequest::meta())
+            .await
+            .unwrap_err();
+        assert!(info_error.to_string().contains(expected), "{info_error}");
+        let legacy_error = http
+            .post_action(&ExchangeAction::order(Vec::new(), None))
+            .await
+            .unwrap_err();
+        assert!(
+            legacy_error.to_string().contains(expected),
+            "{legacy_error}"
+        );
+        let action = HyperliquidExchangeAction::ScheduleCancel { time: None };
+        let typed_error = http.post_action_exec(&action).await.unwrap_err();
+        assert!(typed_error.to_string().contains(expected), "{typed_error}");
+
+        let mut ws = HyperliquidWebSocketClient::new(
+            Some(format!("ws://localhost:{port}/ws")),
+            environment,
+            None,
+            Default::default(),
+            None,
+        );
+        let error = timeout(Duration::from_secs(2), ws.connect())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn exchange_http_redirect_and_proxy_policy() {
+    const ORIGIN: &str = "VELO_TEST_EXCHANGE_HTTP_ORIGIN";
+    if let Ok(origin) = env::var(ORIGIN) {
+        let fixture = if option_env!("VELO_CI_LOOPBACK_ONLY").is_some() {
+            "origin"
+        } else {
+            "proxy"
+        };
+        let proxy_url = env::var("HTTP_PROXY").unwrap();
+        for proxy in [None, Some(proxy_url)] {
+            let mut client =
+                HyperliquidRawHttpClient::new(HyperliquidEnvironment::Testnet, 2, proxy).unwrap();
+            client.set_base_info_url(format!("{origin}/info"));
+            let info = client
+                .send_info_request_raw(&InfoRequest::meta())
+                .await
+                .unwrap();
+            assert_eq!(info, json!({"fixture": fixture}));
+
+            client.set_base_info_url(format!("{origin}/redirect"));
+            let redirect = client
+                .send_info_request_raw(&InfoRequest::meta())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&redirect, HyperliquidHttpError::Http { status: 307, message }
+                    if message == "first redirect"),
+                "{redirect}"
+            );
+        }
+        return;
+    }
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_url = format!("http://{}", origin.local_addr().unwrap());
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let origin = tokio::spawn(serve_http_policy_fixture(origin, r#"{"fixture":"origin"}"#));
+    let proxy = tokio::spawn(serve_http_policy_fixture(proxy, r#"{"fixture":"proxy"}"#));
+
+    // Scope the proxy configuration to a fresh test process.
+    let mut child = Command::new(env::current_exe().unwrap());
+    child
+        .args(["--exact", "exchange_http_redirect_and_proxy_policy"])
+        .env(ORIGIN, origin_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env_remove("REQUEST_METHOD")
+        .env("NO_PROXY", "");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        child.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::task::spawn_blocking(move || child.output().unwrap())
+        .await
+        .unwrap();
+    origin.abort();
+    proxy.abort();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn serve_http_policy_fixture(listener: TcpListener, fixture_body: &str) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let target = line.split_whitespace().nth(1).unwrap();
+        let (status, location, body) = if target.ends_with("/redirect") {
+            (
+                "307 Temporary Redirect",
+                "Location: /followed\r\n",
+                "first redirect",
+            )
+        } else {
+            ("200 OK", "", fixture_body)
+        };
+
+        let mut content_length = 0;
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        stream
+            .read_exact(&mut vec![0; content_length])
+            .await
+            .unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\n{location}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+}
 
 fn btc_perp_meta() -> PerpMeta {
     PerpMeta {
@@ -892,6 +1066,7 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
     let http_url = spawn_mock_info_server(Some(frontend_payload)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let (order_list_seen_tx, order_list_seen_rx) = oneshot::channel();
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -917,6 +1092,7 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
             ]}}),
         )
         .await;
+        order_list_seen_tx.send(()).unwrap();
 
         // 2. TrailingStopMarket -> native trailingStop action with pct retracement
         let p2 = next_ws_post(&mut socket).await;
@@ -1055,6 +1231,12 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
         next_order_event(&mut h.exec_rx).await,
         OrderEventAny::Submitted(_)
     ));
+
+    // Submitted events are emitted before the order list is sent on the socket.
+    timeout(Duration::from_secs(5), order_list_seen_rx)
+        .await
+        .expect("timed out waiting for position TPSL on the mock socket")
+        .expect("mock socket closed before confirming position TPSL");
 
     // 2. Submit TrailingStopMarket order
     let tsm = OrderAny::TrailingStopMarket(
@@ -1900,4 +2082,481 @@ fn ws_dispatch_parks_canceled_and_expired_until_single_and_multipart_fills_arriv
     ));
     assert!(state.drain_released_cancels().is_empty());
     assert!(state.lookup_context(&cid).is_none());
+}
+
+async fn spawn_reconcile_mock_info_server(
+    frontend_orders: Value,
+    historical_orders: Value,
+    user_fills: Value,
+    order_status_by_oid: std::collections::HashMap<u64, Value>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let order_status_by_oid = std::sync::Arc::new(order_status_by_oid);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let frontend_orders = frontend_orders.clone();
+            let historical_orders = historical_orders.clone();
+            let user_fills = user_fills.clone();
+            let order_status_by_oid = std::sync::Arc::clone(&order_status_by_oid);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = match socket.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let resp_json = match parsed["type"].as_str().unwrap_or("") {
+                    "allPerpMetas" => json!([{
+                        "universe": [{
+                            "name": "BTC",
+                            "szDecimals": 5,
+                            "maxLeverage": 50,
+                            "onlyIsolated": false
+                        }]
+                    }]),
+                    "meta" => json!({
+                        "universe": [{
+                            "name": "BTC",
+                            "szDecimals": 5,
+                            "maxLeverage": 50,
+                            "onlyIsolated": false
+                        }]
+                    }),
+                    "clearinghouseState" => json!({
+                        "marginSummary": {
+                            "accountValue": "100000.0",
+                            "totalNtlPos": "0.0",
+                            "totalRawUsd": "100000.0",
+                            "totalMarginUsed": "0.0"
+                        },
+                        "crossMarginSummary": {
+                            "accountValue": "100000.0",
+                            "totalNtlPos": "0.0",
+                            "totalRawUsd": "100000.0",
+                            "totalMarginUsed": "0.0"
+                        },
+                        "crossMaintenanceMarginUsed": "0.0",
+                        "withdrawable": "100000.0",
+                        "assetPositions": [],
+                        "time": 1_796_476_500_671_u64
+                    }),
+                    "spotClearinghouseState" => json!({ "balances": [] }),
+                    "userAbstraction" => json!("disabled"),
+                    "frontendOpenOrders" | "openOrders" => frontend_orders,
+                    "historicalOrders" => historical_orders,
+                    "userFills" => user_fills,
+                    "orderStatus" => {
+                        let oid = parsed["oid"].as_u64().unwrap_or(0);
+                        order_status_by_oid
+                            .get(&oid)
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "status": "unknownOid" }))
+                    }
+                    _ => json!([]),
+                };
+                let resp_body = serde_json::to_string(&resp_json).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body,
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/info")
+}
+
+fn btc_5dp_instrument() -> InstrumentAny {
+    let meta = PerpMeta {
+        universe: vec![PerpAsset {
+            name: "BTC".to_string(),
+            sz_decimals: 5,
+            max_leverage: Some(50),
+            only_isolated: None,
+            is_delisted: None,
+            growth_mode: None,
+            margin_mode: None,
+        }],
+        margin_tables: vec![],
+        collateral_token: Some(0),
+    };
+    let defs = parse_perp_instruments(&meta, 0).unwrap();
+    create_instrument_from_def(&defs[0], UnixNanos::from(1)).unwrap()
+}
+
+fn make_reconcile_exec_client(info_url: String) -> HyperliquidExecutionClient {
+    let trader_id = TraderId::from("TESTER-001");
+    let client_id = ClientId::from("HYPERLIQUID");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let btc = btc_5dp_instrument();
+    cache.borrow_mut().add_instrument(btc.clone()).unwrap();
+    let core = ExecutionClientCore::new(
+        trader_id,
+        client_id,
+        *HYPERLIQUID_VENUE,
+        OmsType::Netting,
+        account_id,
+        AccountType::Margin,
+        None,
+        cache,
+    );
+    let config = HyperliquidExecutionClientConfig {
+        private_key: Some(TEST_PRIVATE_KEY.to_string().into()),
+        account_address: Some(TEST_ACCOUNT_ADDR.to_string()),
+        environment: HyperliquidEnvironment::Testnet,
+        base_url_http: Some(info_url),
+        ..Default::default()
+    };
+    let velo_cfg = HyperliquidExecutionVeloConfig {
+        gates: HyperliquidExecutionGates::new(),
+        action_limit: 8,
+        handle_slot: HyperliquidExecutionHandleSlot::new(),
+        auto_open_recovery_on_connect: true,
+        intent_persistence_fence: None,
+    };
+    let mut client = HyperliquidExecutionClient::new_with_velo(core, config, velo_cfg).unwrap();
+    client.on_instrument(btc);
+    client
+}
+
+fn make_historical_row(
+    oid: u64,
+    cloid: &str,
+    order_type: &str,
+    tif: &str,
+    reduce_only: bool,
+    (orig_sz, sz, limit_px): (&str, &str, &str),
+    (status, ts_ms): (&str, u64),
+) -> Value {
+    json!({
+        "order": {
+            "coin": "BTC",
+            "side": "A",
+            "limitPx": limit_px,
+            "sz": sz,
+            "oid": oid,
+            "timestamp": ts_ms,
+            "triggerCondition": "N/A",
+            "isTrigger": false,
+            "triggerPx": "0.0",
+            "children": [],
+            "isPositionTpsl": false,
+            "reduceOnly": reduce_only,
+            "orderType": order_type,
+            "origSz": orig_sz,
+            "tif": tif,
+            "cloid": cloid
+        },
+        "status": status,
+        "statusTimestamp": ts_ms + 10
+    })
+}
+
+fn make_fill_row(oid: u64, tid: u64, sz: &str, px: &str, ts_ms: u64) -> Value {
+    json!({
+        "coin": "BTC",
+        "px": px,
+        "sz": sz,
+        "side": "A",
+        "time": ts_ms,
+        "startPosition": "0.1",
+        "dir": "Close Long",
+        "closedPnl": "0.0",
+        "hash": format!("0x{:064x}", tid),
+        "oid": oid,
+        "crossed": true,
+        "fee": "0.01",
+        "tid": tid,
+        "feeToken": "USDC"
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_and_order_status() {
+    use nautilus_common::messages::execution::GenerateOrderStatusReport;
+    use nautilus_model::enums::OrderStatus;
+
+    let oid_limit = 700_000_001_u64;
+    let oid_single_row = 700_000_002_u64;
+    let cloid_limit = "0x00000000000000000000000000007001";
+    let cloid_single = "0x00000000000000000000000000007002";
+
+    let row_limit_open = make_historical_row(
+        oid_limit,
+        cloid_limit,
+        "Limit",
+        "Ioc",
+        true,
+        ("1.0", "1.0", "41625.0"),
+        ("open", 1_796_476_500_660),
+    );
+    let row_limit_filled = make_historical_row(
+        oid_limit,
+        cloid_limit,
+        "Limit",
+        "Ioc",
+        true,
+        ("1.0", "0.02939", "41625.0"),
+        ("filled", 1_796_476_500_671),
+    );
+    let row_single_filled = make_historical_row(
+        oid_single_row,
+        cloid_single,
+        "Stop Market",
+        "Ioc",
+        true,
+        ("1.0", "0.01023", "41625.0"),
+        ("filled", 1_796_476_501_000),
+    );
+
+    let historical_orders = json!([
+        row_limit_open,
+        row_limit_filled.clone(),
+        row_single_filled.clone(),
+    ]);
+    let user_fills = json!([
+        make_fill_row(oid_limit, 1, "0.00300", "41630.0", 1_796_476_500_665),
+        make_fill_row(oid_limit, 2, "0.00443", "41628.0", 1_796_476_500_666),
+        make_fill_row(oid_single_row, 3, "0.05471", "41626.0", 1_796_476_500_990),
+    ]);
+    let mut order_status_by_oid = std::collections::HashMap::new();
+    order_status_by_oid.insert(
+        oid_limit,
+        json!({ "status": "order", "order": row_limit_filled }),
+    );
+    order_status_by_oid.insert(
+        oid_single_row,
+        json!({ "status": "order", "order": row_single_filled }),
+    );
+
+    let info_url = spawn_reconcile_mock_info_server(
+        json!([]),
+        historical_orders,
+        user_fills,
+        order_status_by_oid,
+    )
+    .await;
+    let client = make_reconcile_exec_client(info_url);
+
+    // 1. Mass status clamps both reduce-only remainder-canceled IOC reports to actual fills.
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status must succeed")
+        .expect("mass status must be Some");
+    let reports = mass.order_reports();
+
+    let limit_rep = reports
+        .get(&VenueOrderId::new(oid_limit.to_string()))
+        .expect("limit IOC report must be present");
+    assert_eq!(limit_rep.order_status, OrderStatus::Canceled);
+    assert_eq!(limit_rep.time_in_force, TimeInForce::Ioc);
+    assert_eq!(limit_rep.quantity, Quantity::from("1.00000"));
+    assert_eq!(limit_rep.filled_qty, Quantity::from("0.00743"));
+    assert_eq!(
+        limit_rep.cancel_reason.as_deref(),
+        Some("Unfilled remainder canceled")
+    );
+    assert_eq!(limit_rep.price, Some(Price::from("41625.0")));
+
+    let single_rep = reports
+        .get(&VenueOrderId::new(oid_single_row.to_string()))
+        .expect("single-row IOC report must be present");
+    assert_eq!(single_rep.order_status, OrderStatus::Canceled);
+    assert_eq!(single_rep.time_in_force, TimeInForce::Ioc);
+    assert_eq!(single_rep.quantity, Quantity::from("1.00000"));
+    assert_eq!(single_rep.filled_qty, Quantity::from("0.05471"));
+    assert!(single_rep.price.is_none());
+
+    // 2. Single-order `orderStatus` lookup preserves `tif: Ioc` and clamps the same way.
+    let cmd = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::from(1),
+        Some(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")),
+        None,
+        Some(VenueOrderId::new(oid_limit.to_string())),
+        None,
+        None,
+    );
+    let queried = client
+        .generate_order_status_report(&cmd)
+        .await
+        .expect("orderStatus lookup must succeed")
+        .expect("orderStatus report must be Some");
+    assert_eq!(queried.order_status, OrderStatus::Canceled);
+    assert_eq!(queried.time_in_force, TimeInForce::Ioc);
+    assert_eq!(queried.quantity, Quantity::from("1.00000"));
+    assert_eq!(queried.filled_qty, Quantity::from("0.00743"));
+    assert!(queried.price.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_boundaries() {
+    use nautilus_model::enums::OrderStatus;
+
+    let oid_non_reduce_ioc = 700_000_101_u64;
+    let oid_genuine_gtc_cancel = 700_000_102_u64;
+    let oid_genuine_ioc_cancel = 700_000_103_u64;
+
+    let historical_orders = json!([
+        // Non-reduce-only IOC marked `filled` with remainder -> MUST NOT clamp.
+        make_historical_row(
+            oid_non_reduce_ioc,
+            "0x00000000000000000000000000007101",
+            "Limit",
+            "Ioc",
+            false,
+            ("1.0", "0.02939", "41625.0"),
+            ("filled", 1_796_476_510_000),
+        ),
+        // Genuine non-IOC canceled order (`reduceOnly: true`, `tif: Gtc`, `status: canceled`)
+        // with missing fills -> MUST NOT clamp.
+        make_historical_row(
+            oid_genuine_gtc_cancel,
+            "0x00000000000000000000000000007102",
+            "Limit",
+            "Gtc",
+            true,
+            ("1.0", "0.50000", "41625.0"),
+            ("canceled", 1_796_476_511_000),
+        ),
+        // Genuine IOC `status: "canceled"` (not venue `filled` with remainder) -> MUST NOT clamp.
+        make_historical_row(
+            oid_genuine_ioc_cancel,
+            "0x00000000000000000000000000007103",
+            "Limit",
+            "Ioc",
+            true,
+            ("1.0", "0.50000", "41625.0"),
+            ("canceled", 1_796_476_512_000),
+        ),
+    ]);
+    let user_fills = json!([
+        make_fill_row(
+            oid_non_reduce_ioc,
+            101,
+            "0.00743",
+            "41625.0",
+            1_796_476_510_000
+        ),
+        make_fill_row(
+            oid_genuine_gtc_cancel,
+            102,
+            "0.10000",
+            "41625.0",
+            1_796_476_511_000
+        ),
+        make_fill_row(
+            oid_genuine_ioc_cancel,
+            103,
+            "0.10000",
+            "41625.0",
+            1_796_476_512_000
+        ),
+    ]);
+
+    let info_url = spawn_reconcile_mock_info_server(
+        json!([]),
+        historical_orders,
+        user_fills,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    let client = make_reconcile_exec_client(info_url);
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status must succeed")
+        .expect("mass status must be Some");
+    let reports = mass.order_reports();
+
+    let non_reduce = reports
+        .get(&VenueOrderId::new(oid_non_reduce_ioc.to_string()))
+        .expect("non-reduce-only IOC report must exist");
+    assert_eq!(non_reduce.order_status, OrderStatus::Canceled);
+    assert_eq!(
+        non_reduce.filled_qty,
+        Quantity::from("0.97061"),
+        "non-reduce-only order must NEVER be clamped"
+    );
+
+    let gtc_cancel = reports
+        .get(&VenueOrderId::new(oid_genuine_gtc_cancel.to_string()))
+        .expect("genuine GTC cancel report must exist");
+    assert_eq!(gtc_cancel.order_status, OrderStatus::Canceled);
+    assert_eq!(
+        gtc_cancel.filled_qty,
+        Quantity::from("0.50000"),
+        "genuine non-IOC canceled order must NEVER be clamped"
+    );
+
+    let ioc_cancel = reports
+        .get(&VenueOrderId::new(oid_genuine_ioc_cancel.to_string()))
+        .expect("genuine IOC cancel report must exist");
+    assert_eq!(ioc_cancel.order_status, OrderStatus::Canceled);
+    assert_eq!(
+        ioc_cancel.filled_qty,
+        Quantity::from("0.50000"),
+        "genuine status=canceled IOC order must NEVER be clamped"
+    );
+
+    // Venue-capped fill history (>= 2000 rows) MUST NOT clamp even for a reduce-only IOC.
+    let oid_capped = 700_000_201_u64;
+    let capped_historical = json!([make_historical_row(
+        oid_capped,
+        "0x00000000000000000000000000007201",
+        "Limit",
+        "Ioc",
+        true,
+        ("1.0", "0.02939", "41625.0"),
+        ("filled", 1_796_476_520_000),
+    )]);
+    let mut capped_fills = Vec::with_capacity(2_000);
+    capped_fills.push(make_fill_row(
+        oid_capped,
+        900_001,
+        "0.00743",
+        "41625.0",
+        1_796_476_520_000,
+    ));
+    for i in 1..2_000_u64 {
+        capped_fills.push(make_fill_row(
+            800_000_000 + i,
+            900_001 + i,
+            "0.00100",
+            "41625.0",
+            1_796_476_520_000 + i,
+        ));
+    }
+    let capped_url = spawn_reconcile_mock_info_server(
+        json!([]),
+        capped_historical,
+        Value::Array(capped_fills),
+        std::collections::HashMap::new(),
+    )
+    .await;
+    let capped_client = make_reconcile_exec_client(capped_url);
+    let capped_mass = capped_client
+        .generate_mass_status(None)
+        .await
+        .expect("capped mass status must succeed")
+        .expect("capped mass status must be Some");
+    assert!(
+        !capped_mass.reports_complete(),
+        "capped history must mark mass status incomplete"
+    );
+    let capped_reports = capped_mass.order_reports();
+    let capped_rep = capped_reports
+        .get(&VenueOrderId::new(oid_capped.to_string()))
+        .expect("capped reduce-only IOC report must exist");
+    assert_eq!(
+        capped_rep.filled_qty,
+        Quantity::from("0.97061"),
+        "capped fill history must NEVER clamp reduce-only IOC filled_qty"
+    );
 }

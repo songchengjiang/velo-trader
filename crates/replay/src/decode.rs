@@ -143,8 +143,8 @@ impl HistoricalDataDecoder for HyperliquidL2ParquetDecoder {
             time,
             bbo: [bids.first().cloned(), asks.first().cloned()],
         };
-        let quote = parse_ws_quote_tick(&bbo, &self.instrument, ts)
-            .map_err(|e| invalid(e.to_string()))?;
+        let quote =
+            parse_ws_quote_tick(&bbo, &self.instrument, ts).map_err(|e| invalid(e.to_string()))?;
         if quote.ask_price < quote.bid_price {
             return Err(invalid("crossed BTC replay book".to_owned()));
         }

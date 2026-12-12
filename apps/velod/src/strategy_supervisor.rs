@@ -1405,11 +1405,11 @@ impl VeloStrategySupervisor {
         if let Some(tx) = shutdown {
             let _ = tx.send(());
         }
-        if let Some(mut handle) = supervisor {
-            if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
-                handle.abort();
-                let _ = handle.await;
-            }
+        if let Some(mut handle) = supervisor
+            && timeout(Duration::from_secs(2), &mut handle).await.is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
         }
         let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
         detach_live(&self.backend, true, strategy_id);
@@ -3778,6 +3778,9 @@ impl AsyncHost {
     }
 }
 
+type ParamUpdateResult = (u64, BTreeMap<String, Value>, Vec<String>);
+type CommandInvocationResult = (Value, Vec<String>, Vec<(u32, Option<u32>, StrategyTrade)>);
+
 struct SubprocessWireConn {
     child: Child,
     reader: AsyncWireReader<ReadHalf<LocalConnection>>,
@@ -3913,7 +3916,7 @@ impl SubprocessWireHost {
         updates: BTreeMap<String, Value>,
         expected_version: Option<u64>,
         cache: Option<&Cache>,
-    ) -> io::Result<Result<(u64, BTreeMap<String, Value>, Vec<String>), CommandError>> {
+    ) -> io::Result<Result<ParamUpdateResult, CommandError>> {
         let rt = self
             .runtime
             .as_ref()
@@ -3978,9 +3981,7 @@ impl SubprocessWireHost {
         args: BTreeMap<String, Value>,
         allow_trades: bool,
         cache: Option<&Cache>,
-    ) -> io::Result<
-        Result<(Value, Vec<String>, Vec<(u32, Option<u32>, StrategyTrade)>), CommandError>,
-    > {
+    ) -> io::Result<Result<CommandInvocationResult, CommandError>> {
         let rt = self
             .runtime
             .as_ref()

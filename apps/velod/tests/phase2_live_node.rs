@@ -131,6 +131,8 @@ struct MockVenueState {
     reject_all_dexs_ws: AtomicBool,
     on_twap_history_open_extra_hip3: Mutex<Option<(String, String)>>,
     post_twap_clearinghouse_delay_ms: AtomicU64,
+    btc_sz_decimals: AtomicU64,
+    raw_frontend_open_orders: Mutex<Option<Vec<Value>>>,
 }
 
 impl MockVenueState {
@@ -180,6 +182,8 @@ impl MockVenueState {
             reject_all_dexs_ws: AtomicBool::new(false),
             on_twap_history_open_extra_hip3: Mutex::new(None),
             post_twap_clearinghouse_delay_ms: AtomicU64::new(0),
+            btc_sz_decimals: AtomicU64::new(4),
+            raw_frontend_open_orders: Mutex::new(None),
         })
     }
 
@@ -252,11 +256,12 @@ async fn spawn_mock_http_server(
 
                 let resp_json = match req_type {
                     "allPerpMetas" => {
+                        let btc_sz_decimals = state.btc_sz_decimals.load(Ordering::SeqCst);
                         let mut metas = vec![json!({
                             "universe": [
                                 {
                                     "name": "BTC",
-                                    "szDecimals": 4,
+                                    "szDecimals": btc_sz_decimals,
                                     "maxLeverage": 50,
                                     "onlyIsolated": false
                                 },
@@ -297,26 +302,31 @@ async fn spawn_mock_http_server(
                         }
                         Value::Array(metas)
                     }
-                    "meta" => json!({
-                        "universe": [
-                            {
-                                "name": "BTC",
-                                "szDecimals": 4,
-                                "maxLeverage": 50,
-                                "onlyIsolated": false
-                            },
-                            {
-                                "name": "ETH",
-                                "szDecimals": 3,
-                                "maxLeverage": 25,
-                                "onlyIsolated": false
-                            }
-                        ]
-                    }),
-                    "metaAndAssetCtxs" => json!([
+                    "meta" => {
+                        let btc_sz_decimals = state.btc_sz_decimals.load(Ordering::SeqCst);
+                        json!({
+                            "universe": [
+                                {
+                                    "name": "BTC",
+                                    "szDecimals": btc_sz_decimals,
+                                    "maxLeverage": 50,
+                                    "onlyIsolated": false
+                                },
+                                {
+                                    "name": "ETH",
+                                    "szDecimals": 3,
+                                    "maxLeverage": 25,
+                                    "onlyIsolated": false
+                                }
+                            ]
+                        })
+                    }
+                    "metaAndAssetCtxs" => {
+                        let btc_sz_decimals = state.btc_sz_decimals.load(Ordering::SeqCst);
+                        json!([
                         {
                             "universe": [
-                                { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                { "name": "BTC", "szDecimals": btc_sz_decimals, "maxLeverage": 50, "onlyIsolated": false },
                                 { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
                             ]
                         },
@@ -344,7 +354,8 @@ async fn spawn_mock_http_server(
                                 "impactPxs": ["2999.0", "3001.0"]
                             }
                         ]
-                    ]),
+                        ])
+                    }
                     "spotMeta" => json!({
                         "tokens": [
                             { "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }
@@ -547,31 +558,35 @@ async fn spawn_mock_http_server(
                         }
                     }
                     "frontendOpenOrders" | "openOrders" => {
-                        let orders = state.open_orders.lock().unwrap();
-                        let arr: Vec<Value> = orders
-                            .iter()
-                            .map(|o| {
-                                json!({
-                                    "coin": o.coin,
-                                    "side": o.side,
-                                    "limitPx": o.limit_px,
-                                    "sz": o.sz,
-                                    "oid": o.oid,
-                                    "timestamp": 1_700_000_000_000u64,
-                                    "origSz": o.sz,
-                                    "cloid": o.cloid,
-                                    "orderType": if o.is_trigger { "Stop Market" } else { "Limit" },
-                                    "tif": "Gtc",
-                                    "isTrigger": o.is_trigger,
-                                    "isPositionTpsl": o.is_position_tpsl,
-                                    "reduceOnly": o.is_position_tpsl,
-                                    "triggerPx": if o.is_trigger { o.limit_px.as_str() } else { "0.0" },
-                                    "triggerCondition": "N/A",
-                                    "children": []
+                        if let Some(raw) = state.raw_frontend_open_orders.lock().unwrap().clone() {
+                            Value::Array(raw)
+                        } else {
+                            let orders = state.open_orders.lock().unwrap();
+                            let arr: Vec<Value> = orders
+                                .iter()
+                                .map(|o| {
+                                    json!({
+                                        "coin": o.coin,
+                                        "side": o.side,
+                                        "limitPx": o.limit_px,
+                                        "sz": o.sz,
+                                        "oid": o.oid,
+                                        "timestamp": 1_700_000_000_000u64,
+                                        "origSz": o.sz,
+                                        "cloid": o.cloid,
+                                        "orderType": if o.is_trigger { "Stop Market" } else { "Limit" },
+                                        "tif": "Gtc",
+                                        "isTrigger": o.is_trigger,
+                                        "isPositionTpsl": o.is_position_tpsl,
+                                        "reduceOnly": o.is_position_tpsl,
+                                        "triggerPx": if o.is_trigger { o.limit_px.as_str() } else { "0.0" },
+                                        "triggerCondition": "N/A",
+                                        "children": []
+                                    })
                                 })
-                            })
-                            .collect();
-                        Value::Array(arr)
+                                .collect();
+                            Value::Array(arr)
+                        }
                     }
                     "spotClearinghouseState" => json!({
                         "balances": []
@@ -2936,9 +2951,9 @@ fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
                 vec!["50050", "51000", "50250", "49900", "48000"],
                 "Each market leg must derive its outbound IOC limit price from its own slippage_bps cap"
             );
-            for idx in 0..4 {
+            for (idx, order) in wire_orders.iter().take(4).enumerate() {
                 assert_eq!(
-                    wire_orders[idx]["t"]["limit"]["tif"].as_str(),
+                    order["t"]["limit"]["tif"].as_str(),
                     Some("Ioc"),
                     "Market leg {idx} must be IOC"
                 );
@@ -6610,5 +6625,526 @@ fn high_fanout_http_fallback_exceeding_20s_completes_to_ready_with_wave_scaled_b
 
         http_task.abort();
         ws_task.abort();
+    });
+}
+
+fn make_sanitized_ioc_history_pair(
+    oid: u64,
+    cloid: &str,
+    limit_px: &str,
+    remaining_sz: &str,
+    ts_ms: u64,
+) -> [Value; 2] {
+    [
+        json!({
+            "order": {
+                "coin": "BTC",
+                "side": "A",
+                "limitPx": limit_px,
+                "sz": "1.0",
+                "oid": oid,
+                "timestamp": ts_ms - 5,
+                "triggerCondition": "N/A",
+                "isTrigger": false,
+                "triggerPx": "0.0",
+                "children": [],
+                "isPositionTpsl": false,
+                "reduceOnly": true,
+                "orderType": "Limit",
+                "origSz": "1.0",
+                "tif": "Ioc",
+                "cloid": cloid
+            },
+            "status": "open",
+            "statusTimestamp": ts_ms - 5
+        }),
+        json!({
+            "order": {
+                "coin": "BTC",
+                "side": "A",
+                "limitPx": limit_px,
+                "sz": remaining_sz,
+                "oid": oid,
+                "timestamp": ts_ms - 5,
+                "triggerCondition": "N/A",
+                "isTrigger": false,
+                "triggerPx": "0.0",
+                "children": [],
+                "isPositionTpsl": false,
+                "reduceOnly": true,
+                "orderType": "Limit",
+                "origSz": "1.0",
+                "tif": "Ioc",
+                "cloid": cloid
+            },
+            "status": "filled",
+            "statusTimestamp": ts_ms
+        }),
+    ]
+}
+
+fn make_split_btc_fills(
+    oid: u64,
+    start_tid: u64,
+    total_units_5dp: u64,
+    chunks: u64,
+    px: &str,
+    base_ts_ms: u64,
+) -> Vec<Value> {
+    let base = total_units_5dp / chunks;
+    let rem = total_units_5dp % chunks;
+    (0..chunks)
+        .map(|i| {
+            let units = base + u64::from(i < rem);
+            let sz = Decimal::new(units as i64, 5).to_string();
+            let tid = start_tid + i;
+            json!({
+                "coin": "BTC",
+                "px": px,
+                "sz": sz,
+                "side": "A",
+                "time": base_ts_ms + i,
+                "startPosition": "0.2",
+                "dir": "Close Long",
+                "closedPnl": "0.0",
+                "hash": format!("0x{:064x}", tid),
+                "oid": oid,
+                "crossed": true,
+                "fee": "0.001",
+                "tid": tid,
+                "feeToken": "USDC"
+            })
+        })
+        .collect()
+}
+
+fn sanitized_three_reduce_only_iocs() -> (Vec<Value>, Vec<Value>) {
+    // Reproduces the exact 3 sanitized 2026-12-05 Hyperliquid testnet reduce-only IOCs:
+    // - Order 1: origSz=1.0, sz=0.02939, 11 fills totaling 0.00743 BTC (implied fill 0.97061)
+    // - Order 2: origSz=1.0, sz=0.01023, 11 fills totaling 0.05471 BTC (implied fill 0.98977)
+    // - Order 3: origSz=1.0, sz=0.06494, 13 fills totaling 0.07413 BTC (implied fill 0.93506)
+    let mut history = Vec::new();
+    history.extend(make_sanitized_ioc_history_pair(
+        665_690_001,
+        "0x00000000000000000000000000004e5d",
+        "41625.0",
+        "0.02939",
+        1_796_476_500_671,
+    ));
+    history.extend(make_sanitized_ioc_history_pair(
+        665_690_002,
+        "0x00000000000000000000000000009b65",
+        "41625.0",
+        "0.01023",
+        1_796_476_737_915,
+    ));
+    history.extend(make_sanitized_ioc_history_pair(
+        665_690_003,
+        "0x0000000000000000000000000000be3e",
+        "41625.0",
+        "0.06494",
+        1_796_476_726_457,
+    ));
+
+    let mut fills = Vec::new();
+    fills.extend(make_split_btc_fills(
+        665_690_001,
+        10_001,
+        743,
+        11,
+        "48460.0",
+        1_796_476_500_668,
+    ));
+    fills.extend(make_split_btc_fills(
+        665_690_002,
+        10_101,
+        5_471,
+        11,
+        "48460.0",
+        1_796_476_737_910,
+    ));
+    fills.extend(make_split_btc_fills(
+        665_690_003,
+        10_201,
+        7_413,
+        13,
+        "48460.0",
+        1_796_476_726_450,
+    ));
+
+    (history, fills)
+}
+
+#[test]
+fn startup_reconcile_closes_terminal_reduce_only_ioc_with_remainder_and_preserves_fills() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("terminal_ioc_case_a.sqlite3");
+
+        let state = MockVenueState::new();
+        state.btc_sz_decimals.store(5, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.0".to_owned();
+        *state.raw_frontend_open_orders.lock().unwrap() = Some(Vec::new());
+
+        let (mut history, mut fills) = sanitized_three_reduce_only_iocs();
+        // Also include a single-row (`filled` only, `price = None`) reduce-only IOC Stop Market
+        // with non-zero remainder `sz = 0.05000` and actual fill `0.01234` BTC to prove `price = None`
+        // terminal closure in real Nautilus `ExecutionEngine` / `Cache`.
+        history.push(json!({
+            "order": {
+                "coin": "BTC",
+                "side": "A",
+                "limitPx": "41625.0",
+                "sz": "0.05000",
+                "oid": 665_690_004_u64,
+                "timestamp": 1_796_476_740_000_u64,
+                "triggerCondition": "Triggered",
+                "isTrigger": false,
+                "triggerPx": "0.0",
+                "children": [],
+                "isPositionTpsl": true,
+                "reduceOnly": true,
+                "orderType": "Stop Market",
+                "origSz": "1.0",
+                "tif": "Ioc",
+                "cloid": "0x0000000000000000000000000000cc04"
+            },
+            "status": "filled",
+            "statusTimestamp": 1_796_476_740_010_u64
+        }));
+        fills.extend(make_split_btc_fills(
+            665_690_004,
+            10_301,
+            1_234,
+            1,
+            "48460.0",
+            1_796_476_740_005,
+        ));
+        // Case D: zero-fill rejected and canceled IOCs in historicalOrders must also leave 0 open orders.
+        history.push(json!({
+            "order": {
+                "coin": "BTC",
+                "side": "A",
+                "limitPx": "41625.0",
+                "sz": "0.25000",
+                "oid": 665_690_005_u64,
+                "timestamp": 1_796_476_741_000_u64,
+                "triggerCondition": "N/A",
+                "isTrigger": false,
+                "triggerPx": "0.0",
+                "children": [],
+                "isPositionTpsl": false,
+                "reduceOnly": true,
+                "orderType": "Limit",
+                "origSz": "0.25000",
+                "tif": "Ioc",
+                "cloid": "0x0000000000000000000000000000dd05"
+            },
+            "status": "iocCancelRejected",
+            "statusTimestamp": 1_796_476_741_010_u64
+        }));
+        history.push(json!({
+            "order": {
+                "coin": "BTC",
+                "side": "A",
+                "limitPx": "41625.0",
+                "sz": "0.25000",
+                "oid": 665_690_006_u64,
+                "timestamp": 1_796_476_742_000_u64,
+                "triggerCondition": "N/A",
+                "isTrigger": false,
+                "triggerPx": "0.0",
+                "children": [],
+                "isPositionTpsl": false,
+                "reduceOnly": true,
+                "orderType": "Limit",
+                "origSz": "0.25000",
+                "tif": "Ioc",
+                "cloid": "0x0000000000000000000000000000dd06"
+            },
+            "status": "canceled",
+            "statusTimestamp": 1_796_476_742_010_u64
+        }));
+
+        *state.historical_orders.lock().unwrap() = history;
+        *state.user_fills.lock().unwrap() = fills;
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        // Set tight 20/60 USDC limits (matching Tester's testnet limits) to prove zero phantom
+        // exposure leakage from the closed 1.0 BTC reduce-only IOCs!
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path,
+            Some(Decimal::from(20)),
+            Some(Decimal::from(60)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+
+            // Recovery Ready with 0 unconfirmed orders.
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_status().state != velo_command::protocol::RecoveryState::Ready {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("node must reach RecoveryState::Ready");
+            let status = ctx.recovery_status();
+            assert_eq!(status.pending_count, 0);
+            assert_eq!(status.native_unconfirmed_count, 0);
+            assert_eq!(status.last_error, None);
+
+            // `query orders for BTC` MUST return 0 open orders (`Cache::orders_open()` empty).
+            let orders_cmd = parse_command("query orders for BTC").unwrap();
+            let orders_res = ctx
+                .execute_manual_command(&orders_cmd, None)
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Orders(open_orders)) = orders_res.exchange else {
+                panic!("expected ExchangeResult::Orders, got {:?}", orders_res.exchange);
+            };
+            assert!(
+                open_orders.is_empty(),
+                "terminal reduce-only IOCs must NOT appear in query orders / Cache::orders_open(): {open_orders:?}"
+            );
+
+            // `query pending` MUST return 0.
+            let pending_cmd = parse_command("query pending").unwrap();
+            let pending_res = ctx
+                .execute_manual_command(&pending_cmd, None)
+                .await
+                .unwrap();
+            let Some(ExchangeResult::PendingOrders(pending)) = pending_res.exchange else {
+                panic!("expected PendingOrders, got {:?}", pending_res.exchange);
+            };
+            assert_eq!(pending.total, 0);
+
+            // Verify all 4 filled reduce-only IOCs are closed as terminal `Canceled` in Cache
+            // with exact `userFills` filled quantities preserved!
+            let hist_cmd = parse_command("query history for BTC").unwrap();
+            let hist_res = ctx.execute_manual_command(&hist_cmd, None).await.unwrap();
+            let Some(ExchangeResult::OrderHistory(history_reports)) = hist_res.exchange else {
+                panic!("expected OrderHistory, got {:?}", hist_res.exchange);
+            };
+            let expected_fills = [
+                ("665690001", "0.00743"),
+                ("665690002", "0.05471"),
+                ("665690003", "0.07413"),
+                ("665690004", "0.01234"),
+            ];
+            for (oid, expected_qty) in expected_fills {
+                let rep = history_reports
+                    .iter()
+                    .find(|r| r.venue_order_id.as_str() == oid)
+                    .unwrap_or_else(|| {
+                        panic!("expected closed order {oid} in cache history: {history_reports:?}")
+                    });
+                assert_eq!(
+                    rep.order_status,
+                    OrderStatus::Canceled,
+                    "order {oid} must be terminal Canceled, got {:?}",
+                    rep.order_status
+                );
+                assert_eq!(rep.quantity, Quantity::from("1.00000"));
+                assert_eq!(rep.filled_qty, Quantity::from(expected_qty));
+            }
+
+            // `query fills for BTC` preserves all 36 fills and exact total.
+            let fills_cmd = parse_command("query fills for BTC").unwrap();
+            let fills_res = ctx.execute_manual_command(&fills_cmd, None).await.unwrap();
+            let Some(ExchangeResult::Fills(cached_fills)) = fills_res.exchange else {
+                panic!("expected Fills, got {:?}", fills_res.exchange);
+            };
+            assert_eq!(cached_fills.len(), 36);
+            let total_filled: Decimal = cached_fills
+                .iter()
+                .map(|f| f.last_qty.as_decimal())
+                .sum();
+            assert_eq!(
+                total_filled,
+                Decimal::from_str_exact("0.14861").unwrap(),
+                "exact fill sum 0.00743 + 0.05471 + 0.07413 + 0.01234 must be preserved"
+            );
+
+            // Risk-gate exposure check: closed 1.0 BTC reduce-only IOCs must NOT leak exposure into
+            // the 60 USDC market cap, so a small $14.70 opening limit order MUST be admitted!
+            let small_buy = parse_command("limit buy 0.00030 at 49000").unwrap();
+            let buy_res = ctx
+                .execute_manual_command(&small_buy, Some("BTC"))
+                .await
+                .expect("small $14.70 opening order must succeed with zero phantom IOC exposure");
+            assert!(matches!(buy_res.exchange, Some(ExchangeResult::Order(_))));
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn startup_reconcile_keeps_truly_open_partially_filled_order_open_and_mixed_ioc_closed() {
+    run_isolated_local_test(|| async {
+        // Case B (truly open partially-filled GTC alone) AND Case C (mixed with the 3 terminal
+        // reduce-only IOCs): in both runs, ONLY the truly open GTC order appears in `query orders`.
+        for include_terminal_iocs in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let db_path = dir.path().join(format!(
+                "open_partial_mixed_{}.sqlite3",
+                usize::from(include_terminal_iocs)
+            ));
+
+            let state = MockVenueState::new();
+            state.btc_sz_decimals.store(5, Ordering::SeqCst);
+            *state.position_szi.lock().unwrap() = "0.04000".to_owned();
+
+            let open_gtc_oid = 777_000_001_u64;
+            let open_gtc_cloid = "0x0000000000000000000000000000aa01";
+            *state.raw_frontend_open_orders.lock().unwrap() = Some(vec![json!({
+                "coin": "BTC",
+                "side": "B",
+                "limitPx": "50000.0",
+                "sz": "0.06000",
+                "oid": open_gtc_oid,
+                "timestamp": 1_796_476_800_000_u64,
+                "origSz": "0.10000",
+                "cloid": open_gtc_cloid,
+                "orderType": "Limit",
+                "tif": "Gtc",
+                "isTrigger": false,
+                "isPositionTpsl": false,
+                "reduceOnly": false,
+                "triggerPx": "0.0",
+                "triggerCondition": "N/A",
+                "children": []
+            })]);
+
+            let mut history = vec![json!({
+                "order": {
+                    "coin": "BTC",
+                    "side": "B",
+                    "limitPx": "50000.0",
+                    "sz": "0.06000",
+                    "oid": open_gtc_oid,
+                    "timestamp": 1_796_476_800_000_u64,
+                    "triggerCondition": "N/A",
+                    "isTrigger": false,
+                    "triggerPx": "0.0",
+                    "children": [],
+                    "isPositionTpsl": false,
+                    "reduceOnly": false,
+                    "orderType": "Limit",
+                    "origSz": "0.10000",
+                    "tif": "Gtc",
+                    "cloid": open_gtc_cloid
+                },
+                "status": "open",
+                "statusTimestamp": 1_796_476_800_100_u64
+            })];
+            let mut fills = vec![json!({
+                "coin": "BTC",
+                "px": "50000.0",
+                "sz": "0.04000",
+                "side": "B",
+                "time": 1_796_476_800_050_u64,
+                "startPosition": "0.0",
+                "dir": "Open Long",
+                "closedPnl": "0.0",
+                "hash": format!("0x{:064x}", 99_001_u64),
+                "oid": open_gtc_oid,
+                "crossed": false,
+                "fee": "0.01",
+                "tid": 99_001_u64,
+                "feeToken": "USDC"
+            })];
+
+            if include_terminal_iocs {
+                let (ioc_history, ioc_fills) = sanitized_three_reduce_only_iocs();
+                history.extend(ioc_history);
+                fills.extend(ioc_fills);
+            }
+
+            *state.historical_orders.lock().unwrap() = history;
+            *state.user_fills.lock().unwrap() = fills;
+
+            let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+            let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+            let registry = VenueRegistry::with_defaults();
+            let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+            let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+            host.run_hosted(move |ctx| async move {
+                wait_until_running(&ctx).await;
+                timeout(Duration::from_secs(5), async {
+                    while ctx.recovery_status().state
+                        != velo_command::protocol::RecoveryState::Ready
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("node must reach RecoveryState::Ready");
+
+                let orders_cmd = parse_command("query orders for BTC").unwrap();
+                let orders_res = ctx
+                    .execute_manual_command(&orders_cmd, None)
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Orders(open_orders)) = orders_res.exchange else {
+                    panic!("expected Orders, got {:?}", orders_res.exchange);
+                };
+                assert_eq!(
+                    open_orders.len(),
+                    1,
+                    "include_terminal_iocs={include_terminal_iocs}: expected exactly 1 truly open GTC order, got {open_orders:?}"
+                );
+                let open = &open_orders[0];
+                assert_eq!(open.venue_order_id.as_str(), open_gtc_oid.to_string());
+                assert_eq!(open.order_status, OrderStatus::PartiallyFilled);
+                assert_eq!(open.quantity, Quantity::from("0.10000"));
+                assert_eq!(open.filled_qty, Quantity::from("0.04000"));
+                assert_eq!(
+                    open.quantity - open.filled_qty,
+                    Quantity::from("0.06000"),
+                    "remaining leaves_qty must be 0.06000"
+                );
+
+                if include_terminal_iocs {
+                    let hist_cmd = parse_command("query history for BTC").unwrap();
+                    let hist_res = ctx.execute_manual_command(&hist_cmd, None).await.unwrap();
+                    let Some(ExchangeResult::OrderHistory(history_reports)) = hist_res.exchange
+                    else {
+                        panic!("expected OrderHistory, got {:?}", hist_res.exchange);
+                    };
+                    for (oid, expected_qty) in [
+                        ("665690001", "0.00743"),
+                        ("665690002", "0.05471"),
+                        ("665690003", "0.07413"),
+                    ] {
+                        let rep = history_reports
+                            .iter()
+                            .find(|r| r.venue_order_id.as_str() == oid)
+                            .expect("IOC order must exist in history");
+                        assert_eq!(rep.order_status, OrderStatus::Canceled);
+                        assert_eq!(rep.filled_qty, Quantity::from(expected_qty));
+                    }
+                }
+
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            http_task.abort();
+            ws_task.abort();
+        }
     });
 }

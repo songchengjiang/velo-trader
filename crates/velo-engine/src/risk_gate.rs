@@ -1625,7 +1625,7 @@ fn release_captured_targets_locked(
     }
     let captured_set: HashSet<PositionSyncTarget> = captured.iter().copied().collect();
     guard.active_twaps.retain(|&twap_id, twap| {
-        if twap.instrument_id == instrument_id
+        !(twap.instrument_id == instrument_id
             && matches!(
                 twap.lifecycle,
                 NativeTwapLifecycle::TerminalAwaitingPositionSync { .. }
@@ -1633,11 +1633,7 @@ fn release_captured_targets_locked(
             && captured_set.contains(&PositionSyncTarget::Twap {
                 twap_id,
                 state_version: twap.state_version,
-            })
-        {
-            return false;
-        }
-        true
+            }))
     });
     if let Some(lag) = guard.startup_position_lags.get(&instrument_id)
         && captured_set.contains(&PositionSyncTarget::StartupPositionLag {
@@ -1827,8 +1823,7 @@ fn observed_market_exposure(
         .quote(&instrument_id)
         .map(|q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO);
     for pos in cache.positions_open(None, Some(&instrument_id), None, None, None) {
-        let ref_px = quote_mid
-            .unwrap_or_else(|| Decimal::try_from(pos.avg_px_open).unwrap_or(Decimal::ZERO));
+        let ref_px = quote_mid.unwrap_or(pos.avg_px_open);
         let qty = pos.quantity.as_decimal().abs();
         exposure += qty * ref_px;
     }

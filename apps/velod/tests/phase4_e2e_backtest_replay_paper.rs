@@ -2197,12 +2197,13 @@ export default VeloStrategy({
     assert!(!bt_risk_logs.contains(&"risk_batch_unexpected_ok"));
     assert!(!bt_risk_logs.contains(&"risk_dep_unexpected_ok"));
 
-    for (env, prefix, done_event, extra_input) in [(
-        Environment::Replay,
-        "replay",
-        "replay_finished",
-        " speed 10",
-    )] {
+    {
+        let (env, prefix, done_event, extra_input) = (
+            Environment::Replay,
+            "replay",
+            "replay_finished",
+            " speed 10",
+        );
         // Case A: post-only rejection in SimulatedExchange
         let d_po = E2eDaemon::spawn(env, &[], Some(&strat_dir), &[]);
         d_po.cli(&format!("{prefix} account balance 10000"));
@@ -2409,12 +2410,13 @@ export default VeloStrategy({
     assert!(!bt_logs.contains(&"final_batch_unexpected_ok"));
     assert!(!bt_logs.contains(&"final_dep_unexpected_ok"));
 
-    for (env, prefix, done_event, extra_input) in [(
-        Environment::Replay,
-        "replay",
-        "replay_finished",
-        " speed 10",
-    )] {
+    {
+        let (env, prefix, done_event, extra_input) = (
+            Environment::Replay,
+            "replay",
+            "replay_finished",
+            " speed 10",
+        );
         let d = E2eDaemon::spawn(env, &[], Some(&strat_dir), &[]);
         d.cli(&format!("{prefix} account balance 10000"));
         d.cli(&format!(
@@ -2923,12 +2925,13 @@ export default VeloStrategy({
     assert!(bt_ioc_logs.contains(&"ioc_dep_failed code=trade_dependency_failed"));
     assert!(!bt_ioc_logs.contains(&"ioc_dep_unexpected_ok"));
 
-    for (env, prefix, done_event, extra_input) in [(
-        Environment::Replay,
-        "replay",
-        "replay_finished",
-        " speed 100",
-    )] {
+    {
+        let (env, prefix, done_event, extra_input) = (
+            Environment::Replay,
+            "replay",
+            "replay_finished",
+            " speed 100",
+        );
         let d = E2eDaemon::spawn(env, &[], Some(&strat_dir), &[]);
         d.cli(&format!("{prefix} account balance 100000"));
         d.cli(&format!(
