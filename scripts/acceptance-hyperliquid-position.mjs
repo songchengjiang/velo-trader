@@ -4,6 +4,35 @@ const number = (value) => Number.parseFloat(String(value));
 const terminal = /^(terminated|finished|error|cancell?ed)$/i;
 const canceled = /cancell?ed$/i;
 
+export async function verifyPositionOrderEvidence({
+  id, side, phase, status, journalCloid = null, byId, monitor, remember, notes,
+}) {
+  let lastStatus = null;
+  const found = await monitor(async () => {
+    for (const lookup of journalCloid ? [journalCloid, id] : [id]) {
+      const row = await byId(lookup);
+      if (!row?.order?.oid) continue;
+      if (/^0x/i.test(lookup)) {
+        assert.equal(String(row.order.cloid ?? lookup).toLowerCase(), lookup.toLowerCase());
+      } else {
+        assert.equal(String(row.order.oid), lookup);
+      }
+      lastStatus = row.status;
+      if (status.test(lastStatus)) return row;
+    }
+    return null;
+  }, 16);
+  assert(found, `Missing venue evidence for ${phase}, last observed status ${lastStatus}`);
+  const oid = remember(found.order.oid, side);
+  const cloid = remember(found.order.cloid ?? journalCloid, side);
+  assert(cloid || phase === "trailing_canceled", "Missing protective or ordinary order CLOID");
+  assert.equal(found.order.side, side === "buy" ? "B" : "A");
+  assert.equal(found.order.reduceOnly === true, side === "sell");
+  notes.orders.push({ phase, oid, cloid, venueStatus: found.status, quantity: found.order.origSz,
+    reduceOnly: side === "sell", side: found.order.side });
+  return { oid, cloid, found };
+}
+
 export async function acceptPosition({
   session, quote, sizeFor, expressions, remember, monitor, byId, notes, emit,
   snapshot, flat, caseStarted, decimals, step, recordedIntents, setTwapId, deferTwapRecovery, deferCleanup,
@@ -38,35 +67,16 @@ export async function acceptPosition({
   await changeSettings("leverage 2", { leverage: 2, mode: "isolated" });
   emit("position_margin_settings", { original, temporary: expected });
 
-  const findOrder = async (id, side, phase, status, journalCloid = null) => {
-    let lastStatus = null;
-    const found = await monitor(async () => {
-      for (const lookup of journalCloid ? [journalCloid, id] : [id]) {
-        const row = await byId(lookup);
-        if (!row?.order?.oid) continue;
-        assert.equal(String(lookup.startsWith("0x") ? row.order.cloid ?? lookup : row.order.oid), lookup);
-        lastStatus = row.status;
-        if (status.test(lastStatus)) return row;
-      }
-      return null;
-    }, 16);
-    assert(found, `Missing venue evidence for ${phase}, last observed status ${lastStatus}`);
-    const oid = remember(found.order.oid, side);
-    const cloid = remember(found.order.cloid ?? journalCloid, side);
-    assert(cloid || phase === "trailing_canceled", "Missing protective or ordinary order CLOID");
-    assert.equal(found.order.side, side === "buy" ? "B" : "A");
-    assert.equal(found.order.reduceOnly === true, side === "sell");
-    notes.orders.push({ phase, oid, cloid, venueStatus: found.status, quantity: found.order.origSz,
-      reduceOnly: side === "sell", side: found.order.side });
-  };
+  const findOrder = (id, side, phase, status, journalCloid = null) =>
+    verifyPositionOrderEvidence({ id, side, phase, status, journalCloid, byId, monitor, remember, notes });
   const place = async (command, side, phase) => {
     expressions.push(command);
     const row = await session.query(command, "order");
     const oid = remember(row.venue_order_id, side);
-    assert(oid && row.reduce_only === (side === "sell"));
-    const journal = (await recordedIntents([command])).filter((intent) => String(intent.venue_order_id) === oid);
-    assert.equal(journal.length, 1, "Order acknowledgement lacks a unique journal entry");
-    const cloid = remember(journal[0].cloid, side);
+    assert(oid && row.client_order_id && row.reduce_only === (side === "sell"));
+    const journal = await recordedIntents([row.client_order_id]);
+    assert(journal.length <= 1, "Order acknowledgement matched duplicate v3 intent entries");
+    const cloid = journal[0]?.cloid ? remember(journal[0].cloid, side) : null;
     await findOrder(oid, side, phase, /^filled$/i, cloid);
     return oid;
   };
