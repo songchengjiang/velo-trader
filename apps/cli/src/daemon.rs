@@ -1112,6 +1112,7 @@ async fn spawn_or_converge_with_timeout(
                     Ok(status) => exited = status,
                     Err(error) => {
                         terminate_and_reap_child(&mut child, child_job.as_ref());
+                        #[cfg(windows)]
                         drop(child_job);
                         drop(lock);
                         return Err(error);
@@ -1138,6 +1139,7 @@ async fn spawn_or_converge_with_timeout(
                 // Terminate and reap the entire still-pre-bind child tree BEFORE dropping
                 // `child_job` and BEFORE releasing `lock` so no descendant can bind IPC later.
                 terminate_and_reap_child(&mut child, child_job.as_ref());
+                #[cfg(windows)]
                 drop(child_job);
                 drop(lock);
                 return Err(startup_timeout_error(
@@ -1176,6 +1178,7 @@ async fn spawn_or_converge_with_timeout(
         };
         // Healthy startup: close the Job Object handle (without KILL_ON_JOB_CLOSE) leaving
         // `velod` completely alive.
+        #[cfg(windows)]
         drop(child_job);
         return Ok((info, resolved_spawned_pid));
     }
@@ -1704,12 +1707,14 @@ fn spawn_detached_velod_in(
 
     detach_child(&mut command);
 
-    let mut child = command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("failed to spawn {}: {error}", velod_bin.display()),
         )
     })?;
+    #[cfg(windows)]
+    let mut child = child;
     #[cfg(windows)]
     let child_job = match ChildJob::create_and_assign(&child) {
         Ok(job) => Some(job),
