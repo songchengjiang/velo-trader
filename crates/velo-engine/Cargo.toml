@@ -28,5 +28,8 @@ velo-command.workspace = true
 velo-replay.workspace = true
 velo-venues.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "time", "net"] }

@@ -2228,3 +2228,263 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         drop(reopened);
     }
 }
+
+#[test]
+fn scenario_15_hard_links_and_windows_ambiguous_parent_dirs_fail_closed() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // Prepare a separate live DB + valid backup for backup_to / restore_from_backup assertions.
+    let other_dir = scratch.path().join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_path = other_dir.join("other.sqlite3");
+    let valid_backup = other_dir.join("valid-backup.sqlite3");
+    let other_live = VeloIntentDatabase::open(&other_path, account_id).unwrap();
+    other_live
+        .add_order(&sample_limit_order("VELO-S15-OTHER-ORDER"), None)
+        .unwrap();
+    other_live.backup_to(&valid_backup).unwrap();
+
+    // Part A: Hard-linked database files (`nlink > 1`) and hard-linked `.velo.lock` files
+    // MUST fail closed with `db_invalid_path` across `open`, `backup_to`, and `restore_from_backup`.
+    let hl_dir = scratch.path().join("hardlinks");
+    fs::create_dir_all(&hl_dir).unwrap();
+    let state_path = hl_dir.join("state.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&state_path, account_id).unwrap();
+        db.add_order(&sample_limit_order("VELO-S15-HARDLINK-ORDER"), None)
+            .unwrap();
+        db.flush_writes().unwrap();
+    }
+    let state_bytes_before = fs::read(&state_path).unwrap();
+
+    let hardlink_path = hl_dir.join("state-hardlink.sqlite3");
+    if fs::hard_link(&state_path, &hardlink_path).is_ok() {
+        // Opening either name of the hard-linked DB fails closed without creating a second lock/WAL.
+        assert_eq!(
+            VeloIntentDatabase::open(&state_path, account_id)
+                .expect_err("open on hard-linked original DB must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(
+            VeloIntentDatabase::open(&hardlink_path, account_id)
+                .expect_err("open on hard-linked alias DB must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert!(
+            !PathBuf::from(format!("{}-wal", hardlink_path.display())).exists(),
+            "hard-link refusal must not open SQLite or create -wal"
+        );
+        assert_eq!(
+            list_velo_lock_files(&hl_dir),
+            vec!["state.sqlite3.velo.lock".to_owned()],
+            "hard-link refusal must not create a second .velo.lock file"
+        );
+
+        // `backup_to` targeting either hard-linked name fails closed and leaves bytes untouched.
+        assert_eq!(
+            other_live
+                .backup_to(&state_path)
+                .expect_err("backup_to over hard-linked DB must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(
+            other_live
+                .backup_to(&hardlink_path)
+                .expect_err("backup_to over hard-linked alias must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes_before);
+
+        // `restore_from_backup` targeting either hard-linked name fails closed.
+        assert_eq!(
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &state_path)
+                .expect_err("restore over hard-linked DB must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &hardlink_path)
+                .expect_err("restore over hard-linked alias must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes_before);
+
+        // `restore_from_backup` FROM a hard-linked backup file also fails closed without creating target.
+        let backup_hardlink = other_dir.join("valid-backup-hardlink.sqlite3");
+        fs::hard_link(&valid_backup, &backup_hardlink).unwrap();
+        let fresh_restore_target = hl_dir.join("fresh-restore-target.sqlite3");
+        assert_eq!(
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &fresh_restore_target)
+                .expect_err("restore from hard-linked backup must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(
+            VeloIntentDatabase::restore_from_backup(&backup_hardlink, &fresh_restore_target)
+                .expect_err("restore from hard-linked backup alias must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert!(!fresh_restore_target.exists());
+        fs::remove_file(&backup_hardlink).unwrap();
+
+        // Unlink the DB hard link and verify hard-linked `.velo.lock` also fails closed.
+        fs::remove_file(&hardlink_path).unwrap();
+        let lock_path = hl_dir.join("state.sqlite3.velo.lock");
+        let lock_hardlink = hl_dir.join("state-lock-alias.velo.lock");
+        fs::hard_link(&lock_path, &lock_hardlink).unwrap();
+        assert_eq!(
+            VeloIntentDatabase::open(&state_path, account_id)
+                .expect_err("open with hard-linked .velo.lock must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(
+            other_live
+                .backup_to(&state_path)
+                .expect_err("backup_to with hard-linked .velo.lock must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        assert_eq!(
+            VeloIntentDatabase::restore_from_backup(&valid_backup, &state_path)
+                .expect_err("restore with hard-linked .velo.lock must fail with db_invalid_path")
+                .code(),
+            "db_invalid_path"
+        );
+        fs::remove_file(&lock_hardlink).unwrap();
+
+        // Once hard links are removed, live open recovers cleanly and preserves original intent.
+        let live_state = VeloIntentDatabase::open(&state_path, account_id).unwrap();
+        let intents = live_state.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].client_order_id,
+            ClientOrderId::from("VELO-S15-HARDLINK-ORDER")
+        );
+
+        // Creating a hard link to a live DB blocks subsequent `backup_to` from that handle.
+        fs::hard_link(&state_path, &hardlink_path).unwrap();
+        let blocked_backup_dest = hl_dir.join("blocked-src-backup.sqlite3");
+        assert_eq!(
+            live_state
+                .backup_to(&blocked_backup_dest)
+                .expect_err("backup_to from live DB hard-linked after open must fail closed")
+                .code(),
+            "db_invalid_path"
+        );
+        assert!(!blocked_backup_dest.exists());
+        fs::remove_file(&hardlink_path).unwrap();
+        drop(live_state);
+    }
+
+    // Part B (Windows): Verbatim ambiguous parent directories (`\\?\...\state.` and `\\?\...\state `)
+    // MUST fail closed with `db_invalid_path` and NEVER redirect into sibling `state\` after `\\?\`
+    // prefix normalization.
+    #[cfg(windows)]
+    {
+        struct VerbatimDirGuard(Vec<PathBuf>);
+        impl Drop for VerbatimDirGuard {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        let base_dir = scratch.path().join("verbatim-parent-test");
+        fs::create_dir_all(&base_dir).unwrap();
+        let clean_state_dir = base_dir.join("state");
+        fs::create_dir(&clean_state_dir).unwrap();
+
+        let canonical_base = fs::canonicalize(&base_dir).unwrap();
+        let canonical_base_str = canonical_base.to_string_lossy();
+        let verbatim_prefix = if canonical_base_str.starts_with(r"\\?\") {
+            canonical_base_str.into_owned()
+        } else {
+            format!(r"\\?\{canonical_base_str}")
+        };
+
+        let verbatim_dot_dir = PathBuf::from(format!(r"{verbatim_prefix}\state."));
+        let verbatim_space_dir = PathBuf::from(format!(r"{verbatim_prefix}\state "));
+        fs::create_dir(&verbatim_dot_dir).unwrap();
+        fs::create_dir(&verbatim_space_dir).unwrap();
+        let _cleanup = VerbatimDirGuard(vec![verbatim_dot_dir.clone(), verbatim_space_dir.clone()]);
+
+        let dot_db = verbatim_dot_dir.join("db.sqlite3");
+        let space_db = verbatim_space_dir.join("db.sqlite3");
+        let reserved_parent_db = base_dir.join("CON .dir").join("db.sqlite3");
+        let reserved_space_file_db = clean_state_dir.join("CON .sqlite3");
+
+        for bad_target in [
+            &dot_db,
+            &space_db,
+            &reserved_parent_db,
+            &reserved_space_file_db,
+        ] {
+            assert_eq!(
+                VeloIntentDatabase::open(bad_target, account_id)
+                    .expect_err("open on ambiguous Windows parent/reserved path must fail closed")
+                    .code(),
+                "db_invalid_path",
+                "target={}",
+                bad_target.display()
+            );
+            assert_eq!(
+                other_live
+                    .backup_to(bad_target)
+                    .expect_err("backup_to ambiguous Windows parent/reserved path must fail closed")
+                    .code(),
+                "db_invalid_path",
+                "target={}",
+                bad_target.display()
+            );
+            assert_eq!(
+                VeloIntentDatabase::restore_from_backup(&valid_backup, bad_target)
+                    .expect_err(
+                        "restore to ambiguous Windows parent/reserved path must fail closed"
+                    )
+                    .code(),
+                "db_invalid_path",
+                "target={}",
+                bad_target.display()
+            );
+        }
+
+        // Clean sibling `state\` directory and both verbatim directories MUST remain 100% untouched
+        // (zero DB files, zero `.velo.lock` files, zero sidecars).
+        let clean_entries: Vec<String> = fs::read_dir(&clean_state_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            clean_entries.is_empty(),
+            "ambiguous verbatim parent attempts must leave clean state\\ directory untouched, found: {clean_entries:?}"
+        );
+        let dot_entries: Vec<String> = fs::read_dir(&verbatim_dot_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            dot_entries.is_empty(),
+            "verbatim state. directory must remain empty, found: {dot_entries:?}"
+        );
+        let space_entries: Vec<String> = fs::read_dir(&verbatim_space_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            space_entries.is_empty(),
+            "verbatim 'state ' directory must remain empty, found: {space_entries:?}"
+        );
+    }
+}

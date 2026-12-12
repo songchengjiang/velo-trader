@@ -791,6 +791,10 @@ impl VeloIntentDatabase {
                     path: resolved.canonical_path.clone(),
                     detail,
                 },
+                DbLockError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: resolved.canonical_path.clone(),
+                    detail,
+                },
                 DbLockError::InvalidLockFile(detail) => IntentDbError::IntegrityCheckFailed {
                     path: resolved.canonical_path.clone(),
                     detail,
@@ -1115,6 +1119,26 @@ impl VeloIntentDatabase {
                 detail: "cannot create file backup of an in-memory SQLite database".into(),
             });
         };
+        check_db_and_sidecars_not_hard_linked(&src_resolved.canonical_path, "source database file")
+            .map_err(|err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: src_resolved.canonical_path.clone(),
+                    detail,
+                },
+                DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
+                    IntentDbError::BackupFailed {
+                        dest_path: dest_path.to_path_buf(),
+                        detail,
+                    }
+                }
+                DbPathError::Io(e) => IntentDbError::BackupFailed {
+                    dest_path: dest_path.to_path_buf(),
+                    detail: format!(
+                        "cannot inspect source database '{}': {e}",
+                        src_resolved.canonical_path.display()
+                    ),
+                },
+            })?;
         let dest_resolved =
             resolve_canonical_db_path(dest_path, true).map_err(|err| match err {
                 DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
@@ -1162,6 +1186,7 @@ impl VeloIntentDatabase {
                 path: dest_resolved.canonical_path.clone(),
                 detail,
             },
+            BackupOpError::InvalidPath(path, detail) => IntentDbError::InvalidPath { path, detail },
             BackupOpError::Failed(detail) => IntentDbError::BackupFailed {
                 dest_path: dest_path.to_path_buf(),
                 detail,
@@ -1300,6 +1325,18 @@ impl VeloIntentDatabase {
                 DbPathError::Io(e) => restore_err(format!("cannot inspect backup file: {e}")),
             })?;
         let backup_canonical = backup_resolved.canonical_path.as_path();
+        check_db_and_sidecars_not_hard_linked(backup_canonical, "backup database file").map_err(
+            |err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: backup_path.to_path_buf(),
+                    detail,
+                },
+                DbPathError::Symlink(_) | DbPathError::NotRegularFile(_) => {
+                    restore_err("backup path must be a regular non-symlink file".into())
+                }
+                DbPathError::Io(e) => restore_err(format!("cannot inspect backup file: {e}")),
+            },
+        )?;
         let backup_meta = fs::symlink_metadata(backup_canonical)
             .map_err(|e| restore_err(format!("cannot inspect backup file: {e}")))?;
         if backup_meta.file_type().is_symlink() || !backup_meta.is_file() {
@@ -1352,9 +1389,27 @@ impl VeloIntentDatabase {
                     path: target_resolved.canonical_path.clone(),
                     detail,
                 },
+                DbLockError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: target_resolved.canonical_path.clone(),
+                    detail,
+                },
                 DbLockError::InvalidLockFile(detail) => restore_err(detail),
                 DbLockError::Io(e) => restore_err(format!("failed to acquire exclusive lock: {e}")),
             })?;
+
+        // Re-verify backup source link count under the restore lock before opening SQLite.
+        check_db_and_sidecars_not_hard_linked(backup_canonical, "backup database file").map_err(
+            |err| match err {
+                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
+                    path: backup_path.to_path_buf(),
+                    detail,
+                },
+                DbPathError::Symlink(_) | DbPathError::NotRegularFile(_) => {
+                    restore_err("backup path must be a regular non-symlink file".into())
+                }
+                DbPathError::Io(e) => restore_err(format!("cannot inspect backup file: {e}")),
+            },
+        )?;
 
         // Establish strict target owner_epoch floor (stages hot -journal/-wal in a private temp
         // dir so SQLite recovers the true committed epoch without mutating live files; fails
@@ -1980,12 +2035,14 @@ static ACTIVE_DB_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> =
 
 enum DbLockError {
     InUse(String),
+    InvalidPath(String),
     InvalidLockFile(String),
     Io(io::Error),
 }
 
 enum BackupOpError {
     InUse(String),
+    InvalidPath(PathBuf, String),
     Failed(String),
 }
 
@@ -2017,7 +2074,7 @@ fn db_parent_dir(path: &Path) -> &Path {
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn is_windows_reserved_device_name(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
+    let upper = stem.trim_end_matches(' ').to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
@@ -2033,6 +2090,9 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -2042,22 +2102,25 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn validate_windows_db_file_name(name: &str) -> Result<(), String> {
+fn validate_windows_path_component(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." {
-        return Err(format!("invalid database file name '{name}'"));
+        return Err(format!("invalid Windows path component '{name}'"));
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(format!(
-            "invalid Windows database file name '{name}': trailing '.' or ASCII space aliases another path"
+            "invalid Windows path component '{name}': trailing '.' or ASCII space aliases another path"
         ));
     }
     if name.contains(':') {
         return Err(format!(
-            "invalid Windows database file name '{name}': ':' is disallowed (NTFS alternate data stream / drive alias)"
+            "invalid Windows path component '{name}': ':' is disallowed (NTFS alternate data stream / drive alias)"
         ));
     }
     if name
@@ -2065,14 +2128,154 @@ fn validate_windows_db_file_name(name: &str) -> Result<(), String> {
         .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*'))
     {
         return Err(format!(
-            "invalid Windows database file name '{name}': contains disallowed control or path characters"
+            "invalid Windows path component '{name}': contains disallowed control or path characters"
         ));
     }
     let stem = name.split('.').next().unwrap_or(name);
     if is_windows_reserved_device_name(stem) {
         return Err(format!(
-            "invalid Windows database file name '{name}': reserved Windows device name"
+            "invalid Windows path component '{name}': reserved Windows device name"
         ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_windows_path_components(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        if let std::path::Component::Normal(segment) = component {
+            let segment_str = segment.to_str().ok_or_else(|| {
+                format!(
+                    "path component in '{}' is not valid Unicode",
+                    path.display()
+                )
+            })?;
+            validate_windows_path_component(segment_str)?;
+        }
+    }
+    Ok(())
+}
+
+fn file_hard_link_count_from_file(file: &fs::File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(1)
+    }
+}
+
+fn check_open_file_not_hard_linked(
+    file: &fs::File,
+    path: &Path,
+    label: &str,
+) -> Result<(), DbPathError> {
+    let links = file_hard_link_count_from_file(file).map_err(DbPathError::Io)?;
+    if links > 1 {
+        return Err(DbPathError::InvalidPath(format!(
+            "refusing to use hard-linked {label} '{}' (link count = {links})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_file_not_hard_linked(path: &Path, label: &str) -> Result<(), DbPathError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(DbPathError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(DbPathError::Symlink(format!(
+            "refusing to use symlink {label} '{}'",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(DbPathError::NotRegularFile(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = meta.nlink();
+        if links > 1 {
+            return Err(DbPathError::InvalidPath(format!(
+                "refusing to use hard-linked {label} '{}' (link count = {links})",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let file = match fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(DbPathError::Io(err)),
+        };
+        let handle_meta = file.metadata().map_err(DbPathError::Io)?;
+        if handle_meta.file_type().is_symlink() {
+            return Err(DbPathError::Symlink(format!(
+                "refusing to use symlink {label} '{}'",
+                path.display()
+            )));
+        }
+        if !handle_meta.is_file() {
+            return Err(DbPathError::NotRegularFile(format!(
+                "{label} '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        check_open_file_not_hard_linked(&file, path, label)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(())
+    }
+}
+
+fn check_db_and_sidecars_not_hard_linked(
+    db_path: &Path,
+    db_label: &str,
+) -> Result<(), DbPathError> {
+    check_file_not_hard_linked(db_path, db_label)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sqlite_sidecar_path(db_path, suffix);
+        check_file_not_hard_linked(&sidecar, "SQLite sidecar file")?;
     }
     Ok(())
 }
@@ -2158,13 +2361,10 @@ fn validate_db_file_path(path: &Path) -> Result<&OsStr, String> {
 
     #[cfg(windows)]
     {
-        let name_str = file_name.to_str().ok_or_else(|| {
-            format!(
-                "database file name in '{}' is not valid Unicode",
-                path.display()
-            )
-        })?;
-        validate_windows_db_file_name(name_str)?;
+        // Validate EVERY `Component::Normal` segment (not only `file_name`) so ambiguous parent
+        // directories like `\\?\C:\tmp\state.\db.sqlite3` are rejected before touching disk or
+        // creating directories and stripping `\\?\` can never redirect to a different directory.
+        validate_windows_path_components(path)?;
     }
 
     Ok(file_name)
@@ -2228,8 +2428,15 @@ fn resolve_canonical_db_path(
 ) -> Result<ResolvedDbPath, DbPathError> {
     let file_name = validate_db_file_path(path).map_err(DbPathError::InvalidPath)?;
 
-    // Check `symlink_metadata` FIRST so symlinks and directories/special files are refused
-    // before `fs::canonicalize` ever follows a symlink.
+    #[cfg(windows)]
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        validate_windows_path_components(&cwd).map_err(DbPathError::InvalidPath)?;
+    }
+
+    // Check `symlink_metadata` FIRST so symlinks, non-regular files, and hard-linked DB files
+    // (`nlink > 1`) are refused before `fs::canonicalize` ever follows a symlink or acquires locks.
     let target_exists = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -2244,6 +2451,7 @@ fn resolve_canonical_db_path(
                     path.display()
                 )));
             }
+            check_file_not_hard_linked(path, "database file")?;
             true
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
@@ -2273,6 +2481,14 @@ fn resolve_canonical_db_path(
         }
         canonical_parent.join(file_name)
     };
+
+    #[cfg(windows)]
+    {
+        // Re-validate every `Component::Normal` segment on `raw_canonical` after canonicalization
+        // (catching relative paths under an ambiguous cwd or junctions pointing into an ambiguous
+        // directory) BEFORE `normalize_resolved_canonical_path` ever strips `\\?\`.
+        validate_windows_path_components(&raw_canonical).map_err(DbPathError::InvalidPath)?;
+    }
 
     let canonical_path = normalize_resolved_canonical_path(raw_canonical);
     let lock_key = db_lock_key_from_canonical(&canonical_path);
@@ -2317,17 +2533,13 @@ impl Drop for InProcessKeyGuard {
 impl DbFileLock {
     fn try_acquire_exclusive(resolved: &ResolvedDbPath) -> Result<Self, DbLockError> {
         let lock_path = db_lock_path(&resolved.canonical_path);
-        match fs::symlink_metadata(&lock_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(DbLockError::InvalidLockFile(format!(
-                        "refusing to use non-regular lock file '{}'",
-                        lock_path.display()
-                    )));
-                }
+        match check_file_not_hard_linked(&lock_path, "lock file") {
+            Ok(()) => {}
+            Err(DbPathError::InvalidPath(detail)) => return Err(DbLockError::InvalidPath(detail)),
+            Err(DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail)) => {
+                return Err(DbLockError::InvalidLockFile(detail));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(DbLockError::Io(err)),
+            Err(DbPathError::Io(err)) => return Err(DbLockError::Io(err)),
         }
 
         let key = resolved.lock_key.clone();
@@ -2365,6 +2577,31 @@ impl DbFileLock {
 
         match file.try_lock() {
             Ok(()) => {
+                // Re-verify link counts strictly AFTER acquiring the exclusive lock to close
+                // TOCTOU windows on both `.velo.lock` (via the already-open handle) and the
+                // target DB file + existing SQLite sidecars (`-wal`, `-shm`, `-journal`).
+                if let Err(err) = check_open_file_not_hard_linked(&file, &lock_path, "lock file") {
+                    let _ = file.unlock();
+                    return Err(match err {
+                        DbPathError::InvalidPath(detail) => DbLockError::InvalidPath(detail),
+                        DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
+                            DbLockError::InvalidLockFile(detail)
+                        }
+                        DbPathError::Io(err) => DbLockError::Io(err),
+                    });
+                }
+                if let Err(err) =
+                    check_db_and_sidecars_not_hard_linked(&resolved.canonical_path, "database file")
+                {
+                    let _ = file.unlock();
+                    return Err(match err {
+                        DbPathError::InvalidPath(detail) => DbLockError::InvalidPath(detail),
+                        DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
+                            DbLockError::InvalidLockFile(detail)
+                        }
+                        DbPathError::Io(err) => DbLockError::Io(err),
+                    });
+                }
                 let key = key_guard.0.take().expect("in-process key guard armed");
                 Ok(Self {
                     key,
@@ -3052,11 +3289,29 @@ where
     // staging/consolidating sidecars, or publishing.
     let _dest_lock = DbFileLock::try_acquire_exclusive(dest_resolved).map_err(|err| match err {
         DbLockError::InUse(detail) => BackupOpError::InUse(detail),
+        DbLockError::InvalidPath(detail) => {
+            BackupOpError::InvalidPath(dest_resolved.canonical_path.clone(), detail)
+        }
         DbLockError::InvalidLockFile(detail) => BackupOpError::Failed(detail),
         DbLockError::Io(e) => {
             BackupOpError::Failed(format!("failed to acquire exclusive destination lock: {e}"))
         }
     })?;
+
+    check_db_and_sidecars_not_hard_linked(src_path, "source database file").map_err(
+        |err| match err {
+            DbPathError::InvalidPath(detail) => {
+                BackupOpError::InvalidPath(src_resolved.canonical_path.clone(), detail)
+            }
+            DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
+                BackupOpError::Failed(detail)
+            }
+            DbPathError::Io(e) => BackupOpError::Failed(format!(
+                "failed to inspect source database '{}': {e}",
+                src_path.display()
+            )),
+        },
+    )?;
 
     let temp_path = unique_temp_path(parent, dest_path, "backup");
     let mut guard = TempFileGuard::new(temp_path.clone());
@@ -3225,6 +3480,7 @@ fn create_pre_migration_backup(
             path: dest_resolved.canonical_path.clone(),
             detail,
         },
+        BackupOpError::InvalidPath(path, detail) => IntentDbError::InvalidPath { path, detail },
         BackupOpError::Failed(detail) => IntentDbError::PreMigrationBackupFailed {
             source_path: src_path.to_path_buf(),
             backup_path: Some(dest_path.clone()),
@@ -5542,11 +5798,17 @@ mod tests {
             "NUL",
             "nul.sqlite3",
             "CON.sqlite3",
+            "CON .sqlite3",
+            "nul   .db",
             "COM1.db",
+            "COM1 .txt",
+            "COM\u{00B9}.sqlite3",
+            "lpt\u{00B2}.sqlite3",
+            "LPT\u{00B3}",
             "lpt9.sqlite3",
         ] {
             assert!(
-                validate_windows_db_file_name(bad).is_err(),
+                validate_windows_path_component(bad).is_err(),
                 "expected invalid Windows filename {bad:?} to be rejected"
             );
         }
@@ -5559,7 +5821,7 @@ mod tests {
             "my state.sqlite3",
         ] {
             assert!(
-                validate_windows_db_file_name(good).is_ok(),
+                validate_windows_path_component(good).is_ok(),
                 "expected valid filename {good:?} to be accepted"
             );
         }
@@ -5613,6 +5875,28 @@ mod tests {
 
         #[cfg(windows)]
         {
+            // Ambiguous parent components (including verbatim `\\?\` paths and reserved device
+            // directories) must be rejected before touching disk or stripping `\\?\`.
+            for bad_parent_path in [
+                r"\\?\C:\tmp\state.\db.sqlite3",
+                r"\\?\C:\tmp\state \db.sqlite3",
+                r"C:\tmp\state.\db.sqlite3",
+                r"C:\tmp\CON .dir\db.sqlite3",
+                r"C:\tmp\dir:ads\db.sqlite3",
+                r"\\?\C:\tmp\COM¹\db.sqlite3",
+            ] {
+                assert!(
+                    validate_windows_path_components(Path::new(bad_parent_path)).is_err(),
+                    "expected ambiguous Windows path {bad_parent_path:?} to be rejected"
+                );
+            }
+            for ok_path in [r"C:\tmp\state\db.sqlite3", r"\\?\C:\tmp\state\db.sqlite3"] {
+                assert!(
+                    validate_windows_path_components(Path::new(ok_path)).is_ok(),
+                    "expected valid Windows path {ok_path:?} to be accepted"
+                );
+            }
+
             // Ambiguous Windows aliases are rejected before touching locks or SQLite.
             for alias in [
                 "state.sqlite3.",
@@ -5697,5 +5981,66 @@ mod tests {
                 Err(DbPathError::Symlink(_))
             ));
         }
+    }
+
+    #[test]
+    fn hard_linked_db_and_lock_files_are_rejected_and_recover_after_unlink() {
+        let dir = TempDir::new().unwrap();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let db_path = dir.path().join("hardlink-src.sqlite3");
+        drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+
+        let hardlink_path = dir.path().join("hardlink-alias.sqlite3");
+        if fs::hard_link(&db_path, &hardlink_path).is_err() {
+            // Skip only on exotic filesystems without hard-link support.
+            return;
+        }
+
+        // Both names of the multiply-linked DB fail closed before touching locks or SQLite.
+        assert!(matches!(
+            resolve_canonical_db_path(&db_path, false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_canonical_db_path(&hardlink_path, false),
+            Err(DbPathError::InvalidPath(_))
+        ));
+        let err_alias = VeloIntentDatabase::open(&hardlink_path, account_id)
+            .expect_err("hard-linked DB alias open must fail closed");
+        assert_eq!(err_alias.code(), "db_invalid_path");
+        assert!(
+            !db_lock_path(&hardlink_path).exists(),
+            "hard-linked DB refusal must not create a second .velo.lock"
+        );
+        assert!(
+            !sqlite_sidecar_path(&hardlink_path, "-wal").exists(),
+            "hard-linked DB refusal must not open SQLite or create -wal"
+        );
+
+        // Removing the extra hard link restores nlink == 1 so open succeeds cleanly.
+        fs::remove_file(&hardlink_path).unwrap();
+        let live = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        // Creating a hard link while live is caught before backup_to opens source SQLite.
+        fs::hard_link(&db_path, &hardlink_path).unwrap();
+        let backup_dest = dir.path().join("should-not-create.sqlite3");
+        let backup_err = live
+            .backup_to(&backup_dest)
+            .expect_err("backup_to from hard-linked live DB must fail closed");
+        assert_eq!(backup_err.code(), "db_invalid_path");
+        assert!(!backup_dest.exists());
+        fs::remove_file(&hardlink_path).unwrap();
+        drop(live);
+
+        // Hard-linked `.velo.lock` file must also fail closed with `db_invalid_path`.
+        let lock_path = db_lock_path(&db_path);
+        let lock_alias = dir.path().join("hardlink-lock-alias.velo.lock");
+        fs::hard_link(&lock_path, &lock_alias).unwrap();
+        let lock_err = VeloIntentDatabase::open(&db_path, account_id)
+            .expect_err("hard-linked .velo.lock must fail closed");
+        assert_eq!(lock_err.code(), "db_invalid_path");
+        fs::remove_file(&lock_alias).unwrap();
+
+        drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
     }
 }
