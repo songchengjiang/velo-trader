@@ -3918,3 +3918,83 @@ fn regression_15_stopped_twap_is_terminal_while_unrecognized_status_fails_closed
         );
     });
 }
+
+/// Regression 16 [PR #21 R1 P1 #2]: When a single DEX clearinghouse snapshot contains BOTH a
+/// mapped venue position (`BTC`) whose quantity exceeds stale/absent local Cache AND an unmapped
+/// non-zero coin (`UNMAPPED_PERP`), `query_all_position_snapshots` MUST preserve the mapped
+/// position while keeping the DEX uncovered and flagged failed so:
+/// 1. `nuke --all --force-close-all` still closes `BTC` accurately using its authoritative venue
+///    quantity (not dropped or sized from stale Cache), AND
+/// 2. Flatness remains unverified and `nuke` halts fail-closed (`HaltedForManualReview`, NEVER
+///    `CompletedLatched`).
+#[test]
+fn regression_16_mixed_mapped_and_unmapped_positions_closes_mapped_using_venue_qty_and_halts_fail_closed()
+ {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg16.sqlite3");
+    // Start flat so local Cache has NO BTC position at all (or stale smaller position).
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        // Open a small 0.005 BTC position so local Cache holds a stale 0.005 BTC quantity.
+        ctx.execute_manual_command(&parse_command("buy 0.005").unwrap(), Some("BTC"))
+            .await
+            .expect("open 0.005 BTC");
+        wait_for_position_qty(&ctx, Decimal::new(5, 3)).await;
+
+        // Now venue clearinghouse on the SAME default DEX holds:
+        // - Mapped BTC = 0.030 (6x larger than stale local Cache 0.005!)
+        // - Unmapped non-zero UNMAPPED_PERP = 2.5
+        {
+            let mut positions = state.positions.lock().unwrap();
+            positions.insert("BTC".to_owned(), Decimal::new(30, 3));
+            positions.insert("UNMAPPED_PERP".to_owned(), Decimal::new(25, 1));
+        }
+
+        let res = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force-close-all on mixed mapped + unmapped DEX");
+        let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+            panic!("expected Nuke report");
+        };
+
+        // 1. Mapped BTC position MUST be preserved and closed accurately using authoritative
+        //    venue quantity 0.030 (NOT dropped and NOT sized from stale Cache 0.005!).
+        assert_eq!(
+            state.coin_szi("BTC"),
+            Decimal::ZERO,
+            "mapped BTC position on mixed DEX must be closed completely using venue qty 0.030: {report:?}"
+        );
+        assert!(
+            report.close_attempts.iter().any(|a| {
+                a.instrument.contains("BTC")
+                    && a.requested_qty == Decimal::new(30, 3)
+                    && a.filled_qty == Decimal::new(30, 3)
+            }),
+            "expected authoritative 0.030 BTC close attempt, got: {:?}",
+            report.close_attempts
+        );
+
+        // 2. Flatness MUST stay unverified and halt fail-closed (`HaltedForManualReview`,
+        //    NEVER `CompletedLatched`) because of the unmapped non-zero position on the same DEX!
+        assert_eq!(
+            report.state,
+            NukeTaskState::HaltedForManualReview,
+            "mixed DEX with unmapped nonzero position must halt fail-closed: {report:?}"
+        );
+        assert!(report.latched);
+        assert!(report.verified_at_ms.is_none());
+        assert!(
+            report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("unknown non-zero position")),
+            "expected explicit unknown non-zero position failure diagnostic: {:?}",
+            report.failure_reasons
+        );
+    });
+}

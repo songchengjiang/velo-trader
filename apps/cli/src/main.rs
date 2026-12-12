@@ -2642,6 +2642,12 @@ mod tests {
             NUKE_CLI_TIMEOUT >= Duration::from_secs(60),
             "NUKE_CLI_TIMEOUT must cover strategy stop + cancel + close confirmation windows"
         );
+        assert!(
+            velo_command::protocol::NUKE_INLINE_WAIT < NUKE_CLI_TIMEOUT,
+            "NUKE_INLINE_WAIT ({:?}) must stay strictly below NUKE_CLI_TIMEOUT ({:?}) to leave IPC framing headroom",
+            velo_command::protocol::NUKE_INLINE_WAIT,
+            NUKE_CLI_TIMEOUT
+        );
         for environment in [
             Environment::Paper,
             Environment::Replay,

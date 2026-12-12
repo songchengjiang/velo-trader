@@ -435,23 +435,34 @@ impl RiskAdmissionGate {
         Ok(())
     }
 
+    fn opening_blocked_locked(guard: &RiskGateState) -> bool {
+        guard.settings.paused
+            || guard.restored_reconcile_required
+            || guard.nuke_in_progress
+            || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
+    }
+
+    fn sync_opening_gates(&self, opening_blocked: bool) {
+        let gates = self.opening_gates.lock().expect("opening gates poisoned");
+        for gate in gates.iter() {
+            if opening_blocked {
+                gate.close();
+            } else {
+                gate.open(gate.state().generation);
+            }
+        }
+    }
+
     /// Marks whether a crash-recoverable `nuke` task is actively executing, preventing `resume`
     /// from unpausing mid-nuke.
     pub fn set_nuke_in_progress(&self, active: bool) {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.nuke_in_progress = active;
-            guard.settings.paused || guard.restored_reconcile_required || guard.nuke_in_progress
+            Self::opening_blocked_locked(&guard)
         };
         if opening_blocked {
-            for gate in self
-                .opening_gates
-                .lock()
-                .expect("opening gates poisoned")
-                .iter()
-            {
-                gate.close();
-            }
+            self.sync_opening_gates(true);
         }
     }
 
@@ -478,16 +489,9 @@ impl RiskAdmissionGate {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.restored_reconcile_required = required;
-            guard.settings.paused || required || guard.nuke_in_progress
+            Self::opening_blocked_locked(&guard)
         };
-        let gates = self.opening_gates.lock().expect("opening gates poisoned");
-        for gate in gates.iter() {
-            if opening_blocked {
-                gate.close();
-            } else {
-                gate.open(gate.state().generation);
-            }
-        }
+        self.sync_opening_gates(opening_blocked);
     }
 
     /// Clears `db_meta.restored_requires_reconcile = 0` once startup reconciliation completes
@@ -504,18 +508,9 @@ impl RiskAdmissionGate {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.restored_reconcile_required = false;
-            guard.settings.paused || guard.nuke_in_progress
+            Self::opening_blocked_locked(&guard)
         };
-        if !opening_blocked {
-            for gate in self
-                .opening_gates
-                .lock()
-                .expect("opening gates poisoned")
-                .iter()
-            {
-                gate.open(gate.state().generation);
-            }
-        }
+        self.sync_opening_gates(opening_blocked);
         Ok(())
     }
 
@@ -536,11 +531,11 @@ impl RiskAdmissionGate {
         Ok(())
     }
 
-    /// Registers a venue `opening_gate` that will mirror `halt` / `resume` and restore-reconcile gating.
+    /// Registers a venue `opening_gate` that will mirror `halt` / `resume` and reconcile gating.
     pub fn register_opening_gate(&self, gate: OrderGate) {
         let blocked = {
             let guard = self.state.lock().expect("risk gate state poisoned");
-            guard.settings.paused || guard.restored_reconcile_required || guard.nuke_in_progress
+            Self::opening_blocked_locked(&guard)
         };
         if blocked {
             gate.close();
@@ -553,23 +548,19 @@ impl RiskAdmissionGate {
             .push(gate);
     }
 
-    /// Synchronizes current persisted `paused`, `restored_reconcile_required`, and
-    /// `max_order_notional` into Nautilus `RiskEngine`.
+    /// Synchronizes current persisted `paused`, reconciliation latches, and `max_order_notional`
+    /// into Nautilus `RiskEngine`.
     pub fn sync_to_risk_engine(
         &self,
         risk_engine: &Rc<RefCell<RiskEngine>>,
         instruments: &[InstrumentId],
     ) {
-        let (settings, restored_reconcile_required, nuke_in_progress) = {
+        let (settings, opening_blocked) = {
             let guard = self.state.lock().expect("risk gate state poisoned");
-            (
-                guard.settings.clone(),
-                guard.restored_reconcile_required,
-                guard.nuke_in_progress,
-            )
+            (guard.settings.clone(), Self::opening_blocked_locked(&guard))
         };
         let mut engine = risk_engine.borrow_mut();
-        let target_state = if settings.paused || restored_reconcile_required || nuke_in_progress {
+        let target_state = if opening_blocked {
             TradingState::Reducing
         } else {
             TradingState::Active
@@ -638,13 +629,12 @@ impl RiskAdmissionGate {
                 .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
         }
 
-        let (restored_reconcile_required, nuke_in_progress) = {
+        let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.settings.paused = paused;
-            (guard.restored_reconcile_required, guard.nuke_in_progress)
+            Self::opening_blocked_locked(&guard)
         };
 
-        let opening_blocked = paused || restored_reconcile_required || nuke_in_progress;
         if let Some(engine) = risk_engine {
             engine.borrow_mut().set_trading_state(if opening_blocked {
                 TradingState::Reducing
@@ -653,16 +643,7 @@ impl RiskAdmissionGate {
             });
         }
 
-        if !opening_blocked {
-            for gate in self
-                .opening_gates
-                .lock()
-                .expect("opening gates poisoned")
-                .iter()
-            {
-                gate.open(gate.state().generation);
-            }
-        }
+        self.sync_opening_gates(opening_blocked);
 
         Ok(self.status())
     }
@@ -1154,27 +1135,31 @@ impl RiskAdmissionGate {
         restored: &[RestoredNativeTwap],
         all_entries: &[velo_venues::VenueTwapHistoryEntry],
     ) {
-        let mut guard = self.state.lock().expect("risk gate state poisoned");
-        for twap in restored {
-            if twap.reserved_qty <= Decimal::ZERO {
-                continue;
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            for twap in restored {
+                if twap.reserved_qty <= Decimal::ZERO {
+                    continue;
+                }
+                if !guard.active_twaps.contains_key(&twap.twap_id) {
+                    let state_version = guard.next_state_version();
+                    guard.active_twaps.insert(
+                        twap.twap_id,
+                        ActiveNativeTwap {
+                            instrument_id: twap.instrument_id,
+                            reserved_qty: twap.reserved_qty,
+                            fallback_ref_px: twap.fallback_ref_px,
+                            lifecycle: NativeTwapLifecycle::Running,
+                            state_version,
+                        },
+                    );
+                }
             }
-            if !guard.active_twaps.contains_key(&twap.twap_id) {
-                let state_version = guard.next_state_version();
-                guard.active_twaps.insert(
-                    twap.twap_id,
-                    ActiveNativeTwap {
-                        instrument_id: twap.instrument_id,
-                        reserved_qty: twap.reserved_qty,
-                        fallback_ref_px: twap.fallback_ref_px,
-                        lifecycle: NativeTwapLifecycle::Running,
-                        state_version,
-                    },
-                );
-            }
-        }
-        apply_terminal_history_locked(&mut guard, all_entries);
-        guard.twap_reconcile_required = false;
+            apply_terminal_history_locked(&mut guard, all_entries);
+            guard.twap_reconcile_required = false;
+            Self::opening_blocked_locked(&guard)
+        };
+        self.sync_opening_gates(opening_blocked);
     }
 
     /// Atomically completes account-wide TWAP + post-`twapHistory` authoritative position
@@ -1206,33 +1191,37 @@ impl RiskAdmissionGate {
             }
         }
 
-        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
 
-        // 1. Release pre-captured sync targets for instruments confirmed quiescent & synced.
-        for (&inst_id, captured) in synced_captured_by_inst {
-            release_captured_targets_locked(&mut guard, inst_id, captured);
-        }
-
-        // 2. Install/refresh versioned startup position lag reservations for any instrument
-        //    where authoritative post-`twapHistory` venue position still leads local `Cache`.
-        for lag in position_lags {
-            if lag.lag_qty <= Decimal::ZERO {
-                continue;
+            // 1. Release pre-captured sync targets for instruments confirmed quiescent & synced.
+            for (&inst_id, captured) in synced_captured_by_inst {
+                release_captured_targets_locked(&mut guard, inst_id, captured);
             }
-            let state_version = guard.next_state_version();
-            guard.startup_position_lags.insert(
-                lag.instrument_id,
-                StartupPositionLag {
-                    reserved_qty: lag.lag_qty,
-                    fallback_ref_px: lag.fallback_ref_px,
-                    state_version,
-                },
-            );
-        }
 
-        if clear_reconcile_required {
-            guard.twap_reconcile_required = false;
-        }
+            // 2. Install/refresh versioned startup position lag reservations for any instrument
+            //    where authoritative post-`twapHistory` venue position still leads local `Cache`.
+            for lag in position_lags {
+                if lag.lag_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let state_version = guard.next_state_version();
+                guard.startup_position_lags.insert(
+                    lag.instrument_id,
+                    StartupPositionLag {
+                        reserved_qty: lag.lag_qty,
+                        fallback_ref_px: lag.fallback_ref_px,
+                        state_version,
+                    },
+                );
+            }
+
+            if clear_reconcile_required {
+                guard.twap_reconcile_required = false;
+            }
+            Self::opening_blocked_locked(&guard)
+        };
+        self.sync_opening_gates(opening_blocked);
         true
     }
 
@@ -1300,10 +1289,12 @@ impl RiskAdmissionGate {
     /// Marks whether full account-wide TWAP reconciliation is still required (fail-closed for all
     /// opening orders across the account when `max_market_exposure` is enabled).
     pub fn set_twap_reconcile_required(&self, required: bool) {
-        self.state
-            .lock()
-            .expect("risk gate state poisoned")
-            .twap_reconcile_required = required;
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.twap_reconcile_required = required;
+            Self::opening_blocked_locked(&guard)
+        };
+        self.sync_opening_gates(opening_blocked);
     }
 
     /// Returns `true` if full account-wide TWAP reconciliation has not yet succeeded.
@@ -1313,6 +1304,16 @@ impl RiskAdmissionGate {
             .lock()
             .expect("risk gate state poisoned")
             .twap_reconcile_required
+    }
+
+    /// Returns `true` when account-wide startup/restore reconciliation is incomplete and actively
+    /// blocking new opening orders (either due to a restored DB latch or incomplete account-wide
+    /// TWAP/position reconciliation while `max_market_exposure` is configured).
+    #[must_use]
+    pub fn account_reconcile_blocking(&self) -> bool {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        guard.restored_reconcile_required
+            || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
     }
 
     /// Records that a `cancel twap` ACK was received.

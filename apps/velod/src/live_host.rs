@@ -88,7 +88,74 @@ use crate::{
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum floor for account-wide multi-clearinghouse position snapshot reconciliation (covers
+/// 1–16 DEXes and normal `allDexsClearinghouseState` WS snapshots). Larger DEX counts scale by
+/// wave count (`4s WS + ceil(dexes / 16) * 6s + 5s`) so high-fan-out HTTP fallbacks complete
+/// cleanly instead of looping on a fixed 20s timeout.
+const ACCOUNT_RECONCILE_POSITION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounded inline grace window that startup waits on initial account reconciliation before
+/// publishing degraded `WaitingForReconciliation` readiness (strictly below `local.rs`'s 20s
+/// `startup_timeout()` even when baseline multi-DEX instrument loading + connect takes ~12–15s,
+/// so slow venue snapshots never dispose/roll back a healthy `connect`).
+const INITIAL_RECONCILE_GRACE: Duration = Duration::from_secs(4);
+/// Headroom reserved before `startup_deadline` so `initial_ready_tx` always fires strictly prior
+/// to `connect`'s timeout when baseline startup consumes most of the budget.
+const READY_SIGNAL_HEADROOM: Duration = Duration::from_secs(1);
+/// Wave concurrency matching `velo-venues`'s multi-DEX HTTP fallback concurrency.
+const POSITION_SNAPSHOT_WAVE_CONCURRENCY: usize = 16;
+/// Per-wave worst-case HTTP budget matching `velo-venues`'s per-DEX timeout (6s).
+const POSITION_SNAPSHOT_PER_WAVE_SECS: u64 = 6;
+/// WS primary attempt timeout (4s) + safety cushion (5s) added to wave-scaled HTTP fallback budget.
+const POSITION_SNAPSHOT_WS_AND_CUSHION_SECS: u64 = 4 + 5;
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
+
+pub(crate) fn compute_effective_reconcile_grace(
+    configured_grace: Duration,
+    startup_deadline: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    let Some(deadline) = startup_deadline else {
+        return configured_grace;
+    };
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining <= READY_SIGNAL_HEADROOM {
+        return Duration::ZERO;
+    }
+    let headroom = READY_SIGNAL_HEADROOM.min(remaining / 4);
+    configured_grace.min(remaining.saturating_sub(headroom))
+}
+
+pub(crate) fn count_clearinghouse_dexes(instruments: &[InstrumentAny]) -> usize {
+    let mut dexes: std::collections::HashSet<Option<String>> = std::collections::HashSet::new();
+    for inst in instruments {
+        if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+            let raw = inst.raw_symbol();
+            let raw_str = raw.as_str();
+            let dex = if raw_str.starts_with("vntls:") {
+                None
+            } else {
+                raw_str
+                    .split_once(':')
+                    .and_then(|(d, _)| (!d.is_empty()).then(|| d.to_string()))
+            };
+            dexes.insert(dex);
+        }
+    }
+    dexes.len().max(1)
+}
+
+pub(crate) fn position_snapshot_timeout_for_dexes(dex_count: usize) -> Duration {
+    let waves = dex_count
+        .max(1)
+        .div_ceil(POSITION_SNAPSHOT_WAVE_CONCURRENCY);
+    ACCOUNT_RECONCILE_POSITION_TIMEOUT.max(Duration::from_secs(
+        POSITION_SNAPSHOT_WS_AND_CUSHION_SECS + (waves as u64) * POSITION_SNAPSHOT_PER_WAVE_SECS,
+    ))
+}
+
+pub(crate) fn position_snapshot_timeout_for_instruments(instruments: &[InstrumentAny]) -> Duration {
+    position_snapshot_timeout_for_dexes(count_clearinghouse_dexes(instruments))
+}
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
 struct CancelBatchSubscription(TypedHandler<OrderEventAny>);
@@ -161,6 +228,9 @@ pub struct LiveNodeContext {
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     pub(crate) defer_smart_order_recovery: bool,
+    initial_reconcile_grace: Duration,
+    startup_deadline: Option<Instant>,
+    nuke_inline_wait: Duration,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
 }
@@ -264,24 +334,69 @@ fn spawn_ready_watcher(
                                 .map(Instrument::id)
                                 .collect()
                         };
+                        // Arm the fail-closed account reconciliation latch synchronously BEFORE
+                        // any reconciliation `.await` or readiness signal so opening orders are
+                        // strictly blocked (via `RiskAdmissionGate`, `opening_gate`, and
+                        // `RiskEngine::TradingState::Reducing`) while `reduce_only` and `cancel`
+                        // remain available as soon as `recovery_gate` opens.
+                        if ready_ctx.live_execution_enabled {
+                            let needs_blocking_reconcile = ready_ctx
+                                .risk_gate
+                                .settings()
+                                .max_market_exposure
+                                .is_some()
+                                || ready_ctx.risk_gate.restored_reconcile_required();
+                            if needs_blocking_reconcile {
+                                ready_ctx.risk_gate.set_twap_reconcile_required(true);
+                                *ready_ctx.last_reconcile_error.borrow_mut() =
+                                    Some("Initial account reconciliation in progress".to_owned());
+                            }
+                        }
                         ready_ctx
                             .risk_gate
                             .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
-                        if ready_ctx.live_execution_enabled {
-                            let cancelled = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                _ = ready_ctx.reconcile_account_recovery() => false,
-                            };
-                            if cancelled {
-                                break;
+
+                        // Drive initial account reconciliation with a bounded inline grace window
+                        // strictly bounded inside `connect`'s remaining `startup_deadline`. Fast
+                        // snapshots return `Ready` immediately; slow snapshots (or near-deadline
+                        // baseline startups where `effective_grace == 0`) immediately park the
+                        // reconciliation future in the background and publish degraded
+                        // `WaitingForReconciliation` readiness so `connect` never rolls back.
+                        let mut pending_reconcile = if ready_ctx.live_execution_enabled {
+                            let grace = compute_effective_reconcile_grace(
+                                ready_ctx.initial_reconcile_grace,
+                                ready_ctx.startup_deadline,
+                                Instant::now(),
+                            );
+                            let mut reconcile_fut = Box::pin(ready_ctx.reconcile_account_recovery());
+                            if grace.is_zero() {
+                                Some(reconcile_fut)
+                            } else {
+                                enum GraceOutcome {
+                                    Cancelled,
+                                    Completed,
+                                    TimedOut,
+                                }
+                                let outcome = tokio::select! {
+                                    biased;
+                                    () = wait_watcher_cancel(&mut cancel_rx) => GraceOutcome::Cancelled,
+                                    _ = &mut reconcile_fut => GraceOutcome::Completed,
+                                    () = tokio::time::sleep(grace) => GraceOutcome::TimedOut,
+                                };
+                                match outcome {
+                                    GraceOutcome::Cancelled => break,
+                                    GraceOutcome::Completed => None,
+                                    GraceOutcome::TimedOut => Some(reconcile_fut),
+                                }
                             }
-                        }
+                        } else {
+                            None
+                        };
                         // Baseline connection and ordinary Nautilus startup reconciliation are
                         // complete (and startup watcher was not cancelled): open the shared
                         // venue `recovery_gate` so `reduce_only` standard orders and
                         // `reduce_only` native TWAPs can reach venue dispatch even while a
-                        // restore-specific reconcile latch keeps opening exposure blocked via
+                        // startup/restore reconcile latch keeps opening exposure blocked via
                         // `RiskAdmissionGate` + `opening_gate` +
                         // `RiskEngine::TradingState::Reducing`.
                         if let Some(gate) = &ready_ctx.recovery_gate {
@@ -317,12 +432,24 @@ fn spawn_ready_watcher(
                                 }
                             }
                         }
+                        if let Some(reconcile_fut) = pending_reconcile.take() {
+                            let pending_cancelled = tokio::select! {
+                                biased;
+                                () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                _ = reconcile_fut => false,
+                            };
+                            if pending_cancelled {
+                                break;
+                            }
+                        }
                         if ready_ctx.live_execution_enabled {
-                            // If restore reconciliation failed initially, stay alive with
+                            // If startup or restore reconciliation failed initially (e.g.,
+                            // transient `twapHistory` or clearinghouse outage), stay alive with
                             // bounded backoff so the account self-recovers once the venue
-                            // recovers (without requiring an exposure limit or active TWAPs).
+                            // responds — clearing the fail-closed block and transitioning
+                            // `RecoveryStatus` to `Ready` without requiring a daemon restart.
                             let mut retry_backoff = Duration::from_millis(200);
-                            while ready_ctx.risk_gate.restored_reconcile_required() {
+                            while ready_ctx.risk_gate.account_reconcile_blocking() {
                                 if matches!(
                                     ready_ctx.node_handle.state(),
                                     NodeState::ShuttingDown | NodeState::Stopped
@@ -377,6 +504,7 @@ pub struct HostedLiveNode {
     initial_ready_rx: watch::Receiver<bool>,
     stopping: Arc<AtomicBool>,
     unexpected_exit_armed: Arc<AtomicBool>,
+    nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     node_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -510,6 +638,7 @@ impl HostedLiveNode {
     /// Propagates any error returned by `LiveNode::run_with_mode`.
     pub async fn stop_and_dispose(mut self) -> anyhow::Result<()> {
         self.stopping.store(true, Ordering::Release);
+        self.nuke_state.abort_background_task();
         let _ = self.cancel_watcher.send(true);
         let state = self.stop_handle.state();
         self.stop_handle.stop();
@@ -530,6 +659,7 @@ impl HostedLiveNode {
 impl Drop for HostedLiveNode {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        self.nuke_state.abort_background_task();
         let _ = self.cancel_watcher.send(true);
         let _ = self.abort_startup.send(true);
         self.stop_handle.stop();
@@ -541,6 +671,7 @@ impl Drop for HostedLiveNode {
 
 impl Drop for LiveNodeHost {
     fn drop(&mut self) {
+        self.ctx.nuke_state.abort_background_task();
         // Nautilus `LiveNode` does not dispose itself on `Drop`. Without explicit disposal,
         // thread-local `MessageBus` handlers and actor/component registries retain
         // `Rc<RefCell<Cache>>` (and any attached `VeloIntentDatabase` with its background
@@ -705,10 +836,31 @@ impl LiveNodeHost {
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
             defer_smart_order_recovery: cfg.defer_risk_limit_commit,
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
+            startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
         Ok(Self { node, ctx })
+    }
+
+    /// Overrides the bounded inline grace window that startup waits on initial account
+    /// reconciliation before publishing degraded `WaitingForReconciliation` readiness.
+    pub fn set_initial_reconcile_grace(&mut self, grace: Duration) {
+        self.ctx.initial_reconcile_grace = grace;
+    }
+
+    /// Coordinates the inline startup reconciliation grace with `LiveHotSwapController::connect`'s
+    /// remaining startup timeout deadline.
+    pub fn set_startup_deadline(&mut self, deadline: Option<Instant>) {
+        self.ctx.startup_deadline = deadline;
+    }
+
+    /// Overrides how long `Action::Nuke` waits inline for a terminal `NukeReport` before
+    /// returning the current durable in-progress report while continuing in the background.
+    pub fn set_nuke_inline_wait(&mut self, wait: Duration) {
+        self.ctx.nuke_inline_wait = wait;
     }
 
     /// Builds a `--environment paper` [`LiveNode`] powered by real venue market data (or offline
@@ -900,6 +1052,9 @@ impl LiveNodeHost {
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
             defer_smart_order_recovery: false,
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
+            startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1151,6 +1306,9 @@ impl LiveNodeHost {
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
             defer_smart_order_recovery: defer_risk_limit_commit,
+            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
+            startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1170,6 +1328,7 @@ impl LiveNodeHost {
     ) -> (LiveNodeContext, HostedLiveNode) {
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
+        let nuke_state = Rc::clone(&self.ctx.nuke_state);
         let stop_handle = self.ctx.node_handle.clone();
         let (cancel_watcher, cancel_rx) = watch::channel(false);
         let cancel_watcher_inner = cancel_watcher.clone();
@@ -1191,6 +1350,8 @@ impl LiveNodeHost {
                 }
             };
             watcher.finish(&cancel_watcher_inner).await;
+            self.ctx.nuke_state.abort_background_task();
+            tokio::task::yield_now().await;
             // Explicitly drop `self` here so `LiveNode::dispose()` completes before `node_task`
             // finishes and releases thread-local `MessageBus`, `Cache`, and `VeloIntentDatabase`.
             drop(self);
@@ -1216,6 +1377,7 @@ impl LiveNodeHost {
                 initial_ready_rx,
                 stopping,
                 unexpected_exit_armed,
+                nuke_state,
                 node_task: Some(node_task),
             },
         )
@@ -1245,6 +1407,8 @@ impl LiveNodeHost {
         let host_result = tokio::select! {
             node_res = &mut node_fut => {
                 watcher.finish(&cancel_watcher).await;
+                self.ctx.nuke_state.abort_background_task();
+                tokio::task::yield_now().await;
                 drop(host_fut);
                 drop(node_fut);
                 return node_res;
@@ -1253,6 +1417,8 @@ impl LiveNodeHost {
         };
 
         watcher.finish(&cancel_watcher).await;
+        self.ctx.nuke_state.abort_background_task();
+        tokio::task::yield_now().await;
         stop_handle.stop();
         let node_result = node_fut.await;
         drop(host_fut);
@@ -1428,7 +1594,7 @@ impl LiveNodeContext {
             NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
             NodeState::Running => {
                 let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
-                if rec_ready && !self.risk_gate.restored_reconcile_required() {
+                if rec_ready && !self.risk_gate.account_reconcile_blocking() {
                     RecoveryState::Ready
                 } else {
                     RecoveryState::WaitingForReconciliation
@@ -1679,9 +1845,9 @@ impl LiveNodeContext {
                 }
                 if self.live_execution_enabled
                     && self.is_running()
-                    && self.risk_gate.restored_reconcile_required()
+                    && self.risk_gate.account_reconcile_blocking()
                 {
-                    let _ = self.try_complete_restored_reconciliation().await;
+                    let _ = self.try_reconcile_account_recovery_if_needed().await;
                 }
                 if self.risk_gate.restored_reconcile_required() {
                     return Err(CommandError::new(
@@ -1694,6 +1860,9 @@ impl LiveNodeContext {
                 self.nuke_state.sync_latched_flag(false);
                 if let Some(mgr) = self.smart_order_manager() {
                     mgr.on_resume();
+                    if !self.risk_gate.account_reconcile_blocking() {
+                        mgr.complete_deferred_startup_recovery(self);
+                    }
                 }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
@@ -1711,7 +1880,7 @@ impl LiveNodeContext {
                 };
                 let report = self
                     .nuke_manager()
-                    .execute_nuke(*all, *force_close_all, scope)
+                    .execute_nuke_bounded(*all, *force_close_all, scope, self.nuke_inline_wait)
                     .await?;
                 result.exchange = Some(ExchangeResult::Nuke(report));
                 return Ok(result);
@@ -3882,9 +4051,10 @@ impl LiveNodeContext {
                     && risk.iter().any(|r| !r.reduce_only)
                     && self.live_execution_enabled =>
             {
-                // Reachable on-demand account-wide recovery retry independent of exposure limits
-                // or active TWAP state (serialized by `reconcile_lock`).
-                let _ = self.try_complete_restored_reconciliation().await;
+                // Reachable on-demand account-wide recovery retry when no reconciliation sweep is
+                // currently in flight; fails closed immediately if background reconciliation is
+                // already running.
+                let _ = self.try_reconcile_account_recovery_if_needed().await;
                 let cache = self.cache.borrow();
                 self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
             }
@@ -3894,10 +4064,10 @@ impl LiveNodeContext {
                     && self.risk_gate.has_active_native_twaps(inst.id()) =>
             {
                 if self.risk_gate.needs_account_twap_reconcile() {
-                    // Account-wide recovery failure MUST be resolved by a full account-wide
-                    // `twapHistory` reconciliation across ALL venue instruments before
-                    // clearing the account-level block.
-                    let _ = self.reconcile_account_recovery_if_needed().await;
+                    // Account-wide recovery MUST be resolved by a full account-wide reconciliation
+                    // before clearing the account-level block; if background reconciliation is
+                    // already in flight, fail closed immediately without blocking the order path.
+                    let _ = self.try_reconcile_account_recovery_if_needed().await;
                 } else {
                     self.reconcile_active_native_twaps(inst).await;
                 }
@@ -3942,6 +4112,18 @@ impl LiveNodeContext {
         self.run_account_recovery_locked().await
     }
 
+    async fn try_reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
+        let Ok(_guard) = self.reconcile_lock.try_lock() else {
+            return Err("Account reconciliation is currently in progress".to_owned());
+        };
+        if !self.risk_gate.restored_reconcile_required()
+            && !self.risk_gate.needs_account_twap_reconcile()
+        {
+            return Ok(());
+        }
+        self.run_account_recovery_locked().await
+    }
+
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
         if !self.live_execution_enabled {
             return Ok(());
@@ -3971,13 +4153,20 @@ impl LiveNodeContext {
                         *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
                         return Err(msg);
                     }
-                    self.risk_gate
-                        .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 }
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = None;
+                if !self.risk_gate.account_reconcile_blocking()
+                    && let Some(mgr) = self.smart_order_manager()
+                {
+                    mgr.complete_deferred_startup_recovery(self);
+                }
                 Ok(())
             }
             Err(err) => {
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = Some(err.clone());
                 Err(err)
             }
@@ -4076,6 +4265,7 @@ impl LiveNodeContext {
             None => Vec::new(),
         };
         if !has_exposure_limit && pending_attempts.is_empty() && !restored_required {
+            self.risk_gate.set_twap_reconcile_required(false);
             return Ok(());
         }
 
@@ -4140,7 +4330,10 @@ impl LiveNodeContext {
                 if has_exposure_limit {
                     self.risk_gate.set_twap_reconcile_required(true);
                 }
-                return Err("Venue twapHistory query timed out during reconciliation".to_owned());
+                return Err(format!(
+                    "Venue twapHistory query timed out during reconciliation (budget {}s)",
+                    VENUE_QUERY_TIMEOUT.as_secs()
+                ));
             }
         };
 
@@ -4210,8 +4403,9 @@ impl LiveNodeContext {
                 }
             }
 
+            let snapshot_budget = position_snapshot_timeout_for_instruments(&instruments);
             let snapshot = match timeout(
-                VENUE_QUERY_TIMEOUT,
+                snapshot_budget,
                 ext.query_all_position_snapshots(&instruments),
             )
             .await
@@ -4229,9 +4423,11 @@ impl LiveNodeContext {
                     if has_exposure_limit {
                         self.risk_gate.set_twap_reconcile_required(true);
                     }
-                    return Err(
-                        "Venue position snapshot timed out during reconciliation".to_owned()
-                    );
+                    return Err(format!(
+                        "Venue position snapshot timed out during reconciliation (budget {}s across {} instruments)",
+                        snapshot_budget.as_secs(),
+                        instruments.len()
+                    ));
                 }
             };
 
@@ -4317,10 +4513,25 @@ impl LiveNodeContext {
                     if has_exposure_limit {
                         self.risk_gate.set_twap_reconcile_required(true);
                     }
-                    return Err(
-                        "Incomplete clearinghouse position snapshot coverage during reconciliation"
-                            .to_owned(),
-                    );
+                    let detail = if !snapshot.failed_clearinghouses.is_empty() {
+                        format!(
+                            "failed {} clearinghouse(s): {}",
+                            snapshot.failed_clearinghouses.len(),
+                            snapshot.failed_clearinghouses.join(", ")
+                        )
+                    } else {
+                        let uncovered = instruments
+                            .iter()
+                            .filter(|i| {
+                                matches!(i, InstrumentAny::CryptoPerpetual(_))
+                                    && !snapshot.covered_instruments.contains(&i.id())
+                            })
+                            .count();
+                        format!("{uncovered} perpetual instrument(s) uncovered")
+                    };
+                    return Err(format!(
+                        "Incomplete clearinghouse position snapshot coverage during reconciliation ({detail})"
+                    ));
                 }
                 return Ok(());
             }
@@ -5774,5 +5985,69 @@ mod tests {
             .await
             .unwrap();
         }));
+    }
+
+    #[test]
+    fn effective_reconcile_grace_and_wave_scaled_position_timeout_respect_budgets() {
+        let now = Instant::now();
+        // Without startup_deadline: returns configured grace unchanged.
+        assert_eq!(
+            compute_effective_reconcile_grace(Duration::from_secs(4), None, now),
+            Duration::from_secs(4)
+        );
+        // Plenty of remaining budget: capped at configured grace (4s).
+        assert_eq!(
+            compute_effective_reconcile_grace(
+                Duration::from_secs(4),
+                Some(now + Duration::from_secs(18)),
+                now,
+            ),
+            Duration::from_secs(4)
+        );
+        // Tight remaining budget (2s > 1s headroom): leaves 500ms headroom -> 1.5s grace.
+        assert_eq!(
+            compute_effective_reconcile_grace(
+                Duration::from_secs(4),
+                Some(now + Duration::from_secs(2)),
+                now,
+            ),
+            Duration::from_millis(1_500)
+        );
+        // Near-deadline remaining budget (<= 1s): immediately parks with ZERO inline wait!
+        assert_eq!(
+            compute_effective_reconcile_grace(
+                Duration::from_secs(4),
+                Some(now + Duration::from_millis(800)),
+                now,
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            compute_effective_reconcile_grace(Duration::from_secs(4), Some(now), now),
+            Duration::ZERO
+        );
+
+        // Wave-scaled outer timeout:
+        // 1..=16 DEXes -> 20s floor; 65 DEXes (5 waves) -> 39s; 296 DEXes (19 waves) -> 123s.
+        assert_eq!(
+            position_snapshot_timeout_for_dexes(1),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            position_snapshot_timeout_for_dexes(16),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            position_snapshot_timeout_for_dexes(32),
+            Duration::from_secs(21)
+        );
+        assert_eq!(
+            position_snapshot_timeout_for_dexes(65),
+            Duration::from_secs(39)
+        );
+        assert_eq!(
+            position_snapshot_timeout_for_dexes(296),
+            Duration::from_secs(123)
+        );
     }
 }

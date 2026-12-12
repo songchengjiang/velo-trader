@@ -1086,6 +1086,15 @@ fn write_nuke_report(output: &mut impl Write, report: &NukeReport) -> io::Result
     if let Some(verified_ms) = report.verified_at_ms {
         summary_rows.push(field("Verified At (ms)", verified_ms));
     }
+    if report.state.is_in_progress() {
+        summary_rows.push(field(
+            "Next Step",
+            format!(
+                "Continuing in background; track task {} with `query status`",
+                report.task_id
+            ),
+        ));
+    }
     table(
         output,
         "Emergency Nuke Report",
@@ -2699,6 +2708,48 @@ mod tests {
         assert!(has_row(&status_text, &["Nuke Latched", "true"]));
         assert!(has_row(&status_text, &["Nuke External Orders", "1"]));
         assert!(has_row(&status_text, &["Nuke Residual Positions", "1"]));
+    }
+
+    #[test]
+    fn renders_in_progress_nuke_report_with_task_id_and_query_status_guidance() {
+        let report = NukeReport {
+            task_id: "nuke-1700000009000-bg55aa11".into(),
+            account_id: "HYPERLIQUID-001".into(),
+            state: NukeTaskState::ReconcilingFills,
+            force_close_all: true,
+            latched: true,
+            owner_epoch: 5,
+            created_at_ms: 1_700_000_009_000,
+            updated_at_ms: 1_700_000_010_000,
+            verified_at_ms: None,
+            scope: velo_command::protocol::NukeScope::All,
+            instrument_scope: None,
+            attributed_instruments: vec![],
+            attributed_positions: std::collections::BTreeMap::new(),
+            frozen_participants: vec![],
+            canceled_orders: vec![],
+            reconciled_fills: vec![],
+            close_attempts: vec![],
+            external_orders_untouched: vec![],
+            residual_positions: vec![],
+            pending_intents: vec![],
+            failure_reasons: vec![],
+        };
+        assert!(report.state.is_in_progress());
+
+        let mut out = Vec::new();
+        write_exchange(&mut out, &ExchangeResult::Nuke(report)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(has_row(&text, &["Task ID", "nuke-1700000009000-bg55aa11"]));
+        assert!(has_row(&text, &["State", "Reconciling Fills"]));
+        assert!(has_row(&text, &["Account Latched", "true"]));
+        assert!(has_row(
+            &text,
+            &[
+                "Next Step",
+                "Continuing in background; track task nuke-1700000009000-bg55aa11 with `query status`",
+            ],
+        ));
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

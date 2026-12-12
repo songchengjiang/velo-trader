@@ -923,6 +923,11 @@ pub struct TrailingStopPlacedResult {
 
 pub const CANCEL_BATCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum time `velod` waits inline for a `nuke` execution to reach a terminal state before
+/// returning the current durable in-progress [`NukeReport`] (`task_id`) while continuing execution
+/// in the background. Strictly below `NUKE_CLI_TIMEOUT` (70s) to leave IPC framing headroom.
+pub const NUKE_INLINE_WAIT: Duration = Duration::from_secs(55);
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CancelBatchResult {
     pub canceled: usize,

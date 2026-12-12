@@ -850,6 +850,27 @@ mod hot_swap_tests {
         send_ipc_cmd_with_mode(endpoint, expr, None).await
     }
 
+    async fn send_ipc_cmd_with_instrument(
+        endpoint: &Endpoint,
+        expr: &str,
+        instrument: Option<&str>,
+    ) -> Reply {
+        let mut client = connect(endpoint).await.unwrap();
+        let req = Request {
+            expression: expr.to_owned(),
+            instrument: instrument.map(ToOwned::to_owned),
+            workdir: None,
+        };
+        write_frame(&mut client, &IpcRequest::Command(req))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), read_frame(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
     async fn query_info(endpoint: &Endpoint) -> DaemonInfo {
         let mut client = connect(endpoint).await.unwrap();
         write_frame(
@@ -1020,6 +1041,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1274,6 +1296,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (initial_ctx, mut initial_hosted) = initial_host.spawn_hosted(None);
@@ -1381,6 +1404,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1521,6 +1545,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1633,6 +1658,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1770,6 +1796,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1960,6 +1987,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2110,6 +2138,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2297,6 +2326,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2450,6 +2480,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2626,6 +2657,7 @@ mod hot_swap_tests {
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
                         max_order_modify_rate: presets.max_order_modify_rate.clone(),
                         book_feed: presets.book_feed,
+                        startup_deadline: None,
                     })
                     .unwrap();
                 let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2971,6 +3003,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3177,6 +3210,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3382,6 +3416,7 @@ mod hot_swap_tests {
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
                         max_order_modify_rate: presets.max_order_modify_rate.clone(),
                         book_feed: presets.book_feed,
+                        startup_deadline: None,
                     })
                     .unwrap();
                 let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3567,6 +3602,7 @@ mod hot_swap_tests {
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
                         max_order_modify_rate: presets.max_order_modify_rate.clone(),
                         book_feed: presets.book_feed,
+                        startup_deadline: None,
                     })
                     .unwrap();
                 let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3706,6 +3742,7 @@ mod hot_swap_tests {
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
                     max_order_modify_rate: presets.max_order_modify_rate.clone(),
                     book_feed: presets.book_feed,
+                    startup_deadline: None,
                 })
                 .unwrap();
             let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3844,5 +3881,1815 @@ mod hot_swap_tests {
                 .unwrap();
             hot_swap.shutdown_active_host().await.unwrap();
         }));
+    }
+
+    fn run_slow_reconcile_hot_swap_scenario(
+        ns_prefix: &str,
+        baseline_meta_delay: Duration,
+        initial_grace: Duration,
+        startup_timeout: Duration,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, broadcast},
+        };
+        use tokio_tungstenite::tungstenite::Message;
+        use velo_command::protocol::RecoveryState;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
+
+            struct SlowMockVenue {
+                baseline_meta_delay: Duration,
+                meta_delayed_once: AtomicBool,
+                twap_seen: AtomicBool,
+                snapshot_released: AtomicBool,
+                snapshot_entered: Notify,
+                snapshot_release: Notify,
+                next_oid: std::sync::atomic::AtomicU64,
+                ws_tx: broadcast::Sender<Value>,
+            }
+
+            let (ws_tx, _) = broadcast::channel(32);
+            let venue_state = Arc::new(SlowMockVenue {
+                baseline_meta_delay,
+                meta_delayed_once: AtomicBool::new(false),
+                twap_seen: AtomicBool::new(false),
+                snapshot_released: AtomicBool::new(false),
+                snapshot_entered: Notify::new(),
+                snapshot_release: Notify::new(),
+                next_oid: std::sync::atomic::AtomicU64::new(91_000),
+                ws_tx,
+            });
+
+            // Spawn loopback mock HTTP /info server.
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_state = Arc::clone(&venue_state);
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let state = Arc::clone(&http_state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 2048];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut tmp).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
+                        let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let resp = match req_type {
+                            "allPerpMetas" => {
+                                if !state.baseline_meta_delay.is_zero()
+                                    && !state.meta_delayed_once.swap(true, Ordering::SeqCst)
+                                {
+                                    tokio::time::sleep(state.baseline_meta_delay).await;
+                                }
+                                json!([{
+                                    "universe": [{
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }]
+                                }])
+                            }
+                            "perpDexs" => json!([null]),
+                            "meta" => json!({
+                                "universe": [{
+                                    "name": "BTC",
+                                    "szDecimals": 4,
+                                    "maxLeverage": 50,
+                                    "onlyIsolated": false
+                                }]
+                            }),
+                            "spotMeta" => json!({
+                                "tokens": [{
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }],
+                                "universe": []
+                            }),
+                            "metaAndAssetCtxs" => json!([
+                                {
+                                    "universe": [{
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }]
+                                },
+                                [{
+                                    "funding": "0.0001",
+                                    "openInterest": "100.0",
+                                    "prevDayPx": "50000.0",
+                                    "dayNtlVlm": "1000000.0",
+                                    "premium": "0.0",
+                                    "oraclePx": "50000.0",
+                                    "markPx": "50000.0",
+                                    "midPx": "50000.0",
+                                    "impactPxs": ["49999.0", "50001.0"]
+                                }]
+                            ]),
+                            "l2Book" => json!({
+                                "coin": "BTC",
+                                "time": 1_700_000_000_000u64,
+                                "levels": [
+                                    [{"px": "50000.0", "sz": "2.0", "n": 1}],
+                                    [{"px": "50001.0", "sz": "2.0", "n": 1}]
+                                ]
+                            }),
+                            "twapHistory" => {
+                                state.twap_seen.store(true, Ordering::SeqCst);
+                                json!([])
+                            }
+                            "clearinghouseState" => {
+                                if state.twap_seen.load(Ordering::SeqCst)
+                                    && !state.snapshot_released.load(Ordering::SeqCst)
+                                {
+                                    state.snapshot_entered.notify_waiters();
+                                    while !state.snapshot_released.load(Ordering::SeqCst) {
+                                        state.snapshot_release.notified().await;
+                                    }
+                                }
+                                json!({
+                                    "assetPositions": [{
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": "BTC",
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": "50000.0",
+                                            "leverage": { "type": "cross", "value": 5 },
+                                            "liquidationPx": "25000.0",
+                                            "marginUsed": "1000.0",
+                                            "maxLeverage": 50,
+                                            "positionValue": "5000.0",
+                                            "returnOnEquity": "0.0",
+                                            "szi": "0.1",
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    }],
+                                    "crossMaintenanceMarginUsed": "0.0",
+                                    "crossMarginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "1000.0",
+                                        "totalNtlPos": "5000.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "marginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "1000.0",
+                                        "totalNtlPos": "5000.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "time": 1_700_000_000_000u64,
+                                    "withdrawable": "99000.0"
+                                })
+                            }
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "userAbstraction" => json!("disabled"),
+                            _ => json!([]),
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            // Spawn loopback mock WS server.
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_state = Arc::clone(&venue_state);
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let state = Arc::clone(&ws_state);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let mut bcast = state.ws_tx.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(ev) = bcast.recv() => {
+                                    if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = ws.next() => {
+                                    let Some(Ok(msg)) = msg else { break; };
+                                    let Message::Text(text) = msg else { continue; };
+                                    let Ok(val) = serde_json::from_str::<Value>(&text) else { continue; };
+                                    match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                        "ping" => {
+                                            let _ = ws.send(Message::Text(json!({"channel":"pong"}).to_string().into())).await;
+                                        }
+                                        "subscribe" => {
+                                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                            let ack = json!({
+                                                "channel": "subscriptionResponse",
+                                                "data": { "method": "subscribe", "subscription": sub }
+                                            });
+                                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                        }
+                                        "post" => {
+                                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                                            let action = val.pointer("/request/payload/action").cloned().unwrap_or(Value::Null);
+                                            let action_type = action.get("type").and_then(Value::as_str).unwrap_or("");
+                                            let mut pushes = Vec::new();
+                                            let payload = match action_type {
+                                                "order" => {
+                                                    let orders = action.get("orders").and_then(Value::as_array).cloned().unwrap_or_default();
+                                                    let mut statuses = Vec::new();
+                                                    for o in orders {
+                                                        let oid = state.next_oid.fetch_add(1, Ordering::SeqCst);
+                                                        let cloid = o.get("c").and_then(Value::as_str).map(ToOwned::to_owned);
+                                                        let side = if o.get("b").and_then(Value::as_bool).unwrap_or(true) { "B" } else { "A" };
+                                                        let px = o.get("p").and_then(Value::as_str).unwrap_or("50000.0").to_owned();
+                                                        let sz = o.get("s").and_then(Value::as_str).unwrap_or("0.01").to_owned();
+                                                        statuses.push(json!({"resting": {"oid": oid}}));
+                                                        pushes.push(json!({
+                                                            "channel": "orderUpdates",
+                                                            "data": [{
+                                                                "order": {
+                                                                    "coin": "BTC",
+                                                                    "side": side,
+                                                                    "limitPx": px,
+                                                                    "sz": sz,
+                                                                    "oid": oid,
+                                                                    "timestamp": 1_700_000_001_000u64,
+                                                                    "origSz": sz,
+                                                                    "cloid": cloid
+                                                                },
+                                                                "status": "open",
+                                                                "statusTimestamp": 1_700_000_001_000u64
+                                                            }]
+                                                        }));
+                                                    }
+                                                    json!({
+                                                        "status": "ok",
+                                                        "response": { "type": "order", "data": { "statuses": statuses } }
+                                                    })
+                                                }
+                                                "cancel" | "cancelByCloid" => {
+                                                    let cancels = action.get("cancels").and_then(Value::as_array).cloned().unwrap_or_default();
+                                                    let statuses: Vec<Value> = cancels.iter().map(|_| json!("success")).collect();
+                                                    for c in cancels {
+                                                        let oid = c.get("o").and_then(Value::as_u64).unwrap_or(91_000);
+                                                        let cloid = c.get("cloid").and_then(Value::as_str).map(ToOwned::to_owned);
+                                                        pushes.push(json!({
+                                                            "channel": "orderUpdates",
+                                                            "data": [{
+                                                                "order": {
+                                                                    "coin": "BTC",
+                                                                    "side": "A",
+                                                                    "limitPx": "51000.0",
+                                                                    "sz": "0.01",
+                                                                    "oid": oid,
+                                                                    "timestamp": 1_700_000_002_000u64,
+                                                                    "origSz": "0.01",
+                                                                    "cloid": cloid
+                                                                },
+                                                                "status": "canceled",
+                                                                "statusTimestamp": 1_700_000_002_000u64
+                                                            }]
+                                                        }));
+                                                    }
+                                                    json!({
+                                                        "status": "ok",
+                                                        "response": { "type": "cancel", "data": { "statuses": statuses } }
+                                                    })
+                                                }
+                                                _ => json!({ "status": "ok", "response": { "type": "default" } }),
+                                            };
+                                            let resp = json!({
+                                                "channel": "post",
+                                                "data": {
+                                                    "id": req_id,
+                                                    "response": { "type": "action", "payload": payload }
+                                                }
+                                            });
+                                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                                            for push in pushes {
+                                                let _ = state.ws_tx.send(push);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            struct SlowMockFactory {
+                registry: Arc<VenueRegistry>,
+                db_path: PathBuf,
+                http_url: String,
+                ws_url: String,
+                initial_grace: Duration,
+                startup_timeout: Duration,
+            }
+
+            impl LiveHostFactory for SlowMockFactory {
+                fn load_credentials(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<VenueCredentials, CommandError> {
+                    Ok(test_credentials())
+                }
+
+                fn open_intent_db(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                        .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+                    Ok(Some(db))
+                }
+
+                fn build_host(
+                    &self,
+                    req: LiveHostBuildRequest,
+                ) -> Result<LiveNodeHost, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let trader_id = TraderId::from("TRADER-TESTNET");
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    if !req.connect_execution {
+                        return LiveNodeHost::build_offline_live_for_test(
+                            &self.registry,
+                            trader_id,
+                            venue,
+                            account_id,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            Some(&req.max_order_submit_rate),
+                            Some(&req.max_order_modify_rate),
+                        )
+                        .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+                    }
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env: VenueEnvironment::Testnet,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: VenueEnvironment::Testnet,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some(self.http_url.clone()),
+                            base_url_ws: Some(self.ws_url.clone()),
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    })?;
+                    host.set_initial_reconcile_grace(self.initial_grace);
+                    host.set_startup_deadline(req.startup_deadline);
+                    Ok(host)
+                }
+
+                fn startup_timeout(&self) -> Duration {
+                    self.startup_timeout
+                }
+            }
+
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+            let factory: Box<dyn LiveHostFactory> = Box::new(SlowMockFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: format!("http://{http_addr}/info"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                initial_grace,
+                startup_timeout,
+            });
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns(ns_prefix);
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Issue `connect --max-market-exposure 30000` while venue position snapshot is held
+            //    slow past `initial_reconcile_grace`: `connect` MUST succeed cleanly (stay live,
+            //    NEVER roll back to read-only!).
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, "connect max-exposure 30000").await
+            else {
+                panic!("expected slow-reconcile connect to succeed into degraded mode");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection result");
+            };
+            assert!(conn.connected, "connect must succeed and keep host live");
+            assert!(
+                query_info(&endpoint).await.execute_enabled,
+                "daemon must remain in live execute mode (not rolled back to read-only)"
+            );
+
+            // 2. `query status` MUST report `WaitingForReconciliation`.
+            let Reply::CommandResult { result, .. } =
+                send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("expected query status ok");
+            };
+            let Some(ExchangeResult::RecoveryStatus(degraded)) = result.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(
+                degraded.state,
+                RecoveryState::WaitingForReconciliation,
+                "slow initial reconciliation must publish WaitingForReconciliation: {degraded:?}"
+            );
+            assert!(
+                degraded.last_error.is_some(),
+                "expected in-progress/degraded diagnostic in last_error: {degraded:?}"
+            );
+
+            // 3. Opening orders MUST fail closed immediately while reduce-only + cancel succeed!
+            let Reply::CommandError { error: open_err } =
+                send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await
+            else {
+                panic!("opening order must fail closed while WaitingForReconciliation");
+            };
+            assert_eq!(open_err.code, "risk_market_limit", "{open_err}");
+
+            let Reply::CommandResult { .. } =
+                send_ipc_cmd(&endpoint, "limit sell 0.01 at 51000 reduce for BTC").await
+            else {
+                panic!("reduce-only order must succeed while WaitingForReconciliation");
+            };
+
+            let Reply::CommandResult { .. } =
+                send_ipc_cmd(&endpoint, "cancel all for BTC").await
+            else {
+                panic!("cancel must succeed while WaitingForReconciliation");
+            };
+
+            // 4. Release the slow venue snapshot -> background watcher automatically promotes
+            //    status to `Ready` and admits opening orders!
+            venue_state.snapshot_released.store(true, Ordering::SeqCst);
+            venue_state.snapshot_release.notify_waiters();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                        && st.state == RecoveryState::Ready
+                        && st.last_error.is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("background reconciliation must promote status to Ready once venue responds");
+
+            let Reply::CommandResult { .. } =
+                send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await
+            else {
+                panic!("opening order must succeed once background reconciliation reaches Ready");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            http_task.abort();
+            ws_task.abort();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_slow_venue_reconcile_connects_degraded_and_auto_recovers_to_ready() {
+        run_slow_reconcile_hot_swap_scenario(
+            "slow-reconcile",
+            Duration::ZERO,
+            Duration::from_millis(250),
+            Duration::from_secs(6),
+        );
+    }
+
+    #[test]
+    fn hot_swap_near_deadline_baseline_startup_still_connects_degraded_and_recovers() {
+        // Baseline startup consumes 2.2s of a 3.0s `startup_timeout()` (leaving only ~0.8s, which
+        // is strictly smaller than the 4.0s configured `initial_reconcile_grace` and inside the 1s
+        // signaling headroom). Deadline coordination MUST clamp effective grace to 0, publish
+        // degraded `WaitingForReconciliation` before the 3.0s deadline expires (no rollback!), and
+        // auto-recover to `Ready` once the slow snapshot completes.
+        run_slow_reconcile_hot_swap_scenario(
+            "near-deadline",
+            Duration::from_millis(2_200),
+            Duration::from_secs(4),
+            Duration::from_secs(3),
+        );
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum SlowNukeFailureMode {
+        None,
+        TerminalWriteWithRestart,
+        ReducingWriteScopedNuke,
+        CorruptNukeTasksRead,
+    }
+
+    fn run_slow_nuke_ipc_scenario(ns_prefix: &str, mode: SlowNukeFailureMode) {
+        use futures_util::{SinkExt, StreamExt};
+        use rust_decimal::Decimal;
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, broadcast},
+        };
+        use tokio_tungstenite::tungstenite::Message;
+        use velo_command::protocol::{NukeTaskState, RecoveryState};
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
+
+            struct SlowNukeVenue {
+                btc_szi: std::sync::Mutex<Decimal>,
+                hold_nuke_ch: AtomicBool,
+                ch_held_entered: Notify,
+                ch_release: Notify,
+                next_oid: std::sync::atomic::AtomicU64,
+                next_tid: std::sync::atomic::AtomicU64,
+                dispatched_actions: std::sync::atomic::AtomicU64,
+                ws_tx: broadcast::Sender<Value>,
+            }
+
+            let (ws_tx, _) = broadcast::channel(32);
+            let venue_state = Arc::new(SlowNukeVenue {
+                btc_szi: std::sync::Mutex::new("0.02".parse().unwrap()),
+                hold_nuke_ch: AtomicBool::new(false),
+                ch_held_entered: Notify::new(),
+                ch_release: Notify::new(),
+                next_oid: std::sync::atomic::AtomicU64::new(93_000),
+                next_tid: std::sync::atomic::AtomicU64::new(700_000),
+                dispatched_actions: std::sync::atomic::AtomicU64::new(0),
+                ws_tx,
+            });
+
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_state = Arc::clone(&venue_state);
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let state = Arc::clone(&http_state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 2048];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut tmp).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
+                        let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let resp = match req_type {
+                            "allPerpMetas" => json!([{
+                                "universe": [
+                                    {
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    },
+                                    {
+                                        "name": "ETH",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }
+                                ]
+                            }]),
+                            "perpDexs" => json!([null]),
+                            "meta" => json!({
+                                "universe": [
+                                    {
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    },
+                                    {
+                                        "name": "ETH",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }
+                                ]
+                            }),
+                            "spotMeta" => json!({
+                                "tokens": [{
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }],
+                                "universe": []
+                            }),
+                            "metaAndAssetCtxs" => json!([
+                                {
+                                    "universe": [
+                                        {
+                                            "name": "BTC",
+                                            "szDecimals": 4,
+                                            "maxLeverage": 50,
+                                            "onlyIsolated": false
+                                        },
+                                        {
+                                            "name": "ETH",
+                                            "szDecimals": 4,
+                                            "maxLeverage": 50,
+                                            "onlyIsolated": false
+                                        }
+                                    ]
+                                },
+                                [
+                                    {
+                                        "funding": "0.0001",
+                                        "openInterest": "100.0",
+                                        "prevDayPx": "50000.0",
+                                        "dayNtlVlm": "1000000.0",
+                                        "premium": "0.0",
+                                        "oraclePx": "50000.0",
+                                        "markPx": "50000.0",
+                                        "midPx": "50000.0",
+                                        "impactPxs": ["49999.0", "50001.0"]
+                                    },
+                                    {
+                                        "funding": "0.0001",
+                                        "openInterest": "100.0",
+                                        "prevDayPx": "3000.0",
+                                        "dayNtlVlm": "1000000.0",
+                                        "premium": "0.0",
+                                        "oraclePx": "3000.0",
+                                        "markPx": "3000.0",
+                                        "midPx": "3000.0",
+                                        "impactPxs": ["2999.0", "3001.0"]
+                                    }
+                                ]
+                            ]),
+                            "l2Book" => {
+                                let coin = req.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                                let (bid, ask) = if coin == "ETH" {
+                                    ("3000.0", "3001.0")
+                                } else {
+                                    ("50000.0", "50001.0")
+                                };
+                                json!({
+                                    "coin": coin,
+                                    "time": 1_700_000_000_000u64,
+                                    "levels": [
+                                        [{"px": bid, "sz": "2.0", "n": 1}],
+                                        [{"px": ask, "sz": "2.0", "n": 1}]
+                                    ]
+                                })
+                            }
+                            "clearinghouseState" => {
+                                while state.hold_nuke_ch.load(Ordering::SeqCst) {
+                                    state.ch_held_entered.notify_waiters();
+                                    state.ch_release.notified().await;
+                                }
+                                let szi = *state.btc_szi.lock().unwrap();
+                                let asset_positions = if szi.is_zero() {
+                                    vec![]
+                                } else {
+                                    vec![json!({
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": "BTC",
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": "50000.0",
+                                            "leverage": { "type": "cross", "value": 5 },
+                                            "liquidationPx": "25000.0",
+                                            "marginUsed": "200.0",
+                                            "maxLeverage": 50,
+                                            "positionValue": (szi.abs() * Decimal::from(50_000)).normalize().to_string(),
+                                            "returnOnEquity": "0.0",
+                                            "szi": szi.normalize().to_string(),
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    })]
+                                };
+                                json!({
+                                    "assetPositions": asset_positions,
+                                    "crossMaintenanceMarginUsed": "0.0",
+                                    "crossMarginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "200.0",
+                                        "totalNtlPos": "1000.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "marginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "200.0",
+                                        "totalNtlPos": "1000.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "time": 1_700_000_000_000u64,
+                                    "withdrawable": "99800.0"
+                                })
+                            }
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "userAbstraction" => json!("disabled"),
+                            _ => json!([]),
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_state = Arc::clone(&venue_state);
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let state = Arc::clone(&ws_state);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let mut bcast = state.ws_tx.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(ev) = bcast.recv() => {
+                                    if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = ws.next() => {
+                                    let Some(Ok(msg)) = msg else { break; };
+                                    let Message::Text(text) = msg else { continue; };
+                                    let Ok(val) = serde_json::from_str::<Value>(&text) else { continue; };
+                                    match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                        "ping" => {
+                                            let _ = ws.send(Message::Text(json!({"channel":"pong"}).to_string().into())).await;
+                                        }
+                                        "subscribe" => {
+                                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                            let ack = json!({
+                                                "channel": "subscriptionResponse",
+                                                "data": { "method": "subscribe", "subscription": sub }
+                                            });
+                                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                        }
+                                        "post" => {
+                                            state.dispatched_actions.fetch_add(1, Ordering::SeqCst);
+                                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                                            let action = val.pointer("/request/payload/action").cloned().unwrap_or(Value::Null);
+                                            let action_type = action.get("type").and_then(Value::as_str).unwrap_or("");
+                                            let mut pushes = Vec::new();
+                                            let payload = match action_type {
+                                                "order" => {
+                                                    let orders = action.get("orders").and_then(Value::as_array).cloned().unwrap_or_default();
+                                                    let mut statuses = Vec::new();
+                                                    let mut updates = Vec::new();
+                                                    for o in orders {
+                                                        let oid = state.next_oid.fetch_add(1, Ordering::SeqCst);
+                                                        let tid = state.next_tid.fetch_add(1, Ordering::SeqCst);
+                                                        let cloid = o.get("c").and_then(Value::as_str).map(ToOwned::to_owned);
+                                                        let is_buy = o.get("b").and_then(Value::as_bool).unwrap_or(true);
+                                                        let side = if is_buy { "B" } else { "A" };
+                                                        let px = o.get("p").and_then(Value::as_str).unwrap_or("50000.0").to_owned();
+                                                        let sz = o.get("s").and_then(Value::as_str).unwrap_or("0.02").to_owned();
+                                                        let sz_dec: Decimal = sz.parse().unwrap_or(Decimal::ZERO);
+                                                        let start_pos = {
+                                                            let mut pos = state.btc_szi.lock().unwrap();
+                                                            let prev = *pos;
+                                                            if is_buy {
+                                                                *pos += sz_dec;
+                                                            } else {
+                                                                *pos -= sz_dec;
+                                                            }
+                                                            prev.normalize().to_string()
+                                                        };
+                                                        let mut filled = json!({
+                                                            "totalSz": sz,
+                                                            "avgPx": px,
+                                                            "oid": oid
+                                                        });
+                                                        if let Some(ref c) = cloid {
+                                                            filled["cloid"] = json!(c);
+                                                        }
+                                                        statuses.push(json!({"filled": filled}));
+                                                        let mut order_obj = json!({
+                                                            "coin": "BTC",
+                                                            "side": side,
+                                                            "limitPx": px,
+                                                            "sz": "0.0",
+                                                            "oid": oid,
+                                                            "timestamp": 1_700_000_000_020u64,
+                                                            "origSz": sz
+                                                        });
+                                                        if let Some(ref c) = cloid {
+                                                            order_obj["cloid"] = json!(c);
+                                                        }
+                                                        updates.push(json!({
+                                                            "order": order_obj,
+                                                            "status": "filled",
+                                                            "statusTimestamp": 1_700_000_000_020u64
+                                                        }));
+                                                        let mut fill_obj = json!({
+                                                            "coin": "BTC",
+                                                            "px": px,
+                                                            "sz": sz,
+                                                            "side": side,
+                                                            "time": 1_700_000_000_020u64,
+                                                            "startPosition": start_pos,
+                                                            "dir": if is_buy { "Open Long" } else { "Close Long" },
+                                                            "closedPnl": "0.0",
+                                                            "hash": format!("0x{tid:016x}"),
+                                                            "oid": oid,
+                                                            "crossed": true,
+                                                            "fee": "0.0",
+                                                            "tid": tid,
+                                                            "feeToken": "USDC"
+                                                        });
+                                                        if let Some(ref c) = cloid {
+                                                            fill_obj["cloid"] = json!(c);
+                                                        }
+                                                        pushes.push(json!({
+                                                            "channel": "userEvents",
+                                                            "data": { "fills": [fill_obj] }
+                                                        }));
+                                                    }
+                                                    if !updates.is_empty() {
+                                                        pushes.insert(0, json!({
+                                                            "channel": "orderUpdates",
+                                                            "data": updates
+                                                        }));
+                                                    }
+                                                    json!({"type": "order", "data": {"statuses": statuses}})
+                                                }
+                                                _ => json!({"type": "cancel", "data": {"statuses": ["success"]}}),
+                                            };
+                                            let reply = json!({
+                                                "channel": "post",
+                                                "data": {
+                                                    "id": req_id,
+                                                    "response": {
+                                                        "type": "action",
+                                                        "payload": { "status": "ok", "response": payload }
+                                                    }
+                                                }
+                                            });
+                                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                            for push in pushes {
+                                                let _ = state.ws_tx.send(push);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            struct SlowNukeMockFactory {
+                registry: Arc<VenueRegistry>,
+                db_path: PathBuf,
+                http_url: String,
+                ws_url: String,
+                nuke_inline_wait: Duration,
+            }
+
+            impl LiveHostFactory for SlowNukeMockFactory {
+                fn load_credentials(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<VenueCredentials, CommandError> {
+                    Ok(test_credentials())
+                }
+
+                fn open_intent_db(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                        .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+                    Ok(Some(db))
+                }
+
+                fn build_host(
+                    &self,
+                    req: LiveHostBuildRequest,
+                ) -> Result<LiveNodeHost, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let trader_id = TraderId::from("TRADER-SLOW-NUKE-IPC");
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    if !req.connect_execution {
+                        return LiveNodeHost::build_offline_live_for_test(
+                            &self.registry,
+                            trader_id,
+                            venue,
+                            account_id,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            Some(&req.max_order_submit_rate),
+                            Some(&req.max_order_modify_rate),
+                        )
+                        .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+                    }
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env: VenueEnvironment::Testnet,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: VenueEnvironment::Testnet,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some(self.http_url.clone()),
+                            base_url_ws: Some(self.ws_url.clone()),
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    })?;
+                    host.set_startup_deadline(req.startup_deadline);
+                    host.set_nuke_inline_wait(self.nuke_inline_wait);
+                    Ok(host)
+                }
+
+                fn startup_timeout(&self) -> Duration {
+                    Duration::from_secs(10)
+                }
+            }
+
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+            let factory: Box<dyn LiveHostFactory> = Box::new(SlowNukeMockFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: format!("http://{http_addr}/info"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                nuke_inline_wait: Duration::from_millis(300),
+            });
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns(ns_prefix);
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Connect cleanly with fast initial startup.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected connect to succeed");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            if mode == SlowNukeFailureMode::CorruptNukeTasksRead {
+                // Verify account starts unpaused.
+                let Reply::CommandResult { result, .. } =
+                    send_ipc_cmd(&endpoint, "query risk").await
+                else {
+                    panic!("expected query risk ok");
+                };
+                let Some(ExchangeResult::RiskStatus(initial_risk)) = result.exchange else {
+                    panic!("expected RiskStatus");
+                };
+                assert!(!initial_risk.paused, "account must start unpaused");
+
+                // 1. Insert a corrupt-state row into `nuke_tasks` while `account_risk_settings`
+                //    and `order_intents` remain writable.
+                {
+                    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                    conn.execute(
+                        "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json)
+                         VALUES ('nuke-corrupt-row', 'HYPERLIQUID-001', 'corrupt_unreadable_state', 0, 1700000000000, 1700000000000, NULL)",
+                        [],
+                    )
+                    .expect("insert corrupt nuke_tasks row");
+                }
+
+                // 2. Send `nuke --all` over IPC -> MUST fail closed with `nuke_persist_failed`.
+                let Reply::CommandError { error: nuke_err } =
+                    send_ipc_cmd(&endpoint, "nuke --all").await
+                else {
+                    panic!("nuke --all must fail closed with nuke_persist_failed on corrupt nuke_tasks");
+                };
+                assert_eq!(nuke_err.code, "nuke_persist_failed", "{nuke_err}");
+
+                // 3. `query risk` MUST now report `paused == true` AND SQLite
+                //    `account_risk_settings.paused == 1`.
+                let Reply::CommandResult { result, .. } =
+                    send_ipc_cmd(&endpoint, "query risk").await
+                else {
+                    panic!("expected query risk ok after failed nuke");
+                };
+                let Some(ExchangeResult::RiskStatus(after_risk)) = result.exchange else {
+                    panic!("expected RiskStatus after failed nuke");
+                };
+                assert!(
+                    after_risk.paused,
+                    "failed nuke preflight must leave account strictly paused"
+                );
+                let (db_paused, nuke_row_count, sole_task_id): (i64, i64, String) = {
+                    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                    let paused: i64 = conn
+                        .query_row(
+                            "SELECT paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .expect("account_risk_settings row must exist");
+                    let count: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM nuke_tasks", [], |r| r.get(0))
+                        .unwrap();
+                    let tid: String = conn
+                        .query_row("SELECT task_id FROM nuke_tasks LIMIT 1", [], |r| r.get(0))
+                        .unwrap();
+                    (paused, count, tid)
+                };
+                assert_eq!(
+                    db_paused, 1,
+                    "SQLite account_risk_settings.paused must be 1"
+                );
+
+                // 4. Subsequent opening order MUST be rejected with `risk_paused`.
+                let Reply::CommandError { error: open_err } =
+                    send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await
+                else {
+                    panic!("opening order must be rejected after failed nuke paused the account");
+                };
+                assert_eq!(open_err.code, "risk_paused", "{open_err}");
+
+                // 5. ZERO new `nuke_tasks` rows written AND ZERO venue actions dispatched!
+                assert_eq!(nuke_row_count, 1, "must write ZERO new nuke_tasks rows");
+                assert_eq!(sole_task_id, "nuke-corrupt-row");
+                assert_eq!(
+                    venue_state.dispatched_actions.load(Ordering::SeqCst),
+                    0,
+                    "must dispatch ZERO venue order/cancel actions"
+                );
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+                http_task.abort();
+                ws_task.abort();
+                return;
+            }
+
+            // Hold clearinghouseState during nuke so the sweep exceeds `nuke_inline_wait` (300ms)
+            // while staying strictly below `NUKE_CLI_TIMEOUT` (70s).
+            venue_state.hold_nuke_ch.store(true, Ordering::SeqCst);
+
+            // 1. `nuke --all --force-close-all` over default IPC returns cleanly (no transport
+            //    timeout) with durable in-progress `NukeReport` (`task_id`, `latched = true`).
+            let Reply::CommandResult { result, .. } = timeout(
+                Duration::from_secs(5),
+                send_ipc_cmd(&endpoint, "nuke --all --force-close-all"),
+            )
+            .await
+            .expect("nuke IPC call must return within inline_wait without transport timeout")
+            else {
+                panic!("expected CommandResult(Nuke) for bounded slow nuke");
+            };
+            let Some(ExchangeResult::Nuke(in_progress_report)) = result.exchange else {
+                panic!("expected ExchangeResult::Nuke");
+            };
+            assert!(
+                in_progress_report.state.is_in_progress(),
+                "expected in-progress NukeReport, got {:?}",
+                in_progress_report.state
+            );
+            assert!(!in_progress_report.task_id.is_empty());
+            assert!(in_progress_report.latched);
+            assert!(in_progress_report.verified_at_ms.is_none());
+
+            // 2. While background sweep is still active, `resume` AND concurrent `nuke` MUST fail
+            //    closed with `nuke_in_progress`.
+            let Reply::CommandError { error: resume_err } =
+                send_ipc_cmd(&endpoint, "resume").await
+            else {
+                panic!("resume must fail with nuke_in_progress while background nuke is active");
+            };
+            assert_eq!(resume_err.code, "nuke_in_progress", "{resume_err}");
+
+            let Reply::CommandError { error: dup_err } =
+                send_ipc_cmd(&endpoint, "nuke --all").await
+            else {
+                panic!("concurrent nuke must fail with nuke_in_progress");
+            };
+            assert_eq!(dup_err.code, "nuke_in_progress", "{dup_err}");
+            assert!(
+                dup_err.message.contains(&in_progress_report.task_id),
+                "concurrent nuke error should cite active task_id: {}",
+                dup_err.message
+            );
+
+            match mode {
+                SlowNukeFailureMode::TerminalWriteWithRestart => {
+                    // Inject a SQLite trigger that rejects terminal `nuke_tasks` updates (matching
+                    // `step_06.rs`'s regression 13 trigger) AFTER the caller has already detached!
+                    {
+                        let conn =
+                            rusqlite::Connection::open(&db_path).expect("open nuke sqlite db");
+                        conn.execute_batch(
+                            "CREATE TRIGGER reject_detached_terminal_nuke
+                             BEFORE UPDATE ON nuke_tasks
+                             WHEN NEW.state IN ('completed_latched', 'halted_for_manual_review')
+                             BEGIN
+                                 SELECT RAISE(ABORT, 'simulated detached terminal nuke_tasks write rejection');
+                             END;",
+                        )
+                        .expect("install detached terminal rejection trigger");
+                    }
+
+                    // 3. Release clearinghouseState -> background worker hits terminal write rejection,
+                    //    exits, and MUST surface `HaltedForManualReview` + failure diagnostic in
+                    //    `query status` while leaving the durable in-progress checkpoint untouched in
+                    //    SQLite and rejecting `resume` / new `nuke` with `nuke_recovery_required`!
+                    venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                    venue_state.ch_release.notify_waiters();
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint, "query status").await
+                            else {
+                                panic!("expected query status ok");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::HaltedForManualReview
+                            {
+                                assert!(nuke.latched, "account must remain latched: {nuke:?}");
+                                assert!(
+                                    nuke.failure_reasons.iter().any(|r| {
+                                        r.contains("Background nuke task stopped with error")
+                                            && r.contains("restart velod to recover")
+                                    }),
+                                    "expected explicit detached failure diagnostic in query status: {:?}",
+                                    nuke.failure_reasons
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("detached background nuke failure did not surface HaltedForManualReview in query status");
+
+                    let persisted_state: String = {
+                        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                        conn.query_row(
+                            "SELECT state FROM nuke_tasks WHERE task_id = ?1",
+                            [&in_progress_report.task_id],
+                            |row| row.get(0),
+                        )
+                        .expect("durable nuke_tasks row must exist")
+                    };
+                    assert!(
+                        !matches!(
+                            persisted_state.as_str(),
+                            "completed_latched" | "halted_for_manual_review"
+                        ),
+                        "SQLite checkpoint must stay at durable in-progress phase, got {persisted_state}"
+                    );
+
+                    let Reply::CommandError { error: rec_err } =
+                        send_ipc_cmd(&endpoint, "resume").await
+                    else {
+                        panic!("resume must fail closed with nuke_recovery_required after detached failure");
+                    };
+                    assert_eq!(rec_err.code, "nuke_recovery_required", "{rec_err}");
+                    assert!(
+                        rec_err.message.contains(&in_progress_report.task_id),
+                        "nuke_recovery_required must cite task_id: {}",
+                        rec_err.message
+                    );
+                    assert!(
+                        rec_err.message.contains("restart velod to recover"),
+                        "nuke_recovery_required must instruct operator to restart/inspect: {}",
+                        rec_err.message
+                    );
+
+                    // 4. Shut down first host cleanly, then restart a fresh LiveHotSwapController
+                    //    against the SAME `db_path` while the terminal-rejection trigger is STILL
+                    //    installed! `recover_on_startup()` MUST surface the exact same
+                    //    `HaltedForManualReview` + diagnostic in `query status`, preserve SQLite's
+                    //    in-progress checkpoint, and fail closed on BOTH `resume` and scoped `nuke`
+                    //    with `nuke_recovery_required` (NEVER `nuke_in_progress`)!
+                    send_shutdown(&endpoint).await;
+                    timeout(Duration::from_secs(5), server)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    hot_swap.shutdown_active_host().await.unwrap();
+
+                    let factory2: Box<dyn LiveHostFactory> = Box::new(SlowNukeMockFactory {
+                        registry: Arc::clone(&registry),
+                        db_path: db_path.clone(),
+                        http_url: format!("http://{http_addr}/info"),
+                        ws_url: format!("ws://{ws_addr}/ws"),
+                        nuke_inline_wait: Duration::from_millis(300),
+                    });
+                    let (exit_tx2, exit_rx2) = tokio::sync::mpsc::unbounded_channel();
+                    let ro_host2 = factory2
+                        .build_host(LiveHostBuildRequest {
+                            environment: Environment::Testnet,
+                            connect_execution: false,
+                            credentials: None,
+                            preopened_intent_db: None,
+                            ws_action_inflight: presets.ws_action_inflight,
+                            max_order_notional: None,
+                            max_market_exposure: None,
+                            clear_risk_limits: false,
+                            defer_risk_limit_commit: false,
+                            max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                            max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                            book_feed: presets.book_feed,
+                            startup_deadline: None,
+                        })
+                        .unwrap();
+                    let (ro_ctx2, mut ro_hosted2) = ro_host2.spawn_hosted(Some(exit_tx2.clone()));
+                    ro_hosted2
+                        .wait_until_ready(&ro_ctx2, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    ro_hosted2.arm_unexpected_exit();
+
+                    let shared_state2 = new_shared_live_state(ro_ctx2, false, None);
+                    let hot_swap2 = Rc::new(LiveHotSwapController::new(
+                        Environment::Testnet,
+                        presets.clone(),
+                        factory2,
+                        Rc::clone(&shared_state2),
+                        ro_hosted2,
+                        Some(exit_tx2),
+                    ));
+                    let ns2 = next_ns(&format!("{ns_prefix}-restart"));
+                    let endpoint2 = Endpoint::with_namespace(Environment::Testnet, &ns2).unwrap();
+                    let mut listener2 = LocalListener::bind(&endpoint2).unwrap();
+                    let reporter2 = Reporter::start().unwrap();
+                    let reports2 = reporter2.sender();
+                    let daemon_info2 = initial_daemon_info(Environment::Testnet, &presets);
+                    let server2 = tokio::task::spawn_local({
+                        let shared_state2 = Rc::clone(&shared_state2);
+                        let hot_swap2 = Rc::clone(&hot_swap2);
+                        let backend2 = LocalBackend::Live {
+                            state: Rc::clone(&shared_state2),
+                            hot_swap: Some(Rc::clone(&hot_swap2)),
+                        };
+                        async move {
+                            run_with_node_exit(
+                                &mut listener2,
+                                Environment::Testnet,
+                                std::future::pending(),
+                                backend2,
+                                reports2,
+                                daemon_info2,
+                                Some(exit_rx2),
+                            )
+                            .await
+                        }
+                    });
+
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint2, "connect").await
+                    else {
+                        panic!("expected connect on restarted host to succeed");
+                    };
+                    let Some(ExchangeResult::AccountConnection(conn2)) = result.exchange else {
+                        panic!("expected AccountConnection on restarted host");
+                    };
+                    assert!(conn2.connected);
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint2, "query status").await
+                            else {
+                                panic!("expected query status ok after restart");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::HaltedForManualReview
+                            {
+                                assert!(
+                                    nuke.latched,
+                                    "restarted host must keep account latched: {nuke:?}"
+                                );
+                                assert!(
+                                    nuke.failure_reasons.iter().any(|r| {
+                                        r.contains("Background nuke task stopped with error")
+                                            && r.contains("restart velod to recover")
+                                    }),
+                                    "restarted query status must surface startup recovery error: {:?}",
+                                    nuke.failure_reasons
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("restarted recover_on_startup failure did not surface HaltedForManualReview in query status");
+
+                    let persisted_after_restart: String = {
+                        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                        conn.query_row(
+                            "SELECT state FROM nuke_tasks WHERE task_id = ?1",
+                            [&in_progress_report.task_id],
+                            |row| row.get(0),
+                        )
+                        .expect("durable nuke_tasks row must remain after restart")
+                    };
+                    assert!(
+                        !matches!(
+                            persisted_after_restart.as_str(),
+                            "completed_latched" | "halted_for_manual_review"
+                        ),
+                        "SQLite checkpoint must remain in-progress after failed startup recovery, got {persisted_after_restart}"
+                    );
+
+                    let Reply::CommandError { error: restart_res_err } =
+                        send_ipc_cmd(&endpoint2, "resume").await
+                    else {
+                        panic!("resume after failed startup recovery must fail with nuke_recovery_required");
+                    };
+                    assert_eq!(
+                        restart_res_err.code, "nuke_recovery_required",
+                        "{restart_res_err}"
+                    );
+                    assert!(
+                        restart_res_err.message.contains(&in_progress_report.task_id),
+                        "restart resume error must cite original task_id: {}",
+                        restart_res_err.message
+                    );
+
+                    let Reply::CommandError { error: restart_scoped_err } =
+                        send_ipc_cmd_with_instrument(&endpoint2, "nuke", Some("ETH")).await
+                    else {
+                        panic!("scoped nuke after failed startup recovery must fail with nuke_recovery_required");
+                    };
+                    assert_eq!(
+                        restart_scoped_err.code, "nuke_recovery_required",
+                        "{restart_scoped_err}"
+                    );
+                    assert!(
+                        restart_scoped_err
+                            .message
+                            .contains(&in_progress_report.task_id),
+                        "restart scoped nuke error must cite original task_id: {}",
+                        restart_scoped_err.message
+                    );
+
+                    send_shutdown(&endpoint2).await;
+                    timeout(Duration::from_secs(5), server2)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    hot_swap2.shutdown_active_host().await.unwrap();
+                    http_task.abort();
+                    ws_task.abort();
+                    return;
+                }
+                SlowNukeFailureMode::ReducingWriteScopedNuke => {
+                    // Reject transitioning THIS specific account-wide `task_id` into `reducing`
+                    // so BTC stays open/unresolved and the original row remains in-progress.
+                    {
+                        let conn =
+                            rusqlite::Connection::open(&db_path).expect("open nuke sqlite db");
+                        let sql = format!(
+                            "CREATE TRIGGER reject_specific_reducing
+                             BEFORE UPDATE ON nuke_tasks
+                             WHEN NEW.task_id = '{}' AND NEW.state = 'reducing'
+                             BEGIN
+                                 SELECT RAISE(ABORT, 'simulated reducing checkpoint write rejection');
+                             END;",
+                            in_progress_report.task_id.replace('\'', "''")
+                        );
+                        conn.execute_batch(&sql)
+                            .expect("install task-specific reducing rejection trigger");
+                    }
+
+                    venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                    venue_state.ch_release.notify_waiters();
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint, "query status").await
+                            else {
+                                panic!("expected query status ok");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::HaltedForManualReview
+                            {
+                                assert!(nuke.latched, "account must remain latched: {nuke:?}");
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("detached reducing failure did not surface HaltedForManualReview");
+
+                    // 1. A clean scoped `nuke` on ETH MUST fail closed with `nuke_recovery_required`
+                    //    citing the original account-wide `task_id`, writing ZERO newer rows!
+                    let Reply::CommandError { error: scoped_err } =
+                        send_ipc_cmd_with_instrument(&endpoint, "nuke", Some("ETH")).await
+                    else {
+                        panic!("scoped ETH nuke must be refused while unresolved account-wide checkpoint exists");
+                    };
+                    assert_eq!(scoped_err.code, "nuke_recovery_required", "{scoped_err}");
+                    assert!(
+                        scoped_err.message.contains(&in_progress_report.task_id),
+                        "scoped nuke error must cite original task_id: {}",
+                        scoped_err.message
+                    );
+
+                    // Verify ZERO newer `nuke_tasks` rows were written and latest task is STILL the
+                    // original account-wide `task_id` (and BTC position is still unresolved).
+                    let (row_count, latest_id, latest_state): (i64, String, String) = {
+                        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+                        let count: i64 = conn
+                            .query_row("SELECT COUNT(*) FROM nuke_tasks", [], |r| r.get(0))
+                            .unwrap();
+                        let (tid, st): (String, String) = conn
+                            .query_row(
+                                "SELECT task_id, state FROM nuke_tasks ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .unwrap();
+                        (count, tid, st)
+                    };
+                    assert_eq!(row_count, 1, "scoped nuke must write ZERO newer nuke_tasks rows");
+                    assert_eq!(latest_id, in_progress_report.task_id);
+                    assert_eq!(latest_state, "reconciling_fills");
+                    assert!(
+                        !venue_state.btc_szi.lock().unwrap().is_zero(),
+                        "BTC position should still be open/unresolved"
+                    );
+
+                    // 2. `resume` MUST still fail closed with `nuke_recovery_required` and opening
+                    //    orders MUST remain blocked!
+                    let Reply::CommandError { error: rec_err } =
+                        send_ipc_cmd(&endpoint, "resume").await
+                    else {
+                        panic!("resume must still fail closed with nuke_recovery_required");
+                    };
+                    assert_eq!(rec_err.code, "nuke_recovery_required", "{rec_err}");
+
+                    let Reply::CommandError { .. } =
+                        send_ipc_cmd(&endpoint, "limit buy 0.01 at 50000 for BTC").await
+                    else {
+                        panic!("opening orders must remain strictly blocked while unresolved checkpoint exists");
+                    };
+                }
+                SlowNukeFailureMode::None => {
+                    // 3. Release the slow clearinghouse sweep -> background nuke closes the BTC position
+                    //    and `query status` surfaces the SAME `task_id` in `CompletedLatched`!
+                    venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+                    venue_state.ch_release.notify_waiters();
+
+                    timeout(Duration::from_secs(10), async {
+                        loop {
+                            let Reply::CommandResult { result, .. } =
+                                send_ipc_cmd(&endpoint, "query status").await
+                            else {
+                                panic!("expected query status ok");
+                            };
+                            if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                                && let Some(nuke) = st.nuke_task
+                                && nuke.task_id == in_progress_report.task_id
+                                && nuke.state == NukeTaskState::CompletedLatched
+                            {
+                                assert_eq!(st.state, RecoveryState::Ready);
+                                assert!(nuke.latched);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("background nuke did not reach CompletedLatched in query status");
+
+                    assert!(
+                        venue_state.btc_szi.lock().unwrap().is_zero(),
+                        "background force-close-all nuke must close the venue BTC position"
+                    );
+
+                    // 4. Explicit `resume` now succeeds cleanly!
+                    let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "resume").await
+                    else {
+                        panic!(
+                            "explicit resume must succeed once background nuke reaches CompletedLatched"
+                        );
+                    };
+                }
+                SlowNukeFailureMode::CorruptNukeTasksRead => unreachable!(),
+            }
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            http_task.abort();
+            ws_task.abort();
+        }));
+    }
+
+    #[test]
+    fn hot_swap_slow_nuke_returns_in_progress_report_over_ipc_and_completes_in_background() {
+        run_slow_nuke_ipc_scenario("slow-nuke-ipc", SlowNukeFailureMode::None);
+    }
+
+    #[test]
+    fn hot_swap_slow_nuke_detached_terminal_write_failure_surfaces_status_and_requires_recovery() {
+        run_slow_nuke_ipc_scenario(
+            "slow-nuke-detached-fail",
+            SlowNukeFailureMode::TerminalWriteWithRestart,
+        );
+    }
+
+    #[test]
+    fn hot_swap_slow_nuke_blocks_scoped_nuke_and_resume_when_reducing_checkpoint_unresolved() {
+        run_slow_nuke_ipc_scenario(
+            "slow-nuke-scoped-block",
+            SlowNukeFailureMode::ReducingWriteScopedNuke,
+        );
+    }
+
+    #[test]
+    fn hot_swap_nuke_pauses_account_fail_closed_when_nuke_tasks_read_fails() {
+        run_slow_nuke_ipc_scenario(
+            "nuke-corrupt-read-pause",
+            SlowNukeFailureMode::CorruptNukeTasksRead,
+        );
     }
 }

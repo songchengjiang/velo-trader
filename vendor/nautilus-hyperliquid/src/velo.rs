@@ -20,6 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -33,9 +34,14 @@ use nautilus_model::{
     reports::OrderStatusReport,
     types::{Price, Quantity},
 };
+use nautilus_network::{
+    http::create_standard_nautilus_headers,
+    websocket::{TransportBackend, WebSocketClient, WebSocketConfig, channel_message_handler},
+};
 use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     common::{
@@ -55,8 +61,7 @@ use crate::{
         query::InfoRequest,
     },
     websocket::{
-        OrderDenial, OrderGate, OrderGuard,
-        client::HyperliquidWebSocketClient,
+        OrderDenial, OrderGate, OrderGuard, client::HyperliquidWebSocketClient,
         messages::WsBasicOrderData,
     },
 };
@@ -274,6 +279,222 @@ impl HyperliquidExecutionHandle {
     pub async fn send_info_request_raw(&self, request: &InfoRequest) -> HyperliquidResult<Value> {
         self.http_client.send_info_request_raw(request).await
     }
+
+    /// Fetches a single authoritative all-DEX clearinghouse state snapshot via a one-shot
+    /// Hyperliquid WebSocket `allDexsClearinghouseState` subscription.
+    ///
+    /// Validates `channel == "allDexsClearinghouseState"`, case-insensitive `data.user`
+    /// match against `self.account_address`, and returns every `(dex, raw_state)` pair
+    /// (`""` mapped to `None`, non-empty mapped to `Some(dex)`). Unsubscribes and closes
+    /// the ephemeral socket cleanly before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on WS connect failure, timeout, channel error, or malformed payload.
+    pub async fn fetch_all_dexs_clearinghouse_state(
+        &self,
+        wait_timeout: Duration,
+    ) -> HyperliquidResult<Vec<(Option<String>, Value)>> {
+        let deadline = Instant::now() + wait_timeout;
+        let (message_handler, mut raw_rx) = channel_message_handler();
+        let connect_timeout_ms = wait_timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        let cfg = WebSocketConfig {
+            url: self.ws_client.url().to_owned(),
+            headers: create_standard_nautilus_headers(),
+            heartbeat_interval_secs: None,
+            heartbeat_payload: None,
+            connect_timeout_ms: Some(connect_timeout_ms),
+            reconnect_delay_initial_ms: None,
+            reconnect_delay_max_ms: None,
+            reconnect_backoff_factor: None,
+            reconnect_jitter_ms: None,
+            reconnect_max_attempts: Some(0),
+            heartbeat_timeout_secs: None,
+            idle_timeout_ms: None,
+            writer_capacity: None,
+            backend: TransportBackend::default(),
+            proxy_url: None,
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
+        };
+
+        let client = tokio::time::timeout(
+            wait_timeout,
+            WebSocketClient::builder()
+                .config(cfg)
+                .message_handler(message_handler)
+                .connect(),
+        )
+        .await
+        .map_err(|_| crate::http::error::Error::Timeout)?
+        .map_err(|e| {
+            crate::http::error::Error::transport(format!(
+                "allDexsClearinghouseState WS connect failed: {e}"
+            ))
+        })?;
+
+        let sub_payload = serde_json::json!({
+            "method": "subscribe",
+            "subscription": {
+                "type": "allDexsClearinghouseState",
+                "user": self.account_address,
+            }
+        })
+        .to_string();
+
+        let fetch_res: HyperliquidResult<Vec<(Option<String>, Value)>> = async {
+            let send_rem = deadline.saturating_duration_since(Instant::now());
+            if send_rem.is_zero() {
+                return Err(crate::http::error::Error::Timeout);
+            }
+            tokio::time::timeout(send_rem, client.send_text(sub_payload, None))
+                .await
+                .map_err(|_| crate::http::error::Error::Timeout)?
+                .map_err(|e| {
+                    crate::http::error::Error::transport(format!(
+                        "allDexsClearinghouseState WS subscribe failed: {e}"
+                    ))
+                })?;
+
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(crate::http::error::Error::Timeout);
+                }
+                let msg = tokio::time::timeout(rem, raw_rx.recv())
+                    .await
+                    .map_err(|_| crate::http::error::Error::Timeout)?;
+                let Some(msg) = msg else {
+                    return Err(crate::http::error::Error::transport(
+                        "allDexsClearinghouseState WS closed before snapshot arrived",
+                    ));
+                };
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let channel = val.get("channel").and_then(Value::as_str).unwrap_or("");
+                match channel {
+                    "allDexsClearinghouseState" => {
+                        return parse_all_dexs_clearinghouse_state_envelope(
+                            &val,
+                            &self.account_address,
+                        );
+                    }
+                    "error" => {
+                        let detail = val
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                val.get("data")
+                                    .map_or_else(String::new, ToString::to_string)
+                            });
+                        return Err(crate::http::error::Error::transport(format!(
+                            "allDexsClearinghouseState WS error: {detail}"
+                        )));
+                    }
+                    "subscriptionResponse" | "pong" => continue,
+                    _ => continue,
+                }
+            }
+        }
+        .await;
+
+        // Best-effort unsubscribe + bounded disconnect so servers that omit the close handshake
+        // cannot hang snapshot teardown.
+        let unsub_payload = serde_json::json!({
+            "method": "unsubscribe",
+            "subscription": {
+                "type": "allDexsClearinghouseState",
+                "user": self.account_address,
+            }
+        })
+        .to_string();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            client.send_text(unsub_payload, None),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), client.disconnect()).await;
+
+        fetch_res
+    }
+}
+
+/// Validates and extracts `(dex, clearinghouse_state_json)` pairs from a Hyperliquid
+/// `allDexsClearinghouseState` WebSocket envelope.
+fn parse_all_dexs_clearinghouse_state_envelope(
+    envelope: &Value,
+    expected_user: &str,
+) -> HyperliquidResult<Vec<(Option<String>, Value)>> {
+    if envelope.get("channel").and_then(Value::as_str) != Some("allDexsClearinghouseState") {
+        return Err(crate::http::error::Error::Decode(
+            "unexpected channel for allDexsClearinghouseState envelope".to_owned(),
+        ));
+    }
+    let data = envelope
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            crate::http::error::Error::Decode(
+                "allDexsClearinghouseState envelope missing data object".to_owned(),
+            )
+        })?;
+    let user = data.get("user").and_then(Value::as_str).ok_or_else(|| {
+        crate::http::error::Error::Decode("allDexsClearinghouseState data missing user".to_owned())
+    })?;
+    if !user.eq_ignore_ascii_case(expected_user) {
+        return Err(crate::http::error::Error::Decode(format!(
+            "allDexsClearinghouseState user mismatch: expected {expected_user}, got {user}"
+        )));
+    }
+    let states = data
+        .get("clearinghouseStates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            crate::http::error::Error::Decode(
+                "allDexsClearinghouseState data missing clearinghouseStates array".to_owned(),
+            )
+        })?;
+    if states.is_empty() {
+        return Err(crate::http::error::Error::Decode(
+            "allDexsClearinghouseState clearinghouseStates array is empty".to_owned(),
+        ));
+    }
+
+    let mut seen_dexes: HashSet<Option<String>> = HashSet::with_capacity(states.len());
+    let mut parsed = Vec::with_capacity(states.len());
+    for entry in states {
+        let Some(pair) = entry.as_array() else {
+            return Err(crate::http::error::Error::Decode(
+                "allDexsClearinghouseState entry is not a [dex, state] pair".to_owned(),
+            ));
+        };
+        if pair.len() != 2 {
+            return Err(crate::http::error::Error::Decode(format!(
+                "allDexsClearinghouseState entry has {} elements instead of 2",
+                pair.len()
+            )));
+        }
+        let Some(dex_name) = pair[0].as_str() else {
+            return Err(crate::http::error::Error::Decode(
+                "allDexsClearinghouseState dex key is not a string".to_owned(),
+            ));
+        };
+        let dex_key = (!dex_name.is_empty()).then(|| dex_name.to_owned());
+        if !seen_dexes.insert(dex_key.clone()) {
+            return Err(crate::http::error::Error::Decode(format!(
+                "allDexsClearinghouseState contains duplicate dex entry {:?}",
+                dex_name
+            )));
+        }
+        parsed.push((dex_key, pair[1].clone()));
+    }
+
+    Ok(parsed)
 }
 
 /// Thread-safe slot populated with [`HyperliquidExecutionHandle`] when the execution client is built.
@@ -345,8 +566,7 @@ impl PersistenceWatermark {
         }
         if start <= self.evicted_failed_through_seq {
             return Some(Err(
-                "order intent persistence failure history overflowed; refusing dispatch"
-                    .to_owned(),
+                "order intent persistence failure history overflowed; refusing dispatch".to_owned(),
             ));
         }
         if self.processed_seq >= end_seq {
@@ -354,7 +574,7 @@ impl PersistenceWatermark {
                 return Some(Ok(()));
             }
             return Some(Err(
-                "order intent was not durably committed to SQLite".to_owned(),
+                "order intent was not durably committed to SQLite".to_owned()
             ));
         }
         None
@@ -394,7 +614,7 @@ impl PersistenceWatermark {
                 return Some(Ok(()));
             }
             return Some(Err(
-                "order intent was not durably committed to SQLite".to_owned(),
+                "order intent was not durably committed to SQLite".to_owned()
             ));
         }
         None
@@ -1081,8 +1301,9 @@ pub fn build_trailing_stop_action(
 ) -> anyhow::Result<HyperliquidExchangeAction> {
     let instrument_id = order.instrument_id();
     let symbol = instrument_id.symbol.as_str();
-    let product_type = HyperliquidProductType::from_symbol(symbol)
-        .map_err(|_| anyhow::anyhow!("Unsupported instrument symbol for trailing stop: {symbol}"))?;
+    let product_type = HyperliquidProductType::from_symbol(symbol).map_err(|_| {
+        anyhow::anyhow!("Unsupported instrument symbol for trailing stop: {symbol}")
+    })?;
     anyhow::ensure!(
         product_type == HyperliquidProductType::Perp,
         "Trailing stops require a perpetual market"
@@ -1104,8 +1325,8 @@ pub fn build_trailing_stop_action(
     let retracement = if let Some(pct_str) =
         params.and_then(|p| p.get_str(PARAMS_TRAILING_RETRACEMENT_PCT))
     {
-        let pct = Decimal::from_str_exact(pct_str)
-            .context("Invalid trailing_retracement_pct decimal")?;
+        let pct =
+            Decimal::from_str_exact(pct_str).context("Invalid trailing_retracement_pct decimal")?;
         anyhow::ensure!(
             pct.is_sign_positive() && !pct.is_zero(),
             "Trailing retracement percentage must be positive"

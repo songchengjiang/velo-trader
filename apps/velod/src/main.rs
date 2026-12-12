@@ -541,8 +541,10 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             Environment::Testnet => "testnet_execution_init_failed",
             _ => "execution_init_failed",
         };
-        LiveNodeHost::build(&self.registry, cfg)
-            .map_err(|err| CommandError::new(code, err.to_string()))
+        let mut host = LiveNodeHost::build(&self.registry, cfg)
+            .map_err(|err| CommandError::new(code, err.to_string()))?;
+        host.set_startup_deadline(req.startup_deadline);
+        Ok(host)
     }
 }
 
@@ -874,6 +876,7 @@ async fn run_hot_swappable_live_node(
         max_order_submit_rate: presets.max_order_submit_rate.clone(),
         max_order_modify_rate: presets.max_order_modify_rate.clone(),
         book_feed: presets.book_feed,
+        startup_deadline: None,
     };
     let initial_host = factory
         .build_host(initial_req)
