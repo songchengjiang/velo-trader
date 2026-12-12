@@ -143,6 +143,12 @@ impl SupervisorBackend {
                     "transition_in_progress",
                     "Live connection transition is in progress; retry shortly",
                 )),
+                LiveSlotState::Unavailable(reason) => Err(error(
+                    "live_node_unavailable",
+                    format!(
+                        "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
+                    ),
+                )),
             },
             _ => Err(error("internal", "Expected live supervisor backend")),
         }
@@ -165,7 +171,7 @@ impl SupervisorBackend {
                 LiveSlotState::Ready(slot) => {
                     *environment == Environment::Paper || slot.execute_enabled
                 }
-                LiveSlotState::Transitioning => false,
+                LiveSlotState::Transitioning | LiveSlotState::Unavailable(_) => false,
             },
             Self::Backtest { .. } | Self::OfflinePaperFixture => true,
             Self::OfflineUnavailable(_) => false,

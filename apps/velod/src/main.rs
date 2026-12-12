@@ -756,6 +756,7 @@ async fn run_hot_swappable_live_node(
     report(service.status()).map_err(RunError::Status)?;
 
     let state = new_shared_live_state(initial_ctx, false, presets.ws_action_inflight);
+    initial_hosted.arm_unexpected_exit();
     let hot_swap = Rc::new(LiveHotSwapController::new(
         environment,
         presets,

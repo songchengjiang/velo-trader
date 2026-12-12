@@ -886,16 +886,23 @@ fn log_rotation_fast_crash_diagnosis_and_legacy_cwd_db_guard() {
 
     // 3. Removed `--execute` fails fast with clear migration message on both `velo start` & `velod`,
     //    and does not appear in `--help`.
-    for argv in [
-        vec!["start", "--execute"],
-        vec!["start", "--environment", "testnet", "--execute"],
+    for (argv, expected_substr) in [
+        (vec!["start", "--execute"], "connect"),
+        (
+            vec!["start", "--environment", "testnet", "--execute"],
+            "velo --environment testnet connect",
+        ),
+        (
+            vec!["--environment", "mainnet", "--execute", "start"],
+            "velo --environment mainnet connect",
+        ),
     ] {
         let out = run_velo(&fail_ns, data_dir.path(), &argv);
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            err.contains("--execute") && err.contains("connect"),
-            "expected migration hint for {argv:?}, got:\n{err}"
+            err.contains("--execute") && err.contains(expected_substr),
+            "expected migration hint ({expected_substr}) for {argv:?}, got:\n{err}"
         );
     }
     let start_help = run_velo(&fail_ns, data_dir.path(), &["start", "--help"]);

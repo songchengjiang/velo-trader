@@ -98,7 +98,9 @@ fn main() -> ExitCode {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
             if daemon::has_removed_execute_flag(raw_args.iter().map(String::as_str)) {
-                eprintln!("velo: {}", daemon::removed_execute_message(None));
+                let environment =
+                    daemon::infer_environment_from_args(raw_args.iter().map(String::as_str));
+                eprintln!("velo: {}", daemon::removed_execute_message(environment));
                 return ExitCode::from(2);
             }
             err.exit();
@@ -884,6 +886,7 @@ async fn execute(
     let (simulated, result) = match reply {
         Reply::CommandResult { simulated, result } => (simulated, result),
         Reply::CommandError { error } => {
+            sync_live_connected_from_error(environment, &error, live_connected);
             if (error.code == INCOMPLETE_INPUT || error.code == "invalid_candle_interval")
                 && let Some(item) = help_for_expression(expression)
             {
@@ -938,6 +941,18 @@ async fn execute(
         _ => {}
     }
     Ok(None)
+}
+
+fn sync_live_connected_from_error(
+    environment: Environment,
+    error: &CommandError,
+    live_connected: &mut bool,
+) {
+    if matches!(environment, Environment::Testnet | Environment::Mainnet)
+        && error.code == "already_connected"
+    {
+        *live_connected = true;
+    }
 }
 
 enum WatchCommand {
@@ -1619,5 +1634,38 @@ mod tests {
             command_timeout(Environment::Paper, "query quote for btc"),
             PAPER_COMMAND_TIMEOUT
         );
+    }
+
+    #[test]
+    fn removed_execute_top_level_hint_preserves_inferred_mainnet_environment() {
+        let raw_args = ["--environment", "mainnet", "--execute", "start"];
+        assert!(daemon::has_removed_execute_flag(raw_args));
+        let inferred = daemon::infer_environment_from_args(raw_args);
+        assert_eq!(inferred, Some(Environment::Mainnet));
+        let message = daemon::removed_execute_message(inferred);
+        assert!(
+            message.contains("velo --environment mainnet connect"),
+            "expected mainnet in migration hint, got: {message}"
+        );
+    }
+
+    #[test]
+    fn already_connected_error_refreshes_repl_live_prompt_state() {
+        let err = CommandError::new("already_connected", "already connected");
+        let mut live_connected = false;
+        sync_live_connected_from_error(Environment::Mainnet, &err, &mut live_connected);
+        assert!(live_connected);
+
+        let mut testnet_connected = false;
+        sync_live_connected_from_error(Environment::Testnet, &err, &mut testnet_connected);
+        assert!(testnet_connected);
+
+        // Unrelated errors or non-live environments leave `live_connected` unchanged.
+        let other = CommandError::new("transition_in_progress", "busy");
+        let mut unchanged = false;
+        sync_live_connected_from_error(Environment::Mainnet, &other, &mut unchanged);
+        assert!(!unchanged);
+        sync_live_connected_from_error(Environment::Paper, &err, &mut unchanged);
+        assert!(!unchanged);
     }
 }

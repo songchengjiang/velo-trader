@@ -495,6 +495,9 @@ impl ExecutionClient for LiveSimulatedPaperClient {
 pub struct FixtureDataClientConfig {
     pub venue: Venue,
     pub tick_interval: Duration,
+    /// Optional error injected into `DataClient::connect()` for hermetic early-exit tests.
+    #[doc(hidden)]
+    pub fail_connect_error: Option<String>,
 }
 
 impl ClientConfig for FixtureDataClientConfig {
@@ -523,6 +526,7 @@ impl DataClientFactory for FixtureDataClientFactory {
             client_id: ClientId::from(name),
             venue: cfg.venue,
             tick_interval: cfg.tick_interval,
+            fail_connect_error: cfg.fail_connect_error.clone(),
             connected: AtomicBool::new(false),
             subscribed_quotes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             tasks: HashMap::new(),
@@ -542,6 +546,7 @@ struct FixtureDataClient {
     client_id: ClientId,
     venue: Venue,
     tick_interval: Duration,
+    fail_connect_error: Option<String>,
     connected: AtomicBool,
     subscribed_quotes: Arc<std::sync::Mutex<HashSet<InstrumentId>>>,
     tasks: HashMap<InstrumentId, JoinHandle<()>>,
@@ -628,6 +633,9 @@ impl DataClient for FixtureDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        if let Some(error) = &self.fail_connect_error {
+            anyhow::bail!("{error}");
+        }
         let sender = get_data_event_sender();
         let now = get_atomic_clock_realtime().get_time_ns();
         for inst in Self::default_instruments(self.venue) {

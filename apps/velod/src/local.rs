@@ -61,6 +61,7 @@ pub struct LiveBackendSlot {
 pub enum LiveSlotState {
     Ready(Box<LiveBackendSlot>),
     Transitioning,
+    Unavailable(String),
 }
 
 pub type SharedLiveState = Rc<RefCell<LiveSlotState>>;
@@ -142,7 +143,7 @@ pub struct LiveHotSwapController {
     active_host: RefCell<Option<HostedLiveNode>>,
     unexpected_exit_tx: Option<mpsc::UnboundedSender<anyhow::Result<()>>>,
     transition_lock: tokio::sync::Mutex<()>,
-    preset_clear_consumed: Cell<bool>,
+    risk_presets_consumed: Cell<bool>,
 }
 
 impl LiveHotSwapController {
@@ -162,7 +163,7 @@ impl LiveHotSwapController {
             active_host: RefCell::new(Some(initial_host)),
             unexpected_exit_tx,
             transition_lock: tokio::sync::Mutex::new(()),
-            preset_clear_consumed: Cell::new(false),
+            risk_presets_consumed: Cell::new(false),
         }
     }
 
@@ -307,17 +308,19 @@ impl LiveHotSwapController {
         let credentials = self.factory.load_credentials(self.environment)?;
         let intent_db_path = self.factory.resolve_intent_db_path(self.environment)?;
 
-        // Resolve effective overrides: inline connect > startup preset > persisted DB / default.
+        // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
         let effective_ws = overrides
             .ws_action_inflight
             .map(usize::from)
             .unwrap_or(self.presets.ws_action_inflight);
-        let (effective_clear, effective_notional, effective_exposure, consumed_preset_clear) =
-            if overrides.clear_risk_limits {
-                (true, None, None, false)
-            } else if overrides.max_order_notional.is_some()
-                || overrides.max_market_exposure.is_some()
-            {
+        let presets_pending = !self.risk_presets_consumed.get();
+        let (effective_clear, effective_notional, effective_exposure) = if overrides
+            .clear_risk_limits
+        {
+            (true, None, None)
+        } else if overrides.max_order_notional.is_some() || overrides.max_market_exposure.is_some()
+        {
+            if presets_pending {
                 (
                     false,
                     overrides
@@ -326,18 +329,27 @@ impl LiveHotSwapController {
                     overrides
                         .max_market_exposure
                         .or(self.presets.max_market_exposure),
-                    false,
                 )
-            } else if self.presets.clear_risk_limits && !self.preset_clear_consumed.get() {
-                (true, None, None, true)
+            } else {
+                (
+                    false,
+                    overrides.max_order_notional,
+                    overrides.max_market_exposure,
+                )
+            }
+        } else if presets_pending {
+            if self.presets.clear_risk_limits {
+                (true, None, None)
             } else {
                 (
                     false,
                     self.presets.max_order_notional,
                     self.presets.max_market_exposure,
-                    false,
                 )
-            };
+            }
+        } else {
+            (false, None, None)
+        };
 
         // 5. Drain all other in-flight DSL commands (control requests stay unblocked).
         let _drain_permits = tokio::select! {
@@ -389,15 +401,14 @@ impl LiveHotSwapController {
                 let db = new_ctx.db_health();
                 let account_id = new_ctx.account_id.to_string();
 
+                new_hosted.arm_unexpected_exit();
                 *self.active_host.borrow_mut() = Some(new_hosted);
                 *self.state.borrow_mut() = LiveSlotState::Ready(Box::new(LiveBackendSlot {
                     ctx: new_ctx,
                     execute_enabled: true,
                     ws_action_inflight: effective_ws,
                 }));
-                if consumed_preset_clear {
-                    self.preset_clear_consumed.set(true);
-                }
+                self.risk_presets_consumed.set(true);
                 {
                     let mut info = daemon_info.borrow_mut();
                     info.execute_enabled = true;
@@ -437,6 +448,7 @@ impl LiveHotSwapController {
                     .await
                 {
                     Ok((ro_ctx, ro_hosted)) => {
+                        ro_hosted.arm_unexpected_exit();
                         *self.active_host.borrow_mut() = Some(ro_hosted);
                         *self.state.borrow_mut() =
                             LiveSlotState::Ready(Box::new(LiveBackendSlot {
@@ -444,12 +456,21 @@ impl LiveHotSwapController {
                                 execute_enabled: false,
                                 ws_action_inflight: self.presets.ws_action_inflight,
                             }));
+                        let presets_pending = !self.risk_presets_consumed.get();
                         {
                             let mut info = daemon_info.borrow_mut();
                             info.execute_enabled = false;
                             info.ws_action_inflight = Some(self.presets.ws_action_inflight);
-                            info.max_order_notional = self.presets.max_order_notional;
-                            info.max_market_exposure = self.presets.max_market_exposure;
+                            info.max_order_notional = if presets_pending {
+                                self.presets.max_order_notional
+                            } else {
+                                None
+                            };
+                            info.max_market_exposure = if presets_pending {
+                                self.presets.max_market_exposure
+                            } else {
+                                None
+                            };
                             info.db_health = None;
                         }
                         Err(connect_err)
@@ -461,16 +482,15 @@ impl LiveHotSwapController {
                         Err(CommandError::new("shutting_down", "velod is shutting down"))
                     }
                     Err(StartHostFailure::Failed(rollback_err)) => {
+                        let reason = format!(
+                            "{}; read-only rollback also failed: {}",
+                            connect_err.message, rollback_err.message
+                        );
+                        *self.state.borrow_mut() = LiveSlotState::Unavailable(reason.clone());
                         let mut info = daemon_info.borrow_mut();
                         info.execute_enabled = false;
                         info.db_health = None;
-                        Err(CommandError::new(
-                            &connect_err.code,
-                            format!(
-                                "{}; read-only rollback also failed: {}",
-                                connect_err.message, rollback_err.message
-                            ),
-                        ))
+                        Err(CommandError::new(&connect_err.code, reason))
                     }
                 }
             }
@@ -553,18 +573,28 @@ impl LiveHotSwapController {
             .await
         {
             Ok((ro_ctx, ro_hosted)) => {
+                ro_hosted.arm_unexpected_exit();
                 *self.active_host.borrow_mut() = Some(ro_hosted);
                 *self.state.borrow_mut() = LiveSlotState::Ready(Box::new(LiveBackendSlot {
                     ctx: ro_ctx,
                     execute_enabled: false,
                     ws_action_inflight: self.presets.ws_action_inflight,
                 }));
+                let presets_pending = !self.risk_presets_consumed.get();
                 {
                     let mut info = daemon_info.borrow_mut();
                     info.execute_enabled = false;
                     info.ws_action_inflight = Some(self.presets.ws_action_inflight);
-                    info.max_order_notional = self.presets.max_order_notional;
-                    info.max_market_exposure = self.presets.max_market_exposure;
+                    info.max_order_notional = if presets_pending {
+                        self.presets.max_order_notional
+                    } else {
+                        None
+                    };
+                    info.max_market_exposure = if presets_pending {
+                        self.presets.max_market_exposure
+                    } else {
+                        None
+                    };
                     info.db_health = None;
                 }
                 reports.send(Report::Event(
@@ -588,6 +618,7 @@ impl LiveHotSwapController {
                 Err(CommandError::new("shutting_down", "velod is shutting down"))
             }
             Err(StartHostFailure::Failed(err)) => {
+                *self.state.borrow_mut() = LiveSlotState::Unavailable(err.message.clone());
                 let mut info = daemon_info.borrow_mut();
                 info.execute_enabled = false;
                 info.db_health = None;
@@ -1142,6 +1173,14 @@ async fn dispatch_request(
                     return Err(CommandError::new(
                         "transition_in_progress",
                         "Live connection transition is in progress; retry shortly",
+                    ));
+                }
+                LiveSlotState::Unavailable(reason) => {
+                    return Err(CommandError::new(
+                        "live_node_unavailable",
+                        format!(
+                            "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
+                        ),
                     ));
                 }
             };

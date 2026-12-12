@@ -339,10 +339,20 @@ pub struct HostedLiveNode {
     abort_startup: watch::Sender<bool>,
     initial_ready_rx: watch::Receiver<bool>,
     stopping: Arc<AtomicBool>,
+    unexpected_exit_armed: Arc<AtomicBool>,
     node_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
 impl HostedLiveNode {
+    /// Arms unexpected-exit notifications for this hosted `LiveNode`.
+    ///
+    /// Call ONLY after [`Self::wait_until_ready`] succeeds and the host is installed as active so
+    /// early startup exits during `connect` / `disconnect` / rollback are handled by the caller
+    /// rather than terminating the `velod` IPC loop.
+    pub fn arm_unexpected_exit(&self) {
+        self.unexpected_exit_armed.store(true, Ordering::Release);
+    }
+
     /// Waits until `LiveNode` reaches `NodeState::Running` and the startup watcher completes
     /// risk-engine sync, initial account reconciliation, and `recovery_gate` opening.
     ///
@@ -411,6 +421,41 @@ impl HostedLiveNode {
                 Ok(Err(_)) => break,
                 Err(_) => anyhow::bail!("Timed out waiting for LiveNode startup reconciliation"),
             }
+        }
+        if let Some(task) = self.node_task.as_ref()
+            && task.is_finished()
+        {
+            let task = self.node_task.take().expect("node task present");
+            return match task.await {
+                Ok(Ok(())) => anyhow::bail!("LiveNode stopped during startup reconciliation"),
+                Ok(Err(err)) => Err(err),
+                Err(join_err) => anyhow::bail!("LiveNode task failed: {join_err}"),
+            };
+        }
+        if !*self.initial_ready_rx.borrow() {
+            if let Some(task) = self.node_task.take() {
+                return match task.await {
+                    Ok(Ok(())) => {
+                        anyhow::bail!("LiveNode stopped before completing startup reconciliation")
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(join_err) => anyhow::bail!("LiveNode task failed: {join_err}"),
+                };
+            }
+            anyhow::bail!("LiveNode stopped before completing startup reconciliation");
+        }
+        if matches!(
+            ctx.node_handle.state(),
+            NodeState::ShuttingDown | NodeState::Stopped
+        ) {
+            if let Some(task) = self.node_task.take() {
+                return match task.await {
+                    Ok(Ok(())) => anyhow::bail!("LiveNode stopped before startup completed"),
+                    Ok(Err(err)) => Err(err),
+                    Err(join_err) => anyhow::bail!("LiveNode task failed: {join_err}"),
+                };
+            }
+            anyhow::bail!("LiveNode stopped before startup completed");
         }
         Ok(())
     }
@@ -720,6 +765,7 @@ impl LiveNodeHost {
                     } else {
                         Duration::from_millis(100)
                     },
+                    fail_connect_error: None,
                 }),
             )?;
         } else {
@@ -822,6 +868,72 @@ impl LiveNodeHost {
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::build_offline_live_for_test_inner(
+            registry,
+            trader_id,
+            venue,
+            account_id,
+            connect_execution,
+            intent_db_path,
+            max_order_notional,
+            max_market_exposure,
+            clear_risk_limits,
+            max_order_submit_rate,
+            max_order_modify_rate,
+            None,
+        )
+    }
+
+    /// Hermetic offline `LiveNodeHost` builder whose `DataClient::connect()` fails with
+    /// `fail_connect_error` *after* `spawn_hosted`, exercising early `LiveNode::run_with_mode`
+    /// error exit during hot-swap startup.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_early_exit_live_for_test(
+        registry: &VenueRegistry,
+        trader_id: TraderId,
+        venue: Venue,
+        account_id: AccountId,
+        connect_execution: bool,
+        intent_db_path: Option<&Path>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+        clear_risk_limits: bool,
+        max_order_submit_rate: Option<&str>,
+        max_order_modify_rate: Option<&str>,
+        fail_connect_error: String,
+    ) -> anyhow::Result<Self> {
+        Self::build_offline_live_for_test_inner(
+            registry,
+            trader_id,
+            venue,
+            account_id,
+            connect_execution,
+            intent_db_path,
+            max_order_notional,
+            max_market_exposure,
+            clear_risk_limits,
+            max_order_submit_rate,
+            max_order_modify_rate,
+            Some(fail_connect_error),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_offline_live_for_test_inner(
+        registry: &VenueRegistry,
+        trader_id: TraderId,
+        venue: Venue,
+        account_id: AccountId,
+        connect_execution: bool,
+        intent_db_path: Option<&Path>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+        clear_risk_limits: bool,
+        max_order_submit_rate: Option<&str>,
+        max_order_modify_rate: Option<&str>,
+        fail_connect_error: Option<String>,
+    ) -> anyhow::Result<Self> {
         let intent_db = match intent_db_path {
             Some(path) => {
                 let db = VeloIntentDatabase::open(path, account_id)?;
@@ -881,6 +993,7 @@ impl LiveNodeHost {
             Box::new(crate::paper_sim::FixtureDataClientConfig {
                 venue,
                 tick_interval: Duration::from_millis(50),
+                fail_connect_error,
             }),
         )?;
 
@@ -983,6 +1096,8 @@ impl LiveNodeHost {
         let (initial_ready_tx, initial_ready_rx) = watch::channel(false);
         let stopping = Arc::new(AtomicBool::new(false));
         let stopping_inner = Arc::clone(&stopping);
+        let unexpected_exit_armed = Arc::new(AtomicBool::new(false));
+        let unexpected_exit_armed_inner = Arc::clone(&unexpected_exit_armed);
 
         let node_task = tokio::task::spawn_local(async move {
             let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, Some(initial_ready_tx));
@@ -998,7 +1113,8 @@ impl LiveNodeHost {
             // Explicitly drop `self` here so `LiveNode::dispose()` completes before `node_task`
             // finishes and releases thread-local `MessageBus`, `Cache`, and `VeloIntentDatabase`.
             drop(self);
-            if !stopping_inner.load(Ordering::Acquire)
+            if unexpected_exit_armed_inner.load(Ordering::Acquire)
+                && !stopping_inner.load(Ordering::Acquire)
                 && let Some(tx) = unexpected_exit
             {
                 let notify_res = match &node_result {
@@ -1018,6 +1134,7 @@ impl LiveNodeHost {
                 abort_startup,
                 initial_ready_rx,
                 stopping,
+                unexpected_exit_armed,
                 node_task: Some(node_task),
             },
         )

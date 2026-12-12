@@ -141,7 +141,9 @@ pub fn removed_execute_message(environment: Option<Environment>) -> String {
     )
 }
 
-fn infer_environment_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<Environment> {
+pub fn infer_environment_from_args<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> Option<Environment> {
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         if arg == "--" {
