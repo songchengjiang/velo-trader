@@ -4,19 +4,11 @@
 //! sharing the exact same WebSocket connection, 24-slot `ActionWriter`, and `OrderGate`s
 //! between standard Nautilus `TradingCommand`s and Hyperliquid extension actions.
 
-use std::{
-    cmp::Reverse,
-    collections::HashSet,
-    num::NonZeroU32,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp::Reverse, collections::HashSet, num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use nautilus_core::{
-    string::secret::SecretString,
-    time::get_atomic_clock_realtime,
-};
+use futures_util::stream::{self, StreamExt};
+use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_hyperliquid::{
     common::{
         consts::{HYPERLIQUID, HYPERLIQUID_VENUE},
@@ -26,16 +18,14 @@ use nautilus_hyperliquid::{
         },
         parse::millis_to_nanos,
     },
-    config::{
-        HyperliquidBookFeed, HyperliquidDataClientConfig, HyperliquidExecutionClientConfig,
-    },
+    config::{HyperliquidBookFeed, HyperliquidDataClientConfig, HyperliquidExecutionClientConfig},
     factories::{HyperliquidVeloDataClientFactory, HyperliquidVeloExecutionClientFactory},
     http::{
         client::HyperliquidHttpClient,
         error::Error as HyperliquidError,
         models::{
-            ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeResponse,
-            HyperliquidExchangeTwapRequest, RESPONSE_STATUS_OK,
+            ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeCancelOrderRequest,
+            HyperliquidExchangeResponse, HyperliquidExchangeTwapRequest, RESPONSE_STATUS_OK,
         },
         parse::parse_position_status_report,
         query::{
@@ -49,17 +39,13 @@ use nautilus_hyperliquid::{
         HyperliquidExecutionVeloConfig, HyperliquidPositionProtectionKind, MAX_LEVERAGE_INFO_KEY,
         parse_frontend_position_tpsl_orders,
     },
-    websocket::{
-        OrderGate,
-        messages::WsTwapHistoryData,
-        parse::parse_ws_twap_history_row,
-    },
+    websocket::{OrderGate, messages::WsTwapHistoryData, parse::parse_ws_twap_history_row},
 };
 use nautilus_live::node::{LiveNodeBuilder, config::RoutingConfig};
 use nautilus_model::{
     data::QuoteTick,
     enums::{AccountType, OmsType, OrderSide},
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny},
     types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION, money::MoneyRaw},
 };
@@ -71,7 +57,7 @@ use crate::{
     credentials::{VenueCredentials, VenueEnvironment},
     error::{VenueError, VenueResult},
     extension::{
-        VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode,
+        VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode, VenueOpenOrder,
         VenuePositionDetails, VenuePositionProtectionKind, VenuePositionProtectionOrder,
         VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
     },
@@ -86,6 +72,8 @@ const MIN_TWAP_MINUTES: u32 = 5;
 const MAX_TWAP_MINUTES: u32 = 7 * 24 * 60;
 const RECENT_TWAP_LIMIT: usize = 50;
 const OPEN_PROTECTION_TIMEOUT: Duration = Duration::from_secs(4);
+const OPEN_ORDERS_MAX_CONCURRENCY: usize = 16;
+const OPEN_ORDERS_DEX_TIMEOUT: Duration = Duration::from_secs(6);
 const HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5); // 0.00015 (1.5 bps)
 const HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4); // 0.00050 (5.0 bps)
 
@@ -215,7 +203,9 @@ impl VenuePlugin for HyperliquidPlugin {
             extension,
             account_id,
             account_address: resolved_account_address,
-            connection_gate: opts.connect_execution.then(|| exec_gates.connection.clone()),
+            connection_gate: opts
+                .connect_execution
+                .then(|| exec_gates.connection.clone()),
             recovery_gate: opts.connect_execution.then(|| exec_gates.recovery.clone()),
             opening_gate: opts.connect_execution.then(|| exec_gates.opening.clone()),
             market_gate: Some(data_gates.market),
@@ -250,12 +240,11 @@ fn build_fallback_http(
     environment: HyperliquidEnvironment,
     base_url_http: Option<&str>,
 ) -> VenueResult<HyperliquidHttpClient> {
-    let mut client = HyperliquidHttpClient::new(environment, 10, None).map_err(|e| {
-        VenueError::Transport {
+    let mut client =
+        HyperliquidHttpClient::new(environment, 10, None).map_err(|e| VenueError::Transport {
             venue: *HYPERLIQUID_VENUE,
             message: format!("Failed to construct Hyperliquid HTTP client: {e}"),
-        }
-    })?;
+        })?;
     if let Some(url) = base_url_http {
         client.set_base_info_url(url.to_owned());
     }
@@ -341,7 +330,9 @@ impl HyperliquidExtension {
         }
         if let Some(index) = instrument
             .info()
-            .and_then(|info| info.get_u64(nautilus_hyperliquid::common::consts::ASSET_INDEX_INFO_KEY))
+            .and_then(|info| {
+                info.get_u64(nautilus_hyperliquid::common::consts::ASSET_INDEX_INFO_KEY)
+            })
             .and_then(|v| u32::try_from(v).ok())
         {
             return Ok(index);
@@ -354,9 +345,7 @@ impl HyperliquidExtension {
 
     fn dex_for_instrument(instrument: &InstrumentAny) -> Option<String> {
         let raw = instrument.raw_symbol();
-        raw.as_str()
-            .split_once(':')
-            .map(|(dex, _)| dex.to_owned())
+        raw.as_str().split_once(':').map(|(dex, _)| dex.to_owned())
     }
 }
 
@@ -607,8 +596,10 @@ impl VenueExtension for HyperliquidExtension {
                 })?;
             let status = match parsed.status {
                 HyperliquidTwapStatus::Activated => VenueTwapStatus::Activated,
+                HyperliquidTwapStatus::WaitingForTrigger => VenueTwapStatus::WaitingForTrigger,
                 HyperliquidTwapStatus::Finished => VenueTwapStatus::Finished,
                 HyperliquidTwapStatus::Terminated => VenueTwapStatus::Terminated,
+                HyperliquidTwapStatus::Stopped => VenueTwapStatus::Stopped,
                 HyperliquidTwapStatus::Error => VenueTwapStatus::Error,
                 HyperliquidTwapStatus::Unknown => VenueTwapStatus::Unknown,
             };
@@ -649,9 +640,6 @@ impl VenueExtension for HyperliquidExtension {
         &self,
         instruments: &[InstrumentAny],
     ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
-        if instruments.is_empty() {
-            return Ok(Vec::new());
-        }
         let handle = self.require_exec_handle()?;
         let user = &handle.account_address;
         let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -698,35 +686,60 @@ impl VenueExtension for HyperliquidExtension {
                             .to_owned(),
                     });
                 }
-                let Some(&instrument) = by_coin.get(&row.state.coin) else {
-                    continue;
-                };
-                let parsed = parse_ws_twap_history_row(row, user, true, Some(instrument), ts_init)
+                // Preserve rows for coins absent from the local instrument cache so account-wide
+                // verification never silently drops an unmapped live TWAP.
+                let maybe_instrument = by_coin.get(&row.state.coin).copied();
+                let parsed = parse_ws_twap_history_row(row, user, true, maybe_instrument, ts_init)
                     .map_err(|e| VenueError::InvalidSnapshot {
                         venue: *HYPERLIQUID_VENUE,
                         message: format!("Could not parse TWAP history row: {e}"),
                     })?;
                 let status = match parsed.status {
                     HyperliquidTwapStatus::Activated => VenueTwapStatus::Activated,
+                    HyperliquidTwapStatus::WaitingForTrigger => VenueTwapStatus::WaitingForTrigger,
                     HyperliquidTwapStatus::Finished => VenueTwapStatus::Finished,
                     HyperliquidTwapStatus::Terminated => VenueTwapStatus::Terminated,
+                    HyperliquidTwapStatus::Stopped => VenueTwapStatus::Stopped,
                     HyperliquidTwapStatus::Error => VenueTwapStatus::Error,
                     HyperliquidTwapStatus::Unknown => VenueTwapStatus::Unknown,
                 };
-                let quantity = Quantity::from_decimal_dp(parsed.size, instrument.size_precision())
+                let size_precision = maybe_instrument.map_or_else(
+                    || {
+                        parsed
+                            .size
+                            .normalize()
+                            .scale()
+                            .max(parsed.executed_size.normalize().scale())
+                            .min(8) as u8
+                    },
+                    Instrument::size_precision,
+                );
+                let quantity =
+                    Quantity::from_decimal_dp(parsed.size, size_precision).map_err(|e| {
+                        VenueError::InvalidSnapshot {
+                            venue: *HYPERLIQUID_VENUE,
+                            message: format!("Invalid TWAP size: {e}"),
+                        }
+                    })?;
+                let executed_qty = Quantity::from_decimal_dp(parsed.executed_size, size_precision)
                     .map_err(|e| VenueError::InvalidSnapshot {
                         venue: *HYPERLIQUID_VENUE,
-                        message: format!("Invalid TWAP size: {e}"),
+                        message: format!("Invalid TWAP executed size: {e}"),
                     })?;
-                let executed_qty =
-                    Quantity::from_decimal_dp(parsed.executed_size, instrument.size_precision())
-                        .map_err(|e| VenueError::InvalidSnapshot {
-                            venue: *HYPERLIQUID_VENUE,
-                            message: format!("Invalid TWAP executed size: {e}"),
-                        })?;
+                let instrument_id = parsed.instrument_id.unwrap_or_else(|| {
+                    maybe_instrument.map_or_else(
+                        || {
+                            InstrumentId::new(
+                                Symbol::from(row.state.coin.as_str()),
+                                *HYPERLIQUID_VENUE,
+                            )
+                        },
+                        Instrument::id,
+                    )
+                });
                 history.push(VenueTwapHistoryEntry {
                     twap_id: parsed.twap_id,
-                    instrument_id: parsed.instrument_id.unwrap_or_else(|| instrument.id()),
+                    instrument_id,
                     side: parsed.side,
                     quantity,
                     executed_qty,
@@ -749,28 +762,35 @@ impl VenueExtension for HyperliquidExtension {
         instrument: &InstrumentAny,
         twap_id: u64,
     ) -> VenueResult<Option<bool>> {
-        let history = self.query_twap_history(instrument, Some(usize::MAX)).await?;
+        let history = self
+            .query_twap_history(instrument, Some(usize::MAX))
+            .await?;
         Ok(history
             .into_iter()
             .find(|entry| entry.twap_id == Some(twap_id))
             .and_then(|entry| match entry.status {
-                VenueTwapStatus::Activated => Some(false),
+                VenueTwapStatus::Activated | VenueTwapStatus::WaitingForTrigger => Some(false),
                 VenueTwapStatus::Finished
                 | VenueTwapStatus::Terminated
+                | VenueTwapStatus::Stopped
                 | VenueTwapStatus::Error => Some(true),
                 VenueTwapStatus::Unknown => None,
             }))
     }
 
     async fn has_pending_open_twap(&self, instrument: &InstrumentAny) -> VenueResult<bool> {
-        let history = self.query_twap_history(instrument, Some(usize::MAX)).await?;
+        let history = self
+            .query_twap_history(instrument, Some(usize::MAX))
+            .await?;
         let mut seen = HashSet::new();
         Ok(history.into_iter().any(|entry| {
             entry.twap_id.is_none_or(|id| seen.insert(id))
                 && !entry.reduce_only
                 && matches!(
                     entry.status,
-                    VenueTwapStatus::Activated | VenueTwapStatus::Unknown
+                    VenueTwapStatus::Activated
+                        | VenueTwapStatus::WaitingForTrigger
+                        | VenueTwapStatus::Unknown
                 )
         }))
     }
@@ -804,10 +824,12 @@ impl VenueExtension for HyperliquidExtension {
         let target_coin = instrument.map(|i| i.raw_symbol());
         let mut payments = Vec::new();
         for row in rows {
-            let ts_ms = row["time"].as_u64().ok_or_else(|| VenueError::InvalidSnapshot {
-                venue: *HYPERLIQUID_VENUE,
-                message: "Funding entry missing timestamp".to_owned(),
-            })?;
+            let ts_ms = row["time"]
+                .as_u64()
+                .ok_or_else(|| VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: "Funding entry missing timestamp".to_owned(),
+                })?;
             let delta = &row["delta"];
             let coin = delta["coin"].as_str().unwrap_or_default();
             if let Some(target) = target_coin
@@ -1022,20 +1044,127 @@ impl VenueExtension for HyperliquidExtension {
         Ok(snapshot)
     }
 
+    async fn query_open_orders(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<VenueOpenOrder>> {
+        let handle = self.require_exec_handle()?;
+
+        let mut dexes: std::collections::BTreeSet<Option<String>> =
+            std::collections::BTreeSet::new();
+        let mut by_coin: std::collections::HashMap<ustr::Ustr, &InstrumentAny> =
+            std::collections::HashMap::with_capacity(instruments.len());
+        for inst in instruments {
+            if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+                dexes.insert(Self::dex_for_instrument(inst));
+            }
+            by_coin.insert(inst.raw_symbol().inner(), inst);
+        }
+        if dexes.is_empty() {
+            dexes.insert(None);
+        }
+
+        // Query EVERY in-scope DEX authoritatively (never pruning via `historicalOrders` or
+        // `userFills`, which can lag or omit a newly active HIP-3 DEX).
+        let mut results: Vec<(Option<String>, VenueResult<Value>)> =
+            stream::iter(dexes.into_iter().map(|dex| {
+                let handle = &handle;
+                async move {
+                    let dex_label = dex.clone().unwrap_or_else(|| "default".to_owned());
+                    let res = match timeout(
+                        OPEN_ORDERS_DEX_TIMEOUT,
+                        handle.frontend_open_orders(dex.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(err)) => Err(map_transport_error(err)),
+                        Err(_) => Err(VenueError::Transport {
+                            venue: *HYPERLIQUID_VENUE,
+                            message: format!(
+                                "Hyperliquid frontendOpenOrders query timed out for dex '{dex_label}'"
+                            ),
+                        }),
+                    };
+                    (dex, res)
+                }
+            }))
+            .buffer_unordered(OPEN_ORDERS_MAX_CONCURRENCY)
+            .collect()
+            .await;
+
+        results.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut open_orders = Vec::new();
+        let mut seen_oids = HashSet::new();
+        for (_dex, res) in results {
+            let response = res?;
+            let parsed = parse_frontend_open_orders(response, &by_coin, &mut seen_oids)?;
+            open_orders.extend(parsed);
+        }
+        Ok(open_orders)
+    }
+
+    async fn cancel_venue_order(
+        &self,
+        instrument: &InstrumentAny,
+        venue_order_id: &str,
+    ) -> VenueResult<()> {
+        let handle = self.require_exec_handle()?;
+        let oid: u64 = venue_order_id.parse().map_err(|_| {
+            VenueError::invalid_input(
+                "invalid_order_id",
+                format!("Invalid Hyperliquid numeric order ID: {venue_order_id}"),
+            )
+        })?;
+        let asset = Self::asset_index(&handle, instrument)?;
+        let action = HyperliquidExchangeAction::Cancel {
+            cancels: vec![HyperliquidExchangeCancelOrderRequest { asset, oid }],
+            fast: None,
+        };
+        let response = post_native_action_response(
+            handle.post_extension_action(&action).await,
+            "cancel",
+            "cancel_rejected",
+            cancel_venue_order_unknown,
+        )?;
+        let first_status = &response["data"]["statuses"][0];
+        if first_status == "success" {
+            return Ok(());
+        }
+        if let Some(message) = first_status["error"]
+            .as_str()
+            .filter(|message| !message.is_empty())
+        {
+            return Err(VenueError::rejected("cancel_rejected", message));
+        }
+        Err(cancel_venue_order_unknown())
+    }
+
     async fn query_quote(&self, instrument: &InstrumentAny) -> VenueResult<QuoteTick> {
         let http = self.http_client();
         let book = http
             .info_l2_book(instrument.raw_symbol().as_str())
             .await
             .map_err(map_transport_error)?;
-        let bid = book.levels[0].first().ok_or_else(|| VenueError::InvalidSnapshot {
-            venue: *HYPERLIQUID_VENUE,
-            message: format!("No bid level in Hyperliquid L2 snapshot for {}", instrument.id()),
-        })?;
-        let ask = book.levels[1].first().ok_or_else(|| VenueError::InvalidSnapshot {
-            venue: *HYPERLIQUID_VENUE,
-            message: format!("No ask level in Hyperliquid L2 snapshot for {}", instrument.id()),
-        })?;
+        let bid = book.levels[0]
+            .first()
+            .ok_or_else(|| VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!(
+                    "No bid level in Hyperliquid L2 snapshot for {}",
+                    instrument.id()
+                ),
+            })?;
+        let ask = book.levels[1]
+            .first()
+            .ok_or_else(|| VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!(
+                    "No ask level in Hyperliquid L2 snapshot for {}",
+                    instrument.id()
+                ),
+            })?;
         let ts_event = millis_to_nanos(book.time).map_err(|e| VenueError::InvalidSnapshot {
             venue: *HYPERLIQUID_VENUE,
             message: e.to_string(),
@@ -1231,6 +1360,94 @@ fn twap_cancel_unknown() -> VenueError {
     )
 }
 
+fn cancel_venue_order_unknown() -> VenueError {
+    VenueError::outcome_unknown(
+        "cancel_outcome_unknown",
+        "No definitive Hyperliquid order cancellation result. Check open orders before retrying.",
+    )
+}
+
+fn parse_frontend_open_orders(
+    response: Value,
+    by_coin: &std::collections::HashMap<ustr::Ustr, &InstrumentAny>,
+    seen_oids: &mut HashSet<u64>,
+) -> VenueResult<Vec<VenueOpenOrder>> {
+    let Value::Array(rows) = response else {
+        return Err(VenueError::InvalidSnapshot {
+            venue: *HYPERLIQUID_VENUE,
+            message: "Hyperliquid frontendOpenOrders response is not an array".to_owned(),
+        });
+    };
+
+    let mut orders = Vec::with_capacity(rows.len());
+    for row in rows {
+        let coin = row["coin"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: "Hyperliquid open order is missing coin".to_owned(),
+            })?;
+        let oid = row["oid"].as_u64().filter(|&id| id != 0).ok_or_else(|| {
+            VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!("Hyperliquid open order on {coin} is missing a valid oid"),
+            }
+        })?;
+        if !seen_oids.insert(oid) {
+            continue;
+        }
+        let side = match row["side"].as_str() {
+            Some("B") => OrderSide::Buy,
+            Some("A") => OrderSide::Sell,
+            _ => {
+                return Err(VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: format!("Hyperliquid open order {oid} has an invalid side"),
+                });
+            }
+        };
+        let remaining_sz = parse_decimal_field(&row["sz"], "sz")?.abs();
+        let orig_sz = row
+            .get("origSz")
+            .and_then(Value::as_str)
+            .and_then(|s| Decimal::from_str_exact(s).ok())
+            .map(|d| d.abs())
+            .unwrap_or(remaining_sz);
+        let quantity = if orig_sz >= remaining_sz {
+            orig_sz
+        } else {
+            remaining_sz
+        };
+        let filled_qty = (quantity - remaining_sz).max(Decimal::ZERO);
+        let cloid = row
+            .get("cloid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let reduce_only = row
+            .get("reduceOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let coin_ustr = ustr::Ustr::from(coin);
+        let instrument_id = by_coin
+            .get(&coin_ustr)
+            .map(|inst| inst.id())
+            .unwrap_or_else(|| InstrumentId::new(Symbol::from(coin), *HYPERLIQUID_VENUE));
+
+        orders.push(VenueOpenOrder {
+            instrument_id,
+            venue_order_id: oid.to_string(),
+            cloid,
+            side,
+            quantity,
+            filled_qty,
+            reduce_only,
+        });
+    }
+    Ok(orders)
+}
+
 fn map_transport_error(error: HyperliquidError) -> VenueError {
     match error {
         HyperliquidError::OrderNotSent(denial) => VenueError::OrderNotSent(denial),
@@ -1296,13 +1513,11 @@ fn parse_clearinghouse_position_details(
                 venue: *HYPERLIQUID_VENUE,
                 message: format!("Could not serialize position snapshot: {e}"),
             })?;
-        let report =
-            parse_position_status_report(&asset_pos_json, inst, account_id, ts_init).map_err(
-                |e| VenueError::InvalidSnapshot {
-                    venue: *HYPERLIQUID_VENUE,
-                    message: format!("Could not parse position report: {e}"),
-                },
-            )?;
+        let report = parse_position_status_report(&asset_pos_json, inst, account_id, ts_init)
+            .map_err(|e| VenueError::InvalidSnapshot {
+                venue: *HYPERLIQUID_VENUE,
+                message: format!("Could not parse position report: {e}"),
+            })?;
         let unrealized_pnl = Money::from_decimal(pos.unrealized_pnl, Currency::USDC()).ok();
         let margin_used = Money::from_decimal(pos.margin_used, Currency::USDC()).ok();
         let mode = match pos.leverage.leverage_type {
@@ -1332,4 +1547,72 @@ fn decimal_to_qty(dec: Decimal, precision: u8) -> VenueResult<Quantity> {
         venue: *HYPERLIQUID_VENUE,
         message: format!("Quantity precision error: {e}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_frontend_open_orders_deduplicates_calculates_fills_and_rejects_malformed_payloads() {
+        let mut seen = HashSet::new();
+        let by_coin = std::collections::HashMap::new();
+        let payload = json!([
+            {
+                "coin": "BTC",
+                "oid": 123456,
+                "side": "B",
+                "sz": "0.004",
+                "origSz": "0.010",
+                "cloid": "0x0123456789abcdef0123456789abcdef",
+                "reduceOnly": false
+            },
+            {
+                "coin": "BTC",
+                "oid": 123456,
+                "side": "B",
+                "sz": "0.004",
+                "origSz": "0.010",
+                "cloid": "0x0123456789abcdef0123456789abcdef",
+                "reduceOnly": false
+            },
+            {
+                "coin": "ETH",
+                "oid": 789012,
+                "side": "A",
+                "sz": "0.25",
+                "origSz": "0.25",
+                "cloid": null,
+                "reduceOnly": true
+            }
+        ]);
+
+        let parsed = parse_frontend_open_orders(payload, &by_coin, &mut seen).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].venue_order_id, "123456");
+        assert_eq!(parsed[0].side, OrderSide::Buy);
+        assert_eq!(parsed[0].quantity, Decimal::new(10, 3));
+        assert_eq!(parsed[0].filled_qty, Decimal::new(6, 3));
+        assert_eq!(
+            parsed[0].cloid.as_deref(),
+            Some("0x0123456789abcdef0123456789abcdef")
+        );
+        assert!(!parsed[0].reduce_only);
+
+        assert_eq!(parsed[1].venue_order_id, "789012");
+        assert_eq!(parsed[1].side, OrderSide::Sell);
+        assert_eq!(parsed[1].quantity, Decimal::new(25, 2));
+        assert_eq!(parsed[1].filled_qty, Decimal::ZERO);
+        assert_eq!(parsed[1].cloid, None);
+        assert!(parsed[1].reduce_only);
+
+        // Non-array error payload must fail closed with InvalidSnapshot.
+        let err = parse_frontend_open_orders(
+            json!({ "error": "simulated frontendOpenOrders outage" }),
+            &by_coin,
+            &mut HashSet::new(),
+        )
+        .expect_err("non-array frontendOpenOrders response must error");
+        assert!(matches!(err, VenueError::InvalidSnapshot { .. }));
+    }
 }

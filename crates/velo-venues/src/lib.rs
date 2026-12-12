@@ -15,7 +15,7 @@ pub use credentials::{AccountProfile, CredentialsStore, VenueCredentials, VenueE
 pub use error::{VenueError, VenueResult};
 pub use extension::{
     VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode,
-    VenueMarginSettings, VenuePositionDetails, VenuePositionProtectionKind,
+    VenueMarginSettings, VenueOpenOrder, VenuePositionDetails, VenuePositionProtectionKind,
     VenuePositionProtectionOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams,
     VenueTwapStatus,
 };

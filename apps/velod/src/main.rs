@@ -200,6 +200,108 @@ fn resolve_rate_limit(cli_value: Option<String>, env_var: &str) -> Result<String
     Ok(DEFAULT_ORDER_RATE_LIMIT.to_owned())
 }
 
+fn validate_testnet_override_url(
+    env_var: &str,
+    raw: &str,
+    expected_scheme: &str,
+) -> Result<String, RunError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} must be a valid {expected_scheme}:// loopback URL with an explicit port"
+        )));
+    }
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} must use the {expected_scheme}:// scheme"
+        )));
+    };
+    if !scheme.eq_ignore_ascii_case(expected_scheme) {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} must use the {expected_scheme}:// scheme (got {scheme}://)"
+        )));
+    }
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let suffix = &after_scheme[authority_end..];
+    if !suffix.is_empty() && !suffix.starts_with('/') {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} path must start with '/' when present"
+        )));
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} must not contain userinfo and must specify a loopback host and port"
+        )));
+    }
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_bracket)) = rest.split_once(']') else {
+            return Err(RunError::InvalidConfig(format!(
+                "{env_var} has an invalid IPv6 host literal"
+            )));
+        };
+        let Some(port_part) = after_bracket.strip_prefix(':') else {
+            return Err(RunError::InvalidConfig(format!(
+                "{env_var} must include an explicit numeric port"
+            )));
+        };
+        (format!("[{ipv6_host}]"), port_part)
+    } else {
+        let Some((host_part, port_part)) = authority.split_once(':') else {
+            return Err(RunError::InvalidConfig(format!(
+                "{env_var} must include an explicit numeric port"
+            )));
+        };
+        if port_part.contains(':') {
+            return Err(RunError::InvalidConfig(format!(
+                "{env_var} has an invalid host:port authority"
+            )));
+        }
+        (host_part.to_ascii_lowercase(), port_part)
+    };
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} host must be a local loopback address (127.0.0.1, localhost, or [::1])"
+        )));
+    }
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} must include an explicit numeric port in 1..=65535"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        RunError::InvalidConfig(format!(
+            "{env_var} port must be a valid integer in 1..=65535"
+        ))
+    })?;
+    if port == 0 {
+        return Err(RunError::InvalidConfig(format!(
+            "{env_var} port must be in 1..=65535"
+        )));
+    }
+    Ok(format!("{expected_scheme}://{host}:{port}{suffix}"))
+}
+
+fn resolve_testnet_override_url(
+    env_var: &str,
+    expected_scheme: &str,
+) -> Result<Option<String>, RunError> {
+    let Some(raw) = std::env::var(env_var)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    validate_testnet_override_url(env_var, &raw, expected_scheme).map(Some)
+}
+
 fn book_feed_label(mode: BookFeedMode) -> &'static str {
     match mode {
         BookFeedMode::Snapshot => "l2Book",
@@ -482,6 +584,15 @@ fn run(args: Args) -> Result<(), RunError> {
                 let account_id = nautilus_model::identifiers::AccountId::from(
                     format!("{primary_venue}-001").as_str(),
                 );
+                let (testnet_http_url, testnet_ws_url) = if args.environment == Environment::Testnet
+                {
+                    (
+                        resolve_testnet_override_url("VELO_TESTNET_HTTP_URL", "http")?,
+                        resolve_testnet_override_url("VELO_TESTNET_WS_URL", "ws")?,
+                    )
+                } else {
+                    (None, None)
+                };
                 let cfg = LiveNodeHostConfig {
                     trader_id,
                     venue: primary_venue,
@@ -494,6 +605,8 @@ fn run(args: Args) -> Result<(), RunError> {
                         connect_execution: args.execute,
                         ws_action_limit,
                         book_feed: args.book_feed,
+                        base_url_http: testnet_http_url,
+                        base_url_ws: testnet_ws_url,
                         ..VenueLiveOptions::default()
                     },
                     intent_db_path: live_intent_db_path,
@@ -907,6 +1020,63 @@ mod tests {
                     0o600
                 );
             }
+        }
+    }
+
+    #[test]
+    fn testnet_override_url_validation_rejects_userinfo_wrong_scheme_missing_port_and_remote_hosts()
+    {
+        for (url, expected_scheme, expected_canonical) in [
+            ("http://127.0.0.1:8080", "http", "http://127.0.0.1:8080"),
+            (
+                "http://localhost:9001/info",
+                "http",
+                "http://localhost:9001/info",
+            ),
+            ("http://[::1]:8080", "http", "http://[::1]:8080"),
+            ("ws://127.0.0.1:8081/ws", "ws", "ws://127.0.0.1:8081/ws"),
+            ("ws://localhost:8081/ws", "ws", "ws://localhost:8081/ws"),
+            ("ws://[::1]:8081/ws", "ws", "ws://[::1]:8081/ws"),
+        ] {
+            let validated = validate_testnet_override_url("VELO_TESTNET_URL", url, expected_scheme)
+                .unwrap_or_else(|err| panic!("expected valid URL {url:?}, got error: {err}"));
+            assert_eq!(validated, expected_canonical);
+        }
+
+        for (url, expected_scheme, reason) in [
+            ("http://127.0.0.1:@remote.host", "http", "userinfo bypass"),
+            (
+                "http://127.0.0.1:8080@remote.host",
+                "http",
+                "userinfo with port bypass",
+            ),
+            ("http://user:pass@127.0.0.1:8080", "http", "userinfo"),
+            ("ws://127.0.0.1:8080/ws", "http", "ws scheme for HTTP"),
+            ("http://127.0.0.1:8080", "ws", "http scheme for WS"),
+            ("https://127.0.0.1:8080", "http", "https scheme"),
+            ("wss://127.0.0.1:8080/ws", "ws", "wss scheme"),
+            ("http://127.0.0.1", "http", "missing port"),
+            ("http://localhost", "http", "missing port on localhost"),
+            ("http://[::1]", "http", "missing port on ipv6"),
+            ("http://127.0.0.1:", "http", "empty port"),
+            ("http://127.0.0.1:0", "http", "zero port"),
+            ("http://127.0.0.1:99999", "http", "out of range port"),
+            ("http://127.0.0.1:abc", "http", "non-numeric port"),
+            ("http://example.com:8080", "http", "remote host"),
+            (
+                "http://127.0.0.1.evil.com:8080",
+                "http",
+                "lookalike remote host",
+            ),
+            ("http://[::2]:8080", "http", "non-loopback ipv6"),
+            ("http://127.0.0.1:8080\\@evil", "http", "backslash"),
+        ] {
+            let err = validate_testnet_override_url("VELO_TESTNET_URL", url, expected_scheme)
+                .expect_err(&format!("expected rejection for {reason} ({url:?})"));
+            assert!(
+                matches!(err, RunError::InvalidConfig(_)),
+                "expected RunError::InvalidConfig for {reason} ({url:?}), got {err:?}"
+            );
         }
     }
 }

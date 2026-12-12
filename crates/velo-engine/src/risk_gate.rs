@@ -167,6 +167,9 @@ struct RiskGateState {
     /// Set when the live intent DB was restored from backup (`db_meta.restored_requires_reconcile = 1`);
     /// blocks new opening orders fail-closed until startup reconciliation completes cleanly.
     restored_reconcile_required: bool,
+    /// Set while a crash-recoverable `nuke` task is actively running (or loaded in an in-progress
+    /// state on startup); prevents `resume` from unpausing mid-nuke.
+    nuke_in_progress: bool,
     /// Optional per-order-leg sliding-window submit rate limiter shared across single orders,
     /// brackets/scales, and batch `SubmitOrderList` submissions.
     submit_rate_limiter: Option<OrderSubmitRateLimiter>,
@@ -244,15 +247,25 @@ impl RiskAdmissionGate {
     ///
     /// Returns an error if loading persisted settings fails.
     pub fn with_database(db: VeloIntentDatabase) -> anyhow::Result<Self> {
-        let settings = db.load_risk_settings()?;
+        let mut settings = db.load_risk_settings()?;
         let owner_epoch = db.owner_epoch();
         let restored_reconcile_required = db.restored_requires_reconcile();
+        let mut nuke_in_progress = false;
+        if let Some(task) = db.load_latest_nuke_task()? {
+            if task.state.is_in_progress() {
+                nuke_in_progress = true;
+            }
+            if task.requires_startup_latch() && !settings.paused {
+                settings = db.set_risk_paused(true)?;
+            }
+        }
         Ok(Self {
             db: Some(db),
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
                 owner_epoch,
                 restored_reconcile_required,
+                nuke_in_progress,
                 ..RiskGateState::default()
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
@@ -289,6 +302,55 @@ impl RiskAdmissionGate {
             .owner_epoch
     }
 
+    /// Validates that a caller's expected `owner_epoch` matches the active DB epoch, rejecting
+    /// stale epochs after a controlled backup restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] with code `"stale_owner_epoch"` if `expected_epoch` does not
+    /// match [`Self::owner_epoch`].
+    pub fn validate_owner_epoch(&self, expected_epoch: u64) -> Result<(), CommandError> {
+        let current = self.owner_epoch();
+        if expected_epoch != current {
+            return Err(CommandError::new(
+                "stale_owner_epoch",
+                format!(
+                    "Stale owner_epoch {expected_epoch} rejected (current owner_epoch is {current}); refresh status after restore before retrying."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Marks whether a crash-recoverable `nuke` task is actively executing, preventing `resume`
+    /// from unpausing mid-nuke.
+    pub fn set_nuke_in_progress(&self, active: bool) {
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.nuke_in_progress = active;
+            guard.settings.paused || guard.restored_reconcile_required || guard.nuke_in_progress
+        };
+        if opening_blocked {
+            for gate in self
+                .opening_gates
+                .lock()
+                .expect("opening gates poisoned")
+                .iter()
+            {
+                gate.close();
+            }
+        }
+    }
+
+    /// Returns `true` while an emergency `nuke` task is actively executing.
+    #[must_use]
+    pub fn is_nuke_in_progress(&self) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .nuke_in_progress
+    }
+
     /// Returns `true` when new opening orders are blocked pending post-restore reconciliation.
     #[must_use]
     pub fn restored_reconcile_required(&self) -> bool {
@@ -300,14 +362,14 @@ impl RiskAdmissionGate {
 
     /// Sets the in-memory post-restore reconciliation latch (primarily for tests).
     pub fn set_restored_reconcile_required(&self, required: bool) {
-        let paused = {
+        let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.restored_reconcile_required = required;
-            guard.settings.paused
+            guard.settings.paused || required || guard.nuke_in_progress
         };
         let gates = self.opening_gates.lock().expect("opening gates poisoned");
         for gate in gates.iter() {
-            if paused || required {
+            if opening_blocked {
                 gate.close();
             } else {
                 gate.open(gate.state().generation);
@@ -326,12 +388,12 @@ impl RiskAdmissionGate {
             db.clear_restored_reconcile_flag()
                 .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
         }
-        let paused = {
+        let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.restored_reconcile_required = false;
-            guard.settings.paused
+            guard.settings.paused || guard.nuke_in_progress
         };
-        if !paused {
+        if !opening_blocked {
             for gate in self
                 .opening_gates
                 .lock()
@@ -365,7 +427,7 @@ impl RiskAdmissionGate {
     pub fn register_opening_gate(&self, gate: OrderGate) {
         let blocked = {
             let guard = self.state.lock().expect("risk gate state poisoned");
-            guard.settings.paused || guard.restored_reconcile_required
+            guard.settings.paused || guard.restored_reconcile_required || guard.nuke_in_progress
         };
         if blocked {
             gate.close();
@@ -385,12 +447,16 @@ impl RiskAdmissionGate {
         risk_engine: &Rc<RefCell<RiskEngine>>,
         instruments: &[InstrumentId],
     ) {
-        let (settings, restored_reconcile_required) = {
+        let (settings, restored_reconcile_required, nuke_in_progress) = {
             let guard = self.state.lock().expect("risk gate state poisoned");
-            (guard.settings.clone(), guard.restored_reconcile_required)
+            (
+                guard.settings.clone(),
+                guard.restored_reconcile_required,
+                guard.nuke_in_progress,
+            )
         };
         let mut engine = risk_engine.borrow_mut();
-        let target_state = if settings.paused || restored_reconcile_required {
+        let target_state = if settings.paused || restored_reconcile_required || nuke_in_progress {
             TradingState::Reducing
         } else {
             TradingState::Active
@@ -435,6 +501,13 @@ impl RiskAdmissionGate {
         paused: bool,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<RiskStatus, CommandError> {
+        if !paused && self.is_nuke_in_progress() {
+            return Err(CommandError::new(
+                "nuke_in_progress",
+                "Cannot resume opening orders while an emergency nuke task is in progress.",
+            ));
+        }
+
         // Close gates BEFORE persisting so concurrent openings are blocked immediately.
         if paused {
             for gate in self
@@ -452,13 +525,13 @@ impl RiskAdmissionGate {
                 .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
         }
 
-        let restored_reconcile_required = {
+        let (restored_reconcile_required, nuke_in_progress) = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.settings.paused = paused;
-            guard.restored_reconcile_required
+            (guard.restored_reconcile_required, guard.nuke_in_progress)
         };
 
-        let opening_blocked = paused || restored_reconcile_required;
+        let opening_blocked = paused || restored_reconcile_required || nuke_in_progress;
         if let Some(engine) = risk_engine {
             engine.borrow_mut().set_trading_state(if opening_blocked {
                 TradingState::Reducing
@@ -913,6 +986,12 @@ impl RiskAdmissionGate {
                     "Opening orders are paused for this account. Use 'resume' to resume opening.",
                 ));
             }
+            if guard.nuke_in_progress {
+                return Err(CommandError::new(
+                    "nuke_in_progress",
+                    "Opening orders are blocked while an emergency nuke task is in progress.",
+                ));
+            }
             if guard.restored_reconcile_required {
                 return Err(CommandError::new(
                     "reconciliation_required",
@@ -1081,6 +1160,7 @@ fn apply_terminal_history_locked(
             row.status,
             velo_venues::VenueTwapStatus::Finished
                 | velo_venues::VenueTwapStatus::Terminated
+                | velo_venues::VenueTwapStatus::Stopped
                 | velo_venues::VenueTwapStatus::Error
         ) {
             let exec_qty = row.executed_qty.as_decimal();

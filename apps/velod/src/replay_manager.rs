@@ -814,6 +814,7 @@ impl ReplayJobManager {
                             execution_connected: true,
                             last_error: None,
                             db: None,
+                            nuke_task: None,
                         }));
                     }
                     "pending" => {

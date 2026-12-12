@@ -270,6 +270,7 @@ pub enum ExchangeResult {
     Cancel(CancelResult),
     CancelBatch(CancelBatchResult),
     CloseBatch(CloseBatchResult),
+    Nuke(NukeReport),
     TwapPlaced(TwapPlacedResult),
     TwapHistory(Vec<TwapHistoryRow>),
     TwapCancel(TwapCancelResult),
@@ -422,6 +423,230 @@ pub struct RecoveryStatus {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<DbHealthSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nuke_task: Option<NukeStatusSummary>,
+}
+
+/// Crash-recoverable state machine phases for an emergency `nuke` task.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NukeTaskState {
+    Latched,
+    FreezingParticipants,
+    Canceling,
+    ReconcilingFills,
+    Reducing,
+    Verifying,
+    CompletedLatched,
+    HaltedForManualReview,
+}
+
+impl NukeTaskState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latched => "latched",
+            Self::FreezingParticipants => "freezing_participants",
+            Self::Canceling => "canceling",
+            Self::ReconcilingFills => "reconciling_fills",
+            Self::Reducing => "reducing",
+            Self::Verifying => "verifying",
+            Self::CompletedLatched => "completed_latched",
+            Self::HaltedForManualReview => "halted_for_manual_review",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(input: &str) -> Option<Self> {
+        match input {
+            "latched" => Some(Self::Latched),
+            "freezing_participants" => Some(Self::FreezingParticipants),
+            "canceling" => Some(Self::Canceling),
+            "reconciling_fills" => Some(Self::ReconcilingFills),
+            "reducing" => Some(Self::Reducing),
+            "verifying" => Some(Self::Verifying),
+            "completed_latched" => Some(Self::CompletedLatched),
+            "halted_for_manual_review" => Some(Self::HaltedForManualReview),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` while the state machine has not reached a resting terminal state and
+    /// MUST resume automatically across process crashes and restarts.
+    #[must_use]
+    pub const fn is_in_progress(self) -> bool {
+        !matches!(self, Self::CompletedLatched | Self::HaltedForManualReview)
+    }
+
+    /// Returns `true` once the task reached a resting state (`CompletedLatched` or
+    /// `HaltedForManualReview`).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::CompletedLatched | Self::HaltedForManualReview)
+    }
+}
+
+impl fmt::Display for NukeTaskState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NukeTaskState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown nuke task state {s:?}"))
+    }
+}
+
+/// Summary of an emergency stop participant frozen during `nuke`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeParticipantSummary {
+    pub participant: String,
+    pub frozen_count: usize,
+    pub canceled_pending_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Summary of an open order handled or intentionally left untouched during `nuke`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeOrderSummary {
+    pub instrument: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloid: Option<String>,
+    pub side: String,
+    pub quantity: Decimal,
+    pub filled_qty: Decimal,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Fill reconciled during the cancel/reconcile phases before sizing reduce-only exits.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeReconciledFill {
+    pub instrument: String,
+    pub client_order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_order_id: Option<String>,
+    pub side: String,
+    pub filled_qty: Decimal,
+    pub total_qty: Decimal,
+}
+
+/// Outcome of a single price-protected `reduce-only` close order attempt during `nuke`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeCloseAttempt {
+    pub instrument: String,
+    pub action_id: String,
+    pub side: String,
+    pub requested_qty: Decimal,
+    pub filled_qty: Decimal,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Non-zero residual net position still open after `nuke` execution or conservative halt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeResidualPosition {
+    pub instrument: String,
+    pub side: String,
+    pub quantity: Decimal,
+    #[serde(default)]
+    pub unattributed: bool,
+}
+
+/// Explicit persisted execution scope for an emergency `nuke` task.
+///
+/// Stored unconditionally in `nuke_tasks.report_json` (without `#[serde(default)]`) so
+/// crash recovery never widens a corrupted or truncated single-instrument report to
+/// account-wide liquidation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NukeScope {
+    All,
+    Instrument { instrument: String },
+}
+
+/// Structured result returned by `nuke [--all] [--force-close-all]` and persisted in
+/// SQLite `nuke_tasks.report_json`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeReport {
+    pub task_id: String,
+    pub account_id: String,
+    pub state: NukeTaskState,
+    pub force_close_all: bool,
+    pub latched: bool,
+    pub owner_epoch: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_ms: Option<u64>,
+    pub scope: NukeScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributed_instruments: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributed_positions: std::collections::BTreeMap<String, Decimal>,
+    #[serde(default)]
+    pub frozen_participants: Vec<NukeParticipantSummary>,
+    #[serde(default)]
+    pub canceled_orders: Vec<NukeOrderSummary>,
+    #[serde(default)]
+    pub reconciled_fills: Vec<NukeReconciledFill>,
+    #[serde(default)]
+    pub close_attempts: Vec<NukeCloseAttempt>,
+    #[serde(default)]
+    pub external_orders_untouched: Vec<NukeOrderSummary>,
+    #[serde(default)]
+    pub residual_positions: Vec<NukeResidualPosition>,
+    #[serde(default)]
+    pub pending_intents: Vec<PendingOrder>,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+}
+
+/// Compact summary of the active or latest emergency nuke task exposed in `query status`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NukeStatusSummary {
+    pub task_id: String,
+    pub state: NukeTaskState,
+    pub force_close_all: bool,
+    pub latched: bool,
+    pub updated_at_ms: u64,
+    pub residual_position_count: usize,
+    pub external_order_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_reasons: Vec<String>,
+}
+
+impl NukeReport {
+    /// Builds a compact [`NukeStatusSummary`] for `RecoveryStatus` (`query status`).
+    #[must_use]
+    pub fn to_status_summary(&self, currently_latched: bool) -> NukeStatusSummary {
+        NukeStatusSummary {
+            task_id: self.task_id.clone(),
+            state: self.state,
+            force_close_all: self.force_close_all,
+            latched: currently_latched,
+            updated_at_ms: self.updated_at_ms,
+            residual_position_count: self.residual_positions.len(),
+            external_order_count: self.external_orders_untouched.len(),
+            failure_reasons: self.failure_reasons.clone(),
+        }
+    }
 }
 
 /// Account admission settings. Limits use each instrument's quote currency.
@@ -438,7 +663,7 @@ pub struct PendingOrders {
     pub orders: Vec<PendingOrder>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingOrder {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1090,6 +1315,7 @@ mod tests {
             execution_connected: true,
             last_error: None,
             db: Some(health.clone()),
+            nuke_task: None,
         });
         let status_json = serde_json::to_value(&status).unwrap();
         assert_eq!(status_json["kind"], "recovery_status");
@@ -1129,5 +1355,130 @@ mod tests {
             panic!("expected legacy RecoveryStatus");
         };
         assert_eq!(legacy_decoded.db, None);
+        assert_eq!(legacy_decoded.nuke_task, None);
+    }
+
+    #[test]
+    fn nuke_report_and_recovery_status_nuke_summary_round_trip() {
+        for state in [
+            NukeTaskState::Latched,
+            NukeTaskState::FreezingParticipants,
+            NukeTaskState::Canceling,
+            NukeTaskState::ReconcilingFills,
+            NukeTaskState::Reducing,
+            NukeTaskState::Verifying,
+            NukeTaskState::CompletedLatched,
+            NukeTaskState::HaltedForManualReview,
+        ] {
+            assert_eq!(NukeTaskState::parse(state.as_str()), Some(state));
+            assert_eq!(state.to_string().parse::<NukeTaskState>().unwrap(), state);
+            assert_eq!(state.is_in_progress(), !state.is_terminal());
+        }
+
+        let report = NukeReport {
+            task_id: "nuke-1700000000000-abcd1234".into(),
+            account_id: "HYPERLIQUID-001".into(),
+            state: NukeTaskState::HaltedForManualReview,
+            force_close_all: false,
+            latched: true,
+            owner_epoch: 2,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_500,
+            verified_at_ms: None,
+            scope: NukeScope::All,
+            instrument_scope: None,
+            attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
+            attributed_positions: std::collections::BTreeMap::from([(
+                "BTC-USD-PERP.HYPERLIQUID".into(),
+                "0.010".parse().unwrap(),
+            )]),
+            frozen_participants: vec![NukeParticipantSummary {
+                participant: "strategy_supervisor".into(),
+                frozen_count: 1,
+                canceled_pending_count: 0,
+                frozen_ids: vec!["run-1".into()],
+                errors: vec![],
+            }],
+            canceled_orders: vec![NukeOrderSummary {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                client_order_id: Some("VELO-LMT-1".into()),
+                venue_order_id: Some("90001".into()),
+                cloid: Some("0x01".into()),
+                side: "BUY".into(),
+                quantity: Decimal::new(1, 2),
+                filled_qty: Decimal::ZERO,
+                status: "CANCELED".into(),
+                message: None,
+            }],
+            reconciled_fills: vec![],
+            close_attempts: vec![],
+            external_orders_untouched: vec![NukeOrderSummary {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                client_order_id: Some("O-EXT-1".into()),
+                venue_order_id: Some("90002".into()),
+                cloid: None,
+                side: "SELL".into(),
+                quantity: Decimal::new(2, 2),
+                filled_qty: Decimal::ZERO,
+                status: "ACCEPTED".into(),
+                message: Some("External order left untouched in conservative mode".into()),
+            }],
+            residual_positions: vec![NukeResidualPosition {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                side: "LONG".into(),
+                quantity: Decimal::new(5, 3),
+                unattributed: true,
+            }],
+            pending_intents: vec![],
+            failure_reasons: vec!["External open order detected".into()],
+        };
+
+        let wire = serde_json::to_value(ExchangeResult::Nuke(report.clone())).unwrap();
+        assert_eq!(wire["kind"], "nuke");
+        assert_eq!(wire["data"]["state"], "halted_for_manual_review");
+        assert_eq!(wire["data"]["scope"]["kind"], "all");
+        let ExchangeResult::Nuke(decoded) = serde_json::from_value(wire.clone()).unwrap() else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(decoded, report);
+
+        // Missing mandatory `scope` field must fail deserialization (never defaulting to All).
+        let mut missing_scope = wire["data"].clone();
+        missing_scope.as_object_mut().unwrap().remove("scope");
+        assert!(
+            serde_json::from_value::<NukeReport>(missing_scope).is_err(),
+            "NukeReport missing `scope` must fail deserialization"
+        );
+
+        let scoped_report = NukeReport {
+            scope: NukeScope::Instrument {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+            },
+            instrument_scope: Some("BTC-USD-PERP.HYPERLIQUID".into()),
+            ..report.clone()
+        };
+        let scoped_wire = serde_json::to_value(&scoped_report).unwrap();
+        assert_eq!(scoped_wire["scope"]["kind"], "instrument");
+        assert_eq!(
+            scoped_wire["scope"]["instrument"],
+            "BTC-USD-PERP.HYPERLIQUID"
+        );
+        let decoded_scoped: NukeReport = serde_json::from_value(scoped_wire).unwrap();
+        assert_eq!(decoded_scoped, scoped_report);
+
+        let status = ExchangeResult::RecoveryStatus(RecoveryStatus {
+            nuke_task: Some(report.to_status_summary(true)),
+            ..RecoveryStatus::default()
+        });
+        let status_wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            status_wire["data"]["nuke_task"]["state"],
+            "halted_for_manual_review"
+        );
+        assert_eq!(status_wire["data"]["nuke_task"]["external_order_count"], 1);
+        assert_eq!(
+            status_wire["data"]["nuke_task"]["residual_position_count"],
+            1
+        );
     }
 }

@@ -56,8 +56,10 @@ pub struct VenueTwapParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VenueTwapStatus {
     Activated,
+    WaitingForTrigger,
     Finished,
     Terminated,
+    Stopped,
     Error,
     Unknown,
 }
@@ -128,6 +130,18 @@ pub struct VenuePositionSnapshot {
     pub positions: Vec<VenuePositionDetails>,
     pub covered_instruments: HashSet<InstrumentId>,
     pub failed_clearinghouses: Vec<String>,
+}
+
+/// Authoritative resting open order queried directly from the venue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VenueOpenOrder {
+    pub instrument_id: InstrumentId,
+    pub venue_order_id: String,
+    pub cloid: Option<String>,
+    pub side: OrderSide,
+    pub quantity: Decimal,
+    pub filled_qty: Decimal,
+    pub reduce_only: bool,
 }
 
 /// Venue-specific extension operations outside standard Nautilus `TradingCommand`s.
@@ -308,6 +322,30 @@ pub trait VenueExtension: Debug + Send + Sync {
         Err(VenueError::unsupported_on_venue(
             self.venue(),
             "query_all_position_snapshots",
+        ))
+    }
+
+    /// Queries authoritative resting open orders directly from the venue across all active dexes
+    /// represented by `instruments` (failing closed if any active dex query fails).
+    async fn query_open_orders(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<VenueOpenOrder>> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_open_orders",
+        ))
+    }
+
+    /// Cancels an uncached resting order directly on the venue by its venue order ID.
+    async fn cancel_venue_order(
+        &self,
+        _instrument: &InstrumentAny,
+        _venue_order_id: &str,
+    ) -> VenueResult<()> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "cancel_venue_order",
         ))
     }
 
