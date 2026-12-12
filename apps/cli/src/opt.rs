@@ -1177,21 +1177,50 @@ mod platform_cancel {
     }
 
     pub struct CancelGuard {
-        prev: Option<libc::sigaction>,
+        prev_sigint: Option<libc::sigaction>,
+        prev_sigchld: libc::sigaction,
     }
 
     impl CancelGuard {
         pub fn install() -> io::Result<Self> {
             OPT_CANCELLED.store(false, Ordering::SeqCst);
-            let mut prev = MaybeUninit::<libc::sigaction>::uninit();
-            // SAFETY: Querying current `SIGINT` disposition.
-            if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), prev.as_mut_ptr()) } != 0 {
+
+            // Establish explicit default `SIGCHLD` disposition (without `SA_NOCLDWAIT` or
+            // inherited `SIG_IGN`) before spawning any runners so the kernel never auto-reaps
+            // children before we observe exit via `waitid(..., WNOWAIT)` and release PGIDs.
+            // SAFETY: Zero-initializing `libc::sigaction` is valid across Unix targets.
+            let mut chld_action: libc::sigaction = unsafe { mem::zeroed() };
+            // SAFETY: `chld_action.sa_mask` points to valid `sigset_t` storage.
+            if unsafe { libc::sigemptyset(&mut chld_action.sa_mask) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: `sigaction` succeeded and initialized `prev`.
-            let prev = unsafe { prev.assume_init() };
-            if (prev.sa_flags & libc::SA_SIGINFO) == 0 && prev.sa_sigaction == libc::SIG_IGN {
-                return Ok(Self { prev: None });
+            chld_action.sa_flags = 0;
+            chld_action.sa_sigaction = libc::SIG_DFL;
+            let mut prev_sigchld = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: `chld_action` is fully initialized with `SIG_DFL`.
+            if unsafe { libc::sigaction(libc::SIGCHLD, &chld_action, prev_sigchld.as_mut_ptr()) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `sigaction` succeeded and initialized `prev_sigchld`.
+            let mut guard = Self {
+                prev_sigint: None,
+                prev_sigchld: unsafe { prev_sigchld.assume_init() },
+            };
+
+            let mut prev_sigint = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: Querying current `SIGINT` disposition.
+            if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), prev_sigint.as_mut_ptr()) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `sigaction` succeeded and initialized `prev_sigint`.
+            let prev_sigint = unsafe { prev_sigint.assume_init() };
+            if (prev_sigint.sa_flags & libc::SA_SIGINFO) == 0
+                && prev_sigint.sa_sigaction == libc::SIG_IGN
+            {
+                return Ok(guard);
             }
 
             // SAFETY: Zero-initializing `libc::sigaction` is valid across Unix targets.
@@ -1206,16 +1235,19 @@ mod platform_cancel {
             if unsafe { libc::sigaction(libc::SIGINT, &action, ptr::null_mut()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { prev: Some(prev) })
+            guard.prev_sigint = Some(prev_sigint);
+            Ok(guard)
         }
     }
 
     impl Drop for CancelGuard {
         fn drop(&mut self) {
-            if let Some(prev) = &self.prev {
-                // SAFETY: Restores the exact `sigaction` captured during `install`.
+            if let Some(prev) = &self.prev_sigint {
+                // SAFETY: Restores the exact `SIGINT` `sigaction` captured during `install`.
                 unsafe { libc::sigaction(libc::SIGINT, prev, ptr::null_mut()) };
             }
+            // SAFETY: Restores the exact `SIGCHLD` `sigaction` captured during `install`.
+            unsafe { libc::sigaction(libc::SIGCHLD, &self.prev_sigchld, ptr::null_mut()) };
             OPT_CANCELLED.store(false, Ordering::SeqCst);
         }
     }
@@ -1326,6 +1358,16 @@ mod platform_cancel {
                     }
                     Ok(false) => {}
                     Err(err) => {
+                        if err.raw_os_error() == Some(libc::ECHILD) {
+                            // `ECHILD` proves child ownership was lost; do NOT signal `-self.pgid`
+                            // because the process group may have emptied and been recycled.
+                            return (
+                                Err(format!(
+                                    "Lost child ownership waiting for velo-runner (ECHILD): {err}"
+                                )),
+                                false,
+                            );
+                        }
                         self.terminate_tree();
                         let _ = self.child.wait();
                         return (

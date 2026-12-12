@@ -1249,10 +1249,10 @@ mod windows_ctrl_c_descendant_pipe {
 #[cfg(unix)]
 mod unix_sigint_descendant_pipe {
     use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
+        fs, io, mem,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
         process::{Command, Stdio},
-        thread,
+        ptr, thread,
         time::{Duration, Instant},
     };
 
@@ -1622,5 +1622,104 @@ mod unix_sigint_descendant_pipe {
             0,
             "live early-EOF runner pid {runner_pid} survived SIGINT cancellation"
         );
+    }
+
+    #[test]
+    fn inherited_ignored_sigchld_completes_normal_trial_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let strat_file = temp.path().join("dummy.ts");
+        fs::write(&strat_file, "export default {};\n").unwrap();
+
+        let payload_file = temp.path().join("valid_runner_output.json");
+        let valid_json = serde_json::json!({
+            "status": "completed",
+            "summary": {
+                "start_time_ms": T0,
+                "end_time_ms": T0 + 10_000,
+                "frames": 10,
+                "initial_balance": "100.00000000 USDC",
+                "final_balance": "110.00000000 USDC",
+                "final_equity": "110.00000000 USDC",
+                "realized_pnl": "10",
+                "unrealized_pnl": "0",
+                "total_fees": "0",
+                "fill_count": 1,
+                "max_drawdown": "5",
+                "pending_unsubmitted_commands": 0
+            },
+            "strategies": [],
+            "return_stats": {
+                "bucket_ms": 1000,
+                "sample_count": 10,
+                "mean_return": 0.01,
+                "std_dev": 0.005,
+                "annualization_periods_per_year": 31536000.0,
+                "sharpe": 5.0,
+                "sharpe_unavailable_reason": null,
+                "peak_drawdown_pct": "5"
+            }
+        });
+        fs::write(&payload_file, serde_json::to_string(&valid_json).unwrap()).unwrap();
+
+        let wrapper = temp.path().join("ok_wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\ncat \"{}\"\nexit 0\n", payload_file.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let mut cmd = Command::new(velo_bin());
+        cmd.env("VELO_RUNNER", &wrapper).args([
+            "backtest",
+            "opt",
+            "--parquet",
+            fixture_parquet().to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &(T0 + 10_000).to_string(),
+            "--strategy",
+            strat_file.to_str().unwrap(),
+            "--param",
+            "bias=1",
+            "--jobs",
+            "1",
+            "--json",
+        ]);
+        // Start `velo backtest opt` with `SIGCHLD` explicitly ignored (which survives `exec` on
+        // Linux and causes kernel auto-reaping unless the optimizer resets `SIGCHLD` to `SIG_DFL`).
+        // SAFETY: `sigemptyset` and `sigaction` are async-signal-safe per POSIX `signal-safety(7)`.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut action: libc::sigaction = mem::zeroed();
+                if libc::sigemptyset(&mut action.sa_mask) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                action.sa_flags = 0;
+                action.sa_sigaction = libc::SIG_IGN;
+                if libc::sigaction(libc::SIGCHLD, &action, ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "expected exit 0 under inherited SIGCHLD=SIG_IGN: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["completed_trials"], 1);
+        assert_eq!(report["failed_trials"], 0);
+        assert_eq!(report["trials"][0]["status"], "completed");
+        assert_eq!(report["trials"][0]["train"]["frames"], 10);
+        assert_eq!(report["trials"][0]["train"]["net_pnl"], "10");
     }
 }
