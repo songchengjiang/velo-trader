@@ -765,67 +765,115 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             instrument_id,
                             reply,
                         } => {
-                            let open_before: Vec<ClientOrderId> = {
-                                let cache = engine.kernel().cache.borrow();
-                                cache
-                                    .orders_open(
-                                        None,
-                                        Some(&instrument_id),
-                                        Some(&strategy_id),
-                                        None,
-                                        None,
-                                    )
-                                    .into_iter()
-                                    .map(|o| o.client_order_id())
-                                    .collect()
-                            };
                             let mut res = Ok(0usize);
-                            if !open_before.is_empty() {
-                                if let Some(mut bridge) =
-                                    try_get_actor_unchecked::<VeloStrategyBridge>(
-                                        &strategy_id.inner(),
-                                    )
-                                {
-                                    if let Err(err) =
-                                        bridge.cancel_all_backtest_orders(instrument_id)
-                                    {
+                            if let Some(mut bridge) =
+                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                            {
+                                // Unconditionally freeze bridge & discard buffered next-frame
+                                // commands + risk reservations BEFORE checking open orders (even
+                                // when `open_before` is empty).
+                                bridge.freeze_and_discard_buffered_for_handover();
+
+                                let open_before: Vec<ClientOrderId> = {
+                                    let cache = engine.kernel().cache.borrow();
+                                    cache
+                                        .orders_open(
+                                            None,
+                                            Some(&instrument_id),
+                                            Some(&strategy_id),
+                                            None,
+                                            None,
+                                        )
+                                        .into_iter()
+                                        .map(|o| o.client_order_id())
+                                        .collect()
+                                };
+                                if !open_before.is_empty() {
+                                    let cancel_err =
+                                        bridge.cancel_backtest_orders(&open_before).err();
+                                    drop(bridge);
+                                    if let Some(err) = cancel_err {
                                         res = Err(CommandError::new(
                                             "handover_cancel_failed",
                                             err.to_string(),
                                         ));
                                     } else {
-                                        let still_open: Vec<String> = {
-                                            let cache = engine.kernel().cache.borrow();
-                                            cache
-                                                .orders_open(
-                                                    None,
-                                                    Some(&instrument_id),
-                                                    Some(&strategy_id),
-                                                    None,
-                                                    None,
-                                                )
-                                                .into_iter()
-                                                .map(|o| o.client_order_id().to_string())
-                                                .collect()
-                                        };
-                                        if still_open.is_empty() {
-                                            res = Ok(open_before.len());
-                                        } else {
-                                            res = Err(CommandError::new(
-                                                "handover_unresolved_orders",
-                                                format!(
-                                                    "Handover held: unresolved open orders remain: [{}]",
-                                                    still_open.join(", ")
-                                                ),
-                                            ));
+                                        if ran_any_chunk {
+                                            let ts_now =
+                                                engine.kernel().clock.borrow().timestamp_ns();
+                                            let alert_res = {
+                                                engine
+                                                    .kernel()
+                                                    .clock
+                                                    .borrow_mut()
+                                                    .set_time_alert_ns(
+                                                        "velo-handover-cancel-settle",
+                                                        ts_now,
+                                                        Some(nautilus_common::timer::TimeEventCallback::from(
+                                                            |_| {},
+                                                        )),
+                                                        Some(true),
+                                                    )
+                                            };
+                                            let settle_res = alert_res.and_then(|()| {
+                                                engine.run(Some(ts_now), Some(ts_now), None, true)
+                                            });
+                                            if let Err(err) = settle_res {
+                                                res = Err(CommandError::new(
+                                                    "handover_cancel_failed",
+                                                    format!(
+                                                        "Failed to settle replay cancellation: {err}"
+                                                    ),
+                                                ));
+                                            } else {
+                                                let live_snap = capture_snapshot(
+                                                    &engine,
+                                                    venue,
+                                                    &instrument,
+                                                    cfg.initial_balance,
+                                                    first_time_ms,
+                                                    last_time_ms,
+                                                    total_frames,
+                                                    max_drawdown.get(),
+                                                    &telemetries,
+                                                );
+                                                *snapshot.lock().unwrap() = live_snap;
+                                            }
+                                        }
+                                        if res.is_ok() {
+                                            let still_open: Vec<String> = {
+                                                let cache = engine.kernel().cache.borrow();
+                                                cache
+                                                    .orders_open(
+                                                        None,
+                                                        Some(&instrument_id),
+                                                        Some(&strategy_id),
+                                                        None,
+                                                        None,
+                                                    )
+                                                    .into_iter()
+                                                    .map(|o| o.client_order_id().to_string())
+                                                    .collect()
+                                            };
+                                            if still_open.is_empty() {
+                                                res = Ok(open_before.len());
+                                            } else {
+                                                res = Err(CommandError::new(
+                                                    "handover_unresolved_orders",
+                                                    format!(
+                                                        "Handover held: unresolved open orders remain: [{}]",
+                                                        still_open.join(", ")
+                                                    ),
+                                                ));
+                                            }
                                         }
                                     }
-                                } else {
-                                    res = Err(CommandError::new(
-                                        "strategy_not_found",
-                                        "Replay strategy bridge is not active",
-                                    ));
                                 }
+                            } else {
+                                res = Err(CommandError::new(
+                                    "strategy_not_found",
+                                    "Replay strategy bridge is not active",
+                                ));
                             }
                             let _ = reply.send(res);
                         }

@@ -344,6 +344,8 @@ pub enum BridgeMode {
         pending_command_rejections: Vec<BacktestCommandRejection>,
         /// Whether this strategy has faulted and should stop processing further frames.
         faulted: bool,
+        /// Whether this strategy has been frozen for handover (blocks Phase A flush & callbacks).
+        frozen: bool,
     },
 }
 
@@ -428,6 +430,7 @@ impl VeloStrategyBridge {
                 pending_exec_events: Vec::new(),
                 pending_command_rejections: Vec::new(),
                 faulted: false,
+                frozen: false,
             },
             risk_gate,
             intent_db: None,
@@ -653,7 +656,10 @@ impl VeloStrategyBridge {
     /// Phase A helper for `BridgeMode::Backtest`: flushes every command in `next_frame_buffer`
     /// whose `eligible_ts_ns <= current_ts_ns` against frame `k`'s newly applied order book.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
-        if matches!(&self.mode, BridgeMode::Backtest { faulted: true, .. }) {
+        if matches!(
+            &self.mode,
+            BridgeMode::Backtest { faulted: true, .. } | BridgeMode::Backtest { frozen: true, .. }
+        ) {
             return;
         }
         let mut due = Vec::new();
@@ -795,8 +801,13 @@ impl VeloStrategyBridge {
 
         let cache_rc = DataActorNative::cache_rc(self);
         let latency_ns = match &self.mode {
-            BridgeMode::Backtest { latency_ns, .. } => *latency_ns,
-            BridgeMode::Live { .. } => return,
+            BridgeMode::Backtest {
+                latency_ns,
+                faulted: false,
+                frozen: false,
+                ..
+            } => *latency_ns,
+            _ => return,
         };
         let eligible_ts_ns = frame_ts_ns.saturating_add(latency_ns);
 
@@ -873,6 +884,9 @@ impl VeloStrategyBridge {
                     _ => {}
                 }
             }
+            self.telemetry
+                .pending_unsubmitted_commands
+                .store(0, Ordering::Relaxed);
         }
     }
 
@@ -914,14 +928,31 @@ impl VeloStrategyBridge {
         }
     }
 
-    /// Drops buffered unsubmitted commands and submits `cancel_all_orders` for this strategy on
-    /// `instrument_id` during a replay handover.
-    pub fn cancel_all_backtest_orders(
-        &mut self,
-        instrument_id: InstrumentId,
-    ) -> anyhow::Result<()> {
+    /// Freezes this backtest/replay bridge for handover and unconditionally discards any buffered
+    /// unsubmitted commands (releasing their risk reservations) so no intervening frame between
+    /// freeze/cancel and detach can ever submit or fill a buffered source order.
+    pub fn freeze_and_discard_buffered_for_handover(&mut self) {
+        if let BridgeMode::Backtest {
+            handler,
+            pending_deltas,
+            frozen,
+            ..
+        } = &mut self.mode
+        {
+            *frozen = true;
+            *pending_deltas = None;
+            let _ = handler.take_startup_commands();
+        }
         self.release_buffered_backtest_reservations();
-        Strategy::cancel_all_orders(self, instrument_id, None, None, false, None)
+    }
+
+    /// Submits targeted per-order cancellations strictly for the given strategy-owned
+    /// `ClientOrderId`s during a replay handover (never account-wide `CancelAllOrders`).
+    pub fn cancel_backtest_orders(&mut self, order_ids: &[ClientOrderId]) -> anyhow::Result<()> {
+        for &cid in order_ids {
+            Strategy::cancel_order(self, cid, None, None)?;
+        }
+        Ok(())
     }
 
     /// Cleanly stops and detaches a mounted backtest/replay strategy during handover.
@@ -1026,8 +1057,10 @@ impl DataActor for VeloStrategyBridge {
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            BridgeMode::Backtest { faulted, .. } => {
-                if *faulted {
+            BridgeMode::Backtest {
+                faulted, frozen, ..
+            } => {
+                if *faulted || *frozen {
                     return Ok(());
                 }
                 // Phase A: flush prior-frame commands against frame k's newly applied book!
@@ -1059,8 +1092,10 @@ impl DataActor for VeloStrategyBridge {
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            BridgeMode::Backtest { faulted, .. } => {
-                if *faulted {
+            BridgeMode::Backtest {
+                faulted, frozen, ..
+            } => {
+                if *faulted || *frozen {
                     return Ok(());
                 }
                 let ts_ns = quote.ts_event.as_u64();
@@ -1085,9 +1120,10 @@ impl DataActor for VeloStrategyBridge {
                         pending_exec_events,
                         pending_command_rejections,
                         faulted,
+                        frozen,
                         ..
                     } => {
-                        if *faulted {
+                        if *faulted || *frozen {
                             return Ok(());
                         }
                         let deltas_for_ts = pending_deltas.take().filter(|_| wants_deltas);
@@ -1142,9 +1178,10 @@ impl DataActor for VeloStrategyBridge {
                         pending_exec_events,
                         pending_command_rejections,
                         faulted,
+                        frozen,
                         ..
                     } => {
-                        if *faulted {
+                        if *faulted || *frozen {
                             return Ok(());
                         }
                         let exec_events = std::mem::take(pending_exec_events);
@@ -1192,9 +1229,10 @@ impl DataActor for VeloStrategyBridge {
                         pending_exec_events,
                         pending_command_rejections,
                         faulted,
+                        frozen,
                         ..
                     } => {
-                        if *faulted {
+                        if *faulted || *frozen {
                             return Ok(());
                         }
                         let exec_events = std::mem::take(pending_exec_events);

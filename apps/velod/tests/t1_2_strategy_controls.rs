@@ -15,15 +15,28 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use parquet::arrow::ArrowWriter;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use velo_command::{
-    ipc::{Endpoint, connect, read_frame, write_frame},
-    protocol::{ControlRequest, Environment, ExchangeResult, IpcRequest, Reply, Request},
+    dsl::compile,
+    ipc::{Endpoint, LocalListener, connect, read_frame, write_frame},
+    protocol::{
+        CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult, IpcRequest,
+        ReplayState, Reply, Request, StrategyCommandExecution,
+    },
     strategy::{StrategyState, StrategyStatus},
 };
 
@@ -44,6 +57,60 @@ fn velo_runner_bin() -> PathBuf {
         "velo-runner binary not found next to velod at {}",
         candidate.display()
     );
+}
+
+fn velo_cli_bin() -> PathBuf {
+    let velod = velod_bin();
+    let candidate = velod.with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+    if candidate.is_file() {
+        return candidate;
+    }
+    panic!(
+        "velo binary not found next to velod at {}",
+        candidate.display()
+    );
+}
+
+fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
+    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        rows.len() * 2,
+    )));
+    for &(_, bid, ask) in rows {
+        for px in [bid, ask] {
+            let sides = levels.values();
+            let level = sides.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(px);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("2.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
 }
 
 struct RunningVelod {
@@ -1146,4 +1213,442 @@ export default VeloStrategy({ on_quote() {} });
     assert_eq!(all_runs[0].run_id, successes[0].to_run_id);
 
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_replay_handover_cancels_only_source_orders_preserving_peer_resting_orders() {
+    let workdir = tempfile::tempdir().unwrap();
+    let parquet = workdir.path().join("replay_peer.parquet");
+    // 10 frames spaced 1000ms apart at speed 1: Frame 0 submits resting orders into
+    // next_frame_buffer; Frame 1 (at +1s) accepts them on SimulatedExchange; Frames 2..9 keep
+    // replay active while handover cancels ONLY `src_owner`'s resting order.
+    write_l2_parquet(
+        &parquet,
+        &[
+            (1000, "50000.0", "50001.0"),
+            (2000, "50000.0", "50001.0"),
+            (3000, "50000.0", "50001.0"),
+            (4000, "50000.0", "50001.0"),
+            (5000, "50000.0", "50001.0"),
+            (6000, "50000.0", "50001.0"),
+            (7000, "50000.0", "50001.0"),
+            (8000, "50000.0", "50001.0"),
+            (9000, "50000.0", "50001.0"),
+            (10000, "50000.0", "50001.0"),
+        ],
+    );
+
+    write_strategy(
+        workdir.path(),
+        "src_owner",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let sent = false;
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (!sent) {
+      sent = true;
+      ctx.trade.limit({ side: "BUY", amount: "0.01", price: "49000.0", tif: "gtc" });
+    }
+  },
+});
+"#,
+    );
+    write_strategy(
+        workdir.path(),
+        "peer_owner",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let sent = false;
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (!sent) {
+      sent = true;
+      ctx.trade.limit({ side: "BUY", amount: "0.02", price: "48500.0", tif: "gtc" });
+    }
+  },
+});
+"#,
+    );
+    write_strategy(
+        workdir.path(),
+        "dst_owner",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+    );
+
+    let daemon = RunningVelod::spawn(Environment::Replay, workdir.path(), &[]);
+    let ExchangeResult::StrategyRuns(src_started) =
+        daemon.send_ok("strat start src_owner for btc").await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let src_run = src_started[0].run_id.clone();
+
+    let ExchangeResult::StrategyRuns(peer_started) =
+        daemon.send_ok("strat start peer_owner for btc").await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let peer_run = peer_started[0].run_id.clone();
+
+    daemon
+        .send_ok(&format!(
+            "replay input \"{}\" from 1000 to 10001 speed 1",
+            parquet.display()
+        ))
+        .await;
+    daemon.send_ok("replay start").await;
+
+    // Wait until BOTH owners have accepted resting orders in the active replay.
+    let deadline = Instant::now() + WAIT;
+    let initial_orders = loop {
+        let ExchangeResult::Orders(orders) = daemon.send_ok("query orders for btc").await else {
+            panic!("expected Orders");
+        };
+        if orders.len() == 2 {
+            break orders;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for both resting orders; saw {orders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(initial_orders.len(), 2);
+
+    // Pause replay before handover so the engine processes the targeted cancellation cleanly
+    // without advancing frames, proving settlement happens synchronously on handover!
+    daemon.send_ok("replay pause").await;
+
+    let ExchangeResult::StrategyHandover(ho) = daemon
+        .send_ok(&format!("handover {src_run} to dst_owner"))
+        .await
+    else {
+        panic!("expected StrategyHandover");
+    };
+    assert_eq!(ho.canceled_orders, 1);
+    assert_eq!((ho.old_run_epoch, ho.new_run_epoch), (1, 2));
+
+    // Critical Fix 2 invariant: ONLY `src_owner`'s 0.01 @ 49000 order was canceled;
+    // `peer_owner`'s 0.02 @ 48500 resting order MUST remain untouched and open!
+    let ExchangeResult::Orders(remaining) = daemon.send_ok("query orders for btc").await else {
+        panic!("expected Orders");
+    };
+    assert_eq!(
+        remaining.len(),
+        1,
+        "peer resting order must remain open while source order is canceled: {remaining:?}"
+    );
+    assert_eq!(remaining[0].quantity.to_string(), "0.02000");
+
+    // Confirm peer strategy is still running alongside new target strategy.
+    let ExchangeResult::StrategyRuns(runs) = daemon.send_ok("strat status").await else {
+        panic!("expected StrategyRuns");
+    };
+    assert!(
+        runs.iter()
+            .any(|r| r.run_id == peer_run && r.state == StrategyState::Running)
+    );
+    assert!(
+        runs.iter()
+            .any(|r| r.run_id == ho.to_run_id && r.state == StrategyState::Running)
+    );
+
+    daemon.send_ok("replay stop").await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_replay_handover_freezes_and_discards_buffered_order_with_zero_open_orders() {
+    let workdir = tempfile::tempdir().unwrap();
+    let parquet = workdir.path().join("replay_buffered.parquet");
+    // Frame 0 at t=1000 buffers a market buy into `next_frame_buffer` (0 open orders yet!).
+    // Frame 1 is at t=3500 (+2.5s wall clock at speed 1) giving plenty of time to run handover
+    // right after Frame 0 while `open_before` is empty and the market buy is buffered.
+    write_l2_parquet(
+        &parquet,
+        &[
+            (1000, "50000.0", "50001.0"),
+            (3500, "50000.0", "50001.0"),
+            (4000, "50000.0", "50001.0"),
+            (4500, "50000.0", "50001.0"),
+        ],
+    );
+
+    write_strategy(
+        workdir.path(),
+        "buffered_src",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let sent = false;
+export default VeloStrategy({
+  on_quote(ctx) {
+    if (!sent) {
+      sent = true;
+      ctx.trade.market({ side: "BUY", amount: "0.01" });
+    }
+  },
+});
+"#,
+    );
+    write_strategy(
+        workdir.path(),
+        "quiet_dst",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+    );
+
+    let daemon = RunningVelod::spawn(Environment::Replay, workdir.path(), &[]);
+    let ExchangeResult::StrategyRuns(started) =
+        daemon.send_ok("strat start buffered_src for btc").await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let src_run = started[0].run_id.clone();
+
+    daemon
+        .send_ok(&format!(
+            "replay input \"{}\" from 1000 to 4501 speed 1",
+            parquet.display()
+        ))
+        .await;
+    daemon.send_ok("replay start").await;
+
+    // Wait for Frame 0 (frames == 1) and immediately pause before Frame 1 can flush the buffer.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let ExchangeResult::ReplayStatus(st) = daemon.send_ok("replay status").await else {
+            panic!("expected ReplayStatus");
+        };
+        if st.frames >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Frame 0");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    daemon.send_ok("replay pause").await;
+
+    // Verify `open_before` is completely empty (the market order is buffered in `next_frame_buffer`).
+    let ExchangeResult::Orders(open_before) = daemon.send_ok("query orders for btc").await else {
+        panic!("expected Orders");
+    };
+    assert!(
+        open_before.is_empty(),
+        "order must still be buffered, not open yet: {open_before:?}"
+    );
+
+    // Run handover while `open_before` is empty -> Fix 3 MUST freeze & discard the buffered order!
+    let ExchangeResult::StrategyHandover(ho) = daemon
+        .send_ok(&format!("handover {src_run} to quiet_dst"))
+        .await
+    else {
+        panic!("expected StrategyHandover");
+    };
+    assert_eq!(ho.canceled_orders, 0);
+
+    // Resume replay and let Frames 1..3 run to completion.
+    daemon.send_ok("replay resume").await;
+    let finish_deadline = Instant::now() + WAIT;
+    loop {
+        let ExchangeResult::ReplayStatus(st) = daemon.send_ok("replay status").await else {
+            panic!("expected ReplayStatus");
+        };
+        if st.state == ReplayState::Completed {
+            break;
+        }
+        assert!(
+            Instant::now() < finish_deadline,
+            "replay did not complete: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Critical Fix 3 invariant: ZERO orders, ZERO fills, ZERO positions from the discarded buffered order!
+    let ExchangeResult::OrderHistory(history) = daemon.send_ok("query history for btc").await
+    else {
+        panic!("expected OrderHistory");
+    };
+    assert!(
+        history.is_empty(),
+        "buffered source order must never submit after handover: {history:?}"
+    );
+    let ExchangeResult::Fills(fills) = daemon.send_ok("query fills for btc").await else {
+        panic!("expected Fills");
+    };
+    assert!(
+        fills.is_empty(),
+        "buffered source order must never fill after handover: {fills:?}"
+    );
+    let ExchangeResult::Positions(positions) = daemon.send_ok("query positions for btc").await
+    else {
+        panic!("expected Positions");
+    };
+    assert!(
+        positions.is_empty(),
+        "buffered source order must leave zero position: {positions:?}"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handover_target_on_start_throw_reports_error_and_source_disposition() {
+    let workdir = tempfile::tempdir().unwrap();
+    write_strategy(
+        workdir.path(),
+        "healthy_src",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+    );
+    // Passes `Ready` handshake (valid module, valid schema), then throws synchronously in `on_start`.
+    write_strategy(
+        workdir.path(),
+        "throws_in_on_start",
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  on_start() {
+    throw new Error("on_start exploded deterministically");
+  },
+  on_quote() {},
+});
+"#,
+    );
+
+    let daemon = RunningVelod::spawn(Environment::Paper, workdir.path(), &[]);
+    let ExchangeResult::StrategyRuns(started) =
+        daemon.send_ok("strat start healthy_src for btc").await
+    else {
+        panic!("expected StrategyRuns");
+    };
+    let src_run = started[0].run_id.clone();
+    daemon
+        .wait_strategy(&src_run, |s| s.state == StrategyState::Running)
+        .await;
+
+    // Fix 5 invariant: handover MUST return an error (NEVER false success!) reporting BOTH
+    // the target's `on_start` fault AND that source `src_run` was cleanly stopped!
+    let (code, msg) = daemon
+        .send_err(&format!("handover {src_run} to throws_in_on_start"))
+        .await;
+    assert_eq!(code, "handover_target_start_failed", "{msg}");
+    assert!(
+        msg.contains(&src_run) && msg.contains("cleanly stopped"),
+        "error must report source disposition: {msg}"
+    );
+    assert!(
+        msg.contains("throws_in_on_start") && msg.contains("on_start exploded deterministically"),
+        "error must report target startup fault: {msg}"
+    );
+
+    let ExchangeResult::StrategyRuns(runs) = daemon.send_ok("strat status").await else {
+        panic!("expected StrategyRuns");
+    };
+    assert!(
+        !runs
+            .iter()
+            .any(|r| r.run_id == src_run && r.state == StrategyState::Running),
+        "source must not remain running: {runs:?}"
+    );
+    assert!(
+        runs.iter()
+            .any(|r| r.name == "throws_in_on_start" && r.state == StrategyState::Faulted),
+        "target must be recorded as Faulted: {runs:?}"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paper_cli_shorthand_waits_past_5s_without_premature_timeout() {
+    let seq = NEXT_NS.fetch_add(1, Ordering::Relaxed);
+    let namespace = format!("t12-slow-shorthand-{}-{seq}", std::process::id());
+    let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
+    let mut listener = LocalListener::bind(&endpoint).unwrap();
+    let aliases_file = std::env::temp_dir().join(format!("{namespace}-aliases.json"));
+
+    let server = tokio::spawn(async move {
+        loop {
+            let mut conn = listener.accept().await.unwrap();
+            let req: IpcRequest = read_frame(&mut conn).await.unwrap().expect("request");
+            match req {
+                IpcRequest::Control(_) => {
+                    let info = DaemonInfo {
+                        pid: std::process::id(),
+                        environment: Environment::Paper,
+                        execute_enabled: false,
+                        offline: true,
+                        book_feed: "l2Book".into(),
+                        log_path: None,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        max_order_submit_rate: None,
+                        max_order_modify_rate: None,
+                        ws_action_inflight: None,
+                    };
+                    write_frame(&mut conn, &Reply::DaemonInfo { info })
+                        .await
+                        .unwrap();
+                }
+                IpcRequest::Command(cmd_req) => {
+                    assert_eq!(cmd_req.expression, "slow_custom_cmd tag=ok");
+                    // Sleep 5.5s (> 5s PAPER_COMMAND_TIMEOUT, < 20s EXCHANGE_COMMAND_TIMEOUT).
+                    tokio::time::sleep(Duration::from_millis(5500)).await;
+                    let compiled = compile(&cmd_req.expression).unwrap();
+                    let reply = Reply::CommandResult {
+                        simulated: true,
+                        result: CommandResult {
+                            command: compiled,
+                            limit: None,
+                            quote: None,
+                            market_estimate: None,
+                            exchange: Some(ExchangeResult::StrategyCommandResult(
+                                StrategyCommandExecution {
+                                    run_id: "run-slow-1".into(),
+                                    version: "v1".into(),
+                                    command: "slow_custom_cmd".into(),
+                                    data: json!({"completed_after_5s": true}),
+                                    logs: Vec::new(),
+                                },
+                            )),
+                        },
+                    };
+                    write_frame(&mut conn, &reply).await.unwrap();
+                    break;
+                }
+            }
+        }
+    });
+
+    let cli = velo_cli_bin();
+    let ns_clone = namespace.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(cli)
+            .env("VELO_IPC_NAMESPACE", &ns_clone)
+            .env("VELO_ALIASES_FILE", &aliases_file)
+            .args(["--environment", "paper", "slow_custom_cmd tag=ok"])
+            .output()
+            .expect("run velo cli")
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "paper shorthand custom command timed out prematurely!\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("completed_after_5s"),
+        "expected command result in stdout, got:\nstdout={stdout}\nstderr={stderr}"
+    );
 }

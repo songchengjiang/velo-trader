@@ -752,6 +752,18 @@ impl VeloStrategySupervisor {
         explicit_instrument: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyHandoverResult, CommandError> {
+        self.handover_with_host_bin(from, to, explicit_instrument, workdir, None)
+            .await
+    }
+
+    async fn handover_with_host_bin(
+        &self,
+        from: &str,
+        to: &str,
+        explicit_instrument: Option<&str>,
+        workdir: Option<&Path>,
+        host_bin_override: Option<PathBuf>,
+    ) -> Result<StrategyHandoverResult, CommandError> {
         // Step 1: Resolve source strategy uniquely and guard against concurrent handovers.
         let (
             from_run_id,
@@ -861,9 +873,14 @@ impl VeloStrategySupervisor {
         .await
         .map_err(|failure| error("strategy_load_failed", failure.to_string()))??;
 
-        let daemon = env::current_exe()
-            .map_err(|failure| error("strategy_host_unavailable", failure.to_string()))?;
-        let host_bin = strategy_host_executable(&daemon)?;
+        let host_bin = match host_bin_override {
+            Some(path) => path,
+            None => {
+                let daemon = env::current_exe()
+                    .map_err(|failure| error("strategy_host_unavailable", failure.to_string()))?;
+                strategy_host_executable(&daemon)?
+            }
+        };
 
         // Pre-validate target by spawning its host and completing `WireReply::Ready` handshake
         // (validates TypeScript syntax, SDK imports, params schema, custom commands, indicators)
@@ -894,9 +911,27 @@ impl VeloStrategySupervisor {
             }
         }
 
-        // Step 3: Freeze source strategy & advance monotonic run_epoch immediately on the epoch gate
-        // so any concurrent in-flight trade intent from `old_run_epoch` is deterministically rejected
-        // with `stale_run_epoch` even before `FreezeForHandover` is dequeued.
+        // Step 3: Reserve control-queue capacity FIRST so advancing `instrument_epochs`,
+        // updating `from_epoch_gate`, and enqueuing `FreezeForHandover` are indivisible.
+        // If the bounded control queue is full or closed, abort cleanly with source untouched.
+        let freeze_permit = match from_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                kill_child(&mut pre_handshake.child).await;
+                return Err(error(
+                    "strategy_control_unavailable",
+                    "Source strategy control queue is full; handover aborted with source left untouched",
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                kill_child(&mut pre_handshake.child).await;
+                return Err(error(
+                    "strategy_control_unavailable",
+                    "Source strategy stopped before handover freeze could complete",
+                ));
+            }
+        };
+
         let new_run_epoch = {
             let mut runs = self.runs.lock().await;
             let next = runs.advance_epoch(target_instrument_id, old_run_epoch);
@@ -907,19 +942,13 @@ impl VeloStrategySupervisor {
             next
         };
 
+        let (reply, completion) = oneshot::channel();
+        freeze_permit.send(Control::FreezeForHandover {
+            new_epoch: new_run_epoch,
+            reply,
+        });
+
         let freeze_res: Result<Result<StrategyStatus, CommandError>, CommandError> = async {
-            let (reply, completion) = oneshot::channel();
-            from_tx
-                .try_send(Control::FreezeForHandover {
-                    new_epoch: new_run_epoch,
-                    reply,
-                })
-                .map_err(|_| {
-                    error(
-                        "strategy_control_unavailable",
-                        "Source strategy stopped before handover freeze could complete",
-                    )
-                })?;
             timeout(CONTROL_TIMEOUT, completion)
                 .await
                 .map_err(|_| {
@@ -978,8 +1007,9 @@ impl VeloStrategySupervisor {
 
         // Step 5b: Start target strategy with the incremented `new_run_epoch` using the staged source.
         // For Replay mode, spawn fresh on the replay OS thread (so its tokio runtime owns the sockets)
-        // and clean up the pre-validation child; for Live/Paper/OfflineFixture, reuse `pre_handshake` directly!
-        let to_status = match &self.backend {
+        // and clean up the pre-validation child; for Live/Paper/OfflineFixture, reuse `pre_handshake`
+        // and await confirmed `StrategyState::Running` (post `on_start` + attach) before reporting success.
+        let start_res = match &self.backend {
             SupervisorBackend::Backtest { .. } => {
                 kill_child(&mut pre_handshake.child).await;
                 self.start_staged(
@@ -994,7 +1024,7 @@ impl VeloStrategySupervisor {
                     None,
                     new_run_epoch,
                 )
-                .await?
+                .await
             }
             SupervisorBackend::Live { .. } | SupervisorBackend::OfflinePaperFixture => {
                 self.start_staged(
@@ -1009,13 +1039,85 @@ impl VeloStrategySupervisor {
                     Some(pre_handshake),
                     new_run_epoch,
                 )
-                .await?
+                .await
             }
             SupervisorBackend::OfflineUnavailable(_) => {
                 kill_child(&mut pre_handshake.child).await;
                 unreachable!("rejected above")
             }
         };
+        let to_status = match start_res {
+            Ok(status) => status,
+            Err(err) => {
+                return Err(error(
+                    "handover_target_start_failed",
+                    format!(
+                        "Source strategy {from_run_id} was cleanly stopped (canceled_orders={canceled_orders}, zero open orders), but target strategy {to_name} failed to start: {}",
+                        err.message
+                    ),
+                ));
+            }
+        };
+
+        if to_status.state == StrategyState::Starting {
+            let mut status_rx = {
+                let runs = self.runs.lock().await;
+                runs.entries
+                    .iter()
+                    .find(|run| run.status.borrow().run_id == to_status.run_id)
+                    .map(|run| run.status.clone())
+            };
+            let confirmed = if let Some(rx) = status_rx.as_mut() {
+                let deadline = Instant::now() + CONTROL_TIMEOUT;
+                loop {
+                    let snap = rx.borrow_and_update().clone();
+                    if snap.state != StrategyState::Starting {
+                        break Ok(snap);
+                    }
+                    match timeout_at(deadline, rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => break Ok(rx.borrow().clone()),
+                        Err(_) => {
+                            break Err(format!(
+                                "timed out waiting for target strategy {} to finish startup",
+                                to_status.run_id
+                            ));
+                        }
+                    }
+                }
+            } else {
+                Err(format!(
+                    "target strategy {} exited before startup confirmation",
+                    to_status.run_id
+                ))
+            };
+            match confirmed {
+                Ok(snap) if snap.state == StrategyState::Running => {}
+                Ok(snap) => {
+                    let detail = snap
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("target strategy did not reach running state");
+                    return Err(error(
+                        "handover_target_start_failed",
+                        format!(
+                            "Source strategy {from_run_id} was cleanly stopped (canceled_orders={canceled_orders}, zero open orders), but target strategy {to_name} (run_id={}) failed during startup (state={}): {detail}",
+                            to_status.run_id,
+                            snap.state.as_str()
+                        ),
+                    ));
+                }
+                Err(timeout_msg) => {
+                    return Err(error(
+                        "handover_target_start_failed",
+                        format!(
+                            "Source strategy {from_run_id} was cleanly stopped (canceled_orders={canceled_orders}, zero open orders), but target strategy {to_name} (run_id={}) failed during startup: {timeout_msg}",
+                            to_status.run_id
+                        ),
+                    ));
+                }
+            }
+        }
 
         Ok(StrategyHandoverResult {
             from_run_id,
@@ -5593,5 +5695,117 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, "stale_run_epoch");
         });
+    }
+
+    #[test]
+    fn handover_full_control_queue_leaves_source_running_with_original_epoch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let workdir = tempfile::tempdir().unwrap();
+            let strat_dir = workdir.path().join("strategies");
+            std::fs::create_dir_all(&strat_dir).unwrap();
+            std::fs::create_dir_all(workdir.path().join("indicators")).unwrap();
+            std::fs::write(
+                strat_dir.join("target_ok.ts"),
+                r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+            )
+            .unwrap();
+
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
+            let inst = nautilus_model::instruments::InstrumentAny::CryptoPerpetual(
+                crate::command::instrument().unwrap(),
+            );
+            let inst_id = inst.id();
+            let run_id = "test-saturated-source".to_owned();
+            let epoch_gate = Arc::new(AtomicU64::new(1));
+            let initial = StrategyStatus {
+                name: "source_ok".into(),
+                instrument_id: Some(inst_id),
+                run_id: run_id.clone(),
+                version: "v1".into(),
+                state: StrategyState::Running,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 0,
+                candle_interval: None,
+                recent_logs: Vec::new(),
+                last_error: None,
+                param_version: 1,
+                params: BTreeMap::new(),
+                param_schema: BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 1,
+            };
+            let (status_tx, status_rx) = watch::channel(initial);
+            // Bounded channel of size 1, pre-filled so `try_reserve()` fails with `Full`.
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+            let (dummy_reply, _dummy_rx) = oneshot::channel();
+            cmd_tx
+                .try_send(Control::Lifecycle {
+                    action: ControlAction::Pause,
+                    reply: dummy_reply,
+                })
+                .unwrap();
+
+            {
+                let mut runs = supervisor.runs.lock().await;
+                runs.entries.push_front(ManagedRun {
+                    started: 1,
+                    candle_interval: None,
+                    workdir: Some(workdir.path().to_path_buf()),
+                    epoch_gate: Arc::clone(&epoch_gate),
+                    status: status_rx,
+                    commands: cmd_tx,
+                    shutdown: None,
+                    supervisor: None,
+                });
+            }
+
+            let exe = env::current_exe().unwrap();
+            let runner_name = format!("velo-runner{}", env::consts::EXE_SUFFIX);
+            let runner_bin = exe
+                .ancestors()
+                .find_map(|dir| {
+                    let candidate = dir.join(&runner_name);
+                    candidate.is_file().then_some(candidate)
+                })
+                .expect("built velo-runner binary in target directory");
+
+            let err = supervisor
+                .handover_with_host_bin(
+                    &run_id,
+                    "target_ok",
+                    None,
+                    Some(workdir.path()),
+                    Some(runner_bin),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "strategy_control_unavailable", "{}", err.message);
+            assert!(
+                err.message.contains("control queue is full"),
+                "{}",
+                err.message
+            );
+
+            // Critical Fix 4 invariants: epoch gate and instrument epoch are UNTOUCHED,
+            // source remains Running, and trades carrying epoch 1 still pass `check_run_epoch`!
+            assert_eq!(epoch_gate.load(Ordering::Acquire), 1);
+            assert_eq!(supervisor.runs.lock().await.current_epoch(inst_id), 1);
+            assert_eq!(status_tx.borrow().state, StrategyState::Running);
+            assert!(check_run_epoch(1, &epoch_gate).is_ok());
+
+            // Draining the saturated control message leaves no leaked handover state.
+            assert!(cmd_rx.try_recv().is_ok());
+            assert!(supervisor.runs.lock().await.active_handovers.is_empty());
+        }));
     }
 }

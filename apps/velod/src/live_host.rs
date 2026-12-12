@@ -136,6 +136,8 @@ pub struct LiveNodeContext {
     /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
+    /// Active accepted native TWAPs submitted by strategies (`(strategy_id, twap_id) -> instrument_id`).
+    strategy_native_twaps: Rc<RefCell<HashMap<(StrategyId, u64), InstrumentId>>>,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -332,6 +334,7 @@ impl LiveNodeHost {
             market_gate: registration.market_gate,
             live_execution_enabled: live_options.connect_execution,
             paper_manual_quotes: false,
+            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -519,6 +522,7 @@ impl LiveNodeHost {
             market_gate,
             live_execution_enabled: false,
             paper_manual_quotes: true,
+            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -1856,9 +1860,15 @@ impl LiveNodeContext {
                 }
             }
             Action::NativeTwap { .. } | Action::CancelTwap { .. } => {
-                return self
+                let res = self
                     .execute_manual_command(command, Some(instrument.raw_symbol().as_str()))
-                    .await;
+                    .await?;
+                if let Some(ExchangeResult::TwapPlaced(placed)) = &res.exchange {
+                    self.strategy_native_twaps
+                        .borrow_mut()
+                        .insert((strategy_id, placed.twap_id), placed.instrument);
+                }
+                return Ok(res);
             }
             _ => {}
         }
@@ -2636,6 +2646,84 @@ impl LiveNodeContext {
                 let cid = order.client_order_id().to_string();
                 if !unresolved.contains(&cid) {
                     unresolved.push(cid);
+                }
+            }
+        }
+
+        // Cancel and verify terminal status for any accepted native TWAPs owned by `strategy_id`.
+        // Handover MUST hold whenever an active strategy native TWAP cannot be proven terminal.
+        let tracked_twaps: Vec<(u64, InstrumentId)> = self
+            .strategy_native_twaps
+            .borrow()
+            .iter()
+            .filter_map(|((sid, twap_id), inst_id)| {
+                (*sid == strategy_id).then_some((*twap_id, *inst_id))
+            })
+            .collect();
+        for (twap_id, twap_inst_id) in tracked_twaps {
+            let twap_label = format!("TWAP-{twap_id}");
+            let inst = self.cache.borrow().instrument(&twap_inst_id).cloned();
+            let ext = self.extensions.get(&twap_inst_id.venue).cloned();
+            let (Some(inst), Some(ext)) = (inst, ext) else {
+                if !unresolved.contains(&twap_label) {
+                    unresolved.push(twap_label);
+                }
+                continue;
+            };
+            let is_terminal = |rows: &[velo_venues::VenueTwapHistoryEntry]| {
+                rows.iter().any(|entry| {
+                    entry.twap_id == Some(twap_id)
+                        && matches!(
+                            entry.status,
+                            velo_venues::VenueTwapStatus::Finished
+                                | velo_venues::VenueTwapStatus::Terminated
+                                | velo_venues::VenueTwapStatus::Error
+                        )
+                })
+            };
+            if let Ok(Ok(rows)) =
+                timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(&inst, None)).await
+            {
+                self.risk_gate.apply_native_twap_history_statuses(&rows);
+                if is_terminal(&rows) {
+                    self.strategy_native_twaps
+                        .borrow_mut()
+                        .remove(&(strategy_id, twap_id));
+                    continue;
+                }
+            }
+            if reject_paper_cancel {
+                if !unresolved.contains(&twap_label) {
+                    unresolved.push(twap_label);
+                }
+                continue;
+            }
+            match timeout(VENUE_QUERY_TIMEOUT, ext.cancel_native_twap(&inst, twap_id)).await {
+                Ok(Ok(())) => {
+                    self.risk_gate.mark_native_twap_cancel_requested(twap_id);
+                    match timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(&inst, None)).await {
+                        Ok(Ok(rows)) => {
+                            self.risk_gate.apply_native_twap_history_statuses(&rows);
+                            if is_terminal(&rows) {
+                                self.strategy_native_twaps
+                                    .borrow_mut()
+                                    .remove(&(strategy_id, twap_id));
+                                canceled_count += 1;
+                            } else if !unresolved.contains(&twap_label) {
+                                unresolved.push(twap_label);
+                            }
+                        }
+                        _ => {
+                            if !unresolved.contains(&twap_label) {
+                                unresolved.push(twap_label);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if !unresolved.contains(&twap_label) {
+                        unresolved.push(twap_label);
+                    }
                 }
             }
         }
@@ -3533,7 +3621,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("intents.sqlite");
         let account_id = AccountId::from("HYPERLIQUID-001");
-        let mut db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
         let inst_btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let inst_eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
         let strat_a = StrategyId::from("VELO-STRAT-A");
@@ -3627,5 +3715,167 @@ mod tests {
             unresolved_b.contains(&cid_a.to_string()),
             "cache-absent intent on target instrument must fail closed: {unresolved_b:?}"
         );
+    }
+
+    #[test]
+    fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cache() {
+        use std::sync::Mutex as StdMutex;
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueError, VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry,
+            VenueTwapParams, VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct MockTwapExtension {
+            venue: Venue,
+            allow_cancel: AtomicBool,
+            status: StdMutex<VenueTwapStatus>,
+            canceled_ids: StdMutex<Vec<u64>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for MockTwapExtension {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                *self.status.lock().unwrap() = VenueTwapStatus::Activated;
+                Ok(4242)
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                twap_id: u64,
+            ) -> VenueResult<()> {
+                if !self.allow_cancel.load(Ordering::Acquire) {
+                    return Err(VenueError::rejected(
+                        "cancel_failed",
+                        "simulated venue cancel failure",
+                    ));
+                }
+                self.canceled_ids.lock().unwrap().push(twap_id);
+                *self.status.lock().unwrap() = VenueTwapStatus::Terminated;
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                Ok(vec![VenueTwapHistoryEntry {
+                    twap_id: Some(4242),
+                    instrument_id: instrument.id(),
+                    side: OrderSide::Buy,
+                    quantity: Quantity::from("0.01"),
+                    executed_qty: Quantity::from("0"),
+                    executed_notional: Decimal::ZERO,
+                    minutes: 10,
+                    reduce_only: false,
+                    randomize: false,
+                    status: *self.status.lock().unwrap(),
+                    ts_created: UnixNanos::from(1),
+                    ts_event: UnixNanos::from(2),
+                }])
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-HO"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("twap_handover.sqlite");
+            let account_id = host.ctx.account_id;
+            let mock_ext = Arc::new(MockTwapExtension {
+                venue,
+                allow_cancel: AtomicBool::new(false),
+                status: StdMutex::new(VenueTwapStatus::Activated),
+                canceled_ids: StdMutex::new(Vec::new()),
+            });
+            let mock_ext_ref = Arc::clone(&mock_ext);
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+                ctx.extensions.insert(venue, mock_ext_ref.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-TWAP-SRC");
+
+                // Submit accepted native TWAP via the strategy execution path (`:1858 -> :1367`).
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 10 for btc").unwrap();
+                let res = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    res.exchange,
+                    Some(ExchangeResult::TwapPlaced(ref placed)) if placed.twap_id == 4242
+                ));
+                // Standard order cache and `pending_native_attempts` are both empty!
+                assert!(
+                    ctx.cache
+                        .borrow()
+                        .orders_open(None, None, None, None, None)
+                        .is_empty()
+                );
+                assert!(
+                    ctx.intent_db
+                        .as_ref()
+                        .unwrap()
+                        .pending_native_attempts()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // 1. When TWAP cancel cannot succeed, handover MUST hold with `TWAP-4242`!
+                let held_err = ctx
+                    .cancel_strategy_orders_for_handover(strat_a, Some(inst.id()))
+                    .await
+                    .unwrap_err();
+                assert_eq!(held_err.code, "handover_unresolved_orders");
+                assert!(
+                    held_err.message.contains("TWAP-4242"),
+                    "{}",
+                    held_err.message
+                );
+
+                // 2. Once venue cancels and `twapHistory` confirms `Terminated`, handover succeeds!
+                mock_ext_ref.allow_cancel.store(true, Ordering::Release);
+                let canceled = ctx
+                    .cancel_strategy_orders_for_handover(strat_a, Some(inst.id()))
+                    .await
+                    .unwrap();
+                assert_eq!(canceled, 1);
+                assert_eq!(*mock_ext_ref.canceled_ids.lock().unwrap(), vec![4242]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
     }
 }
