@@ -214,7 +214,9 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
-    /// Queries recent venue-native TWAP history for an instrument.
+    /// Queries venue-native TWAP history for an instrument.
+    /// Passing `None` uses the venue's default recent window; passing `Some(usize::MAX)` requests
+    /// the full unbounded history returned by the venue without local truncation.
     async fn query_twap_history(
         &self,
         _instrument: &InstrumentAny,

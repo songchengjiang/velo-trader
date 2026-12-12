@@ -57,10 +57,11 @@ use velo_command::{
         StrategyHandoverResult,
     },
     strategy::{
-        LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV,
-        STRATEGY_STOP_TIMEOUT, StrategyCustomCommandSpec, StrategyExecutionEvent,
-        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
-        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        HANDOVER_DAEMON_TIMEOUT, LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES,
+        STRATEGY_PENDING_TRADES_ENV, STRATEGY_STOP_TIMEOUT, StrategyCustomCommandSpec,
+        StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+        StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus,
+        StrategyTrade, StrategyTradeResult,
     },
     strategy_wire::{
         AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
@@ -752,18 +753,32 @@ impl VeloStrategySupervisor {
         explicit_instrument: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyHandoverResult, CommandError> {
-        self.handover_with_host_bin(from, to, explicit_instrument, workdir, None)
+        self.handover_with_options(from, to, explicit_instrument, workdir, None, None)
             .await
     }
 
-    async fn handover_with_host_bin(
+    async fn handover_with_options(
         &self,
         from: &str,
         to: &str,
         explicit_instrument: Option<&str>,
         workdir: Option<&Path>,
         host_bin_override: Option<PathBuf>,
+        timeout_override: Option<Duration>,
     ) -> Result<StrategyHandoverResult, CommandError> {
+        let total_budget = timeout_override.unwrap_or(HANDOVER_DAEMON_TIMEOUT);
+        let handover_deadline = Instant::now() + total_budget;
+        // Reserve a tail margin for source stop + target startup confirmation when running under
+        // the production budget so a slow cancellation always aborts fail-closed BEFORE stopping
+        // the source or exceeding the daemon handover budget.
+        let cancel_reserve = if total_budget > Duration::from_secs(6) {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        let cancel_deadline = handover_deadline
+            .checked_sub(cancel_reserve)
+            .unwrap_or(handover_deadline);
         // Step 1: Resolve source strategy uniquely and guard against concurrent handovers.
         let (
             from_run_id,
@@ -948,8 +963,9 @@ impl VeloStrategySupervisor {
             reply,
         });
 
+        let freeze_deadline = handover_deadline.min(Instant::now() + CONTROL_TIMEOUT);
         let freeze_res: Result<Result<StrategyStatus, CommandError>, CommandError> = async {
-            timeout(CONTROL_TIMEOUT, completion)
+            timeout_at(freeze_deadline, completion)
                 .await
                 .map_err(|_| {
                     error(
@@ -973,17 +989,32 @@ impl VeloStrategySupervisor {
             }
         }
 
-        // Step 4: Cancel source open orders and check unresolved/unknown orders.
-        // CRITICAL SAFETY INVARIANT: On any failure or unresolved orders, keep source paused/frozen,
-        // kill the unused staged target child, do NOT launch target, and return actionable error.
+        // Step 4: Cancel source open orders and native TWAPs within `cancel_deadline`, checking
+        // unresolved/unknown orders. CRITICAL SAFETY INVARIANT: On any timeout, failure, or
+        // unresolved orders, abort immediately, keep source paused/frozen, kill the unused staged
+        // target child, and NEVER proceed to stop source or start target.
         let cancel_res = match &self.backend {
             SupervisorBackend::Live { ctx, .. } => {
-                ctx.cancel_strategy_orders_for_handover(from_strategy_id, Some(from_instrument_id))
-                    .await
+                ctx.cancel_strategy_orders_for_handover(
+                    from_strategy_id,
+                    Some(from_instrument_id),
+                    cancel_deadline,
+                )
+                .await
             }
             SupervisorBackend::Backtest { jobs, .. } => {
-                jobs.cancel_strategy_orders(from_strategy_id, from_instrument_id)
-                    .await
+                match timeout_at(
+                    cancel_deadline,
+                    jobs.cancel_strategy_orders(from_strategy_id, from_instrument_id),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(error(
+                        "handover_unresolved_orders",
+                        "Handover timed out canceling replay strategy orders; source strategy remains paused/frozen.",
+                    )),
+                }
             }
             SupervisorBackend::OfflinePaperFixture => Ok(0),
             SupervisorBackend::OfflineUnavailable(env) => Err(error(
@@ -998,9 +1029,28 @@ impl VeloStrategySupervisor {
                 return Err(err);
             }
         };
+        if Instant::now() >= handover_deadline {
+            kill_child(&mut pre_handshake.child).await;
+            return Err(error(
+                "handover_unresolved_orders",
+                "Handover budget exhausted after cancellation; source strategy remains paused/frozen.",
+            ));
+        }
 
-        // Step 5a: Cleanly stop source strategy subprocess.
-        if let Err(err) = send_control(from_tx, ControlAction::Stop).await {
+        // Step 5a: Cleanly stop source strategy subprocess within the remaining handover deadline.
+        let stop_res = match timeout_at(
+            handover_deadline,
+            send_control(from_tx, ControlAction::Stop),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(error(
+                "strategy_control_timeout",
+                "Timed out stopping source strategy during handover; target was not started",
+            )),
+        };
+        if let Err(err) = stop_res {
             kill_child(&mut pre_handshake.child).await;
             return Err(err);
         }
@@ -1068,7 +1118,7 @@ impl VeloStrategySupervisor {
                     .map(|run| run.status.clone())
             };
             let confirmed = if let Some(rx) = status_rx.as_mut() {
-                let deadline = Instant::now() + CONTROL_TIMEOUT;
+                let deadline = handover_deadline.min(Instant::now() + CONTROL_TIMEOUT);
                 loop {
                     let snap = rx.borrow_and_update().clone();
                     if snap.state != StrategyState::Starting {
@@ -5780,12 +5830,13 @@ export default VeloStrategy({ on_quote() {} });
                 .expect("built velo-runner binary in target directory");
 
             let err = supervisor
-                .handover_with_host_bin(
+                .handover_with_options(
                     &run_id,
                     "target_ok",
                     None,
                     Some(workdir.path()),
                     Some(runner_bin),
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -5806,6 +5857,262 @@ export default VeloStrategy({ on_quote() {} });
             // Draining the saturated control message leaves no leaked handover state.
             assert!(cmd_rx.try_recv().is_ok());
             assert!(supervisor.runs.lock().await.active_handovers.is_empty());
+        }));
+    }
+
+    #[test]
+    fn handover_slow_multi_twap_timeout_aborts_fail_closed_without_stopping_source() {
+        let _live_node_guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Mutex as StdMutex;
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry, VenueTwapParams,
+            VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct VerySlowTwapExt {
+            venue: nautilus_model::identifiers::Venue,
+            next_id: AtomicU64,
+            statuses: StdMutex<HashMap<u64, VenueTwapStatus>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for VerySlowTwapExt {
+            fn venue(&self) -> nautilus_model::identifiers::Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .insert(id, VenueTwapStatus::Activated);
+                Ok(id)
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                twap_id: u64,
+            ) -> VenueResult<()> {
+                // Exceeds the daemon handover budget below (250ms).
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .insert(twap_id, VenueTwapStatus::Terminated);
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                let rows = self
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(&twap_id, &status)| VenueTwapHistoryEntry {
+                        twap_id: Some(twap_id),
+                        instrument_id: instrument.id(),
+                        side: OrderSide::Buy,
+                        quantity: Quantity::from("0.01"),
+                        executed_qty: Quantity::from("0"),
+                        executed_notional: rust_decimal::Decimal::ZERO,
+                        minutes: 5,
+                        reduce_only: false,
+                        randomize: false,
+                        status,
+                        ts_created: nautilus_core::UnixNanos::from(1),
+                        ts_event: nautilus_core::UnixNanos::from(2),
+                    })
+                    .collect();
+                Ok(rows)
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let workdir = tempfile::tempdir().unwrap();
+            let strat_dir = workdir.path().join("strategies");
+            std::fs::create_dir_all(&strat_dir).unwrap();
+            std::fs::create_dir_all(workdir.path().join("indicators")).unwrap();
+            std::fs::write(
+                strat_dir.join("target_never_start.ts"),
+                r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({ on_quote() {} });
+"#,
+            )
+            .unwrap();
+
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = velod::live_host::LiveNodeHost::build_paper(
+                &registry,
+                nautilus_model::identifiers::TraderId::from("TRADER-HO-TO"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mock_ext = Arc::new(VerySlowTwapExt {
+                venue,
+                next_id: AtomicU64::new(9001),
+                statuses: StdMutex::new(HashMap::new()),
+            });
+            let exe = env::current_exe().unwrap();
+            let runner_name = format!("velo-runner{}", env::consts::EXE_SUFFIX);
+            let runner_bin = exe
+                .ancestors()
+                .find_map(|dir| {
+                    let candidate = dir.join(&runner_name);
+                    candidate.is_file().then_some(candidate)
+                })
+                .expect("built velo-runner binary in target directory");
+            let wd_path = workdir.path().to_path_buf();
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.extensions.insert(venue, mock_ext.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let run_id = "test-slow-twap-src".to_owned();
+                let strat_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
+
+                // Submit two active strategy native TWAPs whose cancellations exceed the budget.
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
+                ctx.execute_strategy_command(strat_id, &cmd, &inst)
+                    .await
+                    .unwrap();
+                ctx.execute_strategy_command(strat_id, &cmd, &inst)
+                    .await
+                    .unwrap();
+
+                let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
+                    environment: Environment::Paper,
+                    ctx: ctx.clone(),
+                    execute_enabled: true,
+                });
+                let epoch_gate = Arc::new(AtomicU64::new(1));
+                let initial = StrategyStatus {
+                    name: "slow_twap_src".into(),
+                    instrument_id: Some(inst.id()),
+                    run_id: run_id.clone(),
+                    version: "v1".into(),
+                    state: StrategyState::Running,
+                    quotes_processed: 0,
+                    trades_processed: 0,
+                    book_updates_processed: 0,
+                    bars_processed: 0,
+                    candle_interval: None,
+                    recent_logs: Vec::new(),
+                    last_error: None,
+                    param_version: 1,
+                    params: BTreeMap::new(),
+                    param_schema: BTreeMap::new(),
+                    commands: Vec::new(),
+                    run_epoch: 1,
+                };
+                let (status_tx, status_rx) = watch::channel(initial);
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<Control>(8);
+                let stop_seen = Arc::new(AtomicBool::new(false));
+                let stop_seen_task = Arc::clone(&stop_seen);
+                let status_task = status_tx.clone();
+                let supervisor_task = tokio::task::spawn_local(async move {
+                    while let Some(ctrl) = cmd_rx.recv().await {
+                        match ctrl {
+                            Control::FreezeForHandover { reply, .. } => {
+                                status_task.send_modify(|s| s.state = StrategyState::Paused);
+                                let _ = reply.send(Ok(status_task.borrow().clone()));
+                            }
+                            Control::Lifecycle {
+                                action: ControlAction::Stop,
+                                reply,
+                            } => {
+                                stop_seen_task.store(true, Ordering::SeqCst);
+                                status_task.send_modify(|s| s.state = StrategyState::Stopped);
+                                let _ = reply.send(Ok(status_task.borrow().clone()));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                {
+                    let mut runs = supervisor.runs.lock().await;
+                    runs.entries.push_front(ManagedRun {
+                        started: 1,
+                        candle_interval: None,
+                        workdir: Some(wd_path.clone()),
+                        epoch_gate: Arc::clone(&epoch_gate),
+                        status: status_rx,
+                        commands: cmd_tx,
+                        shutdown: None,
+                        supervisor: Some(supervisor_task),
+                    });
+                }
+
+                // Enforce a short 250ms daemon handover budget (strictly shorter than the 650ms
+                // TWAP cancel latency) and confirm immediate fail-closed abort!
+                let err = supervisor
+                    .handover_with_options(
+                        &run_id,
+                        "target_never_start",
+                        None,
+                        Some(&wd_path),
+                        Some(runner_bin),
+                        Some(Duration::from_millis(250)),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, "handover_unresolved_orders", "{}", err.message);
+                assert!(
+                    err.message.to_ascii_lowercase().contains("timed out"),
+                    "{}",
+                    err.message
+                );
+
+                // Critical Fix 3 safety invariant: source stays Paused (NEVER stopped), and
+                // target strategy was NEVER launched — even after waiting past the venue delay!
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    !stop_seen.load(Ordering::SeqCst),
+                    "source must NOT be stopped after handover timeout"
+                );
+                assert_eq!(status_tx.borrow().state, StrategyState::Paused);
+                let runs = supervisor.runs.lock().await;
+                assert_eq!(
+                    runs.entries.len(),
+                    1,
+                    "target strategy must NOT be launched after timeout"
+                );
+                assert_eq!(runs.entries[0].status.borrow().run_id, run_id);
+                Ok(())
+            })
+            .await
+            .unwrap();
         }));
     }
 }

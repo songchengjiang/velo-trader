@@ -136,6 +136,13 @@ pub const LIVE_PENDING_TRADES: usize = 128;
 pub const MAX_STRATEGY_BATCH_ORDERS: usize = 50;
 pub const STRATEGY_PENDING_TRADES_ENV: &str = "VELO_STRATEGY_PENDING_TRADES";
 pub const STRATEGY_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total daemon-side wall-clock budget for a strategy `handover` operation.
+/// Strictly shorter than [`HANDOVER_CLI_TIMEOUT`] so `velod` always settles and replies
+/// (aborting fail-closed if exceeded) before the CLI transport timeout can fire.
+pub const HANDOVER_DAEMON_TIMEOUT: Duration = Duration::from_secs(25);
+/// CLI IPC transport timeout for `handover` commands (strictly greater than
+/// [`HANDOVER_DAEMON_TIMEOUT`] so the CLI never times out while the daemon continues).
+pub const HANDOVER_CLI_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// One order leg inside [`StrategyTrade::Batch`], submitted together as a single `SubmitOrderList`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

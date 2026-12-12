@@ -29,7 +29,7 @@ use velo_command::{
         AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, Environment,
         ExchangeResult, Reply, Request, ScaleOrderOutcome,
     },
-    strategy::STRATEGY_STOP_TIMEOUT,
+    strategy::{HANDOVER_CLI_TIMEOUT, STRATEGY_STOP_TIMEOUT},
     strategy_workspace::{resolve_workdir, strategy_names, workspace_subdirectory},
 };
 
@@ -1005,7 +1005,7 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut command = expression.split_whitespace();
     match command.next() {
         Some(word) if word.eq_ignore_ascii_case("handover") => {
-            return STRATEGY_STOP_TIMEOUT + Duration::from_secs(5);
+            return HANDOVER_CLI_TIMEOUT;
         }
         Some(word) if word.eq_ignore_ascii_case("strat") => match command.next() {
             Some(sub) if sub.eq_ignore_ascii_case("stop") => {
@@ -1025,7 +1025,7 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
             | Action::Strategy {
                 command: StrategyCommand::Set { .. } | StrategyCommand::InvokeCommand { .. },
             } => return EXCHANGE_COMMAND_TIMEOUT,
-            Action::Handover { .. } => return STRATEGY_STOP_TIMEOUT + Duration::from_secs(5),
+            Action::Handover { .. } => return HANDOVER_CLI_TIMEOUT,
             _ => {}
         }
     }
@@ -1450,7 +1450,11 @@ mod tests {
         );
         assert_eq!(
             command_timeout(Environment::Paper, "handover s1 to s2"),
-            STRATEGY_STOP_TIMEOUT + Duration::from_secs(5)
+            HANDOVER_CLI_TIMEOUT
+        );
+        assert!(
+            HANDOVER_CLI_TIMEOUT > velo_command::strategy::HANDOVER_DAEMON_TIMEOUT,
+            "CLI handover deadline must strictly exceed daemon handover budget"
         );
         // Normal paper commands keep the 5s default timeout.
         assert_eq!(
