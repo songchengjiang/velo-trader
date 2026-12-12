@@ -63,7 +63,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
@@ -892,6 +892,7 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
     let http_url = spawn_mock_info_server(Some(frontend_payload)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let (order_list_seen_tx, order_list_seen_rx) = oneshot::channel();
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -917,6 +918,7 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
             ]}}),
         )
         .await;
+        order_list_seen_tx.send(()).unwrap();
 
         // 2. TrailingStopMarket -> native trailingStop action with pct retracement
         let p2 = next_ws_post(&mut socket).await;
@@ -1055,6 +1057,12 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
         next_order_event(&mut h.exec_rx).await,
         OrderEventAny::Submitted(_)
     ));
+
+    // Submitted events are emitted before the order list is sent on the socket.
+    timeout(Duration::from_secs(5), order_list_seen_rx)
+        .await
+        .expect("timed out waiting for position TPSL on the mock socket")
+        .expect("mock socket closed before confirming position TPSL");
 
     // 2. Submit TrailingStopMarket order
     let tsm = OrderAny::TrailingStopMarket(

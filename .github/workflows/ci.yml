@@ -83,12 +83,15 @@ jobs:
           VELO_TESTNET_HTTP_URL: http://127.0.0.1:1
           VELO_TESTNET_WS_URL: ws://127.0.0.1:1
         run: |
-          cargo test --locked --offline \
+          # Let independent suites finish while preserving any failure as the step result.
+          test_status=0
+          cargo test --locked --offline --no-fail-fast \
             -p smart-orders -p velo-command -p velo-replay -p velo-venues \
-            -p velo-engine -p velo-ts-runtime -p velo-cli
-          cargo test --locked --offline -p velo-runner \
-            --test headless_backtest --test strategy_wire_host
-          cargo test --locked --offline -p velod --lib --bins -- --test-threads=1
+            -p velo-engine -p velo-ts-runtime -p velo-cli || test_status=$?
+          cargo test --locked --offline --no-fail-fast -p velo-runner \
+            --test headless_backtest --test strategy_wire_host || test_status=$?
+          cargo test --locked --offline --no-fail-fast -p velod \
+            --lib --bins -- --test-threads=1 || test_status=$?
 
           daemon_tests=(
             --test step_01 --test step_02 --test step_03 --test step_06
@@ -98,4 +101,6 @@ jobs:
           if [[ -f apps/velod/tests/step_10.rs ]]; then
             daemon_tests+=(--test step_10)
           fi
-          cargo test --locked --offline -p velod "${daemon_tests[@]}" -- --test-threads=1
+          cargo test --locked --offline --no-fail-fast -p velod \
+            "${daemon_tests[@]}" -- --test-threads=1 || test_status=$?
+          exit "$test_status"
