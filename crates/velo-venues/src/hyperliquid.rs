@@ -72,9 +72,6 @@ const MIN_TWAP_MINUTES: u32 = 5;
 const MAX_TWAP_MINUTES: u32 = 7 * 24 * 60;
 const RECENT_TWAP_LIMIT: usize = 50;
 const OPEN_PROTECTION_TIMEOUT: Duration = Duration::from_secs(4);
-const DIRECT_OPEN_ORDERS_SWEEP_THRESHOLD: usize = 8;
-const OPEN_ORDERS_HISTORY_CAP: usize = 2_000;
-const OPEN_ORDERS_HISTORY_TIMEOUT: Duration = Duration::from_secs(4);
 const OPEN_ORDERS_MAX_CONCURRENCY: usize = 16;
 const OPEN_ORDERS_DEX_TIMEOUT: Duration = Duration::from_secs(6);
 const HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5); // 0.00015 (1.5 bps)
@@ -1067,10 +1064,10 @@ impl VenueExtension for HyperliquidExtension {
             dexes.insert(None);
         }
 
-        let target_dexes = resolve_open_order_dexes(&handle, dexes).await;
-
+        // Query EVERY in-scope DEX authoritatively (never pruning via `historicalOrders` or
+        // `userFills`, which can lag or omit a newly active HIP-3 DEX).
         let mut results: Vec<(Option<String>, VenueResult<Value>)> =
-            stream::iter(target_dexes.into_iter().map(|dex| {
+            stream::iter(dexes.into_iter().map(|dex| {
                 let handle = &handle;
                 async move {
                     let dex_label = dex.clone().unwrap_or_else(|| "default".to_owned());
@@ -1368,62 +1365,6 @@ fn cancel_venue_order_unknown() -> VenueError {
         "cancel_outcome_unknown",
         "No definitive Hyperliquid order cancellation result. Check open orders before retrying.",
     )
-}
-
-/// Discovers active Hyperliquid clearinghouse DEXes for `query_open_orders` when more than
-/// [`DIRECT_OPEN_ORDERS_SWEEP_THRESHOLD`] DEXes are loaded.
-///
-/// Queries `historicalOrders` and `userFills` concurrently with per-request timeouts; ONLY prunes
-/// untouched permissionless HIP-3 DEXes when BOTH succeed and return strictly `< 2_000` rows
-/// (always keeping the default DEX `None` plus every DEX appearing in orders or fills). On any
-/// transport error, timeout, or capped (`>= 2_000`) response, fails closed and sweeps all DEXes.
-async fn resolve_open_order_dexes(
-    handle: &HyperliquidExecutionHandle,
-    all_dexes: std::collections::BTreeSet<Option<String>>,
-) -> std::collections::BTreeSet<Option<String>> {
-    if all_dexes.len() <= DIRECT_OPEN_ORDERS_SWEEP_THRESHOLD {
-        return all_dexes;
-    }
-
-    let (hist_res, fills_res) = tokio::join!(
-        timeout(
-            OPEN_ORDERS_HISTORY_TIMEOUT,
-            handle
-                .http_client
-                .info_historical_orders(&handle.account_address),
-        ),
-        timeout(
-            OPEN_ORDERS_HISTORY_TIMEOUT,
-            handle.http_client.info_user_fills(&handle.account_address),
-        ),
-    );
-
-    let (Ok(Ok(historical_orders)), Ok(Ok(fills))) = (hist_res, fills_res) else {
-        return all_dexes;
-    };
-
-    if historical_orders.len() >= OPEN_ORDERS_HISTORY_CAP || fills.len() >= OPEN_ORDERS_HISTORY_CAP
-    {
-        return all_dexes;
-    }
-
-    let mut active: std::collections::BTreeSet<Option<String>> = std::collections::BTreeSet::new();
-    active.insert(None);
-    for entry in &historical_orders {
-        if let Some((dex, _)) = entry.order.coin.split_once(':')
-            && !dex.is_empty()
-        {
-            active.insert(Some(dex.to_owned()));
-        }
-    }
-    for fill in &fills {
-        if let Some((dex, _)) = fill.coin.split_once(':')
-            && !dex.is_empty()
-        {
-            active.insert(Some(dex.to_owned()));
-        }
-    }
-    active
 }
 
 fn parse_frontend_open_orders(

@@ -1254,33 +1254,30 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
 
     use nautilus_model::{identifiers::Symbol, instruments::CryptoPerpetual};
 
-    // Modes for `historicalOrders`:
-    // 0 = uncapped active DEXes (`BTC`, `dex03:ASSET`, `dex19:ASSET`)
-    // 1 = simulated error (triggers fail-closed full 25-DEX sweep)
-    let history_mode = Arc::new(AtomicUsize::new(0));
     let fail_dex_12 = Arc::new(AtomicBool::new(false));
-    let response_delay_ms = Arc::new(AtomicU64::new(2_800));
+    let response_delay_ms = Arc::new(AtomicU64::new(20));
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
     let queried_dexes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let history_calls = Arc::new(AtomicUsize::new(0));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let history_mode_srv = Arc::clone(&history_mode);
     let fail_dex_12_srv = Arc::clone(&fail_dex_12);
     let delay_srv = Arc::clone(&response_delay_ms);
     let in_flight_srv = Arc::clone(&in_flight);
     let peak_srv = Arc::clone(&peak_in_flight);
     let queried_srv = Arc::clone(&queried_dexes);
+    let history_calls_srv = Arc::clone(&history_calls);
 
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let hist_mode = Arc::clone(&history_mode_srv);
             let fail_flag = Arc::clone(&fail_dex_12_srv);
             let delay = Arc::clone(&delay_srv);
             let cur_in_flight = Arc::clone(&in_flight_srv);
             let peak = Arc::clone(&peak_srv);
             let queried = Arc::clone(&queried_srv);
+            let hist_calls = Arc::clone(&history_calls_srv);
             tokio::spawn(async move {
                 let mut buf = Vec::with_capacity(4096);
                 let mut tmp = [0u8; 2048];
@@ -1346,34 +1343,12 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
                         "withdrawable": "10000"
                     }),
                     "spotClearinghouseState" => json!({"balances": []}),
-                    "historicalOrders" => {
-                        if hist_mode.load(Ordering::SeqCst) == 1 {
-                            json!({ "error": "simulated historicalOrders outage" })
-                        } else {
-                            let mk_order = |coin: &str, oid: u64| {
-                                json!({
-                                    "order": {
-                                        "coin": coin,
-                                        "side": "B",
-                                        "limitPx": "100.0",
-                                        "sz": "1.0",
-                                        "oid": oid,
-                                        "timestamp": 1700000000000_u64,
-                                        "origSz": "1.0",
-                                        "reduceOnly": false
-                                    },
-                                    "status": "open",
-                                    "statusTimestamp": 1700000000000_u64
-                                })
-                            };
-                            json!([
-                                mk_order("BTC", 500_000),
-                                mk_order("dex03:ASSET", 500_003),
-                                mk_order("dex19:ASSET", 500_019)
-                            ])
-                        }
+                    "historicalOrders" | "userFills" => {
+                        // Return uncapped empty history (never mentioning previously idle HIP-3
+                        // DEXes!) to prove `query_open_orders` NEVER prunes any in-scope DEX.
+                        hist_calls.fetch_add(1, Ordering::SeqCst);
+                        json!([])
                     }
-                    "userFills" => json!([]),
                     "frontendOpenOrders" => {
                         let dex = parsed.get("dex").and_then(Value::as_str);
                         let dex_label = dex.unwrap_or("default").to_owned();
@@ -1468,34 +1443,41 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
         instruments.push(InstrumentAny::CryptoPerpetual(perp));
     }
 
-    // 1. Active-DEX discovery pruning: 25 DEXes with 2.8s response latency prunes untouched
-    //    HIP-3 DEXes down to `{default, dex03, dex19}` and finishes in 1 wave (~2.8s < 10s)!
+    // 1. Exact Reviewer R4 repro (9 loaded DEXes with empty history + unfilled order on a
+    //    previously idle HIP-3 DEX `dex08`): `query_open_orders` MUST NOT call or rely on
+    //    `historicalOrders`/`userFills` pruning and MUST query every in-scope DEX and return
+    //    the newly placed order on `dex08` (`oid = 500008`).
     queried_dexes.lock().unwrap().clear();
-    let pruned_orders = timeout(
+    let hist_before = history_calls.load(Ordering::SeqCst);
+    let nine_dex_orders = timeout(
         Duration::from_secs(10),
-        h.extension.query_open_orders(&instruments),
+        h.extension.query_open_orders(&instruments[..9]),
     )
     .await
-    .expect("pruned multi-DEX query_open_orders must finish well within 10s")
-    .expect("active DEXes must succeed");
-    assert_eq!(pruned_orders.len(), 3);
-    let pruned_oids: HashSet<String> = pruned_orders
+    .expect("9-DEX query_open_orders must finish promptly")
+    .expect("all 9 DEXes must succeed");
+    assert_eq!(
+        history_calls.load(Ordering::SeqCst),
+        hist_before,
+        "query_open_orders must not prune DEXes via historicalOrders/userFills"
+    );
+    assert_eq!(nine_dex_orders.len(), 9);
+    let nine_oids: HashSet<String> = nine_dex_orders
         .into_iter()
         .map(|o| o.venue_order_id)
         .collect();
-    assert!(pruned_oids.contains("500000"));
-    assert!(pruned_oids.contains("500003"));
-    assert!(pruned_oids.contains("500019"));
-    let queried_pruned: HashSet<String> = queried_dexes.lock().unwrap().iter().cloned().collect();
-    assert_eq!(
-        queried_pruned,
-        HashSet::from(["default".to_owned(), "dex03".to_owned(), "dex19".to_owned()])
+    assert!(
+        nine_oids.contains("500008"),
+        "unfilled order on previously idle HIP-3 dex08 must be discovered: {nine_oids:?}"
     );
+    let queried_nine: HashSet<String> = queried_dexes.lock().unwrap().iter().cloned().collect();
+    assert_eq!(queried_nine.len(), 9);
+    assert!(queried_nine.contains("dex08"));
 
-    // 2. Exact Reviewer repro (full-sweep fallback): history fails -> fail-closed full 25-DEX
-    //    sweep with 2.8s response delay completes in 2 waves (~5.6s) WELL INSIDE BOTH the 10s
-    //    deadline and the 25s multi-DEX sweep deadline with concurrency <= 16 and ALL 25 orders!
-    history_mode.store(1, Ordering::SeqCst);
+    // 2. Full 25-DEX sweep with 2.8s response latency per DEX completes in 2 waves (~5.6s),
+    //    well inside both the 10s budget and nuke_manager's 25s MULTI_DEX_SWEEP_TIMEOUT, with
+    //    bounded concurrency <= 16 and complete coverage of all 25 DEXes!
+    response_delay_ms.store(2_800, Ordering::SeqCst);
     peak_in_flight.store(0, Ordering::SeqCst);
     queried_dexes.lock().unwrap().clear();
     let start = tokio::time::Instant::now();
@@ -1504,7 +1486,7 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
         h.extension.query_open_orders(&instruments),
     )
     .await
-    .expect("full 25-DEX fallback sweep with 2.8s latency must beat 10s deadline")
+    .expect("full 25-DEX sweep with 2.8s latency must beat 10s deadline")
     .expect("all 25 DEXes must succeed");
     let elapsed = start.elapsed();
 
