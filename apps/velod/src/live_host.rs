@@ -2736,18 +2736,10 @@ impl LiveNodeContext {
         }
 
         // Cancel and verify terminal status for any accepted native TWAPs owned by `strategy_id`.
-        // Batch full-history lookups (`Some(usize::MAX)`) once per distinct instrument before and
-        // after concurrent cancellations (`join_all`), bounded by the shared handover deadline.
-        let mut twaps_by_instrument: std::collections::BTreeMap<InstrumentId, Vec<u64>> =
-            std::collections::BTreeMap::new();
-        for ((sid, twap_id), inst_id) in self.strategy_native_twaps.borrow().iter() {
-            if *sid == strategy_id {
-                twaps_by_instrument
-                    .entry(*inst_id)
-                    .or_default()
-                    .push(*twap_id);
-            }
-        }
+        // Loop until a synchronous post-check (zero `.await` across it) confirms simultaneously
+        // that `strategy_native_twaps`, `strategy_pending_native_twaps`, `intent_db`, and
+        // `cache.orders_open` all have zero remaining unresolved source entries — catching any
+        // concurrent `resolve twap <seq> <id>` promotion that occurred while venue RPCs awaited.
         let is_terminal = |rows: &[velo_venues::VenueTwapHistoryEntry], twap_id: u64| {
             rows.iter().any(|entry| {
                 entry.twap_id == Some(twap_id)
@@ -2759,123 +2751,158 @@ impl LiveNodeContext {
                     )
             })
         };
-        for (twap_inst_id, mut twap_ids) in twaps_by_instrument {
-            twap_ids.sort_unstable();
-            let inst = self.cache.borrow().instrument(&twap_inst_id).cloned();
-            let ext = self.extensions.get(&twap_inst_id.venue).cloned();
-            let (Some(inst), Some(ext)) = (inst, ext) else {
-                for twap_id in twap_ids {
-                    let label = format!("TWAP-{twap_id}");
-                    if !unresolved.contains(&label) {
-                        unresolved.push(label);
-                    }
+        let mut attempted_twaps: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        loop {
+            let mut twaps_by_instrument: std::collections::BTreeMap<InstrumentId, Vec<u64>> =
+                std::collections::BTreeMap::new();
+            for ((sid, twap_id), inst_id) in self.strategy_native_twaps.borrow().iter() {
+                if *sid == strategy_id && attempted_twaps.insert(*twap_id) {
+                    twaps_by_instrument
+                        .entry(*inst_id)
+                        .or_default()
+                        .push(*twap_id);
                 }
-                continue;
-            };
-
-            // Pass 1: Fetch full unbounded TWAP history once for this instrument and prune any
-            // already-terminal TWAPs before issuing cancellations.
-            let pre_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
-            let mut active_twap_ids = Vec::new();
-            match timeout(pre_budget, ext.query_twap_history(&inst, Some(usize::MAX))).await {
-                Ok(Ok(rows)) => {
-                    self.risk_gate.apply_native_twap_history_statuses(&rows);
-                    self.prune_terminal_strategy_native_twaps(&rows);
+            }
+            for (twap_inst_id, mut twap_ids) in twaps_by_instrument {
+                twap_ids.sort_unstable();
+                let inst = self.cache.borrow().instrument(&twap_inst_id).cloned();
+                let ext = self.extensions.get(&twap_inst_id.venue).cloned();
+                let (Some(inst), Some(ext)) = (inst, ext) else {
                     for twap_id in twap_ids {
-                        if !is_terminal(&rows, twap_id) {
-                            active_twap_ids.push(twap_id);
+                        let label = format!("TWAP-{twap_id}");
+                        if !unresolved.contains(&label) {
+                            unresolved.push(label);
                         }
                     }
-                }
-                Ok(Err(_)) => {
-                    active_twap_ids.extend(twap_ids);
-                }
-                Err(_) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(CommandError::new(
-                            "handover_unresolved_orders",
-                            "Handover timed out querying native TWAP history; source strategy remains paused/frozen.",
-                        ));
-                    }
-                    active_twap_ids.extend(twap_ids);
-                }
-            }
-            if active_twap_ids.is_empty() {
-                continue;
-            }
-            if reject_paper_cancel {
-                for twap_id in active_twap_ids {
-                    let label = format!("TWAP-{twap_id}");
-                    if !unresolved.contains(&label) {
-                        unresolved.push(label);
-                    }
-                }
-                continue;
-            }
+                    continue;
+                };
 
-            // Pass 2: Cancel all remaining active TWAPs for this instrument concurrently under the
-            // remaining handover deadline.
-            let cancel_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
-            let cancel_futs = active_twap_ids.iter().map(|&twap_id| {
-                let ext = Arc::clone(&ext);
-                let inst = inst.clone();
-                async move {
-                    (
-                        twap_id,
-                        timeout(cancel_budget, ext.cancel_native_twap(&inst, twap_id)).await,
-                    )
-                }
-            });
-            let cancel_outcomes = futures_util::future::join_all(cancel_futs).await;
-            let mut cancel_requested = Vec::new();
-            let mut timed_out_ids = Vec::new();
-            for (twap_id, outcome) in cancel_outcomes {
-                let twap_label = format!("TWAP-{twap_id}");
-                match outcome {
-                    Ok(Ok(())) => {
-                        self.risk_gate.mark_native_twap_cancel_requested(twap_id);
-                        cancel_requested.push(twap_id);
-                    }
-                    Ok(Err(_)) => {
-                        if !unresolved.contains(&twap_label) {
-                            unresolved.push(twap_label);
-                        }
-                    }
-                    Err(_) => {
-                        timed_out_ids.push(twap_label.clone());
-                        if !unresolved.contains(&twap_label) {
-                            unresolved.push(twap_label);
-                        }
-                    }
-                }
-            }
-            if !timed_out_ids.is_empty() && tokio::time::Instant::now() >= deadline {
-                return Err(CommandError::new(
-                    "handover_unresolved_orders",
-                    format!(
-                        "Handover timed out canceling native TWAPs [{}]; source strategy remains paused/frozen.",
-                        timed_out_ids.join(", ")
-                    ),
-                ));
-            }
-
-            // Pass 3: Fetch full unbounded TWAP history once for this instrument to prove
-            // terminal cancellation status for every cancel-requested TWAP.
-            if !cancel_requested.is_empty() {
-                let verify_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
-                match timeout(
-                    verify_budget,
-                    ext.query_twap_history(&inst, Some(usize::MAX)),
-                )
-                .await
-                {
+                // Pass 1: Fetch full unbounded TWAP history once for this instrument and prune any
+                // already-terminal TWAPs before issuing cancellations.
+                let pre_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
+                let mut active_twap_ids = Vec::new();
+                match timeout(pre_budget, ext.query_twap_history(&inst, Some(usize::MAX))).await {
                     Ok(Ok(rows)) => {
                         self.risk_gate.apply_native_twap_history_statuses(&rows);
                         self.prune_terminal_strategy_native_twaps(&rows);
-                        for twap_id in cancel_requested {
-                            if is_terminal(&rows, twap_id) {
-                                canceled_count += 1;
-                            } else {
+                        for twap_id in twap_ids {
+                            if !is_terminal(&rows, twap_id) {
+                                active_twap_ids.push(twap_id);
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        active_twap_ids.extend(twap_ids);
+                    }
+                    Err(_) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(CommandError::new(
+                                "handover_unresolved_orders",
+                                "Handover timed out querying native TWAP history; source strategy remains paused/frozen.",
+                            ));
+                        }
+                        active_twap_ids.extend(twap_ids);
+                    }
+                }
+                if active_twap_ids.is_empty() {
+                    continue;
+                }
+                if reject_paper_cancel {
+                    for twap_id in active_twap_ids {
+                        let label = format!("TWAP-{twap_id}");
+                        if !unresolved.contains(&label) {
+                            unresolved.push(label);
+                        }
+                    }
+                    continue;
+                }
+
+                // Pass 2: Cancel all remaining active TWAPs for this instrument concurrently under the
+                // remaining handover deadline.
+                let cancel_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
+                let cancel_futs = active_twap_ids.iter().map(|&twap_id| {
+                    let ext = Arc::clone(&ext);
+                    let inst = inst.clone();
+                    async move {
+                        (
+                            twap_id,
+                            timeout(cancel_budget, ext.cancel_native_twap(&inst, twap_id)).await,
+                        )
+                    }
+                });
+                let cancel_outcomes = futures_util::future::join_all(cancel_futs).await;
+                let mut cancel_requested = Vec::new();
+                let mut timed_out_ids = Vec::new();
+                for (twap_id, outcome) in cancel_outcomes {
+                    let twap_label = format!("TWAP-{twap_id}");
+                    match outcome {
+                        Ok(Ok(())) => {
+                            self.risk_gate.mark_native_twap_cancel_requested(twap_id);
+                            cancel_requested.push(twap_id);
+                        }
+                        Ok(Err(_)) => {
+                            if !unresolved.contains(&twap_label) {
+                                unresolved.push(twap_label);
+                            }
+                        }
+                        Err(_) => {
+                            timed_out_ids.push(twap_label.clone());
+                            if !unresolved.contains(&twap_label) {
+                                unresolved.push(twap_label);
+                            }
+                        }
+                    }
+                }
+                if !timed_out_ids.is_empty() && tokio::time::Instant::now() >= deadline {
+                    return Err(CommandError::new(
+                        "handover_unresolved_orders",
+                        format!(
+                            "Handover timed out canceling native TWAPs [{}]; source strategy remains paused/frozen.",
+                            timed_out_ids.join(", ")
+                        ),
+                    ));
+                }
+
+                // Pass 3: Fetch full unbounded TWAP history once for this instrument to prove
+                // terminal cancellation status for every cancel-requested TWAP.
+                if !cancel_requested.is_empty() {
+                    let verify_budget = remaining_budget(VENUE_QUERY_TIMEOUT)?;
+                    match timeout(
+                        verify_budget,
+                        ext.query_twap_history(&inst, Some(usize::MAX)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(rows)) => {
+                            self.risk_gate.apply_native_twap_history_statuses(&rows);
+                            self.prune_terminal_strategy_native_twaps(&rows);
+                            for twap_id in cancel_requested {
+                                if is_terminal(&rows, twap_id) {
+                                    canceled_count += 1;
+                                } else {
+                                    let label = format!("TWAP-{twap_id}");
+                                    if !unresolved.contains(&label) {
+                                        unresolved.push(label);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            for twap_id in cancel_requested {
+                                let label = format!("TWAP-{twap_id}");
+                                if !unresolved.contains(&label) {
+                                    unresolved.push(label);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(CommandError::new(
+                                    "handover_unresolved_orders",
+                                    "Handover timed out verifying native TWAP cancellation; source strategy remains paused/frozen.",
+                                ));
+                            }
+                            for twap_id in cancel_requested {
                                 let label = format!("TWAP-{twap_id}");
                                 if !unresolved.contains(&label) {
                                     unresolved.push(label);
@@ -2883,43 +2910,72 @@ impl LiveNodeContext {
                             }
                         }
                     }
-                    Ok(Err(_)) => {
-                        for twap_id in cancel_requested {
-                            let label = format!("TWAP-{twap_id}");
-                            if !unresolved.contains(&label) {
-                                unresolved.push(label);
-                            }
-                        }
+                }
+            }
+
+            // Check persisted intent DB for any pending/OutcomeUnknown records (strictly fail-closed).
+            // Note: `db.pending_native_attempts()` runs synchronously at the end of this call.
+            if let Some(db) = &self.intent_db {
+                let _ = remaining_budget(Duration::from_secs(1))?;
+                collect_unresolved_intent_db_orders(
+                    db,
+                    &self.cache,
+                    strategy_id,
+                    instrument_id,
+                    &mut unresolved,
+                )
+                .await?;
+            }
+
+            // Synchronous post-check barrier (ZERO `.await` across this block and return):
+            // verify `strategy_native_twaps`, `strategy_pending_native_twaps`, and `cache`
+            // simultaneously so no concurrent `resolve twap` promotion can escape handover.
+            let mut remaining_accepted = Vec::new();
+            let mut has_newly_promoted = false;
+            for ((sid, twap_id), _) in self.strategy_native_twaps.borrow().iter() {
+                if *sid == strategy_id {
+                    if !attempted_twaps.contains(twap_id) {
+                        has_newly_promoted = true;
                     }
-                    Err(_) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(CommandError::new(
-                                "handover_unresolved_orders",
-                                "Handover timed out verifying native TWAP cancellation; source strategy remains paused/frozen.",
-                            ));
-                        }
-                        for twap_id in cancel_requested {
-                            let label = format!("TWAP-{twap_id}");
-                            if !unresolved.contains(&label) {
-                                unresolved.push(label);
-                            }
-                        }
+                    remaining_accepted.push(*twap_id);
+                }
+            }
+            if has_newly_promoted && unresolved.is_empty() && tokio::time::Instant::now() < deadline
+            {
+                continue;
+            }
+            remaining_accepted.sort_unstable();
+            for twap_id in remaining_accepted {
+                let label = format!("TWAP-{twap_id}");
+                if !unresolved.contains(&label) {
+                    unresolved.push(label);
+                }
+            }
+            let mut remaining_pending: Vec<i64> = self
+                .strategy_pending_native_twaps
+                .borrow()
+                .iter()
+                .filter_map(|(&seq, (sid, _))| (*sid == strategy_id).then_some(seq))
+                .collect();
+            remaining_pending.sort_unstable();
+            for seq in remaining_pending {
+                let label = format!("TWAP-UNKNOWN-{seq}");
+                if !unresolved.contains(&label) {
+                    unresolved.push(label);
+                }
+            }
+            {
+                let cache = self.cache.borrow();
+                for order in
+                    cache.orders_open(None, None, Some(&strategy_id), Some(&self.account_id), None)
+                {
+                    let cid = order.client_order_id().to_string();
+                    if !unresolved.contains(&cid) {
+                        unresolved.push(cid);
                     }
                 }
             }
-        }
-
-        // Check persisted intent DB for any pending/OutcomeUnknown records (strictly fail-closed).
-        if let Some(db) = &self.intent_db {
-            let _ = remaining_budget(Duration::from_secs(1))?;
-            collect_unresolved_intent_db_orders(
-                db,
-                &self.cache,
-                strategy_id,
-                instrument_id,
-                &mut unresolved,
-            )
-            .await?;
+            break;
         }
 
         if !unresolved.is_empty() {
@@ -4543,6 +4599,274 @@ mod tests {
                     .unwrap();
                 assert_eq!(canceled, 2);
                 assert_eq!(mock_ext.history_calls.load(Ordering::Relaxed), 2);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_catches_native_twap_resolved_during_in_flight_handover() {
+        use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
+
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Currency, Money, Quantity},
+        };
+        use velo_venues::{
+            VenueError, VenueExtension, VenueRegistry, VenueResult, VenueTwapHistoryEntry,
+            VenueTwapParams, VenueTwapStatus,
+        };
+
+        #[derive(Debug)]
+        struct ConcurrentResolveTwapExt {
+            venue: Venue,
+            submit_count: AtomicUsize,
+            allow_cancel_b: AtomicBool,
+            cancel_a_entered: Arc<tokio::sync::Notify>,
+            cancel_a_release: Arc<tokio::sync::Notify>,
+            statuses: StdMutex<HashMap<u64, VenueTwapStatus>>,
+            canceled_ids: StdMutex<Vec<u64>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VenueExtension for ConcurrentResolveTwapExt {
+            fn venue(&self) -> Venue {
+                self.venue
+            }
+
+            async fn submit_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                _params: VenueTwapParams,
+            ) -> VenueResult<u64> {
+                match self.submit_count.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(4242, VenueTwapStatus::Activated);
+                        Ok(4242)
+                    }
+                    1 => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(7777, VenueTwapStatus::Activated);
+                        Err(VenueError::outcome_unknown(
+                            "twap_submit_unknown",
+                            "simulated network drop for TWAP B",
+                        ))
+                    }
+                    2 => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(5252, VenueTwapStatus::Activated);
+                        Ok(5252)
+                    }
+                    _ => {
+                        self.statuses
+                            .lock()
+                            .unwrap()
+                            .insert(8888, VenueTwapStatus::Activated);
+                        Err(VenueError::outcome_unknown(
+                            "twap_submit_unknown",
+                            "simulated network drop for TWAP C",
+                        ))
+                    }
+                }
+            }
+
+            async fn cancel_native_twap(
+                &self,
+                _instrument: &InstrumentAny,
+                twap_id: u64,
+            ) -> VenueResult<()> {
+                if twap_id == 4242 || twap_id == 5252 {
+                    self.cancel_a_entered.notify_one();
+                    self.cancel_a_release.notified().await;
+                }
+                if twap_id == 7777 && !self.allow_cancel_b.load(Ordering::Acquire) {
+                    return Err(VenueError::rejected("cancel_failed", "TWAP B still active"));
+                }
+                self.canceled_ids.lock().unwrap().push(twap_id);
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .insert(twap_id, VenueTwapStatus::Terminated);
+                Ok(())
+            }
+
+            async fn query_twap_history(
+                &self,
+                instrument: &InstrumentAny,
+                _limit: Option<usize>,
+            ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+                let rows = self
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(&twap_id, &status)| VenueTwapHistoryEntry {
+                        twap_id: Some(twap_id),
+                        instrument_id: instrument.id(),
+                        side: OrderSide::Buy,
+                        quantity: Quantity::from("0.01"),
+                        executed_qty: Quantity::from("0"),
+                        executed_notional: Decimal::ZERO,
+                        minutes: 5,
+                        reduce_only: false,
+                        randomize: false,
+                        status,
+                        ts_created: UnixNanos::from(1),
+                        ts_event: UnixNanos::from(2),
+                    })
+                    .collect();
+                Ok(rows)
+            }
+        }
+
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-TWAP-RACE"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("twap_concurrent_resolve.sqlite");
+            let account_id = host.ctx.account_id;
+            let cancel_a_entered = Arc::new(tokio::sync::Notify::new());
+            let cancel_a_release = Arc::new(tokio::sync::Notify::new());
+            let mock_ext = Arc::new(ConcurrentResolveTwapExt {
+                venue,
+                submit_count: AtomicUsize::new(0),
+                allow_cancel_b: AtomicBool::new(false),
+                cancel_a_entered: Arc::clone(&cancel_a_entered),
+                cancel_a_release: Arc::clone(&cancel_a_release),
+                statuses: StdMutex::new(HashMap::new()),
+                canceled_ids: StdMutex::new(Vec::new()),
+            });
+
+            host.run_hosted(move |mut ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+                ctx.extensions.insert(venue, mock_ext.clone());
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");
+                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
+
+                // Case 1: Submit TWAP A (4242, accepted) and TWAP B (OutcomeUnknown -> resolved to 7777
+                // while TWAP A's cancel RPC is blocked). TWAP B cannot be canceled, so handover MUST
+                // catch TWAP-7777 and hold fail-closed instead of returning Ok!
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                let _ = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap_err();
+                let seq_b = ctx
+                    .intent_db
+                    .as_ref()
+                    .unwrap()
+                    .pending_native_attempts()
+                    .unwrap()[0]
+                    .sequence;
+
+                let ctx_for_ho = ctx.clone();
+                let inst_id = inst.id();
+                let ho_task = tokio::task::spawn_local(async move {
+                    ctx_for_ho
+                        .cancel_strategy_orders_for_handover(
+                            strat_a,
+                            Some(inst_id),
+                            tokio::time::Instant::now() + Duration::from_secs(5),
+                        )
+                        .await
+                });
+
+                // Wait until handover is mid-flight canceling TWAP 4242, then resolve pending TWAP B!
+                cancel_a_entered.notified().await;
+                ctx.resolve_unknown_native_twap(seq_b, Some(7777), Some("btc"))
+                    .await
+                    .unwrap();
+                cancel_a_release.notify_one();
+
+                let held = ho_task.await.unwrap().unwrap_err();
+                assert_eq!(held.code, "handover_unresolved_orders");
+                assert!(
+                    held.message.contains("TWAP-7777"),
+                    "newly resolved TWAP-7777 must not escape handover: {}",
+                    held.message
+                );
+
+                // Clean up TWAP 7777 now that cancel is allowed.
+                mock_ext.allow_cancel_b.store(true, Ordering::Release);
+                assert_eq!(
+                    ctx.cancel_strategy_orders_for_handover(
+                        strat_a,
+                        Some(inst_id),
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap(),
+                    1
+                );
+
+                // Case 2: Repeat with TWAP 5252 (accepted) + TWAP C (OutcomeUnknown -> resolved to
+                // 8888 while 5252's cancel is blocked), where 8888 CAN be canceled: handover loops,
+                // cancels + verifies BOTH 5252 and 8888, and returns Ok(2)!
+                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap();
+                let _ = ctx
+                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .await
+                    .unwrap_err();
+                let seq_c = ctx
+                    .intent_db
+                    .as_ref()
+                    .unwrap()
+                    .pending_native_attempts()
+                    .unwrap()[0]
+                    .sequence;
+
+                let ctx_for_ho2 = ctx.clone();
+                let ho_task2 = tokio::task::spawn_local(async move {
+                    ctx_for_ho2
+                        .cancel_strategy_orders_for_handover(
+                            strat_a,
+                            Some(inst_id),
+                            tokio::time::Instant::now() + Duration::from_secs(5),
+                        )
+                        .await
+                });
+
+                cancel_a_entered.notified().await;
+                ctx.resolve_unknown_native_twap(seq_c, Some(8888), Some("btc"))
+                    .await
+                    .unwrap();
+                cancel_a_release.notify_one();
+
+                let canceled = ho_task2.await.unwrap().unwrap();
+                assert_eq!(canceled, 2);
+                assert!(ctx.strategy_native_twaps.borrow().is_empty());
+                assert!(ctx.strategy_pending_native_twaps.borrow().is_empty());
                 Ok(())
             })
             .await

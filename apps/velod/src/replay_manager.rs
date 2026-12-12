@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -114,12 +114,33 @@ impl ReplayJobManager {
 
     /// Mounts a TS strategy either into the pre-mount queue (before `replay start`, zero missed
     /// frames) or dynamically into an active/paused replay engine.
+    #[cfg(test)]
     pub async fn mount_strategy(
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
+        self.mount_strategy_with_cancel(strategy, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// Mounts a TS strategy with an atomic cancellation flag checked both before pre-mount queue
+    /// insertion and on the `BacktestEngine` thread right before attachment.
+    pub async fn mount_strategy_with_cancel(
+        &self,
+        strategy: MountedBacktestStrategy,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(), CommandError> {
         let active_handle = {
             let mut st = self.state.lock().await;
+            if cancelled.load(Ordering::Acquire) {
+                let _ = std::thread::Builder::new()
+                    .name("velo-replay-cancel-drop".into())
+                    .spawn(move || drop(strategy));
+                return Err(CommandError::new(
+                    "handover_timeout",
+                    "Replay strategy mount canceled before attachment",
+                ));
+            }
             if let Some(handle) = &st.active {
                 let status = handle.backtest_status();
                 if matches!(status.state, ReplayState::Running | ReplayState::Paused) {
@@ -134,9 +155,39 @@ impl ReplayJobManager {
             }
         };
         if let Some(handle) = active_handle {
-            handle.attach_strategy(strategy).await?;
+            handle
+                .attach_strategy_with_cancel(strategy, cancelled)
+                .await?;
         }
         Ok(())
+    }
+
+    /// Best-effort non-blocking cleanup for a timed-out replay mount: removes any pre-mounted entry
+    /// for `strategy_id` and enqueues a non-blocking detach on any active replay engine.
+    pub async fn enqueue_detach_strategy(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) {
+        let (removed_premount, active_handle) = {
+            let mut st = self.state.lock().await;
+            if let Some(idx) = st
+                .pre_mounted
+                .iter()
+                .position(|s| s.strategy_id == strategy_id)
+            {
+                (Some(st.pre_mounted.remove(idx)), None)
+            } else {
+                (None, st.active.clone())
+            }
+        };
+        if let Some(removed) = removed_premount {
+            let _ = std::thread::Builder::new()
+                .name("velo-replay-cancel-drop".into())
+                .spawn(move || drop(removed));
+        }
+        if let Some(handle) = active_handle {
+            handle.enqueue_detach_strategy(strategy_id);
+        }
     }
 
     /// Returns `true` when `strategy_id` is currently waiting in the pre-mount queue (not yet

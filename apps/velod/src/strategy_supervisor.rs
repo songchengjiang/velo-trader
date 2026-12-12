@@ -860,7 +860,7 @@ impl VeloStrategySupervisor {
             .transpose()?;
 
         // Step 2: Stage AND validate target strategy (including subprocess Ready handshake!)
-        // BEFORE freezing or modifying source!
+        // BEFORE freezing or modifying source, strictly bounded by `handover_deadline`.
         let to_name = to.strip_suffix(".ts").unwrap_or(to);
         if !valid_strategy_name(to_name) {
             return Err(error(
@@ -871,7 +871,7 @@ impl VeloStrategySupervisor {
         let effective_workdir = workdir.map(Path::to_path_buf).or(from_workdir);
         let strategy_name_owned = to_name.to_owned();
         let wd_for_stage = effective_workdir.clone();
-        let (staged, target_hash, resolved_workdir) = tokio::task::spawn_blocking(move || {
+        let stage_task = tokio::task::spawn_blocking(move || {
             let wd = wd_for_stage
                 .as_deref()
                 .map(resolve_start_workdir)
@@ -884,9 +884,23 @@ impl VeloStrategySupervisor {
                     )
                 })?;
             Ok::<_, CommandError>((staged, hash, wd))
-        })
-        .await
-        .map_err(|failure| error("strategy_load_failed", failure.to_string()))??;
+        });
+        let (staged, target_hash, resolved_workdir) = timeout_at(handover_deadline, stage_task)
+            .await
+            .map_err(|_| {
+                error(
+                    "handover_timeout",
+                    "Handover timed out while staging target strategy; source strategy left untouched",
+                )
+            })?
+            .map_err(|failure| error("strategy_load_failed", failure.to_string()))??;
+
+        if Instant::now() >= handover_deadline {
+            return Err(error(
+                "handover_timeout",
+                "Handover timed out before target strategy preflight; source strategy left untouched",
+            ));
+        }
 
         let host_bin = match host_bin_override {
             Some(path) => path,
@@ -899,17 +913,32 @@ impl VeloStrategySupervisor {
 
         // Pre-validate target by spawning its host and completing `WireReply::Ready` handshake
         // (validates TypeScript syntax, SDK imports, params schema, custom commands, indicators)
-        // WITHOUT running `on_start` yet!
-        let mut pre_handshake = spawn_and_handshake(
+        // WITHOUT running `on_start` yet, bounded by `handover_deadline` with child cancellation.
+        let preflight_cancel = Arc::new(StartupCancel::default());
+        let mut preflight_cancel_guard = CancelOnDrop::new(Arc::clone(&preflight_cancel));
+        let preflight_res = spawn_and_handshake_with_deadline(
             &host_bin,
             self.backend.environment(),
             staged.source.path(),
             staged.indicators.as_ref().map(|dir| dir.path()),
             self.backend.pending_trade_limit(),
-            None,
+            Some(Arc::clone(&preflight_cancel)),
+            Some(handover_deadline),
         )
-        .await
-        .map_err(|err| error("strategy_load_failed", err.to_string()))?;
+        .await;
+        preflight_cancel_guard.disarm();
+        let mut pre_handshake = match preflight_res {
+            Ok(handshake) => handshake,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                return Err(error(
+                    "handover_timeout",
+                    format!(
+                        "Handover timed out during target strategy preflight ({err}); source strategy left untouched"
+                    ),
+                ));
+            }
+            Err(err) => return Err(error("strategy_load_failed", err.to_string())),
+        };
 
         // Validate bar/indicator requirements before touching source!
         if pre_handshake.indicators.inputs.bar && target_bar_type.is_none() {
@@ -924,6 +953,14 @@ impl VeloStrategySupervisor {
                 kill_child(&mut pre_handshake.child).await;
                 return Err(err);
             }
+        }
+
+        if Instant::now() >= handover_deadline {
+            kill_child(&mut pre_handshake.child).await;
+            return Err(error(
+                "handover_timeout",
+                "Handover timed out before freezing source strategy; source strategy left untouched",
+            ));
         }
 
         // Step 3: Reserve control-queue capacity FIRST so advancing `instrument_epochs`,
@@ -1059,6 +1096,15 @@ impl VeloStrategySupervisor {
         // For Replay mode, spawn fresh on the replay OS thread (so its tokio runtime owns the sockets)
         // and clean up the pre-validation child; for Live/Paper/OfflineFixture, reuse `pre_handshake`
         // and await confirmed `StrategyState::Running` (post `on_start` + attach) before reporting success.
+        if Instant::now() >= handover_deadline {
+            kill_child(&mut pre_handshake.child).await;
+            return Err(error(
+                "handover_target_start_failed",
+                format!(
+                    "Source strategy {from_run_id} was cleanly stopped (canceled_orders={canceled_orders}, zero open orders), but handover deadline expired before target strategy {to_name} could start"
+                ),
+            ));
+        }
         let start_res = match &self.backend {
             SupervisorBackend::Backtest { .. } => {
                 kill_child(&mut pre_handshake.child).await;
@@ -1073,6 +1119,7 @@ impl VeloStrategySupervisor {
                     host_bin,
                     None,
                     new_run_epoch,
+                    Some(handover_deadline),
                 )
                 .await
             }
@@ -1088,6 +1135,7 @@ impl VeloStrategySupervisor {
                     host_bin,
                     Some(pre_handshake),
                     new_run_epoch,
+                    Some(handover_deadline),
                 )
                 .await
             }
@@ -1144,6 +1192,14 @@ impl VeloStrategySupervisor {
             match confirmed {
                 Ok(snap) if snap.state == StrategyState::Running => {}
                 Ok(snap) => {
+                    if is_active(snap.state) {
+                        self.abort_unconfirmed_handover_target(
+                            &to_status.run_id,
+                            target_instrument_id,
+                            new_run_epoch,
+                        )
+                        .await;
+                    }
                     let detail = snap
                         .last_error
                         .as_deref()
@@ -1158,6 +1214,15 @@ impl VeloStrategySupervisor {
                     ));
                 }
                 Err(timeout_msg) => {
+                    // Fence target's epoch, signal shutdown, kill/reap subprocess, and remove
+                    // from active runs BEFORE reporting failure so target can never transition to
+                    // Running or submit orders after handover reports timeout!
+                    self.abort_unconfirmed_handover_target(
+                        &to_status.run_id,
+                        target_instrument_id,
+                        new_run_epoch,
+                    )
+                    .await;
                     return Err(error(
                         "handover_target_start_failed",
                         format!(
@@ -1177,6 +1242,43 @@ impl VeloStrategySupervisor {
             new_run_epoch,
             canceled_orders,
         })
+    }
+
+    async fn abort_unconfirmed_handover_target(
+        &self,
+        run_id: &str,
+        instrument_id: InstrumentId,
+        run_epoch: u64,
+    ) {
+        let (shutdown, supervisor) = {
+            let mut runs = self.runs.lock().await;
+            let fenced_epoch = runs.advance_epoch(instrument_id, run_epoch);
+            let mut found_shutdown = None;
+            let mut found_supervisor = None;
+            for run in &mut runs.entries {
+                if run.status.borrow().run_id == run_id {
+                    run.epoch_gate.store(fenced_epoch, Ordering::Release);
+                    found_shutdown = run.shutdown.take();
+                    found_supervisor = run.supervisor.take();
+                    break;
+                }
+            }
+            (found_shutdown, found_supervisor)
+        };
+        if let Some(tx) = shutdown {
+            let _ = tx.send(());
+        }
+        if let Some(mut handle) = supervisor {
+            if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
+        detach_live(&self.backend, true, strategy_id);
+        let mut runs = self.runs.lock().await;
+        runs.entries
+            .retain(|run| run.status.borrow().run_id != run_id);
     }
 
     async fn start_target(
@@ -1346,6 +1448,7 @@ impl VeloStrategySupervisor {
             host_bin,
             None,
             run_epoch,
+            None,
         )
         .await
     }
@@ -1363,6 +1466,7 @@ impl VeloStrategySupervisor {
         host_bin: PathBuf,
         mut pre_handshake: Option<WireHostHandshake>,
         run_epoch: u64,
+        deadline: Option<Instant>,
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instrument.id();
         let started_res = {
@@ -1449,6 +1553,7 @@ impl VeloStrategySupervisor {
                     strategy_id,
                     epoch_gate,
                     Some(replay_ctrl_tx),
+                    deadline,
                     move |status_tx, paused, cancel| {
                         let (handler, subscriptions) =
                             SubprocessBacktestStepHandler::spawn_and_start_with_controls(
@@ -1545,6 +1650,7 @@ impl VeloStrategySupervisor {
             strategy_id,
             epoch_gate,
             None,
+            None,
             spawn_fn,
         )
         .await
@@ -1561,6 +1667,7 @@ impl VeloStrategySupervisor {
         strategy_id: StrategyId,
         epoch_gate: Arc<AtomicU64>,
         replay_ctrl_tx: Option<mpsc::UnboundedSender<ReplayHostControl>>,
+        deadline: Option<Instant>,
         spawn_fn: F,
     ) -> Result<StrategyStatus, CommandError>
     where
@@ -1617,7 +1724,25 @@ impl VeloStrategySupervisor {
             return Err(error("strategy_start_failed", err.to_string()));
         }
 
-        let spawn_result = spawn_rx.await;
+        let spawn_result = match deadline {
+            Some(dl) => match timeout_at(dl, spawn_rx).await {
+                Ok(res) => res,
+                Err(_) => {
+                    cancel.cancel();
+                    cancel_guard.disarm();
+                    self.runs
+                        .lock()
+                        .await
+                        .pending_replay_starts
+                        .remove(&started);
+                    return Err(error(
+                        "handover_timeout",
+                        "Timed out starting replay target strategy",
+                    ));
+                }
+            },
+            None => spawn_rx.await,
+        };
         cancel_guard.disarm();
 
         // Hold `runs` lock across the closing check, mounting into `jobs`, and inserting into
@@ -1652,7 +1777,37 @@ impl VeloStrategySupervisor {
             },
             telemetry,
         };
-        jobs.mount_strategy(mounted).await?;
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            drop(mounted);
+            return Err(error(
+                "handover_timeout",
+                "Timed out before mounting replay target strategy",
+            ));
+        }
+        let mount_cancelled = Arc::new(AtomicBool::new(false));
+        let mount_res = match deadline {
+            Some(dl) => match timeout_at(
+                dl,
+                jobs.mount_strategy_with_cancel(mounted, Arc::clone(&mount_cancelled)),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    mount_cancelled.store(true, Ordering::Release);
+                    jobs.enqueue_detach_strategy(strategy_id).await;
+                    return Err(error(
+                        "handover_timeout",
+                        "Timed out mounting replay target strategy into replay engine",
+                    ));
+                }
+            },
+            None => {
+                jobs.mount_strategy_with_cancel(mounted, Arc::clone(&mount_cancelled))
+                    .await
+            }
+        };
+        mount_res?;
 
         status_tx.send_modify(|s| {
             if s.state == StrategyState::Starting {
@@ -2079,6 +2234,10 @@ async fn supervise_async(
                         ctx.intent_db(),
                         BridgeTelemetry::default(),
                     );
+                    if check_run_epoch(run_epoch, &epoch_gate).is_err() {
+                        let _ = host.terminate().await;
+                        return Ok(StartupOutcome::Stop(None));
+                    }
                     if let Err(e) = ctx.attach_strategy(bridge) {
                         let _ = host.terminate().await;
                         return Err(io::Error::other(e.message));
@@ -2162,6 +2321,12 @@ async fn supervise_async(
             return stop_outcome(reply, Ok(()));
         }
     };
+
+    if check_run_epoch(run_epoch, &epoch_gate).is_err() {
+        detach_live(&backend, attached_live_strategy, strategy_id);
+        let _ = host.terminate().await;
+        return stop_outcome(None, Ok(()));
+    }
 
     let mut logs = VecDeque::new();
     publish_strategy_status(status, &mut logs, startup_logs, |current| {
@@ -2601,10 +2766,37 @@ async fn spawn_and_handshake(
     pending_trade_limit: usize,
     cancel: Option<Arc<StartupCancel>>,
 ) -> io::Result<WireHostHandshake> {
+    spawn_and_handshake_with_deadline(
+        executable,
+        environment,
+        source_path,
+        indicators_path,
+        pending_trade_limit,
+        cancel,
+        None,
+    )
+    .await
+}
+
+async fn spawn_and_handshake_with_deadline(
+    executable: &Path,
+    environment: Environment,
+    source_path: &Path,
+    indicators_path: Option<&Path>,
+    pending_trade_limit: usize,
+    cancel: Option<Arc<StartupCancel>>,
+    deadline: Option<Instant>,
+) -> io::Result<WireHostHandshake> {
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "The service is shutting down",
+        ));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Strategy host startup timed out",
         ));
     }
     let endpoint = next_strategy_endpoint(environment)?;
@@ -2620,18 +2812,40 @@ async fn spawn_and_handshake(
         &token,
     );
     let child = command.spawn()?;
-    complete_host_handshake(child, listener, token, cancel).await
+    complete_host_handshake_with_deadline(child, listener, token, cancel, deadline).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn complete_host_handshake(
+    child: Child,
+    listener: LocalListener,
+    token: [u8; WIRE_TOKEN_BYTES],
+    cancel: Option<Arc<StartupCancel>>,
+) -> io::Result<WireHostHandshake> {
+    complete_host_handshake_with_deadline(child, listener, token, cancel, None).await
+}
+
+async fn complete_host_handshake_with_deadline(
     mut child: Child,
     mut listener: LocalListener,
     token: [u8; WIRE_TOKEN_BYTES],
     cancel: Option<Arc<StartupCancel>>,
+    deadline: Option<Instant>,
 ) -> io::Result<WireHostHandshake> {
     let now = Instant::now();
-    let connect_deadline = now + HOST_CONNECT_TIMEOUT;
-    let start_deadline = now + HOST_START_TIMEOUT;
+    if deadline.is_some_and(|dl| now >= dl) {
+        kill_child(&mut child).await;
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Strategy host startup timed out",
+        ));
+    }
+    let connect_deadline = deadline.map_or(now + HOST_CONNECT_TIMEOUT, |dl| {
+        (now + HOST_CONNECT_TIMEOUT).min(dl)
+    });
+    let start_deadline = deadline.map_or(now + HOST_START_TIMEOUT, |dl| {
+        (now + HOST_START_TIMEOUT).min(dl)
+    });
 
     let conn = {
         let accept_and_auth = async {
@@ -6113,6 +6327,544 @@ export default VeloStrategy({ on_quote() {} });
             })
             .await
             .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_live_target_startup_timeout_aborts_target_and_blocks_late_orders() {
+        let _live_node_guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use nautilus_model::types::{Currency, Money};
+        use velo_venues::VenueRegistry;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let workdir = tempfile::tempdir().unwrap();
+            let strat_dir = workdir.path().join("strategies");
+            std::fs::create_dir_all(&strat_dir).unwrap();
+            std::fs::create_dir_all(workdir.path().join("indicators")).unwrap();
+            // Target passes `Ready` handshake fast, then stalls `on_start` past the handover
+            // deadline and tries to submit a resting limit order on completion + on quote.
+            std::fs::write(
+                strat_dir.join("slow_start_trader.ts"),
+                r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+  on_start(ctx) {
+    const until = Date.now() + 1200;
+    while (Date.now() < until) {}
+    ctx.trade.limit({ side: "buy", price: 50000, size: 0.01 });
+  },
+  on_quote(ctx) {
+    ctx.trade.limit({ side: "buy", price: 50000, size: 0.01 });
+  },
+});
+"#,
+            )
+            .unwrap();
+
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let host = velod::live_host::LiveNodeHost::build_paper(
+                &registry,
+                nautilus_model::identifiers::TraderId::from("TRADER-HO-START-TO"),
+                venue,
+                Money::new(10_000.0, Currency::USDC()),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let exe = env::current_exe().unwrap();
+            let runner_name = format!("velo-runner{}", env::consts::EXE_SUFFIX);
+            let runner_bin = exe
+                .ancestors()
+                .find_map(|dir| {
+                    let candidate = dir.join(&runner_name);
+                    candidate.is_file().then_some(candidate)
+                })
+                .expect("built velo-runner binary in target directory");
+            let wd_path = workdir.path().to_path_buf();
+
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                let inst = ctx.resolve_instrument("btc").unwrap();
+                let run_id = "test-live-start-to-src".to_owned();
+
+                let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
+                    environment: Environment::Paper,
+                    ctx: ctx.clone(),
+                    execute_enabled: true,
+                });
+                let epoch_gate = Arc::new(AtomicU64::new(1));
+                let initial = StrategyStatus {
+                    name: "src_strat".into(),
+                    instrument_id: Some(inst.id()),
+                    run_id: run_id.clone(),
+                    version: "v1".into(),
+                    state: StrategyState::Running,
+                    quotes_processed: 0,
+                    trades_processed: 0,
+                    book_updates_processed: 0,
+                    bars_processed: 0,
+                    candle_interval: None,
+                    recent_logs: Vec::new(),
+                    last_error: None,
+                    param_version: 1,
+                    params: BTreeMap::new(),
+                    param_schema: BTreeMap::new(),
+                    commands: Vec::new(),
+                    run_epoch: 1,
+                };
+                let (status_tx, status_rx) = watch::channel(initial);
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<Control>(8);
+                let status_task = status_tx.clone();
+                let supervisor_task = tokio::task::spawn_local(async move {
+                    while let Some(ctrl) = cmd_rx.recv().await {
+                        match ctrl {
+                            Control::FreezeForHandover { reply, .. } => {
+                                status_task.send_modify(|s| s.state = StrategyState::Paused);
+                                let _ = reply.send(Ok(status_task.borrow().clone()));
+                            }
+                            Control::Lifecycle {
+                                action: ControlAction::Stop,
+                                reply,
+                            } => {
+                                status_task.send_modify(|s| s.state = StrategyState::Stopped);
+                                let _ = reply.send(Ok(status_task.borrow().clone()));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                {
+                    let mut runs = supervisor.runs.lock().await;
+                    runs.entries.push_front(ManagedRun {
+                        started: 1,
+                        candle_interval: None,
+                        workdir: Some(wd_path.clone()),
+                        epoch_gate: Arc::clone(&epoch_gate),
+                        status: status_rx,
+                        commands: cmd_tx,
+                        shutdown: None,
+                        supervisor: Some(supervisor_task),
+                    });
+                }
+
+                // 650ms total budget: Ready handshake finishes fast (~100ms), source stops,
+                // then target `on_start` stalls 1200ms past the deadline -> must timeout,
+                // fence/kill/reap target BEFORE returning `handover_target_start_failed`.
+                let err = supervisor
+                    .handover_with_options(
+                        &run_id,
+                        "slow_start_trader",
+                        None,
+                        Some(&wd_path),
+                        Some(runner_bin),
+                        Some(Duration::from_millis(650)),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, "handover_target_start_failed", "{}", err.message);
+                assert!(
+                    err.message.contains("cleanly stopped")
+                        && err
+                            .message
+                            .contains("timed out waiting for target strategy"),
+                    "{}",
+                    err.message
+                );
+
+                // Target MUST already be removed/terminated when handover returns error.
+                {
+                    let runs = supervisor.runs.lock().await;
+                    assert!(
+                        runs.entries
+                            .iter()
+                            .all(|r| r.status.borrow().name != "slow_start_trader"),
+                        "timed-out target must be aborted and removed before returning error"
+                    );
+                }
+
+                // Wait past the 1200ms `on_start` delay and verify target NEVER becomes Running
+                // and submits ZERO orders!
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                {
+                    let runs = supervisor.runs.lock().await;
+                    assert!(
+                        runs.entries
+                            .iter()
+                            .all(|r| r.status.borrow().state != StrategyState::Running),
+                        "aborted target must never reach Running"
+                    );
+                }
+                assert!(
+                    ctx.cache
+                        .borrow()
+                        .orders(None, None, None, None, None)
+                        .is_empty(),
+                    "aborted target must submit zero orders after handover timeout"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn handover_preflight_timeout_leaves_source_running_with_original_epoch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let workdir = tempfile::tempdir().unwrap();
+            let strat_dir = workdir.path().join("strategies");
+            std::fs::create_dir_all(&strat_dir).unwrap();
+            std::fs::create_dir_all(workdir.path().join("indicators")).unwrap();
+            // Slow top-level module evaluation blocks `WireReply::Ready` past the handover deadline.
+            std::fs::write(
+                strat_dir.join("slow_preflight.ts"),
+                r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+const until = Date.now() + 800;
+while (Date.now() < until) {}
+export default VeloStrategy({ on_quote() {} });
+"#,
+            )
+            .unwrap();
+
+            let exe = env::current_exe().unwrap();
+            let runner_name = format!("velo-runner{}", env::consts::EXE_SUFFIX);
+            let runner_bin = exe
+                .ancestors()
+                .find_map(|dir| {
+                    let candidate = dir.join(&runner_name);
+                    candidate.is_file().then_some(candidate)
+                })
+                .expect("built velo-runner binary in target directory");
+
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::OfflinePaperFixture);
+            let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let run_id = "test-preflight-timeout-src".to_owned();
+            let epoch_gate = Arc::new(AtomicU64::new(1));
+            let initial = StrategyStatus {
+                name: "src_strat".into(),
+                instrument_id: Some(instrument_id),
+                run_id: run_id.clone(),
+                version: "v1".into(),
+                state: StrategyState::Running,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 0,
+                candle_interval: None,
+                recent_logs: Vec::new(),
+                last_error: None,
+                param_version: 1,
+                params: BTreeMap::new(),
+                param_schema: BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 1,
+            };
+            let (status_tx, status_rx) = watch::channel(initial);
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<Control>(8);
+            {
+                let mut runs = supervisor.runs.lock().await;
+                runs.entries.push_front(ManagedRun {
+                    started: 1,
+                    candle_interval: None,
+                    workdir: Some(workdir.path().to_path_buf()),
+                    epoch_gate: Arc::clone(&epoch_gate),
+                    status: status_rx,
+                    commands: cmd_tx,
+                    shutdown: None,
+                    supervisor: None,
+                });
+            }
+
+            let started = StdInstant::now();
+            let err = supervisor
+                .handover_with_options(
+                    &run_id,
+                    "slow_preflight",
+                    None,
+                    Some(workdir.path()),
+                    Some(runner_bin),
+                    Some(Duration::from_millis(120)),
+                )
+                .await
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            assert_eq!(err.code, "handover_timeout", "{}", err.message);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "preflight timeout must abort promptly within budget, took {elapsed:?}"
+            );
+            // Source was NEVER touched: epoch gate unchanged, status Running, no Freeze sent!
+            assert_eq!(epoch_gate.load(Ordering::Acquire), 1);
+            assert_eq!(status_tx.borrow().state, StrategyState::Running);
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "source must not receive FreezeForHandover after preflight timeout"
+            );
+            assert!(supervisor.runs.lock().await.active_handovers.is_empty());
+        }));
+    }
+
+    #[test]
+    fn handover_replay_mount_timeout_cancels_late_attachment_after_engine_resumes() {
+        use std::{fs::File, sync::mpsc as std_mpsc};
+
+        use arrow_array::{
+            Int64Array, RecordBatch,
+            builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+        };
+        use arrow_schema::{DataType, Field};
+        use parquet::arrow::ArrowWriter;
+        use velo_command::dsl::{ReplayCommand, ReplayInput};
+        use velod::bridge::{BacktestStepInput, BacktestStepOutput};
+
+        struct StallingHandler {
+            entered: Option<oneshot::Sender<()>>,
+            release: std_mpsc::Receiver<()>,
+        }
+
+        impl BacktestStepHandler for StallingHandler {
+            fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                    let _ = self.release.recv();
+                }
+                BacktestStepOutput::default()
+            }
+        }
+
+        struct CancelledTargetHandler {
+            stepped: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl BacktestStepHandler for CancelledTargetHandler {
+            fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+                self.stepped.store(true, Ordering::SeqCst);
+                BacktestStepOutput::default()
+            }
+        }
+
+        impl Drop for CancelledTargetHandler {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parquet_path = dir.path().join("replay_mount_timeout.parquet");
+        {
+            let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+                vec![
+                    Field::new("px", DataType::Utf8, false),
+                    Field::new("sz", DataType::Utf8, false),
+                    Field::new("n", DataType::Int32, false),
+                ],
+                6,
+            )));
+            for _ in 0..3 {
+                for price in ["50000.0", "50001.0"] {
+                    let side = levels.values();
+                    let level = side.values();
+                    level
+                        .field_builder::<StringBuilder>(0)
+                        .unwrap()
+                        .append_value(price);
+                    level
+                        .field_builder::<StringBuilder>(1)
+                        .unwrap()
+                        .append_value("2.00000");
+                    level
+                        .field_builder::<Int32Builder>(2)
+                        .unwrap()
+                        .append_value(1);
+                    level.append(true);
+                    side.append(true);
+                }
+                levels.append(true);
+            }
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "time",
+                    Arc::new(Int64Array::from(vec![1000, 2000, 3000])) as _,
+                ),
+                ("levels", Arc::new(levels.finish()) as _),
+            ])
+            .unwrap();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&parquet_path).unwrap(), batch.schema(), None)
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
+            let reporter = crate::reporting::Reporter::start().unwrap();
+            let jobs =
+                Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
+                environment: Environment::Replay,
+                jobs: Arc::clone(&jobs),
+            });
+            let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+            // Mount a stalling strategy before `replay start` so the engine stalls on frame 1.
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel();
+            jobs.mount_strategy(MountedBacktestStrategy {
+                strategy_id: StrategyId::from("VELO-STRAT-STALLER"),
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                    },
+                    handler: Box::new(StallingHandler {
+                        entered: Some(entered_tx),
+                        release: release_rx,
+                    }),
+                },
+                telemetry: BridgeTelemetry::default(),
+            })
+            .await
+            .unwrap();
+
+            jobs.handle_replay(&ReplayCommand::Input {
+                spec: ReplayInput {
+                    path: parquet_path.clone(),
+                    from: 0,
+                    to: 10_000,
+                    speed: rust_decimal::Decimal::from(1000),
+                },
+            })
+            .await
+            .unwrap();
+            jobs.handle_replay(&ReplayCommand::Start).await.unwrap();
+
+            // Wait until the BacktestEngine thread is actively stalled inside `on_step`.
+            timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("stalling handler did not enter")
+                .unwrap();
+
+            // Attempt to mount a handover target strategy with a short 150ms deadline while the
+            // engine is stalled -> must time out within budget and cancel the queued mount!
+            let target_stepped = Arc::new(AtomicBool::new(false));
+            let target_dropped = Arc::new(AtomicBool::new(false));
+            let stepped_clone = Arc::clone(&target_stepped);
+            let dropped_clone = Arc::clone(&target_dropped);
+            let target_initial = StrategyStatus {
+                name: "late_target".into(),
+                instrument_id: Some(instrument_id),
+                run_id: "replay-late-target".into(),
+                version: "v1".into(),
+                state: StrategyState::Starting,
+                quotes_processed: 0,
+                trades_processed: 0,
+                book_updates_processed: 0,
+                bars_processed: 0,
+                candle_interval: None,
+                recent_logs: Vec::new(),
+                last_error: None,
+                param_version: 1,
+                params: BTreeMap::new(),
+                param_schema: BTreeMap::new(),
+                commands: Vec::new(),
+                run_epoch: 2,
+            };
+            let mount_deadline = Instant::now() + Duration::from_millis(150);
+            let started = StdInstant::now();
+            let err = supervisor
+                .start_replay_run_with_controls(
+                    &jobs,
+                    99,
+                    target_initial,
+                    None,
+                    None,
+                    StrategyId::from("VELO-STRAT-LATE-TARGET"),
+                    Arc::new(AtomicU64::new(2)),
+                    None,
+                    Some(mount_deadline),
+                    move |_status_tx, _paused, _cancel| {
+                        Ok((
+                            Box::new(CancelledTargetHandler {
+                                stepped: stepped_clone,
+                                dropped: dropped_clone,
+                            }),
+                            BridgeSubscriptions {
+                                instrument_id,
+                                quotes: true,
+                                trades: false,
+                                book_deltas: true,
+                                bar_types: vec![],
+                            },
+                        ))
+                    },
+                )
+                .await
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            assert_eq!(err.code, "handover_timeout", "{}", err.message);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "replay mount must abort promptly at deadline, took {elapsed:?}"
+            );
+
+            // Release the stalled engine so it drains the queued `AttachStrategy` and runs
+            // all remaining frames to completion.
+            let _ = release_tx.send(());
+            for _ in 0..50 {
+                let st = jobs
+                    .handle_replay(&ReplayCommand::Status { watch: false })
+                    .await
+                    .unwrap();
+                if matches!(
+                    st.state,
+                    velo_command::protocol::ReplayState::Completed
+                        | velo_command::protocol::ReplayState::Stopped
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Cancelled target must have been dropped cleanly without EVER stepping or attaching!
+            assert!(
+                target_dropped.load(Ordering::SeqCst),
+                "cancelled mount target must be dropped when engine drains control queue"
+            );
+            assert!(
+                !target_stepped.load(Ordering::SeqCst),
+                "cancelled mount target must NEVER attach or receive frames after timeout"
+            );
+            assert!(
+                supervisor.runs.lock().await.entries.is_empty(),
+                "timed-out replay target must not be registered in active runs"
+            );
         }));
     }
 }

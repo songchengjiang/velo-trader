@@ -155,6 +155,7 @@ pub enum BacktestControl {
     },
     AttachStrategy {
         strategy: MountedBacktestStrategy,
+        cancelled: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
     PollStrategyControls {
@@ -354,15 +355,35 @@ impl BacktestHostHandle {
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
+        self.attach_strategy_with_cancel(strategy, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    pub async fn attach_strategy_with_cancel(
+        &self,
+        strategy: MountedBacktestStrategy,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(), CommandError> {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(BacktestControl::AttachStrategy {
                 strategy,
+                cancelled,
                 reply: tx,
             })
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
         rx.await
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
+    /// Enqueues a best-effort non-blocking detach for `strategy_id` (used when an `attach_strategy`
+    /// wait times out so even a concurrent mount race is immediately detached on the next control poll).
+    pub fn enqueue_detach_strategy(&self, strategy_id: StrategyId) {
+        let (tx, _rx) = oneshot::channel();
+        let _ = self.control_tx.send(BacktestControl::DetachStrategy {
+            strategy_id,
+            reply: tx,
+        });
     }
 
     pub async fn poll_strategy_controls(
@@ -694,7 +715,19 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             was_stopped = true;
                             stopped_reply = Some(reply);
                         }
-                        BacktestControl::AttachStrategy { strategy, reply } => {
+                        BacktestControl::AttachStrategy {
+                            strategy,
+                            cancelled,
+                            reply,
+                        } => {
+                            if cancelled.load(Ordering::Acquire) {
+                                drop(strategy);
+                                let _ = reply.send(Err(CommandError::new(
+                                    "handover_timeout",
+                                    "Strategy mount canceled before attachment",
+                                )));
+                                continue;
+                            }
                             let id = strategy.strategy_id;
                             let telemetry = strategy.telemetry.clone();
                             let built = match strategy.handler {
