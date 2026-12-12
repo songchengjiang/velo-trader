@@ -50,7 +50,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
+    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -93,15 +93,14 @@ use crate::{
             HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
             HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
-        parse::derive_outcome_settlements,
+        parse::{UNFILLED_REMAINDER_CANCELED_REASON, derive_outcome_settlements},
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     velo::{
         HyperliquidExecutionGates, HyperliquidExecutionHandle, HyperliquidExecutionVeloConfig,
         IntentPersistenceFence, PersistenceBarrier, TrailingStopResponseOutcome,
-        apply_close_position_semantics,
-        build_trailing_stop_action, is_close_position_params, parse_trailing_stop_response,
-        requested_grouping,
+        apply_close_position_semantics, build_trailing_stop_action, is_close_position_params,
+        parse_trailing_stop_response, requested_grouping,
     },
     websocket::{
         ExecutionReport, NautilusWsMessage, OrderGuard, SocketState, USER_STREAMS_ENDPOINT,
@@ -371,9 +370,7 @@ impl HyperliquidExecutionClient {
 
             let (mut orders, mut requests) = match orders
                 .iter()
-                .map(|order| {
-                    self.order_request(order, self.config.market_order_slippage_bps, None)
-                })
+                .map(|order| self.order_request(order, self.config.market_order_slippage_bps, None))
                 .collect::<anyhow::Result<Vec<_>>>()
             {
                 Ok(requests) => order_normal_tpsl_submission(
@@ -617,11 +614,12 @@ impl HyperliquidExecutionClient {
     ) -> HyperliquidWebSocketClient {
         let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
         if opens_exposure {
-            ws_client =
-                ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+            ws_client = ws_client
+                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
         }
         if let Some(fence) = &self.intent_persistence_fence {
-            ws_client = ws_client.with_persistence_barriers([fence.resolve_barrier(client_order_ids)]);
+            ws_client =
+                ws_client.with_persistence_barriers([fence.resolve_barrier(client_order_ids)]);
         }
         ws_client
     }
@@ -1410,20 +1408,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
         }
 
-            if let Some(cap) =
-                Self::resolve_order_limit_price_cap(cmd.params.as_ref(), order.client_order_id())
-                && order.order_side() == OrderSide::Buy
-                && matches!(
-                    order.order_type(),
-                    OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
-                )
-                && !hyperliquid_order.price.is_zero()
-                && hyperliquid_order.price > cap
-            {
-                hyperliquid_order.price = cap.normalize();
-            }
+        if let Some(cap) =
+            Self::resolve_order_limit_price_cap(cmd.params.as_ref(), order.client_order_id())
+            && order.order_side() == OrderSide::Buy
+            && matches!(
+                order.order_type(),
+                OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+            )
+            && !hyperliquid_order.price.is_zero()
+            && hyperliquid_order.price > cap
+        {
+            hyperliquid_order.price = cap.normalize();
+        }
 
-            log::debug!(
+        log::debug!(
             "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}, grouping={:?}",
             order.client_order_id(),
             order.order_type(),
@@ -1436,11 +1434,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client = self.arm_ws_client_for_order(
-            order_guard,
-            opens_exposure,
-            &[order.client_order_id()],
-        );
+        let ws_client =
+            self.arm_ws_client_for_order(order_guard, opens_exposure, &[order.client_order_id()]);
         let cloid_hex = Ustr::from(&cloid.to_hex());
         let dispatch_state = self.ws_dispatch_state.clone();
         let nested_spawner = task_spawner.clone();
@@ -1671,8 +1666,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let clock = self.clock;
         let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
         if opens_exposure {
-            ws_client =
-                ws_client.with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+            ws_client = ws_client
+                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
         }
         if let Some(barrier) = group_persistence_barrier {
             ws_client = ws_client.with_persistence_barriers([barrier]);
@@ -3206,15 +3201,27 @@ fn finish_order_status_report(
     })
 }
 
-// Mass status clamps a reduce-only `Filled` report to its fills from its own fill sweep. The
-// single-order lookups have no fills, so fetch them under the same rules; a failed fetch, a
-// history at the venue cap, or an incomplete history leaves the venue report as it is
+fn is_clampable_reduce_only_report(report: &OrderStatusReport) -> bool {
+    match report.order_status {
+        OrderStatus::Filled => true,
+        OrderStatus::Canceled => {
+            report.time_in_force == TimeInForce::Ioc
+                && report.cancel_reason.as_deref() == Some(UNFILLED_REMAINDER_CANCELED_REASON)
+        }
+        _ => false,
+    }
+}
+
+// Mass status clamps a reduce-only `Filled` (or remainder-canceled IOC `Filled`) report to its
+// fills from its own fill sweep. The single-order lookups have no fills, so fetch them under the
+// same rules; a failed fetch, a history at the venue cap, or an incomplete history leaves the
+// venue report as it is
 async fn clamp_reduce_only_report_to_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
     report: &mut OrderStatusReport,
 ) {
-    if report.order_status != OrderStatus::Filled || !report.reduce_only {
+    if !is_clampable_reduce_only_report(report) || !report.reduce_only {
         return;
     }
 
@@ -3260,17 +3267,20 @@ fn fill_totals_by_order(fills: &[FillReport]) -> AHashMap<(InstrumentId, VenueOr
     totals
 }
 
-// The venue reports a reduce-only order `filled` with nothing remaining once it closes the
-// position, even when the position was smaller than the order, so the row's filled quantity
-// exceeds the order's fills and the core would try to infer the missing fill. Clamp such a
-// `Filled` report to its fills. Other orders are left alone and logged, since a shortfall there
-// is not a known venue shape.
+// The venue reports a reduce-only order `filled` once it stops executing, even when the position
+// was smaller than `origSz` (either closing the position with `sz == 0`, or partially filling an
+// IOC order whose remaining `sz > 0` `parse_order_status_report_from_basic` maps to `Canceled`
+// with `UNFILLED_REMAINDER_CANCELED_REASON`). In both cases `origSz - sz` includes the
+// reduce-only size clip and exceeds the order's actual fills, which would cause reconciliation to
+// infer a missing fill or defer `OrderCanceled` indefinitely. Clamp such reduce-only reports to
+// their fills when fill history is complete and uncapped; non-reduce-only orders and genuine
+// non-IOC canceled orders are left untouched.
 fn clamp_filled_reports_to_fills(
     reports: &mut [OrderStatusReport],
     fill_totals: &AHashMap<(InstrumentId, VenueOrderId), Decimal>,
 ) {
     for report in reports {
-        if report.order_status != OrderStatus::Filled {
+        if !is_clampable_reduce_only_report(report) {
             continue;
         }
 
@@ -3285,7 +3295,8 @@ fn clamp_filled_reports_to_fills(
 
         if !report.reduce_only {
             log::warn!(
-                "Filled order {} reports {} filled but its fills total {fill_total}, leaving as is",
+                "{} order {} reports {} filled but its fills total {fill_total}, leaving as is",
+                report.order_status,
                 report.venue_order_id,
                 report.filled_qty,
             );
@@ -3295,18 +3306,23 @@ fn clamp_filled_reports_to_fills(
         let Ok(filled_qty) = Quantity::from_decimal_dp(fill_total, report.filled_qty.precision)
         else {
             log::warn!(
-                "Cannot clamp filled order {} to its fill total {fill_total}",
+                "Cannot clamp {} order {} to its fill total {fill_total}",
+                report.order_status,
                 report.venue_order_id,
             );
             continue;
         };
 
         log::info!(
-            "Clamping reduce-only order {} to its fills: venue quantity {}, filled {filled_qty}",
+            "Clamping reduce-only {} order {} to its fills: venue quantity {}, venue filled {}, actual filled {filled_qty}",
+            report.order_status,
             report.venue_order_id,
             report.quantity,
+            report.filled_qty,
         );
-        report.quantity = filled_qty;
+        if report.order_status == OrderStatus::Filled {
+            report.quantity = filled_qty;
+        }
         report.filled_qty = filled_qty;
     }
 }

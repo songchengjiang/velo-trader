@@ -988,6 +988,10 @@ pub fn parse_order_status_report_from_ws(
     )
 }
 
+/// Cancel reason attached to a venue `filled` report whose unfilled remainder was canceled
+/// (e.g., an IOC order returned by Hyperliquid as `status: "filled"` with `sz > 0`).
+pub(crate) const UNFILLED_REMAINDER_CANCELED_REASON: &str = "Unfilled remainder canceled";
+
 /// Parse basic order data to OrderStatusReport.
 ///
 /// # Errors
@@ -1090,7 +1094,7 @@ pub fn parse_order_status_report_from_basic(
     if let Some(reason) = status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
     } else if remainder_canceled {
-        report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
+        report = report.with_cancel_reason(UNFILLED_REMAINDER_CANCELED_REASON.to_string());
     }
 
     // Only set price for orders the venue did not report as filled. For filled orders, the
