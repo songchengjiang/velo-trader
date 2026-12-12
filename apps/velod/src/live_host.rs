@@ -893,22 +893,31 @@ impl LiveNodeContext {
     /// from `VeloIntentDatabase` (displayed by `query pending`).
     #[must_use]
     pub fn pending_orders(&self) -> PendingOrders {
-        let mut orders = self
-            .intent_db
-            .as_ref()
-            .and_then(|db| db.list_order_intents().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| PendingOrder {
-                request_id: row.client_order_id.to_string(),
-                cloid: Some(row.cloid),
-                instrument: Some(row.instrument_id.to_string()),
-                intent: format!("{} {} {}", row.order_type, row.side, row.qty),
-            })
-            .collect::<Vec<_>>();
-        if let Some(db) = &self.intent_db
-            && let Ok(native_rows) = db.pending_native_attempts()
-        {
+        self.try_pending_orders().unwrap_or(PendingOrders {
+            total: 0,
+            orders: Vec::new(),
+        })
+    }
+
+    /// Fallible variant of [`Self::pending_orders`] that propagates SQLite intent-journal
+    /// read errors instead of silently treating an unreadable journal as empty.
+    pub fn try_pending_orders(&self) -> Result<PendingOrders, String> {
+        let mut orders = Vec::new();
+        if let Some(db) = &self.intent_db {
+            let intent_rows = db
+                .list_order_intents()
+                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+            for row in intent_rows {
+                orders.push(PendingOrder {
+                    request_id: row.client_order_id.to_string(),
+                    cloid: Some(row.cloid),
+                    instrument: Some(row.instrument_id.to_string()),
+                    intent: format!("{} {} {}", row.order_type, row.side, row.qty),
+                });
+            }
+            let native_rows = db
+                .pending_native_attempts()
+                .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
             for row in native_rows {
                 orders.push(PendingOrder {
                     request_id: format!("TWAP-UNKNOWN-{}", row.sequence),
@@ -918,10 +927,10 @@ impl LiveNodeContext {
                 });
             }
         }
-        PendingOrders {
+        Ok(PendingOrders {
             total: orders.len() as u32,
             orders,
-        }
+        })
     }
 
     /// Explicitly resolves an unconfirmed `OutcomeUnknown` native TWAP attempt after operator

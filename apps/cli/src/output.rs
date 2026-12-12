@@ -2373,6 +2373,7 @@ mod tests {
             verified_at_ms: None,
             instrument_scope: None,
             attributed_instruments: vec![],
+            attributed_positions: std::collections::BTreeMap::new(),
             frozen_participants: vec![NukeParticipantSummary {
                 participant: "strategy_supervisor".into(),
                 frozen_count: 1,

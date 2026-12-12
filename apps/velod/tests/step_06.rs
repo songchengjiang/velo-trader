@@ -5,7 +5,7 @@
 //! the emergency nuke latch.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -157,6 +157,15 @@ struct MockVenueState {
     /// Number of upcoming `clearinghouseState` HTTP queries that should fail (simulating outage
     /// during nuke position verification).
     fail_clearinghouse_times: AtomicU64,
+    /// Number of upcoming `frontendOpenOrders`/`openOrders` HTTP queries that should fail.
+    fail_open_orders_times: AtomicU64,
+    /// Venue order IDs for which cancel requests should be rejected (leaving the order open).
+    reject_cancel_oids: Mutex<HashSet<u64>>,
+    /// Mock `twapHistory` entries returned by the HTTP server.
+    active_twaps: Mutex<Vec<Value>>,
+    /// If true, `twapCancel` acknowledges success without transitioning mock TWAPs out of
+    /// `activated` (testing Phase 6 authoritative active-TWAP verification).
+    keep_twap_activated_on_cancel: AtomicBool,
 }
 
 impl MockVenueState {
@@ -177,6 +186,10 @@ impl MockVenueState {
             cancel_arrived: Notify::new(),
             fail_twap_history_times: AtomicU64::new(0),
             fail_clearinghouse_times: AtomicU64::new(0),
+            fail_open_orders_times: AtomicU64::new(0),
+            reject_cancel_oids: Mutex::new(HashSet::new()),
+            active_twaps: Mutex::new(Vec::new()),
+            keep_twap_activated_on_cancel: AtomicBool::new(false),
         })
     }
 
@@ -385,31 +398,41 @@ async fn spawn_mock_http_server(
                         }
                     }
                     "frontendOpenOrders" | "openOrders" => {
-                        let orders = state.open_orders.lock().unwrap();
-                        let arr: Vec<Value> = orders
-                            .iter()
-                            .map(|o| {
-                                json!({
-                                    "coin": o.coin,
-                                    "side": o.side,
-                                    "limitPx": o.limit_px,
-                                    "sz": o.sz,
-                                    "oid": o.oid,
-                                    "timestamp": 1_700_000_000_000u64,
-                                    "origSz": o.sz,
-                                    "cloid": o.cloid,
-                                    "orderType": "Limit",
-                                    "tif": "Gtc",
-                                    "isTrigger": false,
-                                    "isPositionTpsl": false,
-                                    "reduceOnly": false,
-                                    "triggerPx": "0.0",
-                                    "triggerCondition": "N/A",
-                                    "children": []
-                                })
+                        let should_fail = state
+                            .fail_open_orders_times
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
                             })
-                            .collect();
-                        Value::Array(arr)
+                            .is_ok();
+                        if should_fail {
+                            json!({ "error": "simulated frontendOpenOrders outage" })
+                        } else {
+                            let orders = state.open_orders.lock().unwrap();
+                            let arr: Vec<Value> = orders
+                                .iter()
+                                .map(|o| {
+                                    json!({
+                                        "coin": o.coin,
+                                        "side": o.side,
+                                        "limitPx": o.limit_px,
+                                        "sz": o.sz,
+                                        "oid": o.oid,
+                                        "timestamp": 1_700_000_000_000u64,
+                                        "origSz": o.sz,
+                                        "cloid": o.cloid,
+                                        "orderType": "Limit",
+                                        "tif": "Gtc",
+                                        "isTrigger": false,
+                                        "isPositionTpsl": false,
+                                        "reduceOnly": false,
+                                        "triggerPx": "0.0",
+                                        "triggerCondition": "N/A",
+                                        "children": []
+                                    })
+                                })
+                                .collect();
+                            Value::Array(arr)
+                        }
                     }
                     "spotClearinghouseState" => json!({ "balances": [] }),
                     "userAbstraction" => json!("disabled"),
@@ -426,7 +449,7 @@ async fn spawn_mock_http_server(
                         if should_fail {
                             json!({ "error": "simulated twapHistory outage" })
                         } else {
-                            json!([])
+                            Value::Array(state.active_twaps.lock().unwrap().clone())
                         }
                     }
                     "l2Book" => {
@@ -780,6 +803,17 @@ async fn spawn_mock_ws_server(
                                             statuses.push(json!({ "error": "order not found" }));
                                             continue;
                                         };
+                                        if state
+                                            .reject_cancel_oids
+                                            .lock()
+                                            .unwrap()
+                                            .contains(&orders[index].oid)
+                                        {
+                                            statuses.push(json!({
+                                                "error": "simulated cancel rejection"
+                                            }));
+                                            continue;
+                                        }
                                         let canceled = orders.remove(index);
                                         statuses.push(json!("success"));
 
@@ -857,6 +891,27 @@ async fn spawn_mock_ws_server(
                                         "response": {
                                             "type": "cancel",
                                             "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                "twapCancel" => {
+                                    let twap_id = action.get("t").and_then(Value::as_u64);
+                                    if !state.keep_twap_activated_on_cancel.load(Ordering::SeqCst)
+                                        && let Some(id) = twap_id
+                                    {
+                                        let mut twaps = state.active_twaps.lock().unwrap();
+                                        for row in twaps.iter_mut() {
+                                            if row.get("twapId").and_then(Value::as_u64) == Some(id)
+                                            {
+                                                row["status"] = json!({ "status": "terminated" });
+                                            }
+                                        }
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "twapCancel",
+                                            "data": { "status": "success" }
                                         }
                                     })
                                 }
@@ -2036,6 +2091,10 @@ fn regression_2_scoped_crash_recovery_and_scoped_pending_intents() {
                 verified_at_ms: None,
                 instrument_scope: Some("BTC-USD-PERP.HYPERLIQUID".into()),
                 attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
+                attributed_positions: BTreeMap::from([(
+                    "BTC-USD-PERP.HYPERLIQUID".into(),
+                    Decimal::new(4, 3),
+                )]),
                 frozen_participants: Vec::new(),
                 canceled_orders: Vec::new(),
                 reconciled_fills: Vec::new(),
@@ -2117,6 +2176,7 @@ fn regression_2_scoped_crash_recovery_and_scoped_pending_intents() {
                 verified_at_ms: None,
                 instrument_scope: Some("corrupt-unparseable-instrument".into()),
                 attributed_instruments: Vec::new(),
+                attributed_positions: BTreeMap::new(),
                 frozen_participants: Vec::new(),
                 canceled_orders: Vec::new(),
                 reconciled_fills: Vec::new(),
@@ -2347,4 +2407,567 @@ fn regression_4_halted_for_manual_review_restart_latch_before_and_after_resume()
             .expect("opening order must succeed across restart after explicit resume");
         assert_eq!(state.coin_szi("BTC"), Decimal::new(2, 3));
     });
+}
+
+/// Regression 5 [P1 #1]: Authoritative live venue open-order & active-TWAP verification:
+/// - Uncached resting external order injected on the venue AFTER startup reconciliation (absent
+///   from local Cache) is detected by conservative `nuke --all` (`HaltedForManualReview`,
+///   `external_orders_untouched` populated, NEVER `CompletedLatched`).
+/// - Under `--force-close-all`, if canceling the uncached venue order fails, Phase 6 STILL
+///   halts in `HaltedForManualReview`; once cancel succeeds, Phase 6 confirms 0 venue open
+///   orders and reaches `CompletedLatched`.
+/// - `frontendOpenOrders` query failure fails closed in both conservative and `--force-close-all`.
+/// - Active native TWAP remaining `Activated` during Phase 6 verification fails closed into
+///   `HaltedForManualReview` (NEVER `CompletedLatched`).
+#[test]
+fn regression_5_live_uncached_open_order_query_error_and_active_twap_verification() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg5.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        // 5A: Inject an external resting order directly on the mock exchange AFTER startup
+        // reconciliation (zero WS delivery -> local Nautilus Cache has 0 open orders!).
+        let uncached_oid = 999_001u64;
+        state.open_orders.lock().unwrap().push(MockOpenOrder {
+            oid: uncached_oid,
+            cloid: None,
+            coin: "BTC".into(),
+            side: "A".into(),
+            limit_px: "55000.0".into(),
+            sz: "0.010".into(),
+        });
+        assert!(
+            ctx.cache
+                .borrow()
+                .orders_open(None, None, None, Some(&ctx.account_id), None)
+                .is_empty(),
+            "test precondition: order must be absent from local Cache"
+        );
+
+        // Conservative `nuke --all` MUST detect the uncached venue order and halt fail-closed.
+        let res = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with uncached venue order");
+        let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            report.state,
+            NukeTaskState::HaltedForManualReview,
+            "uncached venue open order must prevent CompletedLatched: {report:?}"
+        );
+        assert!(report.latched);
+        assert!(report.verified_at_ms.is_none());
+        assert!(
+            report
+                .external_orders_untouched
+                .iter()
+                .any(|o| o.venue_order_id.as_deref() == Some("999001")),
+            "expected uncached external order 999001 in external_orders_untouched: {:?}",
+            report.external_orders_untouched
+        );
+        assert_eq!(state.open_order_count(), 1);
+
+        // Under `--force-close-all`, if canceling the uncached order fails on venue, Phase 6
+        // MUST still refuse `CompletedLatched`.
+        state
+            .reject_cancel_oids
+            .lock()
+            .unwrap()
+            .insert(uncached_oid);
+        let force_fail = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force-close-all with uncancelable uncached order");
+        let Some(ExchangeResult::Nuke(force_fail_report)) = force_fail.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            force_fail_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "uncanceled venue order must prevent CompletedLatched even in --force-close-all: {force_fail_report:?}"
+        );
+        assert!(force_fail_report.verified_at_ms.is_none());
+        assert_eq!(state.open_order_count(), 1);
+
+        // Once the venue allows cancellation, `--force-close-all` cancels the uncached venue
+        // order and verifies zero open orders on venue -> `CompletedLatched`.
+        state.reject_cancel_oids.lock().unwrap().clear();
+        let force_ok = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force-close-all canceling uncached venue order");
+        let Some(ExchangeResult::Nuke(force_ok_report)) = force_ok.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            force_ok_report.state,
+            NukeTaskState::CompletedLatched,
+            "{force_ok_report:?}"
+        );
+        assert!(force_ok_report.verified_at_ms.is_some());
+        assert_eq!(state.open_order_count(), 0);
+
+        // 5B: `frontendOpenOrders` query failure must fail closed in both conservative and
+        // `--force-close-all` modes.
+        state.fail_open_orders_times.store(10, Ordering::SeqCst);
+        let open_err = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with open-orders query error");
+        let Some(ExchangeResult::Nuke(open_err_report)) = open_err.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(open_err_report.state, NukeTaskState::HaltedForManualReview);
+        assert!(open_err_report.verified_at_ms.is_none());
+        assert!(
+            open_err_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.to_ascii_lowercase().contains("open-orders")),
+            "expected open-orders query failure reason: {:?}",
+            open_err_report.failure_reasons
+        );
+
+        let force_open_err = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force-close-all with open-orders query error");
+        let Some(ExchangeResult::Nuke(force_open_err_report)) = force_open_err.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            force_open_err_report.state,
+            NukeTaskState::HaltedForManualReview
+        );
+        assert!(force_open_err_report.verified_at_ms.is_none());
+        state.fail_open_orders_times.store(0, Ordering::SeqCst);
+
+        // 5C: Active native TWAP still `Activated` during Phase 6 `Verifying` MUST fail closed
+        // into `HaltedForManualReview` and NEVER claim `CompletedLatched`.
+        state
+            .keep_twap_activated_on_cancel
+            .store(true, Ordering::SeqCst);
+        state.active_twaps.lock().unwrap().push(json!({
+            "state": {
+                "coin": "BTC",
+                "user": TEST_ACCOUNT_ADDR,
+                "side": "B",
+                "sz": "0.05",
+                "executedSz": "0.01",
+                "executedNtl": "500.0",
+                "minutes": 10,
+                "reduceOnly": false,
+                "randomize": false,
+                "timestamp": 1_700_000_000_000u64
+            },
+            "status": {
+                "status": "activated"
+            },
+            "time": 1_700_000_000_000u64,
+            "twapId": 42001u64
+        }));
+        let twap_still_active = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("nuke with stubborn active TWAP");
+        let Some(ExchangeResult::Nuke(twap_report)) = twap_still_active.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            twap_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "active TWAP remaining in Verifying must prevent CompletedLatched: {twap_report:?}"
+        );
+        assert!(twap_report.verified_at_ms.is_none());
+        assert!(
+            twap_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("42001") && r.contains("TWAP")),
+            "expected explicit active TWAP verification failure reason: {:?}",
+            twap_report.failure_reasons
+        );
+        state.active_twaps.lock().unwrap().clear();
+        state
+            .keep_twap_activated_on_cancel
+            .store(false, Ordering::SeqCst);
+    });
+}
+
+/// Regression 6 [P1 #2]: Persisted in-progress `nuke_tasks` row with missing (`NULL`) or corrupt
+/// `report_json` (even with `force_close_all = 1`) MUST halt directly in `HaltedForManualReview`
+/// on startup WITHOUT canceling or closing any orders/positions (never expanding to account-wide).
+#[test]
+fn regression_6_corrupt_or_missing_report_json_fails_closed_without_liquidating() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg6.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    // Session 1: Establish an ETH position (0.050) + resting ETH limit order (0.020), then
+    // insert an in-progress row with `force_close_all = 1` and `report_json = NULL`.
+    run_with_mock_venue(
+        Arc::clone(&state),
+        db_path.clone(),
+        |ctx, state| async move {
+            ctx.execute_manual_command(&parse_command("buy 0.050").unwrap(), Some("ETH"))
+                .await
+                .expect("open ETH");
+            ctx.execute_manual_command(
+                &parse_command("limit buy 0.020 at 2800").unwrap(),
+                Some("ETH"),
+            )
+            .await
+            .expect("limit ETH");
+            assert_eq!(state.coin_szi("ETH"), Decimal::new(50, 3));
+            assert_eq!(state.open_order_count(), 1);
+
+            let db = ctx.intent_db.as_ref().expect("intent db");
+            db.upsert_nuke_task(&PersistedNukeTask {
+                task_id: "nuke-missing-json-1".into(),
+                account_id: ctx.account_id.to_string(),
+                state: NukeTaskState::Canceling,
+                force_close_all: true,
+                created_at_ms: 1_800_000_000_000,
+                updated_at_ms: 1_800_000_000_010,
+                report_json: None,
+            })
+            .expect("persist missing-json task");
+            db.flush_writes().unwrap();
+        },
+    );
+
+    // Session 2: Missing `report_json` MUST halt fail-closed with ZERO actions sent to venue.
+    let actions_before_s2 = state.actions().len();
+    run_with_mock_venue(
+        Arc::clone(&state),
+        db_path.clone(),
+        |ctx, state| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(summary) = ctx.recovery_status().nuke_task
+                    && summary.task_id == "nuke-missing-json-1"
+                    && summary.state == NukeTaskState::HaltedForManualReview
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ctx.risk_gate.settings().paused);
+            assert_eq!(
+                state.actions().len(),
+                actions_before_s2,
+                "missing report_json must not dispatch any cancel or close actions"
+            );
+            assert_eq!(state.coin_szi("ETH"), Decimal::new(50, 3));
+            assert_eq!(state.open_order_count(), 1);
+
+            // Insert a strictly newer in-progress row with corrupt JSON (`force_close_all = 1`).
+            let db = ctx.intent_db.as_ref().expect("intent db");
+            let latest = db.load_latest_nuke_task().unwrap().unwrap();
+            let corrupt_ts = latest.updated_at_ms + 1_000;
+            db.upsert_nuke_task(&PersistedNukeTask {
+                task_id: "nuke-corrupt-json-2".into(),
+                account_id: ctx.account_id.to_string(),
+                state: NukeTaskState::Reducing,
+                force_close_all: true,
+                created_at_ms: corrupt_ts,
+                updated_at_ms: corrupt_ts + 10,
+                report_json: Some("{corrupt-json".into()),
+            })
+            .expect("persist corrupt-json task");
+            db.flush_writes().unwrap();
+        },
+    );
+
+    // Session 3: Corrupt `report_json` MUST also halt fail-closed with ZERO actions sent.
+    let actions_before_s3 = state.actions().len();
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(summary) = ctx.recovery_status().nuke_task
+                && summary.task_id == "nuke-corrupt-json-2"
+                && summary.state == NukeTaskState::HaltedForManualReview
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ctx.risk_gate.settings().paused);
+        assert_eq!(
+            state.actions().len(),
+            actions_before_s3,
+            "corrupt report_json must not dispatch any cancel or close actions"
+        );
+        assert_eq!(state.coin_szi("ETH"), Decimal::new(50, 3));
+        assert_eq!(state.open_order_count(), 1);
+    });
+}
+
+/// Regression 7 [P1 #3]: Unreadable `order_intents` journal table during `nuke` MUST fail closed
+/// into `HaltedForManualReview` with `verified_at_ms == None` and an explicit failure reason
+/// (NEVER falsely reporting `CompletedLatched`).
+#[test]
+fn regression_7_unreadable_intent_journal_fails_closed_never_completed_latched() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg7.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    let db_path_inner = db_path.clone();
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, _state| async move {
+        // Drop `order_intents` out from under the running node to simulate an unreadable journal
+        // table while `nuke_tasks` / `account_risk_settings` remain writable.
+        {
+            let conn = Connection::open_with_flags(
+                &db_path_inner,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .expect("open SQLite");
+            conn.execute("DROP TABLE order_intents", [])
+                .expect("drop order_intents");
+        }
+
+        // Conservative `nuke --all` must fail closed.
+        let cons = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with unreadable journal");
+        let Some(ExchangeResult::Nuke(cons_report)) = cons.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            cons_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "unreadable order_intents must never return CompletedLatched: {cons_report:?}"
+        );
+        assert!(cons_report.latched);
+        assert!(cons_report.verified_at_ms.is_none());
+        assert!(
+            cons_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("order_intents")),
+            "expected explicit order_intents journal failure reason: {:?}",
+            cons_report.failure_reasons
+        );
+
+        // Even `--force-close-all` MUST refuse `CompletedLatched` when Phase 6 cannot verify the
+        // intent journal!
+        let force = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force-close-all nuke with unreadable journal");
+        let Some(ExchangeResult::Nuke(force_report)) = force.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            force_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "force-close-all with unreadable order_intents must not claim CompletedLatched: {force_report:?}"
+        );
+        assert!(force_report.latched);
+        assert!(force_report.verified_at_ms.is_none());
+        assert!(
+            force_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("order_intents")),
+            "expected explicit order_intents journal failure reason: {:?}",
+            force_report.failure_reasons
+        );
+    });
+}
+
+/// Mock participant that injects an external fill on the venue during `freeze_and_cancel_pending`
+/// (after a fresh nuke has started, before Phase 4 conservative attribution check).
+struct ExternalFillDuringFreezeParticipant {
+    state: Arc<MockVenueState>,
+    new_btc_szi: Decimal,
+}
+
+#[async_trait::async_trait(?Send)]
+impl EmergencyStopParticipant for ExternalFillDuringFreezeParticipant {
+    fn participant_name(&self) -> &'static str {
+        "external_fill_injector"
+    }
+
+    async fn freeze_and_cancel_pending(&self) -> EmergencyFreezeSummary {
+        self.state.set_coin_szi("BTC", self.new_btc_szi);
+        EmergencyFreezeSummary {
+            participant: "external_fill_injector".into(),
+            frozen_count: 1,
+            canceled_pending_count: 0,
+            frozen_ids: vec!["strat-1".into()],
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// Regression 8 [P1 #4]: Conservative mixed-fill attribution:
+/// - Part A (fresh nuke): external fill arriving on a previously Velo-attributed BTC position
+///   during freeze/cancel MUST cause conservative `nuke --all` to halt in `HaltedForManualReview`
+///   with ZERO blind close orders.
+/// - Part B (crash recovery): when post-crash reconciled position (`0.012` BTC) exceeds the
+///   pre-crash persisted Velo attributed signed qty (`0.004` BTC), conservative crash recovery
+///   MUST halt in `HaltedForManualReview` with ZERO close orders even when `venue_signed == cache_signed`.
+#[test]
+fn regression_8_conservative_mixed_fill_attribution_fresh_and_crash_recovery() {
+    // Part A: Fresh nuke with external fill arriving during freeze/cancel.
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("reg8a.sqlite3");
+        let state = MockVenueState::new(Decimal::ZERO);
+
+        run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+            ctx.execute_manual_command(&parse_command("buy 0.004").unwrap(), Some("BTC"))
+                .await
+                .expect("open 0.004 BTC Velo position");
+            wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+
+            // Register participant that simulates an external +0.005 BTC fill arriving during
+            // freeze/cancel (increasing venue position from 0.004 to 0.009).
+            let injector = Rc::new(ExternalFillDuringFreezeParticipant {
+                state: Arc::clone(&state),
+                new_btc_szi: Decimal::new(9, 3),
+            });
+            let weak: std::rc::Weak<dyn EmergencyStopParticipant> =
+                Rc::downgrade(&injector) as std::rc::Weak<dyn EmergencyStopParticipant>;
+            ctx.register_emergency_participant(weak);
+
+            let actions_before = state.actions().len();
+            let res = ctx
+                .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+                .await
+                .expect("conservative nuke with mid-freeze external fill");
+            let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert_eq!(
+                report.state,
+                NukeTaskState::HaltedForManualReview,
+                "mixed external fill during freeze must halt conservative nuke: {report:?}"
+            );
+            assert!(report.latched);
+            assert!(report.verified_at_ms.is_none());
+            assert!(report.close_attempts.is_empty(), "{report:?}");
+            assert_eq!(state.coin_szi("BTC"), Decimal::new(9, 3));
+            for act in &state.actions()[actions_before..] {
+                assert_ne!(act.get("type").and_then(Value::as_str), Some("order"));
+            }
+        });
+    }
+
+    // Part B: Crash recovery with larger post-crash position (`0.012` BTC) than pre-crash
+    // persisted Velo attributed qty (`0.004` BTC).
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("reg8b.sqlite3");
+        let state = MockVenueState::new(Decimal::ZERO);
+
+        // Session 1: Open 0.004 BTC via Velo and persist an in-progress conservative nuke with
+        // `attributed_positions = { BTC: 0.004 }`.
+        run_with_mock_venue(
+            Arc::clone(&state),
+            db_path.clone(),
+            |ctx, state| async move {
+                ctx.execute_manual_command(&parse_command("buy 0.004").unwrap(), Some("BTC"))
+                    .await
+                    .expect("open 0.004 BTC");
+                wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+                assert_eq!(state.coin_szi("BTC"), Decimal::new(4, 3));
+
+                ctx.risk_gate
+                    .set_paused(true, Some(&ctx.risk_engine))
+                    .expect("persist pause");
+                let crashed_report = NukeReport {
+                    task_id: "nuke-attr-bound-1".into(),
+                    account_id: ctx.account_id.to_string(),
+                    state: NukeTaskState::Canceling,
+                    force_close_all: false,
+                    latched: true,
+                    owner_epoch: ctx.owner_epoch(),
+                    created_at_ms: 1_800_000_000_000,
+                    updated_at_ms: 1_800_000_000_010,
+                    verified_at_ms: None,
+                    instrument_scope: None,
+                    attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
+                    attributed_positions: BTreeMap::from([(
+                        "BTC-USD-PERP.HYPERLIQUID".into(),
+                        Decimal::new(4, 3),
+                    )]),
+                    frozen_participants: Vec::new(),
+                    canceled_orders: Vec::new(),
+                    reconciled_fills: Vec::new(),
+                    close_attempts: Vec::new(),
+                    external_orders_untouched: Vec::new(),
+                    residual_positions: Vec::new(),
+                    pending_intents: Vec::new(),
+                    failure_reasons: Vec::new(),
+                };
+                let db = ctx.intent_db.as_ref().expect("intent db");
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: crashed_report.task_id.clone(),
+                    account_id: crashed_report.account_id.clone(),
+                    state: crashed_report.state,
+                    force_close_all: false,
+                    created_at_ms: crashed_report.created_at_ms,
+                    updated_at_ms: crashed_report.updated_at_ms,
+                    report_json: Some(serde_json::to_string(&crashed_report).unwrap()),
+                })
+                .expect("persist crashed nuke");
+                db.flush_writes().unwrap();
+            },
+        );
+
+        // Before restart, external activity adds +0.008 BTC on venue -> total 0.012 BTC (> 0.004!).
+        state.set_coin_szi("BTC", Decimal::new(12, 3));
+        let actions_before_restart = state.actions().len();
+
+        // Session 2: Nautilus reconciles 0.012 BTC (so `venue_signed == cache_signed == 0.012`),
+        // but because `0.012 > persisted 0.004`, conservative crash-recovery MUST halt in
+        // `HaltedForManualReview` with ZERO close orders!
+        run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(summary) = ctx.recovery_status().nuke_task
+                    && summary.task_id == "nuke-attr-bound-1"
+                    && summary.state == NukeTaskState::HaltedForManualReview
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for conservative recovery attribution halt; status={:?}",
+                    ctx.recovery_status().nuke_task
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ctx.risk_gate.settings().paused);
+            assert_eq!(state.coin_szi("BTC"), Decimal::new(12, 3));
+            assert_eq!(
+                state.actions().len(),
+                actions_before_restart,
+                "crash recovery exceeding persisted Velo qty must NOT send close orders"
+            );
+        });
+    }
 }

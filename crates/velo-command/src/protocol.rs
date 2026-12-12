@@ -585,6 +585,8 @@ pub struct NukeReport {
     pub instrument_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributed_instruments: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributed_positions: std::collections::BTreeMap<String, Decimal>,
     #[serde(default)]
     pub frozen_participants: Vec<NukeParticipantSummary>,
     #[serde(default)]
@@ -1372,6 +1374,10 @@ mod tests {
             verified_at_ms: None,
             instrument_scope: None,
             attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
+            attributed_positions: std::collections::BTreeMap::from([(
+                "BTC-USD-PERP.HYPERLIQUID".into(),
+                "0.010".parse().unwrap(),
+            )]),
             frozen_participants: vec![NukeParticipantSummary {
                 participant: "strategy_supervisor".into(),
                 frozen_count: 1,

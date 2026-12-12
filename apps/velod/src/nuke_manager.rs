@@ -22,7 +22,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::{Rc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -56,7 +56,9 @@ use velo_engine::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualOrderAck},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
 };
-use velo_venues::{VenuePositionSnapshot, VenueTwapStatus, derive_cloid_hex};
+use velo_venues::{
+    VenueOpenOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapStatus, derive_cloid_hex,
+};
 
 use crate::live_host::{LiveNodeContext, denial_reason_to_cmd};
 
@@ -169,7 +171,13 @@ impl NukeManagerState {
     pub(crate) fn seed_from_db(&self, db: &VeloIntentDatabase, owner_epoch: u64) {
         if let Ok(Some(persisted)) = db.load_latest_nuke_task() {
             let in_progress = persisted.state.is_in_progress();
-            let report = report_from_persisted(&persisted, owner_epoch);
+            let account_str = db.account_id().to_string();
+            let report = match try_report_from_persisted(&persisted, &account_str) {
+                Ok(r) => r,
+                Err(reason) => {
+                    fallback_terminal_report(&persisted, owner_epoch, persisted.state, reason)
+                }
+            };
             *self.latest_report.borrow_mut() = Some(report);
             self.in_progress.set(in_progress);
         }
@@ -242,9 +250,17 @@ impl<'a> NukeManager<'a> {
         let short_id = &UUID4::new().to_string()[..8];
         let task_id = format!("nuke-{now}-{short_id}");
 
-        let (velo_cids, velo_cloids) = self.load_velo_intent_index();
-        let attributed_instruments =
-            self.snapshot_velo_attributed_instruments(instrument_scope, &velo_cids, &velo_cloids);
+        let mut initial_failures = Vec::new();
+        let (velo_cids, velo_cloids) = match self.try_load_velo_intent_index() {
+            Ok(idx) => idx,
+            Err(err) => {
+                push_unique(&mut initial_failures, err);
+                (HashSet::new(), HashSet::new())
+            }
+        };
+        let attributed_positions =
+            self.snapshot_velo_attributed_positions(instrument_scope, &velo_cids, &velo_cloids);
+        let attributed_instruments: Vec<String> = attributed_positions.keys().cloned().collect();
 
         let report = NukeReport {
             task_id,
@@ -258,6 +274,7 @@ impl<'a> NukeManager<'a> {
             verified_at_ms: None,
             instrument_scope: instrument_scope.map(|id| id.to_string()),
             attributed_instruments,
+            attributed_positions,
             frozen_participants: Vec::new(),
             canceled_orders: Vec::new(),
             reconciled_fills: Vec::new(),
@@ -265,10 +282,10 @@ impl<'a> NukeManager<'a> {
             external_orders_untouched: Vec::new(),
             residual_positions: Vec::new(),
             pending_intents: Vec::new(),
-            failure_reasons: Vec::new(),
+            failure_reasons: initial_failures,
         };
 
-        self.run_task(report, instrument_scope).await
+        self.run_task(report, instrument_scope, false).await
     }
 
     /// Persists explicit operator unlatch (`latched = false`) on the latest terminal nuke task
@@ -287,9 +304,27 @@ impl<'a> NukeManager<'a> {
             ));
         }
 
+        let expected_account = self.ctx.account_id.to_string();
         let latest_report = if let Some(db) = &self.ctx.intent_db {
             match db.load_latest_nuke_task() {
-                Ok(Some(task)) => Some(report_from_persisted(&task, self.ctx.owner_epoch())),
+                Ok(Some(task)) => {
+                    if task.state.is_in_progress() {
+                        return Err(CommandError::new(
+                            "nuke_in_progress",
+                            "Cannot resume opening orders while an emergency nuke task is in progress.",
+                        ));
+                    }
+                    let report = match try_report_from_persisted(&task, &expected_account) {
+                        Ok(r) => r,
+                        Err(reason) => fallback_terminal_report(
+                            &task,
+                            self.ctx.owner_epoch(),
+                            task.state,
+                            reason,
+                        ),
+                    };
+                    Some(report)
+                }
                 Ok(None) => self.ctx.nuke_state.latest_report(),
                 Err(err) => {
                     return Err(CommandError::new("nuke_persist_failed", err.to_string()));
@@ -320,8 +355,11 @@ impl<'a> NukeManager<'a> {
     /// and startup reconciliation has populated `Cache`.
     ///
     /// - If an incomplete (`is_in_progress()`) row exists in SQLite `nuke_tasks`, enforces the
-    ///   fail-closed latch and resumes execution from the persisted state (preserving any
-    ///   persisted `instrument_scope`) through completion or `HaltedForManualReview`.
+    ///   fail-closed latch and validates persisted `report_json` and `instrument_scope`. If
+    ///   `report_json` is missing, corrupt, mismatched, or has an unparseable `instrument_scope`,
+    ///   fails closed directly into `HaltedForManualReview` WITHOUT dispatching any cancels or
+    ///   closes. Otherwise resumes execution from the persisted state through completion or
+    ///   `HaltedForManualReview`.
     /// - If the latest row is `HaltedForManualReview` and still latched (`requires_startup_latch`),
     ///   enforces the latch across restarts and surfaces it in `query status` without blindly
     ///   auto-closing. If an operator already explicitly ran `resume` (`latched == false`),
@@ -347,10 +385,29 @@ impl<'a> NukeManager<'a> {
             .flatten()
             .unwrap_or(persisted);
         let owner_epoch = self.ctx.owner_epoch();
-        let mut report = report_from_persisted(&latest, owner_epoch);
+        let expected_account = self.ctx.account_id.to_string();
 
         if latest.state.is_in_progress() {
             let _in_progress = InProgressGuard::enter(self.ctx);
+            let mut report = match try_report_from_persisted(&latest, &expected_account) {
+                Ok(r) => r,
+                Err(reason) => {
+                    // Fail closed into HaltedForManualReview WITHOUT dispatching any cancel or
+                    // close orders (never expanding a corrupted/missing report to account-wide!).
+                    let _ = self
+                        .ctx
+                        .risk_gate
+                        .set_paused(true, Some(&self.ctx.risk_engine));
+                    let mut halted = fallback_terminal_report(
+                        &latest,
+                        owner_epoch,
+                        NukeTaskState::HaltedForManualReview,
+                        reason,
+                    );
+                    let _ = self.persist_report(&mut halted);
+                    return Some(halted);
+                }
+            };
             report.owner_epoch = owner_epoch;
             report.latched = true;
             let parsed_scope = match report.instrument_scope.as_deref() {
@@ -362,7 +419,7 @@ impl<'a> NukeManager<'a> {
                 }),
             };
             match parsed_scope {
-                Ok(scope) => match self.run_task(report, scope).await {
+                Ok(scope) => match self.run_task(report, scope, true).await {
                     Ok(final_report) => Some(final_report),
                     Err(err) => {
                         eprintln!("velod nuke_manager: crash-recovery resume failed: {err}");
@@ -384,21 +441,27 @@ impl<'a> NukeManager<'a> {
                     Some(report)
                 }
             }
-        } else if latest.requires_startup_latch() {
-            // Preserve fail-closed latch across restarts without auto-closing.
-            let _ = self
-                .ctx
-                .risk_gate
-                .set_paused(true, Some(&self.ctx.risk_engine));
-            report.latched = true;
-            *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
-            Some(report)
         } else {
-            // Terminal task (CompletedLatched or explicitly resumed HaltedForManualReview):
-            // reflect current persisted pause latch without forcibly re-latching.
-            report.latched = self.ctx.risk_gate.settings().paused;
-            *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
-            Some(report)
+            let mut report = match try_report_from_persisted(&latest, &expected_account) {
+                Ok(r) => r,
+                Err(reason) => fallback_terminal_report(&latest, owner_epoch, latest.state, reason),
+            };
+            if latest.requires_startup_latch() {
+                // Preserve fail-closed latch across restarts without auto-closing.
+                let _ = self
+                    .ctx
+                    .risk_gate
+                    .set_paused(true, Some(&self.ctx.risk_engine));
+                report.latched = true;
+                *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
+                Some(report)
+            } else {
+                // Terminal task (CompletedLatched or explicitly resumed HaltedForManualReview):
+                // reflect current persisted pause latch without forcibly re-latching.
+                report.latched = self.ctx.risk_gate.settings().paused;
+                *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
+                Some(report)
+            }
         }
     }
 
@@ -406,6 +469,7 @@ impl<'a> NukeManager<'a> {
         &self,
         mut report: NukeReport,
         instrument_scope: Option<InstrumentId>,
+        is_crash_recovery: bool,
     ) -> Result<NukeReport, CommandError> {
         // Phase 1: Latched (fail-closed BEFORE any participant freeze, cancel, or reduce action).
         self.ctx
@@ -441,7 +505,13 @@ impl<'a> NukeManager<'a> {
         self.persist_report(&mut report)?;
 
         // Phase 3: Canceling (idempotent on resume: inspects any still-open orders).
-        let (velo_cids, velo_cloids) = self.load_velo_intent_index();
+        let (velo_cids, velo_cloids) = match self.try_load_velo_intent_index() {
+            Ok(idx) => idx,
+            Err(err) => {
+                push_unique(&mut report.failure_reasons, err);
+                (HashSet::new(), HashSet::new())
+            }
+        };
         if matches!(
             report.state,
             NukeTaskState::Latched
@@ -505,6 +575,7 @@ impl<'a> NukeManager<'a> {
                 &velo_cids,
                 &velo_cloids,
                 venue_snapshot.as_ref(),
+                is_crash_recovery,
             );
             if conservative_halt {
                 report.state = NukeTaskState::HaltedForManualReview;
@@ -512,6 +583,17 @@ impl<'a> NukeManager<'a> {
                 report.verified_at_ms = None;
                 self.persist_report(&mut report)?;
                 return Ok(report);
+            }
+            if !is_crash_recovery {
+                // Refresh persisted verified Velo signed net quantities after post-cancel fill
+                // reconciliation so a crash during Phase 5 (`Reducing`) preserves exact qty bounds.
+                report.attributed_positions = self.snapshot_velo_attributed_positions(
+                    instrument_scope,
+                    &velo_cids,
+                    &velo_cloids,
+                );
+                report.attributed_instruments =
+                    report.attributed_positions.keys().cloned().collect();
             }
         }
         self.persist_report(&mut report)?;
@@ -531,8 +613,14 @@ impl<'a> NukeManager<'a> {
         // Phase 6: Verifying (strict zero-open-order, zero-pending, zero-residual check).
         report.state = NukeTaskState::Verifying;
         self.persist_report(&mut report)?;
-        self.execute_verifying_phase(&mut report, instrument_scope, &velo_cids, &velo_cloids)
-            .await;
+        self.execute_verifying_phase(
+            &mut report,
+            instrument_scope,
+            &velo_cids,
+            &velo_cloids,
+            is_crash_recovery,
+        )
+        .await;
         self.persist_report(&mut report)?;
 
         Ok(report)
@@ -560,8 +648,12 @@ impl<'a> NukeManager<'a> {
                 .collect()
         };
 
+        let mut handled_venue_oids: HashSet<String> = HashSet::new();
         let mut cancel_targets: Vec<OrderAny> = Vec::new();
         for order in open_orders {
+            if let Some(vid) = order.venue_order_id() {
+                handled_venue_oids.insert(vid.to_string());
+            }
             let is_velo = is_velo_owned_order(&order, velo_cids, velo_cloids);
             if report.force_close_all || is_velo {
                 cancel_targets.push(order);
@@ -786,32 +878,160 @@ impl<'a> NukeManager<'a> {
             }
         }
 
+        // Also inspect authoritative live venue open orders directly (catching external orders
+        // placed after startup reconciliation or any order missing from local Cache).
+        match self
+            .fetch_authoritative_open_orders_if_live(instrument_scope)
+            .await
+        {
+            Some(Ok(venue_orders)) => {
+                let ext = self.ctx.extension(None);
+                for vo in venue_orders {
+                    if handled_venue_oids.contains(&vo.venue_order_id) {
+                        continue;
+                    }
+                    let is_velo = is_velo_owned_venue_order(&vo, velo_cids, velo_cloids);
+                    if report.force_close_all || is_velo {
+                        let inst = {
+                            let cache = self.ctx.cache.borrow();
+                            cache.instrument(&vo.instrument_id).cloned()
+                        };
+                        match (ext.as_ref(), inst.as_ref()) {
+                            (Some(ext), Some(inst)) => {
+                                match timeout(
+                                    VENUE_QUERY_TIMEOUT,
+                                    ext.cancel_venue_order(inst, &vo.venue_order_id),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {
+                                        upsert_order_summary(
+                                            &mut report.canceled_orders,
+                                            NukeOrderSummary {
+                                                instrument: vo.instrument_id.to_string(),
+                                                client_order_id: None,
+                                                venue_order_id: Some(vo.venue_order_id),
+                                                cloid: vo.cloid,
+                                                side: vo.side.to_string(),
+                                                quantity: vo.quantity,
+                                                filled_qty: vo.filled_qty,
+                                                status: "CANCELED".into(),
+                                                message: None,
+                                            },
+                                        );
+                                    }
+                                    Ok(Err(err)) => {
+                                        push_unique(
+                                            &mut report.failure_reasons,
+                                            format!(
+                                                "Failed to cancel uncached venue open order {} on {}: {err}",
+                                                vo.venue_order_id, vo.instrument_id
+                                            ),
+                                        );
+                                        upsert_order_summary(
+                                            &mut report.canceled_orders,
+                                            NukeOrderSummary {
+                                                instrument: vo.instrument_id.to_string(),
+                                                client_order_id: None,
+                                                venue_order_id: Some(vo.venue_order_id),
+                                                cloid: vo.cloid,
+                                                side: vo.side.to_string(),
+                                                quantity: vo.quantity,
+                                                filled_qty: vo.filled_qty,
+                                                status: "FAILED".into(),
+                                                message: Some(err.to_string()),
+                                            },
+                                        );
+                                    }
+                                    Err(_) => {
+                                        push_unique(
+                                            &mut report.failure_reasons,
+                                            format!(
+                                                "Timed out canceling uncached venue open order {} on {}",
+                                                vo.venue_order_id, vo.instrument_id
+                                            ),
+                                        );
+                                        upsert_order_summary(
+                                            &mut report.canceled_orders,
+                                            NukeOrderSummary {
+                                                instrument: vo.instrument_id.to_string(),
+                                                client_order_id: None,
+                                                venue_order_id: Some(vo.venue_order_id),
+                                                cloid: vo.cloid,
+                                                side: vo.side.to_string(),
+                                                quantity: vo.quantity,
+                                                filled_qty: vo.filled_qty,
+                                                status: "UNKNOWN".into(),
+                                                message: Some(
+                                                    "Cancel confirmation timed out".into(),
+                                                ),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                push_unique(
+                                    &mut report.failure_reasons,
+                                    format!(
+                                        "Cannot cancel uncached venue open order {} on {}: instrument not loaded in Cache",
+                                        vo.venue_order_id, vo.instrument_id
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        upsert_order_summary(
+                            &mut report.external_orders_untouched,
+                            NukeOrderSummary {
+                                instrument: vo.instrument_id.to_string(),
+                                client_order_id: None,
+                                venue_order_id: Some(vo.venue_order_id),
+                                cloid: vo.cloid,
+                                side: vo.side.to_string(),
+                                quantity: vo.quantity,
+                                filled_qty: vo.filled_qty,
+                                status: "OPEN".into(),
+                                message: Some(
+                                    "Uncached external open order left untouched in conservative mode"
+                                        .into(),
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                push_unique(&mut report.failure_reasons, err);
+            }
+            None => {}
+        }
+
         // Also cancel active native TWAPs in live mode.
         if self.ctx.live_execution_enabled
             && let Some(ext) = self.ctx.extension(None)
         {
-            let instruments: Vec<InstrumentAny> = {
-                let cache = self.ctx.cache.borrow();
-                cache
-                    .instruments(&self.ctx.primary_venue, None)
-                    .into_iter()
-                    .filter(|i| instrument_scope.is_none_or(|scope| scope == i.id()))
-                    .cloned()
-                    .collect()
-            };
-            match timeout(
-                VENUE_QUERY_TIMEOUT,
-                ext.query_all_twap_history(&instruments),
-            )
-            .await
+            let instruments = self.scoped_venue_instruments(instrument_scope);
+            match self
+                .fetch_authoritative_twaps_if_live(instrument_scope)
+                .await
             {
-                Ok(Ok(twaps)) => {
-                    let known_ids: HashSet<String> = self
-                        .ctx
-                        .intent_db
-                        .as_ref()
-                        .and_then(|db| db.known_native_venue_order_ids().ok())
-                        .unwrap_or_default();
+                Some(Ok(twaps)) => {
+                    let known_ids: HashSet<String> = match self.ctx.intent_db.as_ref() {
+                        Some(db) => match db.known_native_venue_order_ids() {
+                            Ok(ids) => ids,
+                            Err(err) => {
+                                push_unique(
+                                    &mut report.failure_reasons,
+                                    format!(
+                                        "Failed to read native_order_attempts journal during canceling: {err}"
+                                    ),
+                                );
+                                HashSet::new()
+                            }
+                        },
+                        None => HashSet::new(),
+                    };
 
                     for twap in twaps {
                         if twap.status != VenueTwapStatus::Activated {
@@ -885,18 +1105,10 @@ impl<'a> NukeManager<'a> {
                         }
                     }
                 }
-                Ok(Err(err)) => {
-                    push_unique(
-                        &mut report.failure_reasons,
-                        format!("Live TWAP history query failed during canceling: {err}"),
-                    );
+                Some(Err(err)) => {
+                    push_unique(&mut report.failure_reasons, err);
                 }
-                Err(_) => {
-                    push_unique(
-                        &mut report.failure_reasons,
-                        "Live TWAP history query timed out during canceling".to_owned(),
-                    );
-                }
+                None => {}
             }
         }
     }
@@ -975,8 +1187,10 @@ impl<'a> NukeManager<'a> {
         velo_cids: &HashSet<ClientOrderId>,
         velo_cloids: &HashSet<String>,
         venue_snapshot: Option<&VenuePositionSnapshot>,
+        is_crash_recovery: bool,
     ) -> bool {
         let mut should_halt = false;
+        let persisted_attr = is_crash_recovery.then_some(&report.attributed_positions);
 
         if !report.external_orders_untouched.is_empty() {
             should_halt = true;
@@ -1007,9 +1221,10 @@ impl<'a> NukeManager<'a> {
 
                 let attributed = is_velo_attributed_position(
                     &pos,
+                    &cache,
                     velo_cids,
                     velo_cloids,
-                    &report.attributed_instruments,
+                    persisted_attr,
                 );
                 if !attributed {
                     should_halt = true;
@@ -1073,9 +1288,16 @@ impl<'a> NukeManager<'a> {
         }
 
         // Check unconfirmed native attempts (OutcomeUnknown TWAPs), scoped cleanly while
-        // retaining account-wide unknown intents (`instrument == None`) fail-closed.
-        let scoped_pending =
-            filter_pending_intents_for_scope(self.ctx.pending_orders().orders, instrument_scope);
+        // retaining account-wide unknown intents (`instrument == None`) fail-closed and
+        // failing closed on any journal read error.
+        let scoped_pending = match self.ctx.try_pending_orders() {
+            Ok(pending) => filter_pending_intents_for_scope(pending.orders, instrument_scope),
+            Err(err) => {
+                should_halt = true;
+                push_unique(&mut report.failure_reasons, err);
+                Vec::new()
+            }
+        };
         let has_unknown_native = scoped_pending.iter().any(|o| o.cloid.is_none());
         if has_unknown_native {
             should_halt = true;
@@ -1086,8 +1308,8 @@ impl<'a> NukeManager<'a> {
             );
         }
 
-        // Fail-closed in conservative mode whenever authoritative venue queries (TWAP history
-        // or position snapshots) failed during earlier phases.
+        // Fail-closed in conservative mode whenever authoritative venue queries or intent
+        // journal reads failed during earlier phases.
         if !report.failure_reasons.is_empty() {
             should_halt = true;
         }
@@ -1554,10 +1776,16 @@ impl<'a> NukeManager<'a> {
         instrument_scope: Option<InstrumentId>,
         velo_cids: &HashSet<ClientOrderId>,
         velo_cloids: &HashSet<String>,
+        is_crash_recovery: bool,
     ) {
         tokio::task::yield_now().await;
-        if let Some(db) = &self.ctx.intent_db {
-            let _ = db.flush_writes();
+        if let Some(db) = &self.ctx.intent_db
+            && let Err(err) = db.flush_writes()
+        {
+            push_unique(
+                &mut report.failure_reasons,
+                format!("Verification failed: intent journal flush failed: {err}"),
+            );
         }
 
         // 1. Verify fail-closed latch is still active.
@@ -1570,8 +1798,10 @@ impl<'a> NukeManager<'a> {
             );
         }
 
-        // 2. Check for any remaining open orders in Cache.
+        // 2. Check for any remaining open orders in Cache AND authoritatively on the live venue
+        //    (plus active native TWAPs on the live venue).
         let mut remaining_open_orders = 0usize;
+        let mut cache_seen_venue_oids: HashSet<String> = HashSet::new();
         {
             let cache = self.ctx.cache.borrow();
             for order in cache.orders_open(
@@ -1582,6 +1812,9 @@ impl<'a> NukeManager<'a> {
                 None,
             ) {
                 remaining_open_orders += 1;
+                if let Some(vid) = order.venue_order_id() {
+                    cache_seen_venue_oids.insert(vid.to_string());
+                }
                 let is_velo = is_velo_owned_order(&order, velo_cids, velo_cloids);
                 if !is_velo {
                     upsert_order_summary(
@@ -1610,7 +1843,86 @@ impl<'a> NukeManager<'a> {
             }
         }
 
+        match self
+            .fetch_authoritative_open_orders_if_live(instrument_scope)
+            .await
+        {
+            Some(Ok(venue_orders)) => {
+                for vo in venue_orders {
+                    if cache_seen_venue_oids.contains(&vo.venue_order_id) {
+                        continue;
+                    }
+                    remaining_open_orders += 1;
+                    let is_velo = is_velo_owned_venue_order(&vo, velo_cids, velo_cloids);
+                    if !is_velo {
+                        upsert_order_summary(
+                            &mut report.external_orders_untouched,
+                            NukeOrderSummary {
+                                instrument: vo.instrument_id.to_string(),
+                                client_order_id: None,
+                                venue_order_id: Some(vo.venue_order_id.clone()),
+                                cloid: vo.cloid.clone(),
+                                side: vo.side.to_string(),
+                                quantity: vo.quantity,
+                                filled_qty: vo.filled_qty,
+                                status: "OPEN".into(),
+                                message: Some(
+                                    "Open order still present on venue during verification".into(),
+                                ),
+                            },
+                        );
+                    }
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!(
+                            "Venue open order {} still active on {} during verification",
+                            vo.venue_order_id, vo.instrument_id
+                        ),
+                    );
+                }
+            }
+            Some(Err(err)) => {
+                push_unique(
+                    &mut report.failure_reasons,
+                    format!("Verification failed: {err}"),
+                );
+            }
+            None => {}
+        }
+
+        match self
+            .fetch_authoritative_twaps_if_live(instrument_scope)
+            .await
+        {
+            Some(Ok(twaps)) => {
+                for twap in twaps {
+                    if twap.status != VenueTwapStatus::Activated {
+                        continue;
+                    }
+                    remaining_open_orders += 1;
+                    let twap_label = twap
+                        .twap_id
+                        .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!(
+                            "Active native TWAP {} still running on {} during verification",
+                            twap_label, twap.instrument_id
+                        ),
+                    );
+                }
+            }
+            Some(Err(err)) => {
+                push_unique(
+                    &mut report.failure_reasons,
+                    format!("Verification failed: {err}"),
+                );
+            }
+            None => {}
+        }
+
         // 3. Check residual positions in Cache AND authoritative venue snapshot (live mode).
+        let persisted_attr = is_crash_recovery.then_some(&report.attributed_positions);
         let mut residuals: Vec<NukeResidualPosition> = Vec::new();
         {
             let cache = self.ctx.cache.borrow();
@@ -1621,9 +1933,10 @@ impl<'a> NukeManager<'a> {
                 }
                 let attributed = is_velo_attributed_position(
                     &pos,
+                    &cache,
                     velo_cids,
                     velo_cloids,
-                    &report.attributed_instruments,
+                    persisted_attr,
                 );
                 residuals.push(NukeResidualPosition {
                     instrument: pos.instrument_id.to_string(),
@@ -1706,32 +2019,62 @@ impl<'a> NukeManager<'a> {
         report.residual_positions = residuals;
 
         // 4. Clean up any `order_intents` rows that Nautilus Cache has positively confirmed
-        //    terminal (`is_closed()`), such as orders canceled during crash-recovery or synthetic
-        //    already-filled reconciliation orders, then flush and inspect remaining pending intents.
-        if let Some(db) = &self.ctx.intent_db
-            && let Ok(rows) = db.list_order_intents()
-        {
-            let closed_cids: Vec<ClientOrderId> = {
-                let cache = self.ctx.cache.borrow();
-                rows.into_iter()
-                    .filter(|row| {
-                        cache
-                            .order(&row.client_order_id)
-                            .is_some_and(|o| o.is_closed())
-                    })
-                    .map(|row| row.client_order_id)
-                    .collect()
-            };
-            if !closed_cids.is_empty() {
-                for cid in closed_cids {
-                    let _ = db.remove_order_intent(&cid);
+        //    terminal (`is_closed()`), then flush and inspect remaining pending intents.
+        //    ANY SQLite read or flush error fails closed (preventing CompletedLatched).
+        if let Some(db) = &self.ctx.intent_db {
+            match db.list_order_intents() {
+                Ok(rows) => {
+                    let closed_cids: Vec<ClientOrderId> = {
+                        let cache = self.ctx.cache.borrow();
+                        rows.into_iter()
+                            .filter(|row| {
+                                cache
+                                    .order(&row.client_order_id)
+                                    .is_some_and(|o| o.is_closed())
+                            })
+                            .map(|row| row.client_order_id)
+                            .collect()
+                    };
+                    if !closed_cids.is_empty() {
+                        for cid in closed_cids {
+                            if let Err(err) = db.remove_order_intent(&cid) {
+                                push_unique(
+                                    &mut report.failure_reasons,
+                                    format!(
+                                        "Verification failed: failed to remove closed intent {cid}: {err}"
+                                    ),
+                                );
+                            }
+                        }
+                        if let Err(err) = db.flush_writes() {
+                            push_unique(
+                                &mut report.failure_reasons,
+                                format!(
+                                    "Verification failed: intent journal flush after cleanup failed: {err}"
+                                ),
+                            );
+                        }
+                    }
                 }
-                let _ = db.flush_writes();
+                Err(err) => {
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!("Verification failed: failed to read order_intents journal: {err}"),
+                    );
+                }
             }
         }
 
-        let scoped_pending =
-            filter_pending_intents_for_scope(self.ctx.pending_orders().orders, instrument_scope);
+        let scoped_pending = match self.ctx.try_pending_orders() {
+            Ok(pending) => filter_pending_intents_for_scope(pending.orders, instrument_scope),
+            Err(err) => {
+                push_unique(
+                    &mut report.failure_reasons,
+                    format!("Verification failed: {err}"),
+                );
+                Vec::new()
+            }
+        };
         for p in &scoped_pending {
             push_unique(
                 &mut report.failure_reasons,
@@ -1760,6 +2103,72 @@ impl<'a> NukeManager<'a> {
         }
     }
 
+    fn scoped_venue_instruments(
+        &self,
+        instrument_scope: Option<InstrumentId>,
+    ) -> Vec<InstrumentAny> {
+        let cache = self.ctx.cache.borrow();
+        cache
+            .instruments(&self.ctx.primary_venue, None)
+            .into_iter()
+            .filter(|i| instrument_scope.is_none_or(|scope| scope == i.id()))
+            .cloned()
+            .collect()
+    }
+
+    async fn fetch_authoritative_open_orders_if_live(
+        &self,
+        instrument_scope: Option<InstrumentId>,
+    ) -> Option<Result<Vec<VenueOpenOrder>, String>> {
+        if !self.ctx.live_execution_enabled {
+            return None;
+        }
+        let ext = self.ctx.extension(None)?;
+        let instruments = self.scoped_venue_instruments(instrument_scope);
+        match timeout(VENUE_QUERY_TIMEOUT, ext.query_open_orders(&instruments)).await {
+            Ok(Ok(orders)) => {
+                let filtered = orders
+                    .into_iter()
+                    .filter(|o| instrument_scope.is_none_or(|scope| scope == o.instrument_id))
+                    .collect();
+                Some(Ok(filtered))
+            }
+            Ok(Err(err)) => Some(Err(format!(
+                "Authoritative venue open-orders query failed: {err}"
+            ))),
+            Err(_) => Some(Err(
+                "Authoritative venue open-orders query timed out".to_owned()
+            )),
+        }
+    }
+
+    async fn fetch_authoritative_twaps_if_live(
+        &self,
+        instrument_scope: Option<InstrumentId>,
+    ) -> Option<Result<Vec<VenueTwapHistoryEntry>, String>> {
+        if !self.ctx.live_execution_enabled {
+            return None;
+        }
+        let ext = self.ctx.extension(None)?;
+        let instruments = self.scoped_venue_instruments(instrument_scope);
+        match timeout(
+            VENUE_QUERY_TIMEOUT,
+            ext.query_all_twap_history(&instruments),
+        )
+        .await
+        {
+            Ok(Ok(twaps)) => {
+                let filtered = twaps
+                    .into_iter()
+                    .filter(|t| instrument_scope.is_none_or(|scope| scope == t.instrument_id))
+                    .collect();
+                Some(Ok(filtered))
+            }
+            Ok(Err(err)) => Some(Err(format!("Live TWAP history query failed: {err}"))),
+            Err(_) => Some(Err("Live TWAP history query timed out".to_owned())),
+        }
+    }
+
     async fn fetch_authoritative_positions_if_live(
         &self,
     ) -> Option<Result<VenuePositionSnapshot, String>> {
@@ -1767,14 +2176,7 @@ impl<'a> NukeManager<'a> {
             return None;
         }
         let ext = self.ctx.extension(None)?;
-        let instruments: Vec<InstrumentAny> = {
-            let cache = self.ctx.cache.borrow();
-            cache
-                .instruments(&self.ctx.primary_venue, None)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
+        let instruments = self.scoped_venue_instruments(None);
         match timeout(
             VENUE_QUERY_TIMEOUT,
             ext.query_all_position_snapshots(&instruments),
@@ -1791,12 +2193,15 @@ impl<'a> NukeManager<'a> {
         }
     }
 
-    fn load_velo_intent_index(&self) -> (HashSet<ClientOrderId>, HashSet<String>) {
+    fn try_load_velo_intent_index(
+        &self,
+    ) -> Result<(HashSet<ClientOrderId>, HashSet<String>), String> {
         let mut cids = HashSet::new();
         let mut cloids = HashSet::new();
-        if let Some(db) = &self.ctx.intent_db
-            && let Ok(rows) = db.list_order_intents()
-        {
+        if let Some(db) = &self.ctx.intent_db {
+            let rows = db
+                .list_order_intents()
+                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
             for row in rows {
                 // Treat persisted intents in Velo's manual (`VELO-`) and Nautilus strategy
                 // (`O-`) namespaces as provably Velo-owned; external venue OIDs (`777001`) or
@@ -1808,27 +2213,31 @@ impl<'a> NukeManager<'a> {
                 }
             }
         }
-        (cids, cloids)
+        Ok((cids, cloids))
     }
 
-    fn snapshot_velo_attributed_instruments(
+    fn snapshot_velo_attributed_positions(
         &self,
         instrument_scope: Option<InstrumentId>,
         velo_cids: &HashSet<ClientOrderId>,
         velo_cloids: &HashSet<String>,
-    ) -> Vec<String> {
+    ) -> BTreeMap<String, Decimal> {
         let cache = self.ctx.cache.borrow();
-        let mut attributed = Vec::new();
+        let mut attributed: BTreeMap<String, Decimal> = BTreeMap::new();
         for pos in cache.positions_open(None, instrument_scope.as_ref(), None, None, None) {
-            if !pos.quantity.is_zero()
-                && is_velo_attributed_position(&pos, velo_cids, velo_cloids, &[])
-            {
-                let name = pos.instrument_id.to_string();
-                if !attributed.contains(&name) {
-                    attributed.push(name);
-                }
+            let qty = pos.quantity.as_decimal().abs();
+            if qty.is_zero() {
+                continue;
+            }
+            if is_velo_attributed_position(&pos, &cache, velo_cids, velo_cloids, None) {
+                let signed = match pos.side {
+                    PositionSide::Short => -qty,
+                    _ => qty,
+                };
+                *attributed.entry(pos.instrument_id.to_string()).or_default() += signed;
             }
         }
+        attributed.retain(|_, v| !v.is_zero());
         attributed
     }
 
@@ -1875,50 +2284,166 @@ pub(crate) fn is_velo_owned_order(
     velo_cloids.contains(&derived)
 }
 
-/// Returns `true` iff `pos` is provably Velo-attributed:
-/// - Either every fill in `pos.events` and `pos.opening_order_id` is Velo-owned, OR
-/// - The instrument was already verified as Velo-attributed in a persisted in-progress nuke
-///   task before a crash/restart.
-fn is_velo_attributed_position(
-    pos: &Position,
+/// Returns `true` iff an authoritative live venue open order is provably Velo-owned via its
+/// `cloid` matching persisted `order_intents` (`velo_cloids` / `velo_cids`) or Velo's `VELO-`
+/// prefix.
+fn is_velo_owned_venue_order(
+    order: &VenueOpenOrder,
     velo_cids: &HashSet<ClientOrderId>,
     velo_cloids: &HashSet<String>,
-    persisted_attributed_instruments: &[String],
 ) -> bool {
-    let inst_str = pos.instrument_id.to_string();
-    if persisted_attributed_instruments.contains(&inst_str) {
+    let Some(cloid) = order.cloid.as_deref() else {
+        return false;
+    };
+    if cloid.starts_with("VELO-") {
         return true;
     }
+    if velo_cloids.contains(&cloid.to_ascii_lowercase()) {
+        return true;
+    }
+    let cid = ClientOrderId::from(cloid);
+    velo_cids.contains(&cid)
+}
+
+fn is_reconciliation_order(cache: &nautilus_common::cache::Cache, cid: ClientOrderId) -> bool {
+    cache.order(&cid).is_some_and(|order| {
+        order
+            .tags()
+            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == "RECONCILIATION"))
+    })
+}
+
+/// Returns `true` iff `pos` is provably Velo-attributed:
+/// - For a **fresh** nuke (`persisted_attributed_positions == None`): EVERY fill in `pos.events`
+///   and `pos.opening_order_id` must be Velo-owned (never bypassing `pos.events` inspection!).
+/// - For **crash recovery** (`persisted_attributed_positions == Some(map)`):
+///   (a) EVERY non-`RECONCILIATION` fill in `pos.events` (and `pos.opening_order_id` if not
+///       tagged `RECONCILIATION`) must be Velo-owned; any non-Velo non-reconciliation fill
+///       immediately fails attribution; AND
+///   (b) if any fill is a synthetic `RECONCILIATION` fill, `map` must contain a persisted
+///       pre-crash Velo signed quantity for `pos.instrument_id` with the SAME sign as `pos` and
+///       `current_qty.abs() <= persisted_qty.abs()` (never authorizing newly added external
+///       exposure on the same instrument!).
+fn is_velo_attributed_position(
+    pos: &Position,
+    cache: &nautilus_common::cache::Cache,
+    velo_cids: &HashSet<ClientOrderId>,
+    velo_cloids: &HashSet<String>,
+    persisted_attributed_positions: Option<&BTreeMap<String, Decimal>>,
+) -> bool {
     let is_velo_cid = |cid: ClientOrderId| {
         velo_cids.contains(&cid)
             || cid.as_str().starts_with("VELO-")
             || velo_cloids.contains(&cid.as_str().to_ascii_lowercase())
             || velo_cloids.contains(&derive_cloid_hex(cid).to_ascii_lowercase())
     };
+
+    let mut has_reconciliation_fill = false;
+
     if !is_velo_cid(pos.opening_order_id) {
+        if persisted_attributed_positions.is_some()
+            && is_reconciliation_order(cache, pos.opening_order_id)
+        {
+            has_reconciliation_fill = true;
+        } else {
+            return false;
+        }
+    }
+
+    for fill in &pos.events {
+        if !is_velo_cid(fill.client_order_id) {
+            if persisted_attributed_positions.is_some()
+                && is_reconciliation_order(cache, fill.client_order_id)
+            {
+                has_reconciliation_fill = true;
+            } else {
+                return false;
+            }
+        }
+    }
+
+    if !has_reconciliation_fill {
+        return true;
+    }
+
+    let Some(persisted_map) = persisted_attributed_positions else {
+        return false;
+    };
+    let inst_str = pos.instrument_id.to_string();
+    let Some(&persisted_signed) = persisted_map.get(&inst_str) else {
+        return false;
+    };
+    if persisted_signed.is_zero() {
         return false;
     }
-    pos.events
-        .iter()
-        .all(|fill| is_velo_cid(fill.client_order_id))
+    let current_abs = pos.quantity.as_decimal().abs();
+    if current_abs.is_zero() {
+        return true;
+    }
+    let current_signed = match pos.side {
+        PositionSide::Short => -current_abs,
+        _ => current_abs,
+    };
+    current_signed.is_sign_positive() == persisted_signed.is_sign_positive()
+        && current_signed.abs() <= persisted_signed.abs()
 }
 
-fn report_from_persisted(task: &PersistedNukeTask, owner_epoch: u64) -> NukeReport {
-    if let Some(json) = &task.report_json
-        && let Ok(mut parsed) = serde_json::from_str::<NukeReport>(json)
-    {
-        parsed.task_id = task.task_id.clone();
-        parsed.account_id = task.account_id.clone();
-        parsed.state = task.state;
-        parsed.force_close_all = task.force_close_all;
-        parsed.created_at_ms = task.created_at_ms;
-        parsed.updated_at_ms = task.updated_at_ms;
-        return parsed;
+fn try_report_from_persisted(
+    task: &PersistedNukeTask,
+    expected_account: &str,
+) -> Result<NukeReport, String> {
+    if task.account_id != expected_account {
+        return Err(format!(
+            "Persisted nuke task {} account_id mismatch (row {:?} vs active {:?})",
+            task.task_id, task.account_id, expected_account
+        ));
     }
+    let Some(json) = task.report_json.as_deref() else {
+        return Err(format!(
+            "Persisted nuke task {} is missing report_json; cannot safely reconstruct scope or attribution",
+            task.task_id
+        ));
+    };
+    let mut parsed: NukeReport = serde_json::from_str(json).map_err(|err| {
+        format!(
+            "Failed to decode persisted nuke report_json for task {}: {err}",
+            task.task_id
+        )
+    })?;
+    if parsed.task_id != task.task_id {
+        return Err(format!(
+            "Persisted nuke report_json task_id mismatch ({:?} vs row {:?})",
+            parsed.task_id, task.task_id
+        ));
+    }
+    if parsed.account_id != task.account_id {
+        return Err(format!(
+            "Persisted nuke report_json account_id mismatch ({:?} vs row {:?})",
+            parsed.account_id, task.account_id
+        ));
+    }
+    if parsed.force_close_all != task.force_close_all {
+        return Err(format!(
+            "Persisted nuke report_json force_close_all mismatch ({} vs row {})",
+            parsed.force_close_all, task.force_close_all
+        ));
+    }
+    parsed.state = task.state;
+    parsed.created_at_ms = task.created_at_ms;
+    parsed.updated_at_ms = task.updated_at_ms;
+    Ok(parsed)
+}
+
+fn fallback_terminal_report(
+    task: &PersistedNukeTask,
+    owner_epoch: u64,
+    state: NukeTaskState,
+    reason: String,
+) -> NukeReport {
     NukeReport {
         task_id: task.task_id.clone(),
         account_id: task.account_id.clone(),
-        state: task.state,
+        state,
         force_close_all: task.force_close_all,
         latched: true,
         owner_epoch,
@@ -1927,6 +2452,7 @@ fn report_from_persisted(task: &PersistedNukeTask, owner_epoch: u64) -> NukeRepo
         verified_at_ms: None,
         instrument_scope: None,
         attributed_instruments: Vec::new(),
+        attributed_positions: BTreeMap::new(),
         frozen_participants: Vec::new(),
         canceled_orders: Vec::new(),
         reconciled_fills: Vec::new(),
@@ -1934,7 +2460,7 @@ fn report_from_persisted(task: &PersistedNukeTask, owner_epoch: u64) -> NukeRepo
         external_orders_untouched: Vec::new(),
         residual_positions: Vec::new(),
         pending_intents: Vec::new(),
-        failure_reasons: Vec::new(),
+        failure_reasons: vec![reason],
     }
 }
 
@@ -2040,5 +2566,201 @@ mod tests {
 
         let unscoped = filter_pending_intents_for_scope(orders, None);
         assert_eq!(unscoped.len(), 3);
+    }
+
+    #[test]
+    fn try_report_from_persisted_rejects_missing_corrupt_and_mismatched_rows() {
+        let base = PersistedNukeTask {
+            task_id: "nuke-1".into(),
+            account_id: "HYPERLIQUID-001".into(),
+            state: NukeTaskState::Canceling,
+            force_close_all: true,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_010,
+            report_json: None,
+        };
+        assert!(try_report_from_persisted(&base, "HYPERLIQUID-001").is_err());
+
+        let corrupt = PersistedNukeTask {
+            report_json: Some("{bad".into()),
+            ..base.clone()
+        };
+        assert!(try_report_from_persisted(&corrupt, "HYPERLIQUID-001").is_err());
+
+        let mismatched_task = PersistedNukeTask {
+            report_json: Some(
+                serde_json::to_string(&fallback_terminal_report(
+                    &PersistedNukeTask {
+                        task_id: "other-task".into(),
+                        ..base.clone()
+                    },
+                    1,
+                    NukeTaskState::Canceling,
+                    String::new(),
+                ))
+                .unwrap(),
+            ),
+            ..base.clone()
+        };
+        assert!(try_report_from_persisted(&mismatched_task, "HYPERLIQUID-001").is_err());
+
+        let valid = PersistedNukeTask {
+            report_json: Some(
+                serde_json::to_string(&fallback_terminal_report(
+                    &base,
+                    1,
+                    NukeTaskState::Canceling,
+                    String::new(),
+                ))
+                .unwrap(),
+            ),
+            ..base
+        };
+        assert!(try_report_from_persisted(&valid, "HYPERLIQUID-001").is_ok());
+        assert!(try_report_from_persisted(&valid, "OTHER-ACCOUNT").is_err());
+    }
+
+    #[test]
+    fn is_velo_attributed_position_rejects_mixed_external_fills_and_excess_recovery_qty() {
+        use nautilus_common::cache::Cache;
+        use nautilus_model::{
+            enums::{LiquiditySide, OrderType, TimeInForce},
+            events::OrderFilled,
+            identifiers::{AccountId, PositionId, TradeId, TraderId, VenueOrderId},
+            instruments::{CryptoPerpetual, InstrumentAny},
+            orders::MarketOrder,
+            types::{Currency, Price, Quantity},
+        };
+        use ustr::Ustr;
+
+        let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let inst = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(inst_id)
+                .raw_symbol(nautilus_model::identifiers::Symbol::from("BTC"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDC())
+                .settlement_currency(Currency::USDC())
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.01"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(0.into())
+                .ts_init(0.into())
+                .build()
+                .unwrap(),
+        );
+
+        let make_fill = |cid: &str, tid: &str, qty: &str| {
+            OrderFilled::new(
+                TraderId::from("TRADER-1"),
+                StrategyId::from("VELO-MANUAL-001"),
+                inst_id,
+                ClientOrderId::from(cid),
+                VenueOrderId::from(tid),
+                AccountId::from("HYPERLIQUID-001"),
+                TradeId::from(tid),
+                OrderSide::Buy,
+                OrderType::Market,
+                Quantity::from(qty),
+                Price::from("50000.00"),
+                Currency::USDC(),
+                LiquiditySide::Taker,
+                UUID4::new(),
+                0.into(),
+                0.into(),
+                false,
+                Some(PositionId::from("P-1")),
+                None,
+                None,
+            )
+        };
+
+        // 1. Fresh nuke (`None`): Velo opening fill + external fill in `pos.events` MUST fail!
+        let mut cache = Cache::default();
+        let mut mixed_pos = Position::new(&inst, make_fill("VELO-MKT-1", "1", "0.0040"));
+        mixed_pos.apply(&make_fill("777999", "2", "0.0050"));
+        assert!(!is_velo_attributed_position(
+            &mixed_pos,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            None
+        ));
+
+        // Even during crash recovery with persisted qty >= total, a non-RECONCILIATION external
+        // fill in `pos.events` MUST still fail attribution!
+        let persisted_large = BTreeMap::from([(inst_id.to_string(), Decimal::new(50, 3))]);
+        assert!(!is_velo_attributed_position(
+            &mixed_pos,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&persisted_large)
+        ));
+
+        // 2. Crash recovery (`Some`): synthetic `RECONCILIATION` fill passes ONLY when sign matches
+        //    AND `current_qty.abs() <= persisted_qty.abs()`.
+        let recon_cid = ClientOrderId::from("recon-synth-1");
+        let recon_order = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-1"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            recon_cid,
+            OrderSide::Buy,
+            Quantity::from("0.0040"),
+            TimeInForce::Gtc,
+            UUID4::new(),
+            0.into(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![Ustr::from("RECONCILIATION")]),
+        ));
+        cache.add_order(recon_order, None, None, false).unwrap();
+
+        let recon_pos_ok = Position::new(&inst, make_fill("recon-synth-1", "10", "0.0040"));
+        let persisted_exact = BTreeMap::from([(inst_id.to_string(), Decimal::new(4, 3))]);
+        let persisted_smaller = BTreeMap::from([(inst_id.to_string(), Decimal::new(2, 3))]);
+        let persisted_short = BTreeMap::from([(inst_id.to_string(), Decimal::new(-4, 3))]);
+
+        // Fresh nuke (`None`) rejects RECONCILIATION fill; recovery with exact persisted qty passes.
+        assert!(!is_velo_attributed_position(
+            &recon_pos_ok,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            None
+        ));
+        assert!(is_velo_attributed_position(
+            &recon_pos_ok,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&persisted_exact)
+        ));
+        // Larger current qty than persisted qty -> rejected.
+        assert!(!is_velo_attributed_position(
+            &recon_pos_ok,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&persisted_smaller)
+        ));
+        // Opposite sign -> rejected.
+        assert!(!is_velo_attributed_position(
+            &recon_pos_ok,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&persisted_short)
+        ));
     }
 }
