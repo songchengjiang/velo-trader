@@ -3655,3 +3655,215 @@ fn regression_13_rejected_terminal_sqlite_write_never_publishes_completed_latche
         assert!(ctx.risk_gate.settings().paused);
     });
 }
+
+/// Regression 14 [R3 P1 #1]: Active TWAP for an unmapped newly listed coin absent from the
+/// daemon's local instrument cache MUST fail closed in account-wide `nuke --all` and
+/// `--force-close-all` (`HaltedForManualReview`, NEVER `CompletedLatched`), while terminal
+/// unmapped TWAPs do not block completion and single-instrument scoped `nuke` on BTC stays
+/// strictly isolated.
+#[test]
+fn regression_14_unmapped_coin_twap_fails_closed_account_wide_and_stays_isolated_when_scoped() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg14.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        let unmapped_row = |twap_id: u64, status: &str, time: u64| {
+            json!({
+                "state": {
+                    "coin": "NEWCOIN",
+                    "user": TEST_ACCOUNT_ADDR,
+                    "side": "B",
+                    "sz": "12.5",
+                    "executedSz": "1.25",
+                    "executedNtl": "125.0",
+                    "minutes": 20,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": status },
+                "time": time,
+                "twapId": twap_id
+            })
+        };
+
+        // 14A: Active TWAP on unmapped coin `NEWCOIN` -> account-wide conservative AND
+        // `--force-close-all` MUST halt fail-closed (`HaltedForManualReview`, NEVER `CompletedLatched`).
+        state.active_twaps.lock().unwrap().push(unmapped_row(
+            71_001,
+            "activated",
+            1_700_000_000_000,
+        ));
+
+        let cons = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with unmapped active TWAP");
+        let Some(ExchangeResult::Nuke(cons_report)) = cons.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            cons_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "unmapped active TWAP must halt conservative nuke: {cons_report:?}"
+        );
+        assert!(cons_report.verified_at_ms.is_none());
+
+        let force = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force nuke with unmapped active TWAP");
+        let Some(ExchangeResult::Nuke(force_report)) = force.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            force_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "unmapped active TWAP must prevent CompletedLatched even under --force-close-all: {force_report:?}"
+        );
+        assert!(force_report.verified_at_ms.is_none());
+        assert!(
+            force_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("71001") && r.contains("NEWCOIN")),
+            "expected explicit failure reason for unmapped TWAP 71001: {:?}",
+            force_report.failure_reasons
+        );
+
+        // 14B: Scoped `nuke` on BTC stays strictly isolated from the unmapped coin's active TWAP!
+        ctx.execute_manual_command(&parse_command("resume").unwrap(), None)
+            .await
+            .expect("resume");
+        ctx.execute_manual_command(&parse_command("buy 0.004").unwrap(), Some("BTC"))
+            .await
+            .expect("open BTC");
+        wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+
+        let scoped = ctx
+            .execute_manual_command(&parse_command("nuke").unwrap(), Some("BTC"))
+            .await
+            .expect("BTC-scoped nuke with unmapped NEWCOIN TWAP");
+        let Some(ExchangeResult::Nuke(scoped_report)) = scoped.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            scoped_report.state,
+            NukeTaskState::CompletedLatched,
+            "BTC-scoped nuke must stay isolated from unmapped coin TWAP: {scoped_report:?}"
+        );
+        assert_eq!(state.coin_szi("BTC"), Decimal::ZERO);
+
+        // 14C: Account-wide `nuke --all` succeeds cleanly once the unmapped coin's latest TWAP
+        // state is terminal (`finished` / `stopped`).
+        state.active_twaps.lock().unwrap().push(unmapped_row(
+            71_001,
+            "finished",
+            1_700_000_060_000,
+        ));
+        state
+            .active_twaps
+            .lock()
+            .unwrap()
+            .push(unmapped_row(71_002, "stopped", 1_700_000_060_000));
+        let clean = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("account-wide nuke with terminal unmapped TWAPs");
+        let Some(ExchangeResult::Nuke(clean_report)) = clean.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            clean_report.state,
+            NukeTaskState::CompletedLatched,
+            "terminal unmapped TWAPs must not block CompletedLatched: {clean_report:?}"
+        );
+    });
+}
+
+/// Regression 15 [R3 P2 #2]: Known Hyperliquid terminal `"stopped"` TWAP status MUST NOT trigger
+/// a false conservative halt (Velo positions close cleanly to `CompletedLatched`), while genuinely
+/// unrecognized wire strings still map to `Unknown` and fail closed (`HaltedForManualReview`).
+#[test]
+fn regression_15_stopped_twap_is_terminal_while_unrecognized_status_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg15.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        let twap_row = |twap_id: u64, status: &str| {
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": TEST_ACCOUNT_ADDR,
+                    "side": "B",
+                    "sz": "0.05",
+                    "executedSz": "0.02",
+                    "executedNtl": "1000.0",
+                    "minutes": 10,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": { "status": status },
+                "time": 1_700_000_030_000u64,
+                "twapId": twap_id
+            })
+        };
+
+        // 15A: Open Velo 0.004 BTC long while TWAP history has `"stopped"` and `"Stopped"` rows ->
+        // conservative `nuke --all` closes Velo's position cleanly and reaches `CompletedLatched`!
+        ctx.execute_manual_command(&parse_command("buy 0.004").unwrap(), Some("BTC"))
+            .await
+            .expect("open 0.004 BTC");
+        wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+
+        *state.active_twaps.lock().unwrap() =
+            vec![twap_row(81_001, "stopped"), twap_row(81_002, "Stopped")];
+
+        let stopped_res = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with stopped historical TWAPs");
+        let Some(ExchangeResult::Nuke(stopped_report)) = stopped_res.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            stopped_report.state,
+            NukeTaskState::CompletedLatched,
+            "stopped historical TWAPs must not block conservative nuke: {stopped_report:?}"
+        );
+        assert!(stopped_report.verified_at_ms.is_some());
+        assert_eq!(state.coin_szi("BTC"), Decimal::ZERO);
+
+        // 15B: Genuinely unrecognized wire status (`"unexpectedStatus"`) still maps to `Unknown`
+        // and halts fail-closed (`HaltedForManualReview`, NEVER `CompletedLatched`)!
+        *state.active_twaps.lock().unwrap() = vec![twap_row(81_003, "unexpectedStatus")];
+
+        let unknown_res = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with unrecognized TWAP status");
+        let Some(ExchangeResult::Nuke(unknown_report)) = unknown_res.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            unknown_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "unrecognized TWAP status must still fail closed: {unknown_report:?}"
+        );
+        assert!(unknown_report.verified_at_ms.is_none());
+        assert!(
+            unknown_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("81003")),
+            "expected failure reason for unknown TWAP 81003: {:?}",
+            unknown_report.failure_reasons
+        );
+    });
+}

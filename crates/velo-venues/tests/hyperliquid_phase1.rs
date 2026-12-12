@@ -1248,27 +1248,39 @@ async fn timed_out_action_holds_shared_slot_until_ack_and_disconnect_denies_orde
 #[tokio::test]
 async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
     use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
     use nautilus_model::{identifiers::Symbol, instruments::CryptoPerpetual};
 
+    // Modes for `historicalOrders`:
+    // 0 = uncapped active DEXes (`BTC`, `dex03:ASSET`, `dex19:ASSET`)
+    // 1 = simulated error (triggers fail-closed full 25-DEX sweep)
+    let history_mode = Arc::new(AtomicUsize::new(0));
     let fail_dex_12 = Arc::new(AtomicBool::new(false));
+    let response_delay_ms = Arc::new(AtomicU64::new(2_800));
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let queried_dexes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let history_mode_srv = Arc::clone(&history_mode);
     let fail_dex_12_srv = Arc::clone(&fail_dex_12);
+    let delay_srv = Arc::clone(&response_delay_ms);
     let in_flight_srv = Arc::clone(&in_flight);
     let peak_srv = Arc::clone(&peak_in_flight);
+    let queried_srv = Arc::clone(&queried_dexes);
 
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            let hist_mode = Arc::clone(&history_mode_srv);
             let fail_flag = Arc::clone(&fail_dex_12_srv);
+            let delay = Arc::clone(&delay_srv);
             let cur_in_flight = Arc::clone(&in_flight_srv);
             let peak = Arc::clone(&peak_srv);
+            let queried = Arc::clone(&queried_srv);
             tokio::spawn(async move {
                 let mut buf = Vec::with_capacity(4096);
                 let mut tmp = [0u8; 2048];
@@ -1334,15 +1346,45 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
                         "withdrawable": "10000"
                     }),
                     "spotClearinghouseState" => json!({"balances": []}),
+                    "historicalOrders" => {
+                        if hist_mode.load(Ordering::SeqCst) == 1 {
+                            json!({ "error": "simulated historicalOrders outage" })
+                        } else {
+                            let mk_order = |coin: &str, oid: u64| {
+                                json!({
+                                    "order": {
+                                        "coin": coin,
+                                        "side": "B",
+                                        "limitPx": "100.0",
+                                        "sz": "1.0",
+                                        "oid": oid,
+                                        "timestamp": 1700000000000_u64,
+                                        "origSz": "1.0",
+                                        "reduceOnly": false
+                                    },
+                                    "status": "open",
+                                    "statusTimestamp": 1700000000000_u64
+                                })
+                            };
+                            json!([
+                                mk_order("BTC", 500_000),
+                                mk_order("dex03:ASSET", 500_003),
+                                mk_order("dex19:ASSET", 500_019)
+                            ])
+                        }
+                    }
+                    "userFills" => json!([]),
                     "frontendOpenOrders" => {
+                        let dex = parsed.get("dex").and_then(Value::as_str);
+                        let dex_label = dex.unwrap_or("default").to_owned();
+                        queried.lock().unwrap().push(dex_label);
+
                         let active = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(active, Ordering::SeqCst);
-                        // 25 DEXes * 450ms = 11.25s if run serially (exceeds 10s nuke deadline),
-                        // but finishes in ~1.8s under bounded concurrency (8).
-                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        tokio::time::sleep(Duration::from_millis(delay.load(Ordering::SeqCst)))
+                            .await;
                         cur_in_flight.fetch_sub(1, Ordering::SeqCst);
 
-                        let dex = parsed.get("dex").and_then(Value::as_str);
                         if dex == Some("dex12") && fail_flag.load(Ordering::SeqCst) {
                             json!({ "error": "simulated dex12 outage" })
                         } else if let Some(dex_name) = dex {
@@ -1426,27 +1468,55 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
         instruments.push(InstrumentAny::CryptoPerpetual(perp));
     }
 
-    // 1. Healthy multi-DEX sweep completes well under 10s (serial would exceed 11.25s!)
-    //    and returns all 25 open orders with bounded concurrency (<= 8).
-    let start = tokio::time::Instant::now();
-    let orders = timeout(
-        Duration::from_secs(6),
+    // 1. Active-DEX discovery pruning: 25 DEXes with 2.8s response latency prunes untouched
+    //    HIP-3 DEXes down to `{default, dex03, dex19}` and finishes in 1 wave (~2.8s < 10s)!
+    queried_dexes.lock().unwrap().clear();
+    let pruned_orders = timeout(
+        Duration::from_secs(10),
         h.extension.query_open_orders(&instruments),
     )
     .await
-    .expect("bounded-concurrency multi-DEX query_open_orders must finish well within 6s")
+    .expect("pruned multi-DEX query_open_orders must finish well within 10s")
+    .expect("active DEXes must succeed");
+    assert_eq!(pruned_orders.len(), 3);
+    let pruned_oids: HashSet<String> = pruned_orders
+        .into_iter()
+        .map(|o| o.venue_order_id)
+        .collect();
+    assert!(pruned_oids.contains("500000"));
+    assert!(pruned_oids.contains("500003"));
+    assert!(pruned_oids.contains("500019"));
+    let queried_pruned: HashSet<String> = queried_dexes.lock().unwrap().iter().cloned().collect();
+    assert_eq!(
+        queried_pruned,
+        HashSet::from(["default".to_owned(), "dex03".to_owned(), "dex19".to_owned()])
+    );
+
+    // 2. Exact Reviewer repro (full-sweep fallback): history fails -> fail-closed full 25-DEX
+    //    sweep with 2.8s response delay completes in 2 waves (~5.6s) WELL INSIDE BOTH the 10s
+    //    deadline and the 25s multi-DEX sweep deadline with concurrency <= 16 and ALL 25 orders!
+    history_mode.store(1, Ordering::SeqCst);
+    peak_in_flight.store(0, Ordering::SeqCst);
+    queried_dexes.lock().unwrap().clear();
+    let start = tokio::time::Instant::now();
+    let orders = timeout(
+        Duration::from_secs(10),
+        h.extension.query_open_orders(&instruments),
+    )
+    .await
+    .expect("full 25-DEX fallback sweep with 2.8s latency must beat 10s deadline")
     .expect("all 25 DEXes must succeed");
     let elapsed = start.elapsed();
 
     assert_eq!(
         orders.len(),
         25,
-        "expected 1 open order from each of 25 DEXes"
+        "expected 1 open order from each of 25 DEXes (elapsed={elapsed:?})"
     );
     let peak = peak_in_flight.load(Ordering::SeqCst);
     assert!(
-        peak > 1 && peak <= 8,
-        "expected bounded concurrency in 2..=8, got peak={peak} (elapsed={elapsed:?})"
+        peak > 8 && peak <= 16,
+        "expected bounded concurrency in 9..=16, got peak={peak} (elapsed={elapsed:?})"
     );
     let oids: HashSet<String> = orders.into_iter().map(|o| o.venue_order_id).collect();
     for expected in 500_000_u64..=500_024_u64 {
@@ -1456,14 +1526,15 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
         );
     }
 
-    // 2. Single-DEX error payload MUST fail closed (never silently dropping a DEX!).
+    // 3. Single-DEX error payload MUST fail closed (never silently dropping a DEX!).
+    response_delay_ms.store(50, Ordering::SeqCst);
     fail_dex_12.store(true, Ordering::SeqCst);
     let err = timeout(
         Duration::from_secs(6),
         h.extension.query_open_orders(&instruments),
     )
     .await
-    .expect("failing multi-DEX query must still finish promptly")
+    .expect("failing multi-DEX query must finish promptly")
     .expect_err("single-DEX error must fail closed");
     assert!(
         matches!(
@@ -1471,6 +1542,155 @@ async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
             VenueError::InvalidSnapshot { .. } | VenueError::Transport { .. }
         ),
         "unexpected error variant: {err:?}"
+    );
+
+    let _ = h.client.disconnect().await;
+}
+
+#[tokio::test]
+async fn query_open_orders_single_dex_timeout_fails_closed() {
+    use nautilus_model::{identifiers::Symbol, instruments::CryptoPerpetual};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(0);
+                let body = &buf[end..buf.len().min(end + content_len)];
+                let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+                let resp_json = match parsed["type"].as_str().unwrap_or("") {
+                    "meta" => json!({
+                        "universe": [{ "name": "BTC", "szDecimals": 3, "maxLeverage": 50 }],
+                        "collateralToken": 0
+                    }),
+                    "allPerpMetas" => json!([{
+                        "universe": [{ "name": "BTC", "szDecimals": 3, "maxLeverage": 50 }],
+                        "collateralToken": 0
+                    }]),
+                    "spotMeta" => json!({"tokens": [], "universe": []}),
+                    "outcomeMeta" => json!({"outcomes": [], "questions": []}),
+                    "perpDexs" => json!([null]),
+                    "userAbstraction" => json!("default"),
+                    "clearinghouseState" => json!({
+                        "assetPositions": [],
+                        "crossMaintenanceMarginUsed": "0",
+                        "crossMarginSummary": {
+                            "accountValue": "10000",
+                            "totalMarginUsed": "0",
+                            "totalNtlPos": "0",
+                            "totalRawUsd": "10000"
+                        },
+                        "marginSummary": {
+                            "accountValue": "10000",
+                            "totalMarginUsed": "0",
+                            "totalNtlPos": "0",
+                            "totalRawUsd": "10000"
+                        },
+                        "time": 1700000000000_u64,
+                        "withdrawable": "10000"
+                    }),
+                    "spotClearinghouseState" => json!({"balances": []}),
+                    "frontendOpenOrders" => {
+                        if parsed.get("dex").and_then(Value::as_str) == Some("dex02") {
+                            tokio::time::sleep(Duration::from_secs(9)).await;
+                        }
+                        json!([])
+                    }
+                    _ => json!([]),
+                };
+                let body_str = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+    let http_url = format!("http://{addr}/info");
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", ws_listener.local_addr().unwrap());
+    let _ws_srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut socket = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                if let Ok(val) = serde_json::from_str::<Value>(&text)
+                    && val["method"] == "subscribe"
+                {
+                    let ack = json!({"channel": "subscriptionResponse", "data": val});
+                    let _ = socket.send(Message::Text(ack.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true).await;
+    let mut instruments = vec![btc_perp_instrument()];
+    for i in 1..=3_u32 {
+        let raw = format!("dex{i:02}:ASSET");
+        let inst_id =
+            InstrumentId::new(Symbol::from(format!("{raw}-USD-PERP")), *HYPERLIQUID_VENUE);
+        let perp = CryptoPerpetual::builder()
+            .instrument_id(inst_id)
+            .raw_symbol(Symbol::from(raw))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(2)
+            .size_precision(3)
+            .price_increment(Price::from("0.01"))
+            .size_increment(Quantity::from("0.001"))
+            .ts_event(UnixNanos::from(1))
+            .ts_init(UnixNanos::from(1))
+            .build()
+            .unwrap();
+        instruments.push(InstrumentAny::CryptoPerpetual(perp));
+    }
+
+    let timeout_err = timeout(
+        Duration::from_secs(8),
+        h.extension.query_open_orders(&instruments),
+    )
+    .await
+    .expect("hung single DEX must hit its 6s per-DEX timeout before 8s")
+    .expect_err("hung DEX must fail closed");
+    assert!(
+        matches!(timeout_err, VenueError::Transport { .. }),
+        "expected Transport timeout error, got {timeout_err:?}"
     );
 
     let _ = h.client.disconnect().await;

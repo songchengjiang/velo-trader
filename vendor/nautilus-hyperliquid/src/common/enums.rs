@@ -449,6 +449,8 @@ pub enum HyperliquidTwapStatus {
     WaitingForTrigger,
     Terminated,
     Finished,
+    #[serde(alias = "Stopped")]
+    Stopped,
     Error,
     #[serde(other)]
     Unknown,
@@ -1301,12 +1303,24 @@ mod tests {
             HyperliquidTwapStatus::Unknown,
         );
         assert_eq!(
+            serde_json::from_str::<HyperliquidTwapStatus>("\"unexpectedStatus\"").unwrap(),
+            HyperliquidTwapStatus::Unknown,
+        );
+        assert_eq!(
             serde_json::from_str::<HyperliquidTwapStatus>("\"waitingForTrigger\"").unwrap(),
             HyperliquidTwapStatus::WaitingForTrigger,
         );
         assert_eq!(
             serde_json::from_str::<HyperliquidTwapStatus>("\"waiting_for_trigger\"").unwrap(),
             HyperliquidTwapStatus::WaitingForTrigger,
+        );
+        assert_eq!(
+            serde_json::from_str::<HyperliquidTwapStatus>("\"stopped\"").unwrap(),
+            HyperliquidTwapStatus::Stopped,
+        );
+        assert_eq!(
+            serde_json::from_str::<HyperliquidTwapStatus>("\"Stopped\"").unwrap(),
+            HyperliquidTwapStatus::Stopped,
         );
     }
 

@@ -1160,6 +1160,7 @@ fn apply_terminal_history_locked(
             row.status,
             velo_venues::VenueTwapStatus::Finished
                 | velo_venues::VenueTwapStatus::Terminated
+                | velo_venues::VenueTwapStatus::Stopped
                 | velo_venues::VenueTwapStatus::Error
         ) {
             let exec_qty = row.executed_qty.as_decimal();

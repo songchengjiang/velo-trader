@@ -59,6 +59,7 @@ pub enum VenueTwapStatus {
     WaitingForTrigger,
     Finished,
     Terminated,
+    Stopped,
     Error,
     Unknown,
 }

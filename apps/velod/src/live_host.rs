@@ -2726,6 +2726,7 @@ impl LiveNodeContext {
                     entry.status,
                     velo_venues::VenueTwapStatus::Finished
                         | velo_venues::VenueTwapStatus::Terminated
+                        | velo_venues::VenueTwapStatus::Stopped
                         | velo_venues::VenueTwapStatus::Error
                 )
             {
@@ -2923,6 +2924,7 @@ impl LiveNodeContext {
                         entry.status,
                         velo_venues::VenueTwapStatus::Finished
                             | velo_venues::VenueTwapStatus::Terminated
+                            | velo_venues::VenueTwapStatus::Stopped
                             | velo_venues::VenueTwapStatus::Error
                     )
             })
@@ -3537,6 +3539,7 @@ impl LiveNodeContext {
                     row.status,
                     velo_venues::VenueTwapStatus::Finished
                         | velo_venues::VenueTwapStatus::Terminated
+                        | velo_venues::VenueTwapStatus::Stopped
                         | velo_venues::VenueTwapStatus::Error
                 )
             {

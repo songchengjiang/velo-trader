@@ -66,6 +66,7 @@ const ORDER_EVENT_PATTERN: &str = "events.order.*";
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 const CLOSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const MULTI_DEX_SWEEP_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct OrderEventSubscription(TypedHandler<OrderEventAny>);
 
@@ -2155,7 +2156,7 @@ impl<'a> NukeManager<'a> {
         }
         let ext = self.ctx.extension(None)?;
         let instruments = self.scoped_venue_instruments(instrument_scope);
-        match timeout(VENUE_QUERY_TIMEOUT, ext.query_open_orders(&instruments)).await {
+        match timeout(MULTI_DEX_SWEEP_TIMEOUT, ext.query_open_orders(&instruments)).await {
             Ok(Ok(orders)) => {
                 let filtered = orders
                     .into_iter()
@@ -2182,7 +2183,7 @@ impl<'a> NukeManager<'a> {
         let ext = self.ctx.extension(None)?;
         let instruments = self.scoped_venue_instruments(instrument_scope);
         match timeout(
-            VENUE_QUERY_TIMEOUT,
+            MULTI_DEX_SWEEP_TIMEOUT,
             ext.query_all_twap_history(&instruments),
         )
         .await
@@ -2208,7 +2209,7 @@ impl<'a> NukeManager<'a> {
         let ext = self.ctx.extension(None)?;
         let instruments = self.scoped_venue_instruments(None);
         match timeout(
-            VENUE_QUERY_TIMEOUT,
+            MULTI_DEX_SWEEP_TIMEOUT,
             ext.query_all_position_snapshots(&instruments),
         )
         .await
@@ -2387,7 +2388,10 @@ fn validate_report_scope(report: &NukeReport) -> Result<Option<InstrumentId>, St
 fn is_terminal_twap_status(status: VenueTwapStatus) -> bool {
     matches!(
         status,
-        VenueTwapStatus::Finished | VenueTwapStatus::Terminated | VenueTwapStatus::Error
+        VenueTwapStatus::Finished
+            | VenueTwapStatus::Terminated
+            | VenueTwapStatus::Stopped
+            | VenueTwapStatus::Error
     )
 }
 
@@ -2977,11 +2981,13 @@ mod tests {
         // Rows with `twap_id: None`: terminal dropped, non-terminal/unknown preserved fail-closed!
         let no_id = reduce_latest_twap_states(vec![
             mk(None, VenueTwapStatus::Finished, 1_000),
+            mk(None, VenueTwapStatus::Stopped, 1_500),
             mk(None, VenueTwapStatus::WaitingForTrigger, 2_000),
             mk(None, VenueTwapStatus::Unknown, 3_000),
         ]);
         assert_eq!(no_id.len(), 2);
         assert_eq!(no_id[0].status, VenueTwapStatus::WaitingForTrigger);
         assert_eq!(no_id[1].status, VenueTwapStatus::Unknown);
+        assert!(is_terminal_twap_status(VenueTwapStatus::Stopped));
     }
 }
