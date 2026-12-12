@@ -4494,4 +4494,625 @@ mod hot_swap_tests {
             Duration::from_secs(3),
         );
     }
+
+    #[test]
+    fn hot_swap_slow_nuke_returns_in_progress_report_over_ipc_and_completes_in_background() {
+        use futures_util::{SinkExt, StreamExt};
+        use rust_decimal::Decimal;
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, broadcast},
+        };
+        use tokio_tungstenite::tungstenite::Message;
+        use velo_command::protocol::{NukeTaskState, RecoveryState};
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("slow-nuke-ipc.sqlite3");
+
+            struct SlowNukeVenue {
+                btc_szi: std::sync::Mutex<Decimal>,
+                hold_nuke_ch: AtomicBool,
+                ch_held_entered: Notify,
+                ch_release: Notify,
+                next_oid: std::sync::atomic::AtomicU64,
+                next_tid: std::sync::atomic::AtomicU64,
+                ws_tx: broadcast::Sender<Value>,
+            }
+
+            let (ws_tx, _) = broadcast::channel(32);
+            let venue_state = Arc::new(SlowNukeVenue {
+                btc_szi: std::sync::Mutex::new("0.02".parse().unwrap()),
+                hold_nuke_ch: AtomicBool::new(false),
+                ch_held_entered: Notify::new(),
+                ch_release: Notify::new(),
+                next_oid: std::sync::atomic::AtomicU64::new(93_000),
+                next_tid: std::sync::atomic::AtomicU64::new(700_000),
+                ws_tx,
+            });
+
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_state = Arc::clone(&venue_state);
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let state = Arc::clone(&http_state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 2048];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut tmp).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
+                        let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let resp = match req_type {
+                            "allPerpMetas" => json!([{
+                                "universe": [{
+                                    "name": "BTC",
+                                    "szDecimals": 4,
+                                    "maxLeverage": 50,
+                                    "onlyIsolated": false
+                                }]
+                            }]),
+                            "perpDexs" => json!([null]),
+                            "meta" => json!({
+                                "universe": [{
+                                    "name": "BTC",
+                                    "szDecimals": 4,
+                                    "maxLeverage": 50,
+                                    "onlyIsolated": false
+                                }]
+                            }),
+                            "spotMeta" => json!({
+                                "tokens": [{
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }],
+                                "universe": []
+                            }),
+                            "metaAndAssetCtxs" => json!([
+                                {
+                                    "universe": [{
+                                        "name": "BTC",
+                                        "szDecimals": 4,
+                                        "maxLeverage": 50,
+                                        "onlyIsolated": false
+                                    }]
+                                },
+                                [{
+                                    "funding": "0.0001",
+                                    "openInterest": "100.0",
+                                    "prevDayPx": "50000.0",
+                                    "dayNtlVlm": "1000000.0",
+                                    "premium": "0.0",
+                                    "oraclePx": "50000.0",
+                                    "markPx": "50000.0",
+                                    "midPx": "50000.0",
+                                    "impactPxs": ["49999.0", "50001.0"]
+                                }]
+                            ]),
+                            "l2Book" => json!({
+                                "coin": "BTC",
+                                "time": 1_700_000_000_000u64,
+                                "levels": [
+                                    [{"px": "50000.0", "sz": "2.0", "n": 1}],
+                                    [{"px": "50001.0", "sz": "2.0", "n": 1}]
+                                ]
+                            }),
+                            "clearinghouseState" => {
+                                while state.hold_nuke_ch.load(Ordering::SeqCst) {
+                                    state.ch_held_entered.notify_waiters();
+                                    state.ch_release.notified().await;
+                                }
+                                let szi = *state.btc_szi.lock().unwrap();
+                                let asset_positions = if szi.is_zero() {
+                                    vec![]
+                                } else {
+                                    vec![json!({
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": "BTC",
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": "50000.0",
+                                            "leverage": { "type": "cross", "value": 5 },
+                                            "liquidationPx": "25000.0",
+                                            "marginUsed": "200.0",
+                                            "maxLeverage": 50,
+                                            "positionValue": (szi.abs() * Decimal::from(50_000)).normalize().to_string(),
+                                            "returnOnEquity": "0.0",
+                                            "szi": szi.normalize().to_string(),
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    })]
+                                };
+                                json!({
+                                    "assetPositions": asset_positions,
+                                    "crossMaintenanceMarginUsed": "0.0",
+                                    "crossMarginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "200.0",
+                                        "totalNtlPos": "1000.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "marginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "200.0",
+                                        "totalNtlPos": "1000.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "time": 1_700_000_000_000u64,
+                                    "withdrawable": "99800.0"
+                                })
+                            }
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "userAbstraction" => json!("disabled"),
+                            _ => json!([]),
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_state = Arc::clone(&venue_state);
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let state = Arc::clone(&ws_state);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let mut bcast = state.ws_tx.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(ev) = bcast.recv() => {
+                                    if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = ws.next() => {
+                                    let Some(Ok(msg)) = msg else { break; };
+                                    let Message::Text(text) = msg else { continue; };
+                                    let Ok(val) = serde_json::from_str::<Value>(&text) else { continue; };
+                                    match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                        "ping" => {
+                                            let _ = ws.send(Message::Text(json!({"channel":"pong"}).to_string().into())).await;
+                                        }
+                                        "subscribe" => {
+                                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                            let ack = json!({
+                                                "channel": "subscriptionResponse",
+                                                "data": { "method": "subscribe", "subscription": sub }
+                                            });
+                                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                        }
+                                        "post" => {
+                                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                                            let action = val.pointer("/request/payload/action").cloned().unwrap_or(Value::Null);
+                                            let action_type = action.get("type").and_then(Value::as_str).unwrap_or("");
+                                            let mut pushes = Vec::new();
+                                            let payload = match action_type {
+                                                "order" => {
+                                                    let orders = action.get("orders").and_then(Value::as_array).cloned().unwrap_or_default();
+                                                    let mut statuses = Vec::new();
+                                                    let mut updates = Vec::new();
+                                                    for o in orders {
+                                                        let oid = state.next_oid.fetch_add(1, Ordering::SeqCst);
+                                                        let tid = state.next_tid.fetch_add(1, Ordering::SeqCst);
+                                                        let cloid = o.get("c").and_then(Value::as_str).map(ToOwned::to_owned);
+                                                        let is_buy = o.get("b").and_then(Value::as_bool).unwrap_or(true);
+                                                        let side = if is_buy { "B" } else { "A" };
+                                                        let px = o.get("p").and_then(Value::as_str).unwrap_or("50000.0").to_owned();
+                                                        let sz = o.get("s").and_then(Value::as_str).unwrap_or("0.02").to_owned();
+                                                        let sz_dec: Decimal = sz.parse().unwrap_or(Decimal::ZERO);
+                                                        let start_pos = {
+                                                            let mut pos = state.btc_szi.lock().unwrap();
+                                                            let prev = *pos;
+                                                            if is_buy {
+                                                                *pos += sz_dec;
+                                                            } else {
+                                                                *pos -= sz_dec;
+                                                            }
+                                                            prev.normalize().to_string()
+                                                        };
+                                                        let mut filled = json!({
+                                                            "totalSz": sz,
+                                                            "avgPx": px,
+                                                            "oid": oid
+                                                        });
+                                                        if let Some(ref c) = cloid {
+                                                            filled["cloid"] = json!(c);
+                                                        }
+                                                        statuses.push(json!({"filled": filled}));
+                                                        let mut order_obj = json!({
+                                                            "coin": "BTC",
+                                                            "side": side,
+                                                            "limitPx": px,
+                                                            "sz": "0.0",
+                                                            "oid": oid,
+                                                            "timestamp": 1_700_000_000_020u64,
+                                                            "origSz": sz
+                                                        });
+                                                        if let Some(ref c) = cloid {
+                                                            order_obj["cloid"] = json!(c);
+                                                        }
+                                                        updates.push(json!({
+                                                            "order": order_obj,
+                                                            "status": "filled",
+                                                            "statusTimestamp": 1_700_000_000_020u64
+                                                        }));
+                                                        let mut fill_obj = json!({
+                                                            "coin": "BTC",
+                                                            "px": px,
+                                                            "sz": sz,
+                                                            "side": side,
+                                                            "time": 1_700_000_000_020u64,
+                                                            "startPosition": start_pos,
+                                                            "dir": if is_buy { "Open Long" } else { "Close Long" },
+                                                            "closedPnl": "0.0",
+                                                            "hash": format!("0x{tid:016x}"),
+                                                            "oid": oid,
+                                                            "crossed": true,
+                                                            "fee": "0.0",
+                                                            "tid": tid,
+                                                            "feeToken": "USDC"
+                                                        });
+                                                        if let Some(ref c) = cloid {
+                                                            fill_obj["cloid"] = json!(c);
+                                                        }
+                                                        pushes.push(json!({
+                                                            "channel": "userEvents",
+                                                            "data": { "fills": [fill_obj] }
+                                                        }));
+                                                    }
+                                                    if !updates.is_empty() {
+                                                        pushes.insert(0, json!({
+                                                            "channel": "orderUpdates",
+                                                            "data": updates
+                                                        }));
+                                                    }
+                                                    json!({"type": "order", "data": {"statuses": statuses}})
+                                                }
+                                                _ => json!({"type": "cancel", "data": {"statuses": ["success"]}}),
+                                            };
+                                            let reply = json!({
+                                                "channel": "post",
+                                                "data": {
+                                                    "id": req_id,
+                                                    "response": {
+                                                        "type": "action",
+                                                        "payload": { "status": "ok", "response": payload }
+                                                    }
+                                                }
+                                            });
+                                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                            for push in pushes {
+                                                let _ = state.ws_tx.send(push);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            struct SlowNukeMockFactory {
+                registry: Arc<VenueRegistry>,
+                db_path: PathBuf,
+                http_url: String,
+                ws_url: String,
+                nuke_inline_wait: Duration,
+            }
+
+            impl LiveHostFactory for SlowNukeMockFactory {
+                fn load_credentials(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<VenueCredentials, CommandError> {
+                    Ok(test_credentials())
+                }
+
+                fn open_intent_db(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                        .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+                    Ok(Some(db))
+                }
+
+                fn build_host(
+                    &self,
+                    req: LiveHostBuildRequest,
+                ) -> Result<LiveNodeHost, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let trader_id = TraderId::from("TRADER-SLOW-NUKE-IPC");
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    if !req.connect_execution {
+                        return LiveNodeHost::build_offline_live_for_test(
+                            &self.registry,
+                            trader_id,
+                            venue,
+                            account_id,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            Some(&req.max_order_submit_rate),
+                            Some(&req.max_order_modify_rate),
+                        )
+                        .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+                    }
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env: VenueEnvironment::Testnet,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: VenueEnvironment::Testnet,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some(self.http_url.clone()),
+                            base_url_ws: Some(self.ws_url.clone()),
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    })?;
+                    host.set_startup_deadline(req.startup_deadline);
+                    host.set_nuke_inline_wait(self.nuke_inline_wait);
+                    Ok(host)
+                }
+
+                fn startup_timeout(&self) -> Duration {
+                    Duration::from_secs(10)
+                }
+            }
+
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+            let factory: Box<dyn LiveHostFactory> = Box::new(SlowNukeMockFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: format!("http://{http_addr}/info"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                nuke_inline_wait: Duration::from_millis(300),
+            });
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns("slow-nuke-ipc");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Connect cleanly with fast initial startup.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected connect to succeed");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            // Hold clearinghouseState during nuke so the sweep exceeds `nuke_inline_wait` (300ms)
+            // while staying strictly below `NUKE_CLI_TIMEOUT` (70s).
+            venue_state.hold_nuke_ch.store(true, Ordering::SeqCst);
+
+            // 1. `nuke --all --force-close-all` over default IPC returns cleanly (no transport
+            //    timeout) with durable in-progress `NukeReport` (`task_id`, `latched = true`).
+            let Reply::CommandResult { result, .. } = timeout(
+                Duration::from_secs(5),
+                send_ipc_cmd(&endpoint, "nuke --all --force-close-all"),
+            )
+            .await
+            .expect("nuke IPC call must return within inline_wait without transport timeout")
+            else {
+                panic!("expected CommandResult(Nuke) for bounded slow nuke");
+            };
+            let Some(ExchangeResult::Nuke(in_progress_report)) = result.exchange else {
+                panic!("expected ExchangeResult::Nuke");
+            };
+            assert!(
+                in_progress_report.state.is_in_progress(),
+                "expected in-progress NukeReport, got {:?}",
+                in_progress_report.state
+            );
+            assert!(!in_progress_report.task_id.is_empty());
+            assert!(in_progress_report.latched);
+            assert!(in_progress_report.verified_at_ms.is_none());
+
+            // 2. While background sweep is still active, `resume` AND concurrent `nuke` MUST fail
+            //    closed with `nuke_in_progress`.
+            let Reply::CommandError { error: resume_err } =
+                send_ipc_cmd(&endpoint, "resume").await
+            else {
+                panic!("resume must fail with nuke_in_progress while background nuke is active");
+            };
+            assert_eq!(resume_err.code, "nuke_in_progress", "{resume_err}");
+
+            let Reply::CommandError { error: dup_err } =
+                send_ipc_cmd(&endpoint, "nuke --all").await
+            else {
+                panic!("concurrent nuke must fail with nuke_in_progress");
+            };
+            assert_eq!(dup_err.code, "nuke_in_progress", "{dup_err}");
+            assert!(
+                dup_err.message.contains(&in_progress_report.task_id),
+                "concurrent nuke error should cite active task_id: {}",
+                dup_err.message
+            );
+
+            // 3. Release the slow clearinghouse sweep -> background nuke closes the BTC position
+            //    and `query status` surfaces the SAME `task_id` in `CompletedLatched`!
+            venue_state.hold_nuke_ch.store(false, Ordering::SeqCst);
+            venue_state.ch_release.notify_waiters();
+
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                        && let Some(nuke) = st.nuke_task
+                        && nuke.task_id == in_progress_report.task_id
+                        && nuke.state == NukeTaskState::CompletedLatched
+                    {
+                        assert_eq!(st.state, RecoveryState::Ready);
+                        assert!(nuke.latched);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("background nuke did not reach CompletedLatched in query status");
+
+            assert!(
+                venue_state.btc_szi.lock().unwrap().is_zero(),
+                "background force-close-all nuke must close the venue BTC position"
+            );
+
+            // 4. Explicit `resume` now succeeds cleanly!
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "resume").await else {
+                panic!("explicit resume must succeed once background nuke reaches CompletedLatched");
+            };
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            http_task.abort();
+            ws_task.abort();
+        }));
+    }
 }

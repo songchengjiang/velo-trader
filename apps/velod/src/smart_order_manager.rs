@@ -712,9 +712,7 @@ impl SmartOrderManager {
                 ..
             } = &mut *st;
             for parent in parents.values_mut() {
-                if awaiting_startup_reconcile.contains(&parent.parent_id) {
-                    continue;
-                }
+                let is_deferred_startup = awaiting_startup_reconcile.contains(&parent.parent_id);
                 if parent.resume(now_ms) {
                     self.finalize_parent_after_transition(
                         &ctx,
@@ -723,14 +721,17 @@ impl SmartOrderManager {
                         next_persist_retry_at,
                     );
                     if parent.status == SmartOrderStatus::Active {
-                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
-                            resumed_insts.push(inst_id);
+                        if !is_deferred_startup {
+                            if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                                resumed_insts.push(inst_id);
+                            }
+                            resumed_ids.push(parent.parent_id.clone());
                         }
-                        resumed_ids.push(parent.parent_id.clone());
-                    } else if parent.status.is_terminal()
-                        && let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>()
-                    {
-                        terminal_insts.push(inst_id);
+                    } else if parent.status.is_terminal() {
+                        awaiting_startup_reconcile.remove(&parent.parent_id);
+                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                            terminal_insts.push(inst_id);
+                        }
                     }
                 }
             }

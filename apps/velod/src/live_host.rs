@@ -230,6 +230,7 @@ pub struct LiveNodeContext {
     pub(crate) defer_smart_order_recovery: bool,
     initial_reconcile_grace: Duration,
     startup_deadline: Option<Instant>,
+    nuke_inline_wait: Duration,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
 }
@@ -503,6 +504,7 @@ pub struct HostedLiveNode {
     initial_ready_rx: watch::Receiver<bool>,
     stopping: Arc<AtomicBool>,
     unexpected_exit_armed: Arc<AtomicBool>,
+    nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     node_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -636,6 +638,7 @@ impl HostedLiveNode {
     /// Propagates any error returned by `LiveNode::run_with_mode`.
     pub async fn stop_and_dispose(mut self) -> anyhow::Result<()> {
         self.stopping.store(true, Ordering::Release);
+        self.nuke_state.abort_background_task();
         let _ = self.cancel_watcher.send(true);
         let state = self.stop_handle.state();
         self.stop_handle.stop();
@@ -656,6 +659,7 @@ impl HostedLiveNode {
 impl Drop for HostedLiveNode {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        self.nuke_state.abort_background_task();
         let _ = self.cancel_watcher.send(true);
         let _ = self.abort_startup.send(true);
         self.stop_handle.stop();
@@ -667,6 +671,7 @@ impl Drop for HostedLiveNode {
 
 impl Drop for LiveNodeHost {
     fn drop(&mut self) {
+        self.ctx.nuke_state.abort_background_task();
         // Nautilus `LiveNode` does not dispose itself on `Drop`. Without explicit disposal,
         // thread-local `MessageBus` handlers and actor/component registries retain
         // `Rc<RefCell<Cache>>` (and any attached `VeloIntentDatabase` with its background
@@ -833,6 +838,7 @@ impl LiveNodeHost {
             defer_smart_order_recovery: cfg.defer_risk_limit_commit,
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -849,6 +855,12 @@ impl LiveNodeHost {
     /// remaining startup timeout deadline.
     pub fn set_startup_deadline(&mut self, deadline: Option<Instant>) {
         self.ctx.startup_deadline = deadline;
+    }
+
+    /// Overrides how long `Action::Nuke` waits inline for a terminal `NukeReport` before
+    /// returning the current durable in-progress report while continuing in the background.
+    pub fn set_nuke_inline_wait(&mut self, wait: Duration) {
+        self.ctx.nuke_inline_wait = wait;
     }
 
     /// Builds a `--environment paper` [`LiveNode`] powered by real venue market data (or offline
@@ -1042,6 +1054,7 @@ impl LiveNodeHost {
             defer_smart_order_recovery: false,
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1295,6 +1308,7 @@ impl LiveNodeHost {
             defer_smart_order_recovery: defer_risk_limit_commit,
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
+            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
         };
 
@@ -1314,6 +1328,7 @@ impl LiveNodeHost {
     ) -> (LiveNodeContext, HostedLiveNode) {
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
+        let nuke_state = Rc::clone(&self.ctx.nuke_state);
         let stop_handle = self.ctx.node_handle.clone();
         let (cancel_watcher, cancel_rx) = watch::channel(false);
         let cancel_watcher_inner = cancel_watcher.clone();
@@ -1335,6 +1350,8 @@ impl LiveNodeHost {
                 }
             };
             watcher.finish(&cancel_watcher_inner).await;
+            self.ctx.nuke_state.abort_background_task();
+            tokio::task::yield_now().await;
             // Explicitly drop `self` here so `LiveNode::dispose()` completes before `node_task`
             // finishes and releases thread-local `MessageBus`, `Cache`, and `VeloIntentDatabase`.
             drop(self);
@@ -1360,6 +1377,7 @@ impl LiveNodeHost {
                 initial_ready_rx,
                 stopping,
                 unexpected_exit_armed,
+                nuke_state,
                 node_task: Some(node_task),
             },
         )
@@ -1389,6 +1407,8 @@ impl LiveNodeHost {
         let host_result = tokio::select! {
             node_res = &mut node_fut => {
                 watcher.finish(&cancel_watcher).await;
+                self.ctx.nuke_state.abort_background_task();
+                tokio::task::yield_now().await;
                 drop(host_fut);
                 drop(node_fut);
                 return node_res;
@@ -1397,6 +1417,8 @@ impl LiveNodeHost {
         };
 
         watcher.finish(&cancel_watcher).await;
+        self.ctx.nuke_state.abort_background_task();
+        tokio::task::yield_now().await;
         stop_handle.stop();
         let node_result = node_fut.await;
         drop(host_fut);
@@ -1855,7 +1877,7 @@ impl LiveNodeContext {
                 };
                 let report = self
                     .nuke_manager()
-                    .execute_nuke(*all, *force_close_all, scope)
+                    .execute_nuke_bounded(*all, *force_close_all, scope, self.nuke_inline_wait)
                     .await?;
                 result.exchange = Some(ExchangeResult::Nuke(report));
                 return Ok(result);

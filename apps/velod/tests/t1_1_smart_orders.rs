@@ -5034,3 +5034,258 @@ fn transient_slow_startup_reconcile_preserves_opening_chase_and_resumes_on_ready
         ws_srv.abort();
     }));
 }
+
+#[test]
+fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir
+            .path()
+            .join("transient_reconcile_halt_resume_chase.sqlite3");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let make_cfg = |trader: &str| LiveNodeHostConfig {
+            trader_id: TraderId::from(trader),
+            venue: Venue::from("HYPERLIQUID"),
+            venue_env: VenueEnvironment::Testnet,
+            account_id: AccountId::from("HYPERLIQUID-001"),
+            live_options: VenueLiveOptions {
+                environment: VenueEnvironment::Testnet,
+                account_id: Some(AccountId::from("HYPERLIQUID-001")),
+                connect_execution: true,
+                base_url_http: Some(format!("http://{http_addr}")),
+                base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                ..VenueLiveOptions::default()
+            },
+            credentials: Some(test_credentials()),
+            intent_db_path: Some(db_path.clone()),
+            preopened_intent_db: None,
+            max_order_notional: None,
+            max_market_exposure: Some(Decimal::from(30_000)),
+            clear_risk_limits: false,
+            defer_risk_limit_commit: false,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+        };
+
+        // Session 1: Create an active opening Chase with a resting child order at 50000.0.
+        let parent_id = {
+            let host = LiveNodeHost::build(&registry, make_cfg("TRADER-HALTRES-S1")).unwrap();
+            let state_s1 = Arc::clone(&state);
+            let captured_id = Rc::new(std::cell::RefCell::new(String::new()));
+            let captured_id_inner = Rc::clone(&captured_id);
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(5), async {
+                    while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("recovery_gate did not open in session 1");
+                let mgr = Rc::new(SmartOrderManager::new());
+                mgr.attach_context(&ctx);
+
+                let cmd = parse_command("chase buy 0.010 to 50100 for BTC").unwrap();
+                let res = ctx
+                    .execute_manual_command(&cmd, Some("BTC"))
+                    .await
+                    .expect("submit opening chase");
+                let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                    panic!("expected SmartOrder summary");
+                };
+                assert_eq!(summary.status, "active");
+                *captured_id_inner.borrow_mut() = summary.parent_id.clone();
+
+                timeout(Duration::from_secs(3), async {
+                    while state_s1.open_orders.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("resting chase child did not arrive on venue");
+
+                mgr.shutdown().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            captured_id.borrow().clone()
+        };
+        assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+        let original_oid = state.open_orders.lock().unwrap()[0].oid;
+
+        // Session 2: Restart with slow startup snapshot (`WaitingForReconciliation`).
+        // Run `halt` then `resume` while snapshot is STILL in flight, then release snapshot to
+        // `Ready` and verify the parent stays `active`, rebuilds its reservation, and re-pegs!
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state.received_actions.lock().unwrap().clear();
+
+        let mut host = LiveNodeHost::build(&registry, make_cfg("TRADER-HALTRES-S2")).unwrap();
+        host.set_initial_reconcile_grace(Duration::from_millis(200));
+
+        let state_s2 = Arc::clone(&state);
+        let pid = parent_id.clone();
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while !ctx.recovery_gate.as_ref().is_some_and(|g| g.state().ready) {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("recovery_gate did not open in degraded mode");
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::WaitingForReconciliation
+            );
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            mgr.recover_from_db().await.unwrap();
+
+            let empty_cache = nautilus_common::cache::Cache::default();
+            // 1. Parked (`active`), resting child untouched, zero premature reservation.
+            let initial = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == pid)
+                .expect("parked parent must exist");
+            assert_eq!(initial.status, "active");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
+            assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&empty_cache, btc_id),
+                Decimal::ZERO
+            );
+
+            // 2. Execute `Action::Halt` while snapshot is still in flight -> `paused`, resting
+            //    child NOT canceled, zero venue dispatches.
+            let halt_cmd = parse_command("halt").unwrap();
+            ctx.execute_manual_command(&halt_cmd, None)
+                .await
+                .expect("halt while WaitingForReconciliation must succeed");
+            let paused = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == pid)
+                .unwrap();
+            assert_eq!(paused.status, "paused", "halt must pause parked parent");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
+            assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
+            assert!(state_s2.received_actions.lock().unwrap().is_empty());
+
+            // 3. Execute `Action::Resume` while snapshot is STILL in flight -> `resume` succeeds,
+            //    parent transitions back to `active`, resting child untouched, zero dispatches and
+            //    zero premature `restore_parent_algo` reservation while WaitingForReconciliation!
+            let resume_cmd = parse_command("resume").unwrap();
+            ctx.execute_manual_command(&resume_cmd, None)
+                .await
+                .expect("resume while WaitingForReconciliation must succeed");
+            let resumed = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == pid)
+                .unwrap();
+            assert_eq!(
+                resumed.status, "active",
+                "resume must transition parked parent Paused -> Active"
+            );
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::WaitingForReconciliation
+            );
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&empty_cache, btc_id),
+                Decimal::ZERO,
+                "resume during WaitingForReconciliation must NOT restore reservation prematurely"
+            );
+
+            // Push moved BBO while still WaitingForReconciliation -> ZERO venue dispatches!
+            state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_005_000);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                state_s2.received_actions.lock().unwrap().is_empty(),
+                "resumed-while-parked parent must NOT dispatch orders before Ready: {:?}",
+                state_s2.received_actions.lock().unwrap()
+            );
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
+            assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
+
+            // 4. Release snapshot to `Ready` -> parent stays `active` (NOT `halted`), rebuilds
+            //    its RiskAdmissionGate reservation, and re-pegs cleanly to 50020!
+            state_s2.hold_post_twap_ch.store(false, Ordering::SeqCst);
+            state_s2.release_ch.notify_waiters();
+
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_status().state != velo_command::protocol::RecoveryState::Ready {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("account did not promote to Ready");
+
+            state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_006_000);
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let orders = state_s2.open_orders.lock().unwrap();
+                    if orders.len() == 1 && orders[0].limit_px == "50020" {
+                        break;
+                    }
+                    drop(orders);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("parked Chase resumed before Ready did not re-peg to 50020 after Ready");
+
+            let after_ready = mgr
+                .query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == pid)
+                .unwrap();
+            assert_eq!(
+                after_ready.status, "active",
+                "parent must remain active (NOT halted) after Ready: {after_ready:?}"
+            );
+            let reserved_in_gate = ctx
+                .risk_gate
+                .parent_algo_reserved_exposure(&empty_cache, btc_id);
+            assert!(
+                reserved_in_gate >= Decimal::from(500),
+                "RiskAdmissionGate reservation must be rebuilt on Ready (got {reserved_in_gate})"
+            );
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    }));
+}

@@ -24,6 +24,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -61,6 +62,8 @@ use velo_venues::{
 };
 
 use crate::live_host::{LiveNodeContext, denial_reason_to_cmd};
+
+pub use velo_command::protocol::NUKE_INLINE_WAIT;
 
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
@@ -121,9 +124,10 @@ pub trait EmergencyStopParticipant {
 #[derive(Default)]
 pub(crate) struct NukeManagerState {
     participants: RefCell<Vec<Weak<dyn EmergencyStopParticipant>>>,
-    run_lock: tokio::sync::Mutex<()>,
+    run_lock: Arc<tokio::sync::Mutex<()>>,
     latest_report: RefCell<Option<NukeReport>>,
     in_progress: Cell<bool>,
+    background_task: RefCell<Option<tokio::task::AbortHandle>>,
 }
 
 impl NukeManagerState {
@@ -152,6 +156,24 @@ impl NukeManagerState {
 
     pub(crate) fn latest_report(&self) -> Option<NukeReport> {
         self.latest_report.borrow().clone()
+    }
+
+    pub(crate) fn set_latest_report(&self, report: NukeReport) {
+        *self.latest_report.borrow_mut() = Some(report);
+    }
+
+    pub(crate) fn set_background_task(&self, handle: Option<tokio::task::AbortHandle>) {
+        *self.background_task.borrow_mut() = handle;
+    }
+
+    pub(crate) fn clear_background_task(&self) {
+        let _ = self.background_task.borrow_mut().take();
+    }
+
+    pub(crate) fn abort_background_task(&self) {
+        if let Some(handle) = self.background_task.borrow_mut().take() {
+            handle.abort();
+        }
     }
 
     pub(crate) fn status_summary(&self, currently_latched: bool) -> Option<NukeStatusSummary> {
@@ -218,6 +240,25 @@ impl Drop for InProgressGuard<'_> {
     }
 }
 
+struct OwnedInProgressGuard {
+    ctx: LiveNodeContext,
+}
+
+impl OwnedInProgressGuard {
+    fn enter(ctx: LiveNodeContext) -> Self {
+        ctx.nuke_state.in_progress.set(true);
+        ctx.risk_gate.set_nuke_in_progress(true);
+        Self { ctx }
+    }
+}
+
+impl Drop for OwnedInProgressGuard {
+    fn drop(&mut self) {
+        self.ctx.nuke_state.in_progress.set(false);
+        self.ctx.risk_gate.set_nuke_in_progress(false);
+    }
+}
+
 /// Crash-recoverable emergency stop coordinator bound to a [`LiveNodeContext`].
 pub struct NukeManager<'a> {
     ctx: &'a LiveNodeContext,
@@ -229,24 +270,33 @@ impl<'a> NukeManager<'a> {
         Self { ctx }
     }
 
-    /// Executes a fresh `nuke [--all] [--force-close-all]` state machine.
-    ///
-    /// Always latches fail-closed (`paused = true`, `opening_gate` closed,
-    /// `RiskEngine::TradingState::Reducing`, and durable `nuke_tasks` row) BEFORE freezing
-    /// participants, canceling orders, or sending reduce-only closes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandError`] if persisting the fail-closed latch fails.
-    pub async fn execute_nuke(
+    fn nuke_in_progress_error(&self) -> CommandError {
+        if let Some(active) = self
+            .ctx
+            .nuke_state
+            .latest_report()
+            .filter(|r| r.state.is_in_progress())
+        {
+            CommandError::new(
+                "nuke_in_progress",
+                format!(
+                    "Emergency nuke task {} is already in progress ({:?}); track it with `query status`.",
+                    active.task_id, active.state
+                ),
+            )
+        } else {
+            CommandError::new(
+                "nuke_in_progress",
+                "An emergency nuke task is already in progress; track it with `query status`.",
+            )
+        }
+    }
+
+    fn build_initial_report(
         &self,
-        _all: bool,
         force_close_all: bool,
         instrument_scope: Option<InstrumentId>,
-    ) -> Result<NukeReport, CommandError> {
-        let _lock = self.ctx.nuke_state.run_lock.lock().await;
-        let _in_progress = InProgressGuard::enter(self.ctx);
-
+    ) -> NukeReport {
         let now = now_ms();
         let short_id = &UUID4::new().to_string()[..8];
         let task_id = format!("nuke-{now}-{short_id}");
@@ -263,7 +313,7 @@ impl<'a> NukeManager<'a> {
             self.snapshot_velo_attributed_positions(instrument_scope, &velo_cids, &velo_cloids);
         let attributed_instruments: Vec<String> = attributed_positions.keys().cloned().collect();
 
-        let report = NukeReport {
+        NukeReport {
             task_id,
             account_id: self.ctx.account_id.to_string(),
             state: NukeTaskState::Latched,
@@ -285,8 +335,91 @@ impl<'a> NukeManager<'a> {
             residual_positions: Vec::new(),
             pending_intents: Vec::new(),
             failure_reasons: initial_failures,
-        };
+        }
+    }
 
+    /// Executes a fresh `nuke [--all] [--force-close-all]` state machine, awaiting completion
+    /// inline for up to `inline_wait` before returning the durable in-progress [`NukeReport`]
+    /// while continuing execution in the background on the current `LocalSet`.
+    ///
+    /// Synchronously latches fail-closed (`paused = true`, `opening_gate` closed,
+    /// `RiskEngine::TradingState::Reducing`, and durable `nuke_tasks` row) BEFORE spawning
+    /// multi-phase execution so the operator always receives an authoritative `task_id` before
+    /// the CLI transport timeout can fire.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if another nuke task is already running (`nuke_in_progress`),
+    /// if persisting the fail-closed latch fails, or if the task is aborted before completion.
+    pub async fn execute_nuke_bounded(
+        &self,
+        _all: bool,
+        force_close_all: bool,
+        instrument_scope: Option<InstrumentId>,
+        inline_wait: Duration,
+    ) -> Result<NukeReport, CommandError> {
+        if self.ctx.is_nuke_in_progress() {
+            return Err(self.nuke_in_progress_error());
+        }
+        let Ok(owned_lock) = Arc::clone(&self.ctx.nuke_state.run_lock).try_lock_owned() else {
+            return Err(self.nuke_in_progress_error());
+        };
+        let in_progress = OwnedInProgressGuard::enter(self.ctx.clone());
+
+        self.ctx
+            .risk_gate
+            .set_paused(true, Some(&self.ctx.risk_engine))?;
+        let mut report = self.build_initial_report(force_close_all, instrument_scope);
+        self.persist_report(&mut report)?;
+        self.ctx.nuke_state.set_latest_report(report.clone());
+
+        let (done_tx, done_rx) = oneshot::channel::<Result<NukeReport, CommandError>>();
+        let bg_ctx = self.ctx.clone();
+        let task_report = report.clone();
+        let join_handle = tokio::task::spawn_local(async move {
+            let _lock = owned_lock;
+            let _in_progress = in_progress;
+            let res = NukeManager::new(&bg_ctx)
+                .run_task(task_report, instrument_scope, false)
+                .await;
+            bg_ctx.nuke_state.clear_background_task();
+            let _ = done_tx.send(res);
+        });
+        self.ctx
+            .nuke_state
+            .set_background_task(Some(join_handle.abort_handle()));
+
+        if inline_wait.is_zero() {
+            return Ok(self.ctx.nuke_state.latest_report().unwrap_or(report));
+        }
+        match timeout(inline_wait, done_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(CommandError::new(
+                "nuke_aborted",
+                "Emergency nuke task was interrupted before completion; check `query status` after restart.",
+            )),
+            Err(_) => Ok(self.ctx.nuke_state.latest_report().unwrap_or(report)),
+        }
+    }
+
+    /// Executes a fresh `nuke [--all] [--force-close-all]` state machine.
+    ///
+    /// Always latches fail-closed (`paused = true`, `opening_gate` closed,
+    /// `RiskEngine::TradingState::Reducing`, and durable `nuke_tasks` row) BEFORE freezing
+    /// participants, canceling orders, or sending reduce-only closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if persisting the fail-closed latch fails.
+    pub async fn execute_nuke(
+        &self,
+        _all: bool,
+        force_close_all: bool,
+        instrument_scope: Option<InstrumentId>,
+    ) -> Result<NukeReport, CommandError> {
+        let _lock = self.ctx.nuke_state.run_lock.lock().await;
+        let _in_progress = InProgressGuard::enter(self.ctx);
+        let report = self.build_initial_report(force_close_all, instrument_scope);
         self.run_task(report, instrument_scope, false).await
     }
 
@@ -298,7 +431,18 @@ impl<'a> NukeManager<'a> {
     ///
     /// Returns [`CommandError`] if a nuke task is in progress or persisting to SQLite fails.
     pub async fn record_explicit_resume(&self) -> Result<(), CommandError> {
-        let _lock = self.ctx.nuke_state.run_lock.lock().await;
+        if self.ctx.is_nuke_in_progress() {
+            return Err(CommandError::new(
+                "nuke_in_progress",
+                "Cannot resume opening orders while an emergency nuke task is in progress.",
+            ));
+        }
+        let Ok(_lock) = self.ctx.nuke_state.run_lock.try_lock() else {
+            return Err(CommandError::new(
+                "nuke_in_progress",
+                "Cannot resume opening orders while an emergency nuke task is in progress.",
+            ));
+        };
         if self.ctx.is_nuke_in_progress() {
             return Err(CommandError::new(
                 "nuke_in_progress",
