@@ -147,7 +147,7 @@ class Session {
     this.stderr = "";
     this.exit = null;
     this.child = spawn(this.binary("velod"), [
-      "--environment", this.network.name, "--execute", "--shutdown-on-stdin-eof",
+      "--environment", this.network.name, "--shutdown-on-stdin-eof",
       ...extraArgs,
     ], { cwd: this.cwd, env: this.env, windowsHide: true });
     this.child.stdin.on("error", () => {});
@@ -164,8 +164,15 @@ class Session {
       try { this.records.push(nativeJson(line)); } catch { return; }
       this.notify();
     });
-    await this.wait(0, (row) => row.event === `${this.network.name}_execution_ready`,
-      75_000, `${this.network.name} startup`);
+    await this.wait(0, (row) => row.event === "process_ready",
+      75_000, `${this.network.name} read-only startup`);
+    const connectStart = this.records.length;
+    const { result, exitCode } = await this.command("connect", false, 45_000);
+    assert.equal(exitCode, 0, `${this.network.name} connect: CLI reported failure`);
+    assert.equal(result.exchange?.kind, "account_connection", `${this.network.name} connect: unexpected response`);
+    assert.equal(result.exchange?.data?.connected, true, `${this.network.name} connect: execution did not activate`);
+    await this.wait(connectStart, (row) => row.event === `${this.network.name}_execution_ready`,
+      75_000, `${this.network.name} execution activation`);
   }
 
   notify() {
@@ -195,7 +202,7 @@ class Session {
     });
   }
 
-  async command(expression, selected = true) {
+  async command(expression, selected = true, timeoutMs = 38_000) {
     const start = this.records.length;
     let output;
     let exitCode = 0;
@@ -203,7 +210,7 @@ class Session {
       const instrument = selected ? ["--instrument", this.instrument] : [];
       output = await exec(this.binary("velo"), [
         "--environment", this.network.name, ...instrument, expression,
-      ], { cwd: this.cwd, env: this.cliEnv, windowsHide: true, timeout: 38_000 });
+      ], { cwd: this.cwd, env: this.cliEnv, windowsHide: true, timeout: timeoutMs });
     } catch (error) {
       output = error;
       exitCode = typeof error.code === "number" ? error.code : -1;

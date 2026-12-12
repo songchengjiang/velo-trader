@@ -194,6 +194,7 @@ impl RunningVelod {
             expression: expression.to_owned(),
             instrument: None,
             workdir: Some(self.workdir.clone()),
+            expected_execute_mode: None,
         });
         timeout(WAIT, write_frame(&mut conn, &req))
             .await

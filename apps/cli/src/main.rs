@@ -560,9 +560,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             let detach = args.detach;
             let info = daemon::run_start(args).await?;
             if !detach && io::stdin().is_terminal() && io::stdout().is_terminal() {
-                return Ok(
-                    run_session(info.environment, None, None, Some(info.execute_enabled)).await?,
-                );
+                return Ok(run_session(
+                    info.environment,
+                    None,
+                    None,
+                    Some(info.is_live_execution_enabled()),
+                )
+                .await?);
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -597,6 +601,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 expression,
                 Some(requested),
                 workdir,
+                None,
                 command_timeout(environment, expression),
             )
             .await?;
@@ -623,6 +628,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             &mut instrument,
             &mut live_connected,
             workdir,
+            None,
             &options.command.join(" "),
         )
         .await?
@@ -705,6 +711,36 @@ pub(crate) fn format_prompt(
     }
 }
 
+async fn refresh_live_execution_mode_on_endpoint(
+    endpoint: &Endpoint,
+    environment: Environment,
+    live_connected: &mut bool,
+) {
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+        *live_connected = false;
+        return;
+    }
+    match daemon::query_daemon_info(endpoint, Duration::from_secs(5)).await {
+        Ok(daemon::DaemonProbe::Ready(info)) => {
+            *live_connected = info.is_live_execution_enabled();
+        }
+        Ok(daemon::DaemonProbe::NotRunning) => {
+            *live_connected = false;
+        }
+        Ok(daemon::DaemonProbe::LegacyReady) | Err(_) => {}
+    }
+}
+
+async fn refresh_live_execution_mode(environment: Environment, live_connected: &mut bool) {
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+        *live_connected = false;
+        return;
+    }
+    if let Ok(endpoint) = Endpoint::for_environment(environment) {
+        refresh_live_execution_mode_on_endpoint(&endpoint, environment, live_connected).await;
+    }
+}
+
 async fn run_session(
     environment: Environment,
     mut instrument: Option<String>,
@@ -713,22 +749,13 @@ async fn run_session(
 ) -> io::Result<ExitCode> {
     let interactive = io::stdin().is_terminal();
     let show_prompt = interactive && io::stdout().is_terminal();
-    let mut live_connected = match initial_live_connected {
-        Some(connected) => connected,
-        None if show_prompt
-            && matches!(environment, Environment::Testnet | Environment::Mainnet) =>
-        {
-            daemon::probe_daemon_info(environment)
-                .await
-                .is_some_and(|info| info.execute_enabled)
-        }
-        None => false,
-    };
+    let mut live_connected = initial_live_connected.unwrap_or(false);
     let mut interrupt = strategy_watch::interrupt()?;
     let mut input = SessionInput::new()?;
     let mut failed = false;
     loop {
         if show_prompt {
+            refresh_live_execution_mode(environment, &mut live_connected).await;
             let prompt = format_prompt(environment, live_connected, instrument.as_deref());
             let mut stdout = io::stdout().lock();
             write!(stdout, "{prompt}")?;
@@ -746,6 +773,9 @@ async fn run_session(
             "" => continue,
             "exit" | "quit" => break,
             expression => {
+                let expected_execute_mode = (show_prompt
+                    && matches!(environment, Environment::Testnet | Environment::Mainnet))
+                .then_some(live_connected);
                 let command = tokio::select! {
                     biased;
                     _ = interrupt.recv() => break,
@@ -754,6 +784,7 @@ async fn run_session(
                         &mut instrument,
                         &mut live_connected,
                         workdir,
+                        expected_execute_mode,
                         expression,
                     ) => command,
                 };
@@ -772,6 +803,11 @@ async fn run_session(
                     Ok(None) => Ok(()),
                     Err(error) => Err(error),
                 };
+                if show_prompt {
+                    // Reconcile authoritative execution mode after every command (including errors
+                    // and ambiguous connect/disconnect timeouts).
+                    refresh_live_execution_mode(environment, &mut live_connected).await;
+                }
                 if let Err(error) = result {
                     eprintln!("velo: {error}");
                     failed = true;
@@ -791,16 +827,44 @@ async fn execute(
     instrument: &mut Option<String>,
     live_connected: &mut bool,
     workdir: Option<&Path>,
+    expected_execute_mode: Option<bool>,
     expression: &str,
 ) -> Result<Option<WatchCommand>, Box<dyn Error>> {
+    let endpoint = Endpoint::for_environment(environment)?;
+    let mut stdout = io::stdout();
+    execute_on_endpoint(
+        &endpoint,
+        true,
+        environment,
+        instrument,
+        live_connected,
+        workdir,
+        expected_execute_mode,
+        None,
+        expression,
+        &mut stdout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_on_endpoint(
+    endpoint: &Endpoint,
+    auto_start: bool,
+    environment: Environment,
+    instrument: &mut Option<String>,
+    live_connected: &mut bool,
+    workdir: Option<&Path>,
+    expected_execute_mode: Option<bool>,
+    timeout_override: Option<Duration>,
+    expression: &str,
+    stdout: &mut impl Write,
+) -> Result<Option<WatchCommand>, Box<dyn Error>> {
+    if aliases::execute_local(expression, stdout)?
+        || indicators::execute_local(expression, workdir, stdout)?
     {
-        let mut stdout = io::stdout();
-        if aliases::execute_local(expression, &mut stdout)?
-            || indicators::execute_local(expression, workdir, &mut stdout)?
-        {
-            stdout.flush()?;
-            return Ok(None);
-        }
+        stdout.flush()?;
+        return Ok(None);
     }
     let expanded = aliases::expand(expression)?;
     let expression = expanded.as_deref().unwrap_or(expression);
@@ -821,7 +885,6 @@ async fn execute(
         if words.next().is_some() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: use --clear").into());
         }
-        let mut stdout = io::stdout().lock();
         writeln!(stdout, "velo: ok | use --clear")?;
         stdout.flush()?;
         *instrument = None;
@@ -832,7 +895,6 @@ async fn execute(
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: strat list").into());
         }
         let strategies = strategy_names(workdir)?;
-        let mut stdout = io::stdout().lock();
         if strategies.is_empty() {
             writeln!(stdout, "No strategies found.")?;
         }
@@ -860,12 +922,15 @@ async fn execute(
     {
         return Ok(Some(WatchCommand::Replay));
     }
-    let reply = match send_command(
+    let reply = match send_command_on_endpoint(
+        endpoint,
+        auto_start,
         environment,
         expression,
         instrument.as_deref(),
         workdir,
-        command_timeout(environment, expression),
+        expected_execute_mode,
+        timeout_override.unwrap_or_else(|| command_timeout(environment, expression)),
     )
     .await
     {
@@ -890,8 +955,7 @@ async fn execute(
             if (error.code == INCOMPLETE_INPUT || error.code == "invalid_candle_interval")
                 && let Some(item) = help_for_expression(expression)
             {
-                let mut stdout = io::stdout().lock();
-                write_command_help(&mut stdout, item)?;
+                write_command_help(stdout, item)?;
                 stdout.flush()?;
             }
             return Err(terminal_command_error(environment, error).into());
@@ -919,9 +983,8 @@ async fn execute(
     };
     let status = command_status(environment, simulated, incomplete.is_some());
     let command = expression.replace(['\r', '\n'], " ");
-    let mut stdout = io::stdout().lock();
     writeln!(stdout, "velo: {status} | {command}")?;
-    output::write_result(&mut stdout, &result)?;
+    output::write_result(stdout, &result)?;
     stdout.flush()?;
     if let Some(message) = incomplete {
         return Err(io::Error::other(message).into());
@@ -929,16 +992,10 @@ async fn execute(
     if let Some(symbol) = next_instrument {
         *instrument = Some(symbol.to_owned());
     }
-    match result.exchange.as_ref() {
-        Some(ExchangeResult::AccountConnection(status)) => {
-            *live_connected = status.connected;
-        }
-        Some(ExchangeResult::RecoveryStatus(status))
-            if matches!(environment, Environment::Testnet | Environment::Mainnet) =>
-        {
-            *live_connected = status.execution_connected;
-        }
-        _ => {}
+    if let Some(ExchangeResult::AccountConnection(status)) = result.exchange.as_ref()
+        && matches!(environment, Environment::Testnet | Environment::Mainnet)
+    {
+        *live_connected = status.connected;
     }
     Ok(None)
 }
@@ -949,12 +1006,16 @@ fn sync_live_connected_from_error(
     live_connected: &mut bool,
 ) {
     if matches!(environment, Environment::Testnet | Environment::Mainnet)
-        && error.code == "already_connected"
+        && matches!(
+            error.code.as_str(),
+            "already_connected" | "mode_changed_to_live"
+        )
     {
         *live_connected = true;
     }
 }
 
+#[derive(Debug)]
 enum WatchCommand {
     Strategy(String),
     Replay,
@@ -1004,6 +1065,7 @@ async fn watch_replay(
             EXPRESSION,
             None,
             workdir,
+            None,
             command_timeout(environment, EXPRESSION),
         )
         .await?;
@@ -1300,22 +1362,51 @@ async fn send_command(
     expression: &str,
     instrument: Option<&str>,
     workdir: Option<&Path>,
+    expected_execute_mode: Option<bool>,
     command_timeout: Duration,
 ) -> Result<Reply, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(environment)?;
+    send_command_on_endpoint(
+        &endpoint,
+        true,
+        environment,
+        expression,
+        instrument,
+        workdir,
+        expected_execute_mode,
+        command_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_command_on_endpoint(
+    endpoint: &Endpoint,
+    auto_start: bool,
+    environment: Environment,
+    expression: &str,
+    instrument: Option<&str>,
+    workdir: Option<&Path>,
+    expected_execute_mode: Option<bool>,
+    command_timeout: Duration,
+) -> Result<Reply, Box<dyn Error>> {
     let request = Request {
         expression: expression.to_owned(),
         instrument: instrument.map(str::to_owned),
         workdir: workdir.map(Path::to_path_buf),
+        expected_execute_mode,
     };
 
     // Ensure application-level readiness via DaemonInfo before sending a normal DSL command
     // (covers mid-startup bound velod, concurrent cold starts, auto-start, and legacy fallback).
-    if daemon::supports_auto_start(environment) && !is_offline_incomplete_input(expression) {
+    if auto_start
+        && daemon::supports_auto_start(environment)
+        && !is_offline_incomplete_input(expression)
+    {
         daemon::ensure_ready_for_command(environment).await?;
     }
 
-    let mut stream = connect(&endpoint).await.map_err(|error| {
+    let mut stream = connect(endpoint).await.map_err(|error| {
         io::Error::new(error.kind(), format!("could not connect to velod: {error}"))
     })?;
 
@@ -1650,22 +1741,409 @@ mod tests {
     }
 
     #[test]
-    fn already_connected_error_refreshes_repl_live_prompt_state() {
-        let err = CommandError::new("already_connected", "already connected");
-        let mut live_connected = false;
-        sync_live_connected_from_error(Environment::Mainnet, &err, &mut live_connected);
-        assert!(live_connected);
+    fn already_connected_and_mode_changed_errors_refresh_repl_live_prompt_state() {
+        for code in ["already_connected", "mode_changed_to_live"] {
+            let err = CommandError::new(code, "mode is LIVE");
+            let mut live_connected = false;
+            sync_live_connected_from_error(Environment::Mainnet, &err, &mut live_connected);
+            assert!(live_connected, "{code} must set mainnet prompt to LIVE");
 
-        let mut testnet_connected = false;
-        sync_live_connected_from_error(Environment::Testnet, &err, &mut testnet_connected);
-        assert!(testnet_connected);
+            let mut testnet_connected = false;
+            sync_live_connected_from_error(Environment::Testnet, &err, &mut testnet_connected);
+            assert!(testnet_connected, "{code} must set testnet prompt to LIVE");
 
-        // Unrelated errors or non-live environments leave `live_connected` unchanged.
+            let mut paper_connected = false;
+            sync_live_connected_from_error(Environment::Paper, &err, &mut paper_connected);
+            assert!(!paper_connected, "{code} must never flip paper");
+        }
+
+        // Unrelated errors leave `live_connected` unchanged.
         let other = CommandError::new("transition_in_progress", "busy");
         let mut unchanged = false;
         sync_live_connected_from_error(Environment::Mainnet, &other, &mut unchanged);
         assert!(!unchanged);
-        sync_live_connected_from_error(Environment::Paper, &err, &mut unchanged);
-        assert!(!unchanged);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repl_concurrent_connect_blocks_stale_ro_order_and_disconnect_refreshes_prompt() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{CommandResult, ControlRequest, DaemonInfo, IpcRequest},
+        };
+
+        let ns = format!("cli-repl-concurrent-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Mainnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let daemon_live = Arc::new(AtomicBool::new(false));
+        let dispatched_live_orders = Arc::new(AtomicUsize::new(0));
+        let server_live = Arc::clone(&daemon_live);
+        let server_orders = Arc::clone(&dispatched_live_orders);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let live_now = server_live.load(Ordering::Acquire);
+                let reply = match req {
+                    IpcRequest::Control(ControlRequest::DaemonInfo) => Reply::DaemonInfo {
+                        info: DaemonInfo {
+                            pid: 1234,
+                            environment: Environment::Mainnet,
+                            execute_enabled: live_now,
+                            offline: false,
+                            book_feed: "l2Book".into(),
+                            log_path: None,
+                            max_order_notional: None,
+                            max_market_exposure: None,
+                            max_order_submit_rate: None,
+                            max_order_modify_rate: None,
+                            ws_action_inflight: Some(24),
+                            db_health: None,
+                        },
+                    },
+                    IpcRequest::Control(ControlRequest::Shutdown) => Reply::ShutdownAck,
+                    IpcRequest::Command(cmd) => {
+                        let compiled = compile(&cmd.expression).unwrap();
+                        if cmd.expected_execute_mode == Some(false) && live_now {
+                            Reply::CommandError {
+                                error: CommandError::new(
+                                    "mode_changed_to_live",
+                                    "Daemon mode changed to LIVE in another session; prompt refreshed. Re-enter the command to execute live.",
+                                ),
+                            }
+                        } else {
+                            if live_now && compiled.action.creates_order() {
+                                server_orders.fetch_add(1, Ordering::AcqRel);
+                            }
+                            Reply::CommandResult {
+                                simulated: false,
+                                result: CommandResult {
+                                    command: compiled,
+                                    limit: None,
+                                    quote: None,
+                                    market_estimate: None,
+                                    exchange: None,
+                                },
+                            }
+                        }
+                    }
+                };
+                let _ = write_frame(&mut stream, &reply).await;
+            }
+        });
+
+        let mut instrument = None;
+        let mut live_connected = false;
+        let mut out = Vec::new();
+
+        // 1. Client A opens REPL while daemon is RO -> prompt renders `mainnet:ro`.
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
+            "velo[mainnet:ro]> "
+        );
+
+        // 2. Client B activates LIVE execution on the shared daemon while Client A still shows `:ro`.
+        daemon_live.store(true, Ordering::Release);
+
+        // 3. Client A submits an order under its stale `:ro` prompt -> refused with
+        //    `mode_changed_to_live`, ZERO live orders dispatched, and prompt refreshes to `:LIVE`!
+        let stale_err = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            Some(false),
+            None,
+            "buy 0.01 for BTC",
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            stale_err.to_string().contains("mode_changed_to_live"),
+            "expected mode_changed_to_live error, got: {stale_err}"
+        );
+        assert_eq!(dispatched_live_orders.load(Ordering::Acquire), 0);
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert!(live_connected);
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
+            "velo[mainnet:LIVE]> "
+        );
+
+        // 4. Re-entering the order now that the prompt is `:LIVE` dispatches exactly 1 live order.
+        let refreshed_mode = Some(live_connected);
+        execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            refreshed_mode,
+            None,
+            "buy 0.01 for BTC",
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dispatched_live_orders.load(Ordering::Acquire), 1);
+
+        // 5. Client B runs `disconnect` -> Client A's prompt refreshes back to `mainnet:ro`.
+        daemon_live.store(false, Ordering::Release);
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert!(!live_connected);
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
+            "velo[mainnet:ro]> "
+        );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repl_ambiguous_connect_timeout_reconciles_prompt_with_authoritative_daemon_mode() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{ControlRequest, DaemonInfo, IpcRequest},
+        };
+
+        let ns = format!("cli-repl-timeout-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Mainnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+
+        let daemon_live = Arc::new(AtomicBool::new(false));
+        let server_live = Arc::clone(&daemon_live);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                match req {
+                    IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                        let reply = Reply::DaemonInfo {
+                            info: DaemonInfo {
+                                pid: 2222,
+                                environment: Environment::Mainnet,
+                                execute_enabled: server_live.load(Ordering::Acquire),
+                                offline: false,
+                                book_feed: "l2Book".into(),
+                                log_path: None,
+                                max_order_notional: None,
+                                max_market_exposure: None,
+                                max_order_submit_rate: None,
+                                max_order_modify_rate: None,
+                                ws_action_inflight: Some(24),
+                                db_health: None,
+                            },
+                        };
+                        let _ = write_frame(&mut stream, &reply).await;
+                    }
+                    IpcRequest::Command(_) => {
+                        // Flip daemon execution mode right before stalling past the client timeout,
+                        // simulating an ambiguous `connect` timeout whose transition actually succeeded.
+                        server_live.store(true, Ordering::Release);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    IpcRequest::Control(ControlRequest::Shutdown) => {
+                        let _ = write_frame(&mut stream, &Reply::ShutdownAck).await;
+                    }
+                }
+            }
+        });
+
+        let mut instrument = None;
+        let mut live_connected = false;
+        let mut out = Vec::new();
+
+        let err = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            Some(false),
+            Some(Duration::from_millis(40)),
+            "connect",
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("did not reply"),
+            "expected ambiguous timeout error, got: {err}"
+        );
+
+        // Post-command authoritative DaemonInfo refresh reconciles the prompt to `:LIVE`.
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert!(live_connected);
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
+            "velo[mainnet:LIVE]> "
+        );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repl_temporary_venue_outage_keeps_live_prompt_instead_of_flipping_to_ro() {
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{
+                CommandResult, ControlRequest, DaemonInfo, IpcRequest, RecoveryState,
+                RecoveryStatus,
+            },
+        };
+
+        let ns = format!("cli-repl-outage-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Mainnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let reply = match req {
+                    IpcRequest::Control(ControlRequest::DaemonInfo) => Reply::DaemonInfo {
+                        info: DaemonInfo {
+                            pid: 3333,
+                            environment: Environment::Mainnet,
+                            execute_enabled: true,
+                            offline: false,
+                            book_feed: "l2Book".into(),
+                            log_path: None,
+                            max_order_notional: None,
+                            max_market_exposure: None,
+                            max_order_submit_rate: None,
+                            max_order_modify_rate: None,
+                            ws_action_inflight: Some(24),
+                            db_health: None,
+                        },
+                    },
+                    IpcRequest::Command(cmd) => Reply::CommandResult {
+                        simulated: false,
+                        result: CommandResult {
+                            command: compile(&cmd.expression).unwrap(),
+                            limit: None,
+                            quote: None,
+                            market_estimate: None,
+                            exchange: Some(ExchangeResult::RecoveryStatus(RecoveryStatus {
+                                state: RecoveryState::WaitingForReconciliation,
+                                pending_count: 0,
+                                native_unconfirmed_count: 0,
+                                account_configured: true,
+                                // Venue WS transport is temporarily disconnected while daemon mode is LIVE!
+                                execution_connected: false,
+                                last_error: Some("temporary venue WS outage".into()),
+                                db: None,
+                            })),
+                        },
+                    },
+                    IpcRequest::Control(ControlRequest::Shutdown) => Reply::ShutdownAck,
+                };
+                let _ = write_frame(&mut stream, &reply).await;
+            }
+        });
+
+        let mut instrument = None;
+        let mut live_connected = true;
+        let mut out = Vec::new();
+
+        execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut instrument,
+            &mut live_connected,
+            None,
+            Some(true),
+            None,
+            "query status",
+            &mut out,
+        )
+        .await
+        .unwrap();
+        // Neither RecoveryStatus.execution_connected == false nor the post-command DaemonInfo
+        // refresh may downgrade the prompt to `:ro` while daemon execution mode is LIVE.
+        assert!(live_connected);
+        refresh_live_execution_mode_on_endpoint(
+            &endpoint,
+            Environment::Mainnet,
+            &mut live_connected,
+        )
+        .await;
+        assert!(live_connected);
+        assert_eq!(
+            format_prompt(Environment::Mainnet, live_connected, instrument.as_deref()),
+            "velo[mainnet:LIVE]> "
+        );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
     }
 }

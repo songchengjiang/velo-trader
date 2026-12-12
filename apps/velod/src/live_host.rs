@@ -111,9 +111,15 @@ pub struct LiveNodeHostConfig {
     pub live_options: VenueLiveOptions,
     pub credentials: Option<VenueCredentials>,
     pub intent_db_path: Option<std::path::PathBuf>,
+    /// Optional pre-opened & locked [`VeloIntentDatabase`] handle retained from preflight so
+    /// DB validation and `DbFileLock` acquisition complete before stopping a read-only host.
+    pub preopened_intent_db: Option<VeloIntentDatabase>,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
     pub clear_risk_limits: bool,
+    /// When `true`, stage risk-limit overrides in memory without writing SQLite during `build()`
+    /// until `RiskAdmissionGate::commit_staged_risk_limits()` is called after readiness succeeds.
+    pub defer_risk_limit_commit: bool,
     pub max_order_submit_rate: Option<String>,
     pub max_order_modify_rate: Option<String>,
 }
@@ -523,21 +529,29 @@ impl LiveNodeHost {
     ///
     /// Returns an error if venue registration, intent DB opening, or `LiveNodeBuilder::build()` fails.
     pub fn build(registry: &VenueRegistry, cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
-        let intent_db = match &cfg.intent_db_path {
-            Some(path) => {
-                let db = VeloIntentDatabase::open(path, cfg.account_id)?;
+        let intent_db = match (cfg.preopened_intent_db, &cfg.intent_db_path) {
+            (Some(db), _) => Some(db),
+            (None, Some(path)) => Some(VeloIntentDatabase::open(path, cfg.account_id)?),
+            (None, None) => None,
+        };
+
+        let risk_gate = match &intent_db {
+            Some(db) if cfg.defer_risk_limit_commit => {
+                RiskAdmissionGate::with_database_staged_limits(
+                    db.clone(),
+                    cfg.clear_risk_limits,
+                    cfg.max_order_notional,
+                    cfg.max_market_exposure,
+                )?
+            }
+            Some(db) => {
                 if cfg.clear_risk_limits {
                     db.clear_risk_limits()?;
                 } else if cfg.max_order_notional.is_some() || cfg.max_market_exposure.is_some() {
                     db.configure_risk_limits(cfg.max_order_notional, cfg.max_market_exposure)?;
                 }
-                Some(db)
+                RiskAdmissionGate::with_database(db.clone())?
             }
-            None => None,
-        };
-
-        let risk_gate = match &intent_db {
-            Some(db) => RiskAdmissionGate::with_database(db.clone())?,
             None => RiskAdmissionGate::in_memory(cfg.max_order_notional, cfg.max_market_exposure),
         };
         if cfg.live_options.connect_execution && risk_gate.settings().max_market_exposure.is_some()
@@ -852,7 +866,8 @@ impl LiveNodeHost {
 
     /// Hermetic offline `LiveNodeHost` builder for hot-swap tests: uses offline
     /// [`FixtureDataClientFactory`] + simulated execution with a real SQLite
-    /// [`VeloIntentDatabase`] (and real [`DbFileLock`]) when `intent_db_path` is `Some`.
+    /// [`VeloIntentDatabase`] (and real [`DbFileLock`]) when `preopened_intent_db` or
+    /// `intent_db_path` is `Some`.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn build_offline_live_for_test(
@@ -862,9 +877,11 @@ impl LiveNodeHost {
         account_id: AccountId,
         connect_execution: bool,
         intent_db_path: Option<&Path>,
+        preopened_intent_db: Option<VeloIntentDatabase>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
+        defer_risk_limit_commit: bool,
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
     ) -> anyhow::Result<Self> {
@@ -875,9 +892,11 @@ impl LiveNodeHost {
             account_id,
             connect_execution,
             intent_db_path,
+            preopened_intent_db,
             max_order_notional,
             max_market_exposure,
             clear_risk_limits,
+            defer_risk_limit_commit,
             max_order_submit_rate,
             max_order_modify_rate,
             None,
@@ -896,9 +915,11 @@ impl LiveNodeHost {
         account_id: AccountId,
         connect_execution: bool,
         intent_db_path: Option<&Path>,
+        preopened_intent_db: Option<VeloIntentDatabase>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
+        defer_risk_limit_commit: bool,
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
         fail_connect_error: String,
@@ -910,9 +931,11 @@ impl LiveNodeHost {
             account_id,
             connect_execution,
             intent_db_path,
+            preopened_intent_db,
             max_order_notional,
             max_market_exposure,
             clear_risk_limits,
+            defer_risk_limit_commit,
             max_order_submit_rate,
             max_order_modify_rate,
             Some(fail_connect_error),
@@ -927,28 +950,36 @@ impl LiveNodeHost {
         account_id: AccountId,
         connect_execution: bool,
         intent_db_path: Option<&Path>,
+        preopened_intent_db: Option<VeloIntentDatabase>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
+        defer_risk_limit_commit: bool,
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
         fail_connect_error: Option<String>,
     ) -> anyhow::Result<Self> {
-        let intent_db = match intent_db_path {
-            Some(path) => {
-                let db = VeloIntentDatabase::open(path, account_id)?;
+        let intent_db = match (preopened_intent_db, intent_db_path) {
+            (Some(db), _) => Some(db),
+            (None, Some(path)) => Some(VeloIntentDatabase::open(path, account_id)?),
+            (None, None) => None,
+        };
+
+        let risk_gate = match &intent_db {
+            Some(db) if defer_risk_limit_commit => RiskAdmissionGate::with_database_staged_limits(
+                db.clone(),
+                clear_risk_limits,
+                max_order_notional,
+                max_market_exposure,
+            )?,
+            Some(db) => {
                 if clear_risk_limits {
                     db.clear_risk_limits()?;
                 } else if max_order_notional.is_some() || max_market_exposure.is_some() {
                     db.configure_risk_limits(max_order_notional, max_market_exposure)?;
                 }
-                Some(db)
+                RiskAdmissionGate::with_database(db.clone())?
             }
-            None => None,
-        };
-
-        let risk_gate = match &intent_db {
-            Some(db) => RiskAdmissionGate::with_database(db.clone())?,
             None => RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure),
         };
 

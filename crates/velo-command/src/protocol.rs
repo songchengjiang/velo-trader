@@ -96,6 +96,16 @@ pub struct DbHealthSummary {
     pub db_path: String,
 }
 
+/// Authoritative daemon execution mode, keeping simulated execution (`paper` / `replay`)
+/// strictly distinct from live venue activation (`testnet` / `mainnet` via `connect`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonExecutionMode {
+    ReadOnly,
+    Live,
+    Simulated,
+}
+
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonInfo {
     pub pid: u32,
@@ -117,6 +127,31 @@ pub struct DaemonInfo {
     pub ws_action_inflight: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_health: Option<DbHealthSummary>,
+}
+
+impl DaemonInfo {
+    /// Returns the authoritative daemon execution mode, never confusing local `paper` / `replay`
+    /// simulation with live venue execution (`testnet` / `mainnet` activated via `connect`).
+    #[must_use]
+    pub const fn execution_mode(&self) -> DaemonExecutionMode {
+        match self.environment {
+            Environment::Paper | Environment::Replay => DaemonExecutionMode::Simulated,
+            Environment::Testnet | Environment::Mainnet => {
+                if self.execute_enabled {
+                    DaemonExecutionMode::Live
+                } else {
+                    DaemonExecutionMode::ReadOnly
+                }
+            }
+        }
+    }
+
+    /// Returns `true` only when a live venue environment (`testnet` / `mainnet`) has active
+    /// execution enabled.
+    #[must_use]
+    pub const fn is_live_execution_enabled(&self) -> bool {
+        matches!(self.execution_mode(), DaemonExecutionMode::Live)
+    }
 }
 
 /// Encodes a local OS path into lossy UTF-8 for [`DaemonInfo::log_path`] so non-UTF-8 paths
@@ -206,6 +241,10 @@ pub struct Request {
     pub instrument: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<PathBuf>,
+    /// Execution mode shown by an interactive REPL prompt when the user entered the command
+    /// (`Some(false)` under `:ro`, `Some(true)` under `:LIVE`, `None` for non-interactive / legacy callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_execute_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

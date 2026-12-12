@@ -82,9 +82,11 @@ fn live_node_host_disposes_tls_references_and_intent_db_on_drop_and_startup_time
                 ..VenueLiveOptions::default()
             },
             intent_db_path: Some(db_path.clone()),
+            preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: None,
             clear_risk_limits: false,
+            defer_risk_limit_commit: false,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
         };
@@ -124,9 +126,11 @@ fn live_node_host_disposes_tls_references_and_intent_db_on_drop_and_startup_time
                 ..VenueLiveOptions::default()
             },
             intent_db_path: Some(db_path.clone()),
+            preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: None,
             clear_risk_limits: false,
+            defer_risk_limit_commit: false,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
         };
@@ -293,9 +297,11 @@ fn rejected_second_live_node_build_preserves_existing_host_message_bus() {
             ..VenueLiveOptions::default()
         },
         intent_db_path: Some(db_path),
+        preopened_intent_db: None,
         max_order_notional: None,
         max_market_exposure: None,
         clear_risk_limits: false,
+        defer_risk_limit_commit: false,
         max_order_submit_rate: None,
         max_order_modify_rate: None,
     };

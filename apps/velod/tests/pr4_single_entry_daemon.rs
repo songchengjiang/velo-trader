@@ -328,7 +328,7 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
         String::from_utf8_lossy(&restarted.stderr)
     );
     let restarted_out = String::from_utf8_lossy(&restarted.stdout);
-    assert!(restarted_out.contains("mode=read-only"), "{restarted_out}");
+    assert!(restarted_out.contains("mode=simulated"), "{restarted_out}");
     let exec_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
     assert!(!exec_info.execute_enabled);
     assert_ne!(exec_info.pid, info.pid);
@@ -394,6 +394,30 @@ export default {
         String::from_utf8_lossy(&paper_start.stderr)
     );
 
+    let paper_start_out = String::from_utf8_lossy(&paper_start.stdout);
+    assert!(
+        paper_start_out.contains("mode=simulated"),
+        "expected offline paper start to report mode=simulated, got:\n{paper_start_out}"
+    );
+    assert!(
+        !paper_start_out.contains("mode=LIVE"),
+        "offline paper must never advertise mode=LIVE:\n{paper_start_out}"
+    );
+
+    let paper_status = run_velo(&ns, data_dir.path(), &["status", "--environment", "paper"]);
+    assert!(paper_status.status.success());
+    let paper_status_out = String::from_utf8_lossy(&paper_status.stdout);
+    assert!(
+        paper_status_out.contains("simulated"),
+        "expected paper status to report simulated execution, got:\n{paper_status_out}"
+    );
+    assert!(
+        !paper_status_out.contains("LIVE")
+            && !paper_status_out.contains("enabled")
+            && !paper_status_out.contains("WS Action Inflight"),
+        "offline paper status must not advertise LIVE, enabled, or WS Action Inflight:\n{paper_status_out}"
+    );
+
     let replay_start = run_velo(&ns, data_dir.path(), &["start", "--environment", "replay"]);
     assert!(
         replay_start.status.success(),
@@ -404,6 +428,16 @@ export default {
     let paper_info = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
     let replay_info = query_daemon_info_blocking(Environment::Replay, &ns).unwrap();
     assert_ne!(paper_info.pid, replay_info.pid);
+    assert!(
+        !paper_info.execute_enabled,
+        "paper DaemonInfo must keep execute_enabled = false"
+    );
+    assert_eq!(
+        paper_info.ws_action_inflight, None,
+        "paper DaemonInfo must omit live WS action inflight limit"
+    );
+    assert!(!replay_info.execute_enabled);
+    assert_eq!(replay_info.ws_action_inflight, None);
     assert_eq!(
         paper_info.max_order_submit_rate.as_deref(),
         Some("100/00:00:01")
@@ -785,6 +819,7 @@ async fn shutdown_under_concurrent_active_connections_completes_without_deadlock
             expression: "query instruments".into(),
             instrument: None,
             workdir: None,
+            expected_execute_mode: None,
         },
     )
     .await

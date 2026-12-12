@@ -42,6 +42,7 @@ use velo_venues::{
 };
 use velod::{
     Environment, Service, ServiceError,
+    intent_db::VeloIntentDatabase,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
@@ -362,11 +363,19 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             .map_err(|err| CommandError::new(code, err.to_string()))
     }
 
-    fn resolve_intent_db_path(
+    fn open_intent_db(
         &self,
         environment: Environment,
-    ) -> Result<Option<PathBuf>, CommandError> {
-        intent_db_path(environment).map_err(|err| CommandError::new(err.code(), err.to_string()))
+    ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+        let Some(path) = intent_db_path(environment)
+            .map_err(|err| CommandError::new(err.code(), err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let account_id = AccountId::from(format!("{}-001", self.primary_venue).as_str());
+        let db = VeloIntentDatabase::open(&path, account_id)
+            .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+        Ok(Some(db))
     }
 
     fn build_host(&self, req: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError> {
@@ -395,10 +404,12 @@ impl LiveHostFactory for ProductionLiveHostFactory {
                 book_feed: req.book_feed,
                 ..VenueLiveOptions::default()
             },
-            intent_db_path: req.intent_db_path,
+            intent_db_path: None,
+            preopened_intent_db: req.preopened_intent_db,
             max_order_notional: req.max_order_notional,
             max_market_exposure: req.max_market_exposure,
             clear_risk_limits: req.clear_risk_limits,
+            defer_risk_limit_commit: req.defer_risk_limit_commit,
             max_order_submit_rate: Some(req.max_order_submit_rate),
             max_order_modify_rate: Some(req.max_order_modify_rate),
         };
@@ -676,7 +687,7 @@ async fn run_hosted_paper_node(
                 return Ok(());
             }
 
-            let state = new_shared_live_state(ctx, true, DEFAULT_WS_ACTION_LIMIT);
+            let state = new_shared_live_state(ctx, false, None);
             if let Err(err) = local::run(
                 listener,
                 environment,
@@ -720,11 +731,12 @@ async fn run_hot_swappable_live_node(
         environment,
         connect_execution: false,
         credentials: None,
-        intent_db_path: None,
+        preopened_intent_db: None,
         ws_action_inflight: presets.ws_action_inflight,
         max_order_notional: None,
         max_market_exposure: None,
         clear_risk_limits: false,
+        defer_risk_limit_commit: false,
         max_order_submit_rate: presets.max_order_submit_rate.clone(),
         max_order_modify_rate: presets.max_order_modify_rate.clone(),
         book_feed: presets.book_feed,
@@ -755,7 +767,7 @@ async fn run_hot_swappable_live_node(
 
     report(service.status()).map_err(RunError::Status)?;
 
-    let state = new_shared_live_state(initial_ctx, false, presets.ws_action_inflight);
+    let state = new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
     initial_hosted.arm_unexpected_exit();
     let hot_swap = Rc::new(LiveHotSwapController::new(
         environment,

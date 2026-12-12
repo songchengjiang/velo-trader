@@ -146,9 +146,20 @@ struct UnknownNativeTwap {
     fallback_ref_px: Decimal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedRiskLimitMutation {
+    Clear,
+    Configure {
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+    },
+}
+
 #[derive(Debug, Default)]
 struct RiskGateState {
     settings: AccountRiskSettings,
+    /// Optional staged SQLite risk-limit mutation deferred until live host activation succeeds.
+    pending_risk_limit_commit: Option<StagedRiskLimitMutation>,
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
     /// Active opening native TWAPs keyed by venue `twap_id`, valued by quantity × live price.
@@ -257,6 +268,89 @@ impl RiskAdmissionGate {
             })),
             opening_gates: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Creates a DB-backed risk gate with in-memory staged risk-limit overrides WITHOUT mutating
+    /// SQLite yet. Call [`Self::commit_staged_risk_limits`] ONLY after live host startup, auth,
+    /// and readiness succeed so failed activations leave pre-existing SQLite caps untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading existing persisted settings fails.
+    pub fn with_database_staged_limits(
+        db: VeloIntentDatabase,
+        clear_risk_limits: bool,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+    ) -> anyhow::Result<Self> {
+        let mut settings = db.load_risk_settings()?;
+        let pending_risk_limit_commit = if clear_risk_limits {
+            settings.max_order_notional = None;
+            settings.max_market_exposure = None;
+            Some(StagedRiskLimitMutation::Clear)
+        } else if max_order_notional.is_some() || max_market_exposure.is_some() {
+            if let Some(limit) = max_order_notional {
+                settings.max_order_notional = Some(limit);
+            }
+            if let Some(limit) = max_market_exposure {
+                settings.max_market_exposure = Some(limit);
+            }
+            Some(StagedRiskLimitMutation::Configure {
+                max_order_notional,
+                max_market_exposure,
+            })
+        } else {
+            None
+        };
+        let owner_epoch = db.owner_epoch();
+        let restored_reconcile_required = db.restored_requires_reconcile();
+        Ok(Self {
+            db: Some(db),
+            state: Arc::new(Mutex::new(RiskGateState {
+                settings,
+                pending_risk_limit_commit,
+                owner_epoch,
+                restored_reconcile_required,
+                ..RiskGateState::default()
+            })),
+            opening_gates: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// Persists any staged risk-limit overrides to SQLite once live activation succeeds.
+    /// No-op when no staged mutation is pending or when the risk gate is in-memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persisting the staged mutation to SQLite fails.
+    pub fn commit_staged_risk_limits(&self) -> anyhow::Result<()> {
+        let pending = {
+            self.state
+                .lock()
+                .expect("risk gate state poisoned")
+                .pending_risk_limit_commit
+        };
+        let Some(mutation) = pending else {
+            return Ok(());
+        };
+        if let Some(db) = &self.db {
+            match mutation {
+                StagedRiskLimitMutation::Clear => {
+                    db.clear_risk_limits()?;
+                }
+                StagedRiskLimitMutation::Configure {
+                    max_order_notional,
+                    max_market_exposure,
+                } => {
+                    db.configure_risk_limits(max_order_notional, max_market_exposure)?;
+                }
+            }
+        }
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .pending_risk_limit_commit = None;
+        Ok(())
     }
 
     /// Creates an in-memory risk gate (for `paper`, `backtest`, and `replay`).

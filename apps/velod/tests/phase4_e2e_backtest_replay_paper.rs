@@ -1026,6 +1026,7 @@ fn check_paper_cancel_all_bounded_details(count: usize) {
         expression: "limit buy 0.001 at 49000 for btc".to_owned(),
         instrument: None,
         workdir: None,
+        expected_execute_mode: None,
     };
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         for index in 0..count {
@@ -1087,6 +1088,7 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
                     expression: expression.to_owned(),
                     instrument: None,
                     workdir: None,
+                    expected_execute_mode: None,
                 };
                 write_frame(&mut stream, &request).await.unwrap();
                 let reply: Reply = read_frame(&mut stream).await.unwrap().unwrap();

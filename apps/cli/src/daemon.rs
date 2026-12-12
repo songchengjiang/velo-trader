@@ -20,8 +20,8 @@ use velo_command::{
     },
     ipc::{Endpoint, FrameError, connect, endpoint_in_use, read_frame, write_frame},
     protocol::{
-        CommandError, ControlRequest, DaemonInfo, Environment, IpcRequest, Reply,
-        parse_risk_decimal, validate_order_rate_limit,
+        CommandError, ControlRequest, DaemonExecutionMode, DaemonInfo, Environment, IpcRequest,
+        Reply, parse_risk_decimal, validate_order_rate_limit,
     },
 };
 
@@ -538,10 +538,10 @@ pub async fn run_control(command: ControlCommand) -> Result<ExitCode, Box<dyn Er
 }
 
 fn daemon_mode_label(info: &DaemonInfo) -> &'static str {
-    if info.execute_enabled {
-        "LIVE"
-    } else {
-        "read-only"
+    match info.execution_mode() {
+        DaemonExecutionMode::Live => "LIVE",
+        DaemonExecutionMode::ReadOnly => "read-only",
+        DaemonExecutionMode::Simulated => "simulated",
     }
 }
 
@@ -640,10 +640,16 @@ pub async fn run_start(args: StartArgs) -> Result<DaemonInfo, Box<dyn Error>> {
     Ok(info)
 }
 
-/// Probes an already-running daemon's [`DaemonInfo`] without spawning a new daemon.
-pub async fn probe_daemon_info(environment: Environment) -> Option<DaemonInfo> {
+/// Probes an already-running daemon's [`DaemonProbe`] status without spawning a new daemon.
+pub async fn probe_daemon_status(environment: Environment) -> Option<DaemonProbe> {
     let endpoint = Endpoint::for_environment(environment).ok()?;
-    match query_daemon_info(&endpoint, CONTROL_TIMEOUT).await.ok()? {
+    query_daemon_info(&endpoint, CONTROL_TIMEOUT).await.ok()
+}
+
+/// Probes an already-running daemon's [`DaemonInfo`] without spawning a new daemon.
+#[allow(dead_code)]
+pub async fn probe_daemon_info(environment: Environment) -> Option<DaemonInfo> {
+    match probe_daemon_status(environment).await? {
         DaemonProbe::Ready(info) => Some(info),
         DaemonProbe::LegacyReady | DaemonProbe::NotRunning => None,
     }
@@ -3336,5 +3342,64 @@ mod tests {
         let listener = velo_command::ipc::LocalListener::bind(&endpoint).unwrap();
         assert!(endpoint_in_use(&endpoint).await.unwrap());
         drop(listener);
+    }
+
+    #[test]
+    fn start_status_distinguishes_simulated_paper_replay_from_live_and_readonly() {
+        let base = DaemonInfo {
+            pid: 42,
+            environment: Environment::Paper,
+            execute_enabled: false,
+            offline: true,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: None,
+            db_health: None,
+        };
+        let mut paper_out = Vec::new();
+        write_start_status(&mut paper_out, &base, true).unwrap();
+        let paper_str = String::from_utf8(paper_out).unwrap();
+        assert!(paper_str.contains("mode=simulated"), "{paper_str}");
+        assert!(!paper_str.contains("mode=LIVE"), "{paper_str}");
+
+        let replay = DaemonInfo {
+            environment: Environment::Replay,
+            ..base.clone()
+        };
+        let mut replay_out = Vec::new();
+        write_start_status(&mut replay_out, &replay, true).unwrap();
+        let replay_str = String::from_utf8(replay_out).unwrap();
+        assert!(replay_str.contains("mode=simulated"), "{replay_str}");
+        assert!(!replay_str.contains("mode=LIVE"), "{replay_str}");
+
+        let testnet_ro = DaemonInfo {
+            environment: Environment::Testnet,
+            execute_enabled: false,
+            offline: false,
+            ws_action_inflight: Some(24),
+            ..base.clone()
+        };
+        let mut ro_out = Vec::new();
+        write_start_status(&mut ro_out, &testnet_ro, true).unwrap();
+        assert!(
+            String::from_utf8(ro_out)
+                .unwrap()
+                .contains("mode=read-only")
+        );
+
+        let mainnet_live = DaemonInfo {
+            environment: Environment::Mainnet,
+            execute_enabled: true,
+            offline: false,
+            ws_action_inflight: Some(24),
+            ..base
+        };
+        let mut live_out = Vec::new();
+        write_start_status(&mut live_out, &mainnet_live, false).unwrap();
+        assert!(String::from_utf8(live_out).unwrap().contains("mode=LIVE"));
     }
 }

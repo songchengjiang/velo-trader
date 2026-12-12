@@ -8,7 +8,6 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     io,
-    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -31,7 +30,10 @@ use velo_command::{
 };
 use velo_venues::{BookFeedMode, VenueCredentials};
 
-use velod::live_host::{HostedLiveNode, LiveNodeContext, LiveNodeHost, instrument_to_info};
+use velod::{
+    intent_db::VeloIntentDatabase,
+    live_host::{HostedLiveNode, LiveNodeContext, LiveNodeHost, instrument_to_info},
+};
 
 use crate::{
     replay_manager::ReplayJobManager,
@@ -54,7 +56,7 @@ mod tests;
 pub struct LiveBackendSlot {
     pub ctx: LiveNodeContext,
     pub execute_enabled: bool,
-    pub ws_action_inflight: usize,
+    pub ws_action_inflight: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -69,7 +71,7 @@ pub type SharedLiveState = Rc<RefCell<LiveSlotState>>;
 pub fn new_shared_live_state(
     ctx: LiveNodeContext,
     execute_enabled: bool,
-    ws_action_inflight: usize,
+    ws_action_inflight: Option<usize>,
 ) -> SharedLiveState {
     Rc::new(RefCell::new(LiveSlotState::Ready(Box::new(
         LiveBackendSlot {
@@ -97,11 +99,12 @@ pub struct LiveHostBuildRequest {
     pub environment: Environment,
     pub connect_execution: bool,
     pub credentials: Option<VenueCredentials>,
-    pub intent_db_path: Option<PathBuf>,
+    pub preopened_intent_db: Option<VeloIntentDatabase>,
     pub ws_action_inflight: usize,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
     pub clear_risk_limits: bool,
+    pub defer_risk_limit_commit: bool,
     pub max_order_submit_rate: String,
     pub max_order_modify_rate: String,
     pub book_feed: BookFeedMode,
@@ -118,10 +121,10 @@ pub struct ConnectOverrides {
 /// Injectable builder & pre-validator for single-process in-place `LiveNodeHost` hot-swap.
 pub trait LiveHostFactory {
     fn load_credentials(&self, environment: Environment) -> Result<VenueCredentials, CommandError>;
-    fn resolve_intent_db_path(
+    fn open_intent_db(
         &self,
         environment: Environment,
-    ) -> Result<Option<PathBuf>, CommandError>;
+    ) -> Result<Option<VeloIntentDatabase>, CommandError>;
     fn build_host(&self, request: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError>;
     fn startup_timeout(&self) -> Duration {
         Duration::from_secs(20)
@@ -187,11 +190,12 @@ impl LiveHotSwapController {
             environment: self.environment,
             connect_execution: false,
             credentials: None,
-            intent_db_path: None,
+            preopened_intent_db: None,
             ws_action_inflight: self.presets.ws_action_inflight,
             max_order_notional: None,
             max_market_exposure: None,
             clear_risk_limits: false,
+            defer_risk_limit_commit: false,
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
             max_order_modify_rate: self.presets.max_order_modify_rate.clone(),
             book_feed: self.presets.book_feed,
@@ -227,7 +231,17 @@ impl LiveHotSwapController {
             res = hosted.wait_until_ready(&ctx, self.factory.startup_timeout()) => res,
         };
         match wait_res {
-            Ok(()) => Ok((ctx, hosted)),
+            Ok(()) => {
+                if let Err(err) = ctx.risk_gate.commit_staged_risk_limits() {
+                    drop(ctx);
+                    let _ = hosted.stop_and_dispose().await;
+                    return Err(StartHostFailure::Failed(CommandError::new(
+                        err_code,
+                        format!("failed to commit risk limits to intent database: {err}"),
+                    )));
+                }
+                Ok((ctx, hosted))
+            }
             Err(err) => {
                 drop(ctx);
                 let _ = hosted.stop_and_dispose().await;
@@ -264,7 +278,9 @@ impl LiveHotSwapController {
                 && slot.execute_enabled
             {
                 let active_settings = slot.ctx.risk_gate.settings();
-                let active_ws = slot.ws_action_inflight;
+                let active_ws = slot
+                    .ws_action_inflight
+                    .unwrap_or(self.presets.ws_action_inflight);
                 let conflict = (overrides.clear_risk_limits
                     && (active_settings.max_order_notional.is_some()
                         || active_settings.max_market_exposure.is_some()))
@@ -304,9 +320,9 @@ impl LiveHotSwapController {
             ));
         }
 
-        // 4. Pre-validate credentials & intent DB prerequisites BEFORE touching read-only host.
+        // 4. Pre-validate credentials & open/lock/validate intent DB BEFORE stopping read-only host.
         let credentials = self.factory.load_credentials(self.environment)?;
-        let intent_db_path = self.factory.resolve_intent_db_path(self.environment)?;
+        let preopened_intent_db = self.factory.open_intent_db(self.environment)?;
 
         // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
         let effective_ws = overrides
@@ -382,11 +398,12 @@ impl LiveHotSwapController {
             environment: self.environment,
             connect_execution: true,
             credentials: Some(credentials),
-            intent_db_path,
+            preopened_intent_db,
             ws_action_inflight: effective_ws,
             max_order_notional: effective_notional,
             max_market_exposure: effective_exposure,
             clear_risk_limits: effective_clear,
+            defer_risk_limit_commit: true,
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
             max_order_modify_rate: self.presets.max_order_modify_rate.clone(),
             book_feed: self.presets.book_feed,
@@ -406,7 +423,7 @@ impl LiveHotSwapController {
                 *self.state.borrow_mut() = LiveSlotState::Ready(Box::new(LiveBackendSlot {
                     ctx: new_ctx,
                     execute_enabled: true,
-                    ws_action_inflight: effective_ws,
+                    ws_action_inflight: Some(effective_ws),
                 }));
                 self.risk_presets_consumed.set(true);
                 {
@@ -454,7 +471,7 @@ impl LiveHotSwapController {
                             LiveSlotState::Ready(Box::new(LiveBackendSlot {
                                 ctx: ro_ctx,
                                 execute_enabled: false,
-                                ws_action_inflight: self.presets.ws_action_inflight,
+                                ws_action_inflight: Some(self.presets.ws_action_inflight),
                             }));
                         let presets_pending = !self.risk_presets_consumed.get();
                         {
@@ -578,7 +595,7 @@ impl LiveHotSwapController {
                 *self.state.borrow_mut() = LiveSlotState::Ready(Box::new(LiveBackendSlot {
                     ctx: ro_ctx,
                     execute_enabled: false,
-                    ws_action_inflight: self.presets.ws_action_inflight,
+                    ws_action_inflight: Some(self.presets.ws_action_inflight),
                 }));
                 let presets_pending = !self.risk_presets_consumed.get();
                 {
@@ -883,21 +900,71 @@ async fn serve(
 
 fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> DaemonInfo {
     let mut info = base.borrow().clone();
+    if matches!(info.environment, Environment::Paper | Environment::Replay) {
+        info.execute_enabled = false;
+        info.ws_action_inflight = None;
+    }
     if let LocalBackend::Live { state, .. } = backend
         && let LiveSlotState::Ready(slot) = &*state.borrow()
     {
-        info.execute_enabled = slot.execute_enabled;
-        if slot.execute_enabled || info.environment == Environment::Paper {
+        let live_venue_exec = matches!(
+            info.environment,
+            Environment::Testnet | Environment::Mainnet
+        ) && slot.execute_enabled;
+        info.execute_enabled = live_venue_exec;
+        if live_venue_exec || info.environment == Environment::Paper {
             let settings = slot.ctx.risk_gate.settings();
             info.max_order_notional = settings.max_order_notional;
             info.max_market_exposure = settings.max_market_exposure;
             info.db_health = slot.ctx.db_health();
         }
-        if slot.execute_enabled {
-            info.ws_action_inflight = Some(slot.ws_action_inflight);
+        if live_venue_exec {
+            info.ws_action_inflight = slot.ws_action_inflight;
         }
     }
     info
+}
+
+fn is_mode_guard_exempt_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Connect { .. }
+            | Action::Disconnect
+            | Action::Use { .. }
+            | Action::Query { .. }
+            | Action::Replay { .. }
+            | Action::Strategy {
+                command: StrategyCommand::Status { .. } | StrategyCommand::Commands { .. }
+            }
+    )
+}
+
+fn mode_changed_to_live_error() -> CommandError {
+    CommandError::new(
+        "mode_changed_to_live",
+        "Daemon mode changed to LIVE in another session; prompt refreshed. Re-enter the command to execute live.",
+    )
+}
+
+fn check_stale_execute_mode(
+    expected_execute_mode: Option<bool>,
+    environment: Environment,
+    backend: &LocalBackend,
+    action: &Action,
+) -> Result<(), CommandError> {
+    if expected_execute_mode != Some(false)
+        || !matches!(environment, Environment::Testnet | Environment::Mainnet)
+        || is_mode_guard_exempt_action(action)
+    {
+        return Ok(());
+    }
+    if let LocalBackend::Live { state, .. } = backend
+        && let LiveSlotState::Ready(slot) = &*state.borrow()
+        && slot.execute_enabled
+    {
+        return Err(mode_changed_to_live_error());
+    }
+    Ok(())
 }
 
 fn cancel_batch_mut(reply: &mut Reply) -> Option<&mut CancelBatchResult> {
@@ -1077,6 +1144,14 @@ async fn dispatch_request(
         return Ok((false, result));
     }
 
+    // 2. Fail-closed stale-RO prompt guard before dispatching live-mutating commands.
+    check_stale_execute_mode(
+        request.expected_execute_mode,
+        environment,
+        backend,
+        &result.command.action,
+    )?;
+
     // 3. Strategy lifecycle, hot params, custom commands, and handover controls
     if let Action::Strategy { command } = &result.command.action {
         if result.command.edge || result.command.condition.is_some() {
@@ -1191,6 +1266,13 @@ async fn dispatch_request(
                     dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
                         .await?;
                 return Ok((simulated, res));
+            }
+            if request.expected_execute_mode == Some(false)
+                && matches!(environment, Environment::Testnet | Environment::Mainnet)
+                && slot.execute_enabled
+                && !is_mode_guard_exempt_action(&result.command.action)
+            {
+                return Err(mode_changed_to_live_error());
             }
             if requires_explicit_instrument(&result.command) && explicit_or_session.is_none() {
                 return Err(instrument_required());

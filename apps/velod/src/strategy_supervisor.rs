@@ -6470,7 +6470,7 @@ export default VeloStrategy({ on_quote() {} });
 
                 let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
                     environment: Environment::Paper,
-                    state: crate::local::new_shared_live_state(ctx.clone(), true, 24),
+                    state: crate::local::new_shared_live_state(ctx.clone(), true, Some(24)),
                 });
                 let epoch_gate = Arc::new(AtomicU64::new(1));
                 let initial = StrategyStatus {
@@ -6643,7 +6643,7 @@ export default VeloStrategy({
 
                 let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
                     environment: Environment::Paper,
-                    state: crate::local::new_shared_live_state(ctx.clone(), true, 24),
+                    state: crate::local::new_shared_live_state(ctx.clone(), true, Some(24)),
                 });
                 let epoch_gate = Arc::new(AtomicU64::new(1));
                 let initial = StrategyStatus {

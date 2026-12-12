@@ -8,10 +8,10 @@ use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
         AccountConnectionStatus, AttachedProtectionState, CancelBatchResult, CancelBatchStatus,
-        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonInfo, DbHealthSummary,
-        ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind,
-        RecoveryState, RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult,
-        TwapHistoryRow,
+        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
+        DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, ProtectedEntryResult,
+        ProtectionKind, RecoveryState, RecoveryStatus, ReplayStatus, ScaleOrderOutcome,
+        ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -83,10 +83,10 @@ pub(crate) fn write_daemon_status(output: &mut impl Write, info: &DaemonInfo) ->
         field("PID", info.pid),
         field(
             "Execution",
-            if info.execute_enabled {
-                "enabled"
-            } else {
-                "read-only"
+            match info.execution_mode() {
+                DaemonExecutionMode::Live => "LIVE",
+                DaemonExecutionMode::ReadOnly => "read-only",
+                DaemonExecutionMode::Simulated => "simulated",
             },
         ),
         field("Offline", info.offline),
@@ -2185,6 +2185,65 @@ mod tests {
         let disc_rendered = String::from_utf8(disc_out).unwrap();
         assert!(has_row(&disc_rendered, &["Mode", "read-only"]));
         assert!(has_row(&disc_rendered, &["State", "Already read-only"]));
+    }
+
+    #[test]
+    fn daemon_status_renders_simulated_paper_without_live_or_ws_inflight() {
+        let paper = DaemonInfo {
+            pid: 777,
+            environment: velo_command::protocol::Environment::Paper,
+            execute_enabled: false,
+            offline: true,
+            book_feed: "l2Book".into(),
+            log_path: None,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: None,
+            db_health: None,
+        };
+        let mut out = Vec::new();
+        write_daemon_status(&mut out, &paper).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            has_row(&rendered, &["Execution", "simulated"]),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("LIVE"), "{rendered}");
+        assert!(!rendered.contains("enabled"), "{rendered}");
+        assert!(!rendered.contains("WS Action Inflight"), "{rendered}");
+
+        let testnet_live = DaemonInfo {
+            environment: velo_command::protocol::Environment::Testnet,
+            execute_enabled: true,
+            offline: false,
+            ws_action_inflight: Some(24),
+            ..paper.clone()
+        };
+        let mut live_out = Vec::new();
+        write_daemon_status(&mut live_out, &testnet_live).unwrap();
+        let live_rendered = String::from_utf8(live_out).unwrap();
+        assert!(
+            has_row(&live_rendered, &["Execution", "LIVE"]),
+            "{live_rendered}"
+        );
+        assert!(
+            has_row(&live_rendered, &["WS Action Inflight", "24"]),
+            "{live_rendered}"
+        );
+
+        let testnet_ro = DaemonInfo {
+            execute_enabled: false,
+            ..testnet_live
+        };
+        let mut ro_out = Vec::new();
+        write_daemon_status(&mut ro_out, &testnet_ro).unwrap();
+        let ro_rendered = String::from_utf8(ro_out).unwrap();
+        assert!(
+            has_row(&ro_rendered, &["Execution", "read-only"]),
+            "{ro_rendered}"
+        );
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

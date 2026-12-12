@@ -1966,6 +1966,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
         expression: format!("query {target}"),
         instrument: Some("BTC".into()),
         workdir: None,
+        expected_execute_mode: None,
     };
 
     timeout(WAIT, async {
@@ -1988,6 +1989,7 @@ async fn blocked_service_stdout_does_not_delay_order_replies() {
                 expression: LIMIT.into(),
                 instrument: Some("BTC".into()),
                 workdir: None,
+                expected_execute_mode: None,
             },
         )
         .await
@@ -2046,6 +2048,7 @@ async fn malformed_frames_do_not_interrupt_following_commands() {
                 expression: LIMIT.into(),
                 instrument: Some("BTC".into()),
                 workdir: None,
+                expected_execute_mode: None,
             },
         )
         .await

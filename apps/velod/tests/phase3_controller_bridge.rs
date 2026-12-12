@@ -137,7 +137,8 @@ async fn spawn_mock_http(state: Arc<MockState>) -> (SocketAddr, tokio::task::Joi
                     }),
                     "spotClearinghouseState" => json!({ "balances": [] }),
                     "userAbstraction" => json!("disabled"),
-                    "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime" | "historicalOrders" => json!([]),
+                    "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
+                    | "historicalOrders" => json!([]),
                     _ => json!({}),
                 };
                 let body = serde_json::to_vec(&resp_json).unwrap();
@@ -354,9 +355,11 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 vault_address: None,
             }),
             intent_db_path: Some(db_path),
+            preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: None,
             clear_risk_limits: false,
+            defer_risk_limit_commit: false,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
         };
@@ -367,10 +370,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
         host.run_hosted(|ctx| async move {
             timeout(Duration::from_secs(10), async {
                 while !ctx.is_running()
-                    || ctx
-                        .recovery_gate
-                        .as_ref()
-                        .is_some_and(|g| !g.state().ready)
+                    || ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready)
                 {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
@@ -558,22 +558,38 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             ));
 
             let rx_a = {
-                let mut bridge = try_get_actor_unchecked::<VeloStrategyBridge>(&sid_a.inner()).unwrap();
-                bridge.submit_strategy_order(order_a, None, None, None).unwrap()
+                let mut bridge =
+                    try_get_actor_unchecked::<VeloStrategyBridge>(&sid_a.inner()).unwrap();
+                bridge
+                    .submit_strategy_order(order_a, None, None, None)
+                    .unwrap()
             };
             let rx_b = {
-                let mut bridge = try_get_actor_unchecked::<VeloStrategyBridge>(&sid_b.inner()).unwrap();
-                bridge.submit_strategy_order(order_b, None, None, None).unwrap()
+                let mut bridge =
+                    try_get_actor_unchecked::<VeloStrategyBridge>(&sid_b.inner()).unwrap();
+                bridge
+                    .submit_strategy_order(order_b, None, None, None)
+                    .unwrap()
             };
 
-            let _ = timeout(Duration::from_secs(5), rx_a).await.unwrap().unwrap();
-            let _ = timeout(Duration::from_secs(5), rx_b).await.unwrap().unwrap();
+            let _ = timeout(Duration::from_secs(5), rx_a)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = timeout(Duration::from_secs(5), rx_b)
+                .await
+                .unwrap()
+                .unwrap();
 
             // Verify BOTH strategies receive their OWN isolated PositionOpened events with distinct PositionIds!
             let mut pos_a = None;
             timeout(Duration::from_secs(5), async {
                 while let Some(ev) = exec_rx_a.recv().await {
-                    assert_eq!(ev.owner().0, sid_a, "Strategy A1 must never see B1's events");
+                    assert_eq!(
+                        ev.owner().0,
+                        sid_a,
+                        "Strategy A1 must never see B1's events"
+                    );
                     if let StrategyExecutionEvent::PositionOpened(p) = ev {
                         pos_a = Some(p);
                         break;
@@ -586,7 +602,11 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let mut pos_b = None;
             timeout(Duration::from_secs(5), async {
                 while let Some(ev) = exec_rx_b.recv().await {
-                    assert_eq!(ev.owner().0, sid_b, "Strategy B1 must never see A1's events");
+                    assert_eq!(
+                        ev.owner().0,
+                        sid_b,
+                        "Strategy B1 must never see A1's events"
+                    );
                     if let StrategyExecutionEvent::PositionOpened(p) = ev {
                         pos_b = Some(p);
                         break;
