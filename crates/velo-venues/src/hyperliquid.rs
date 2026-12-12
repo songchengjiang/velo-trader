@@ -7,6 +7,7 @@
 use std::{cmp::Reverse, collections::HashSet, num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_hyperliquid::{
     common::{
@@ -71,6 +72,8 @@ const MIN_TWAP_MINUTES: u32 = 5;
 const MAX_TWAP_MINUTES: u32 = 7 * 24 * 60;
 const RECENT_TWAP_LIMIT: usize = 50;
 const OPEN_PROTECTION_TIMEOUT: Duration = Duration::from_secs(4);
+const OPEN_ORDERS_MAX_CONCURRENCY: usize = 8;
+const OPEN_ORDERS_DEX_TIMEOUT: Duration = Duration::from_secs(8);
 const HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5); // 0.00015 (1.5 bps)
 const HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4); // 0.00050 (5.0 bps)
 
@@ -593,6 +596,7 @@ impl VenueExtension for HyperliquidExtension {
                 })?;
             let status = match parsed.status {
                 HyperliquidTwapStatus::Activated => VenueTwapStatus::Activated,
+                HyperliquidTwapStatus::WaitingForTrigger => VenueTwapStatus::WaitingForTrigger,
                 HyperliquidTwapStatus::Finished => VenueTwapStatus::Finished,
                 HyperliquidTwapStatus::Terminated => VenueTwapStatus::Terminated,
                 HyperliquidTwapStatus::Error => VenueTwapStatus::Error,
@@ -694,6 +698,7 @@ impl VenueExtension for HyperliquidExtension {
                     })?;
                 let status = match parsed.status {
                     HyperliquidTwapStatus::Activated => VenueTwapStatus::Activated,
+                    HyperliquidTwapStatus::WaitingForTrigger => VenueTwapStatus::WaitingForTrigger,
                     HyperliquidTwapStatus::Finished => VenueTwapStatus::Finished,
                     HyperliquidTwapStatus::Terminated => VenueTwapStatus::Terminated,
                     HyperliquidTwapStatus::Error => VenueTwapStatus::Error,
@@ -742,7 +747,7 @@ impl VenueExtension for HyperliquidExtension {
             .into_iter()
             .find(|entry| entry.twap_id == Some(twap_id))
             .and_then(|entry| match entry.status {
-                VenueTwapStatus::Activated => Some(false),
+                VenueTwapStatus::Activated | VenueTwapStatus::WaitingForTrigger => Some(false),
                 VenueTwapStatus::Finished
                 | VenueTwapStatus::Terminated
                 | VenueTwapStatus::Error => Some(true),
@@ -760,7 +765,9 @@ impl VenueExtension for HyperliquidExtension {
                 && !entry.reduce_only
                 && matches!(
                     entry.status,
-                    VenueTwapStatus::Activated | VenueTwapStatus::Unknown
+                    VenueTwapStatus::Activated
+                        | VenueTwapStatus::WaitingForTrigger
+                        | VenueTwapStatus::Unknown
                 )
         }))
     }
@@ -1034,13 +1041,39 @@ impl VenueExtension for HyperliquidExtension {
             dexes.insert(None);
         }
 
+        let mut results: Vec<(Option<String>, VenueResult<Value>)> =
+            stream::iter(dexes.into_iter().map(|dex| {
+                let handle = &handle;
+                async move {
+                    let dex_label = dex.clone().unwrap_or_else(|| "default".to_owned());
+                    let res = match timeout(
+                        OPEN_ORDERS_DEX_TIMEOUT,
+                        handle.frontend_open_orders(dex.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(err)) => Err(map_transport_error(err)),
+                        Err(_) => Err(VenueError::Transport {
+                            venue: *HYPERLIQUID_VENUE,
+                            message: format!(
+                                "Hyperliquid frontendOpenOrders query timed out for dex '{dex_label}'"
+                            ),
+                        }),
+                    };
+                    (dex, res)
+                }
+            }))
+            .buffer_unordered(OPEN_ORDERS_MAX_CONCURRENCY)
+            .collect()
+            .await;
+
+        results.sort_by(|(a, _), (b, _)| a.cmp(b));
+
         let mut open_orders = Vec::new();
         let mut seen_oids = HashSet::new();
-        for dex in dexes {
-            let response = handle
-                .frontend_open_orders(dex.as_deref())
-                .await
-                .map_err(map_transport_error)?;
+        for (_dex, res) in results {
+            let response = res?;
             let parsed = parse_frontend_open_orders(response, &by_coin, &mut seen_oids)?;
             open_orders.extend(parsed);
         }

@@ -440,6 +440,13 @@ pub enum HyperliquidPositionType {
 #[strum(serialize_all = "lowercase")]
 pub enum HyperliquidTwapStatus {
     Activated,
+    #[serde(
+        rename = "waitingForTrigger",
+        alias = "waiting_for_trigger",
+        alias = "waitingfortrigger"
+    )]
+    #[strum(serialize = "waitingForTrigger")]
+    WaitingForTrigger,
     Terminated,
     Finished,
     Error,
@@ -1295,7 +1302,11 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<HyperliquidTwapStatus>("\"waitingForTrigger\"").unwrap(),
-            HyperliquidTwapStatus::Unknown,
+            HyperliquidTwapStatus::WaitingForTrigger,
+        );
+        assert_eq!(
+            serde_json::from_str::<HyperliquidTwapStatus>("\"waiting_for_trigger\"").unwrap(),
+            HyperliquidTwapStatus::WaitingForTrigger,
         );
     }
 

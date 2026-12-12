@@ -56,6 +56,7 @@ pub struct VenueTwapParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VenueTwapStatus {
     Activated,
+    WaitingForTrigger,
     Finished,
     Terminated,
     Error,

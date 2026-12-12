@@ -48,7 +48,7 @@ use velo_command::{
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchStatus, CommandError, NukeCloseAttempt,
         NukeOrderSummary, NukeParticipantSummary, NukeReconciledFill, NukeReport,
-        NukeResidualPosition, NukeStatusSummary, NukeTaskState, PendingOrder,
+        NukeResidualPosition, NukeScope, NukeStatusSummary, NukeTaskState, PendingOrder,
     },
 };
 use velo_engine::{
@@ -272,6 +272,7 @@ impl<'a> NukeManager<'a> {
             created_at_ms: now,
             updated_at_ms: now,
             verified_at_ms: None,
+            scope: scope_from_instrument_id(instrument_scope),
             instrument_scope: instrument_scope.map(|id| id.to_string()),
             attributed_instruments,
             attributed_positions,
@@ -410,14 +411,7 @@ impl<'a> NukeManager<'a> {
             };
             report.owner_epoch = owner_epoch;
             report.latched = true;
-            let parsed_scope = match report.instrument_scope.as_deref() {
-                None => Ok(None),
-                Some(raw) => raw.parse::<InstrumentId>().map(Some).map_err(|err| {
-                    format!(
-                        "Failed to parse persisted instrument_scope {raw:?} during crash recovery: {err}"
-                    )
-                }),
-            };
+            let parsed_scope = validate_report_scope(&report);
             match parsed_scope {
                 Ok(scope) => match self.run_task(report, scope, true).await {
                     Ok(final_report) => Some(final_report),
@@ -575,7 +569,6 @@ impl<'a> NukeManager<'a> {
                 &velo_cids,
                 &velo_cloids,
                 venue_snapshot.as_ref(),
-                is_crash_recovery,
             );
             if conservative_halt {
                 report.state = NukeTaskState::HaltedForManualReview;
@@ -613,14 +606,8 @@ impl<'a> NukeManager<'a> {
         // Phase 6: Verifying (strict zero-open-order, zero-pending, zero-residual check).
         report.state = NukeTaskState::Verifying;
         self.persist_report(&mut report)?;
-        self.execute_verifying_phase(
-            &mut report,
-            instrument_scope,
-            &velo_cids,
-            &velo_cloids,
-            is_crash_recovery,
-        )
-        .await;
+        self.execute_verifying_phase(&mut report, instrument_scope, &velo_cids, &velo_cloids)
+            .await;
         self.persist_report(&mut report)?;
 
         Ok(report)
@@ -1033,19 +1020,66 @@ impl<'a> NukeManager<'a> {
                         None => HashSet::new(),
                     };
 
-                    for twap in twaps {
-                        if twap.status != VenueTwapStatus::Activated {
+                    for twap in reduce_latest_twap_states(twaps) {
+                        if is_terminal_twap_status(twap.status) {
+                            continue;
+                        }
+                        if twap.status == VenueTwapStatus::Unknown {
+                            let twap_label = twap
+                                .twap_id
+                                .map_or_else(|| "missing-id".to_owned(), |id| id.to_string());
+                            push_unique(
+                                &mut report.failure_reasons,
+                                format!(
+                                    "Native TWAP {twap_label} on {} has unresolved/unknown status; refusing to assume terminal",
+                                    twap.instrument_id
+                                ),
+                            );
+                            if !report.force_close_all {
+                                upsert_order_summary(
+                                    &mut report.external_orders_untouched,
+                                    NukeOrderSummary {
+                                        instrument: twap.instrument_id.to_string(),
+                                        client_order_id: None,
+                                        venue_order_id: Some(format!("twap:{twap_label}")),
+                                        cloid: None,
+                                        side: twap.side.to_string(),
+                                        quantity: twap.quantity.as_decimal(),
+                                        filled_qty: twap.executed_qty.as_decimal(),
+                                        status: "TWAP_UNKNOWN".into(),
+                                        message: Some(
+                                            "Native TWAP with unrecognized status halted fail-closed"
+                                                .into(),
+                                        ),
+                                    },
+                                );
+                            }
                             continue;
                         }
                         let Some(twap_id) = twap.twap_id else {
+                            push_unique(
+                                &mut report.failure_reasons,
+                                format!(
+                                    "Non-terminal native TWAP ({:?}) on {} is missing twap_id and cannot be canceled safely",
+                                    twap.status, twap.instrument_id
+                                ),
+                            );
                             continue;
                         };
                         let is_velo_twap = known_ids.contains(&twap_id.to_string());
-                        let Some(inst) = instruments.iter().find(|i| i.id() == twap.instrument_id)
-                        else {
-                            continue;
-                        };
                         if report.force_close_all || is_velo_twap {
+                            let Some(inst) =
+                                instruments.iter().find(|i| i.id() == twap.instrument_id)
+                            else {
+                                push_unique(
+                                    &mut report.failure_reasons,
+                                    format!(
+                                        "Cannot cancel active native TWAP {twap_id} on {}: instrument not loaded in Cache",
+                                        twap.instrument_id
+                                    ),
+                                );
+                                continue;
+                            };
                             match timeout(
                                 VENUE_QUERY_TIMEOUT,
                                 ext.cancel_native_twap(inst, twap_id),
@@ -1085,6 +1119,10 @@ impl<'a> NukeManager<'a> {
                                 }
                             }
                         } else {
+                            let status_label = match twap.status {
+                                VenueTwapStatus::WaitingForTrigger => "TWAP_WAITING_FOR_TRIGGER",
+                                _ => "TWAP_ACTIVE",
+                            };
                             upsert_order_summary(
                                 &mut report.external_orders_untouched,
                                 NukeOrderSummary {
@@ -1095,7 +1133,7 @@ impl<'a> NukeManager<'a> {
                                     side: twap.side.to_string(),
                                     quantity: twap.quantity.as_decimal(),
                                     filled_qty: twap.executed_qty.as_decimal(),
-                                    status: "TWAP_ACTIVE".into(),
+                                    status: status_label.into(),
                                     message: Some(
                                         "External native TWAP left untouched in conservative mode"
                                             .into(),
@@ -1187,10 +1225,8 @@ impl<'a> NukeManager<'a> {
         velo_cids: &HashSet<ClientOrderId>,
         velo_cloids: &HashSet<String>,
         venue_snapshot: Option<&VenuePositionSnapshot>,
-        is_crash_recovery: bool,
     ) -> bool {
         let mut should_halt = false;
-        let persisted_attr = is_crash_recovery.then_some(&report.attributed_positions);
 
         if !report.external_orders_untouched.is_empty() {
             should_halt = true;
@@ -1219,13 +1255,7 @@ impl<'a> NukeManager<'a> {
                 };
                 *cache_signed_by_inst.entry(pos.instrument_id).or_default() += signed;
 
-                let attributed = is_velo_attributed_position(
-                    &pos,
-                    &cache,
-                    velo_cids,
-                    velo_cloids,
-                    persisted_attr,
-                );
+                let attributed = is_velo_attributed_position(&pos, &cache, velo_cids, velo_cloids);
                 if !attributed {
                     should_halt = true;
                     push_unique(
@@ -1776,7 +1806,6 @@ impl<'a> NukeManager<'a> {
         instrument_scope: Option<InstrumentId>,
         velo_cids: &HashSet<ClientOrderId>,
         velo_cloids: &HashSet<String>,
-        is_crash_recovery: bool,
     ) {
         tokio::task::yield_now().await;
         if let Some(db) = &self.ctx.intent_db
@@ -1895,21 +1924,29 @@ impl<'a> NukeManager<'a> {
             .await
         {
             Some(Ok(twaps)) => {
-                for twap in twaps {
-                    if twap.status != VenueTwapStatus::Activated {
+                for twap in reduce_latest_twap_states(twaps) {
+                    if is_terminal_twap_status(twap.status) {
                         continue;
                     }
                     remaining_open_orders += 1;
                     let twap_label = twap
                         .twap_id
-                        .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
-                    push_unique(
-                        &mut report.failure_reasons,
-                        format!(
+                        .map_or_else(|| "missing-id".to_owned(), |id| id.to_string());
+                    let reason = match twap.status {
+                        VenueTwapStatus::WaitingForTrigger => format!(
+                            "Trigger-waiting native TWAP {} still queued on {} during verification",
+                            twap_label, twap.instrument_id
+                        ),
+                        VenueTwapStatus::Unknown => format!(
+                            "Unresolved native TWAP {} with unknown status on {} during verification",
+                            twap_label, twap.instrument_id
+                        ),
+                        _ => format!(
                             "Active native TWAP {} still running on {} during verification",
                             twap_label, twap.instrument_id
                         ),
-                    );
+                    };
+                    push_unique(&mut report.failure_reasons, reason);
                 }
             }
             Some(Err(err)) => {
@@ -1922,7 +1959,6 @@ impl<'a> NukeManager<'a> {
         }
 
         // 3. Check residual positions in Cache AND authoritative venue snapshot (live mode).
-        let persisted_attr = is_crash_recovery.then_some(&report.attributed_positions);
         let mut residuals: Vec<NukeResidualPosition> = Vec::new();
         {
             let cache = self.ctx.cache.borrow();
@@ -1931,13 +1967,7 @@ impl<'a> NukeManager<'a> {
                 if qty.is_zero() {
                     continue;
                 }
-                let attributed = is_velo_attributed_position(
-                    &pos,
-                    &cache,
-                    velo_cids,
-                    velo_cloids,
-                    persisted_attr,
-                );
+                let attributed = is_velo_attributed_position(&pos, &cache, velo_cids, velo_cloids);
                 residuals.push(NukeResidualPosition {
                     instrument: pos.instrument_id.to_string(),
                     side: pos.side.to_string(),
@@ -2229,7 +2259,7 @@ impl<'a> NukeManager<'a> {
             if qty.is_zero() {
                 continue;
             }
-            if is_velo_attributed_position(&pos, &cache, velo_cids, velo_cloids, None) {
+            if is_velo_attributed_position(&pos, &cache, velo_cids, velo_cloids) {
                 let signed = match pos.side {
                     PositionSide::Short => -qty,
                     _ => qty,
@@ -2243,7 +2273,6 @@ impl<'a> NukeManager<'a> {
 
     fn persist_report(&self, report: &mut NukeReport) -> Result<(), CommandError> {
         report.updated_at_ms = now_ms();
-        *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
         if let Some(db) = &self.ctx.intent_db {
             let report_json = serde_json::to_string(report)
                 .map_err(|e| CommandError::new("nuke_persist_failed", e.to_string()))?;
@@ -2259,6 +2288,7 @@ impl<'a> NukeManager<'a> {
             db.upsert_nuke_task(&row)
                 .map_err(|e| CommandError::new("nuke_persist_failed", e.to_string()))?;
         }
+        *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
         Ok(())
     }
 }
@@ -2313,79 +2343,138 @@ fn is_reconciliation_order(cache: &nautilus_common::cache::Cache, cid: ClientOrd
     })
 }
 
-/// Returns `true` iff `pos` is provably Velo-attributed:
-/// - For a **fresh** nuke (`persisted_attributed_positions == None`): EVERY fill in `pos.events`
-///   and `pos.opening_order_id` must be Velo-owned (never bypassing `pos.events` inspection!).
-/// - For **crash recovery** (`persisted_attributed_positions == Some(map)`):
-///   (a) EVERY non-`RECONCILIATION` fill in `pos.events` (and `pos.opening_order_id` if not
-///       tagged `RECONCILIATION`) must be Velo-owned; any non-Velo non-reconciliation fill
-///       immediately fails attribution; AND
-///   (b) if any fill is a synthetic `RECONCILIATION` fill, `map` must contain a persisted
-///       pre-crash Velo signed quantity for `pos.instrument_id` with the SAME sign as `pos` and
-///       `current_qty.abs() <= persisted_qty.abs()` (never authorizing newly added external
-///       exposure on the same instrument!).
+fn scope_from_instrument_id(instrument_scope: Option<InstrumentId>) -> NukeScope {
+    match instrument_scope {
+        None => NukeScope::All,
+        Some(id) => NukeScope::Instrument {
+            instrument: id.to_string(),
+        },
+    }
+}
+
+fn validate_report_scope(report: &NukeReport) -> Result<Option<InstrumentId>, String> {
+    match &report.scope {
+        NukeScope::All => {
+            if let Some(raw) = report.instrument_scope.as_deref() {
+                return Err(format!(
+                    "Persisted nuke report scope mismatch: scope is All but instrument_scope is {raw:?}"
+                ));
+            }
+            Ok(None)
+        }
+        NukeScope::Instrument { instrument } => {
+            if instrument.trim().is_empty() {
+                return Err(
+                    "Persisted nuke report has empty instrument in scope discriminator".to_owned(),
+                );
+            }
+            if report.instrument_scope.as_deref() != Some(instrument.as_str()) {
+                return Err(format!(
+                    "Persisted nuke report scope mismatch: scope instrument is {instrument:?} but instrument_scope is {:?}",
+                    report.instrument_scope
+                ));
+            }
+            let parsed = instrument.parse::<InstrumentId>().map_err(|err| {
+                format!(
+                    "Failed to parse persisted scope instrument {instrument:?} during crash recovery: {err}"
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn is_terminal_twap_status(status: VenueTwapStatus) -> bool {
+    matches!(
+        status,
+        VenueTwapStatus::Finished | VenueTwapStatus::Terminated | VenueTwapStatus::Error
+    )
+}
+
+fn twap_entry_is_newer(candidate: &VenueTwapHistoryEntry, current: &VenueTwapHistoryEntry) -> bool {
+    match candidate.ts_event.cmp(&current.ts_event) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match candidate.ts_created.cmp(&current.ts_created) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                // Conservative tie-break: non-terminal/unknown beats terminal on equal timestamps.
+                let cand_non_term = !is_terminal_twap_status(candidate.status);
+                let curr_non_term = !is_terminal_twap_status(current.status);
+                match cand_non_term.cmp(&curr_non_term) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => candidate.executed_qty > current.executed_qty,
+                }
+            }
+        },
+    }
+}
+
+/// Reduces raw venue TWAP history rows to the latest state per `twap_id`, preserving any
+/// non-terminal rows missing a `twap_id` so they fail closed instead of being silently skipped.
+fn reduce_latest_twap_states(entries: Vec<VenueTwapHistoryEntry>) -> Vec<VenueTwapHistoryEntry> {
+    let mut latest_by_id: BTreeMap<u64, VenueTwapHistoryEntry> = BTreeMap::new();
+    let mut without_id: Vec<VenueTwapHistoryEntry> = Vec::new();
+
+    for entry in entries {
+        let Some(twap_id) = entry.twap_id else {
+            if !is_terminal_twap_status(entry.status) {
+                without_id.push(entry);
+            }
+            continue;
+        };
+        match latest_by_id.get(&twap_id) {
+            None => {
+                latest_by_id.insert(twap_id, entry);
+            }
+            Some(current) => {
+                if twap_entry_is_newer(&entry, current) {
+                    latest_by_id.insert(twap_id, entry);
+                }
+            }
+        }
+    }
+
+    let mut reduced: Vec<VenueTwapHistoryEntry> = latest_by_id.into_values().collect();
+    reduced.extend(without_id);
+    reduced
+}
+
+/// Returns `true` iff `pos` has continuous, authoritative in-process Velo fill provenance:
+/// `pos.events` is non-empty, and `pos.opening_order_id` plus EVERY fill in `pos.events` is a
+/// non-`RECONCILIATION`, provably Velo-owned order.
+///
+/// Any synthetic `RECONCILIATION` fill (e.g. reconstructed from a venue position snapshot after a
+/// restart/downtime gap), any non-Velo fill, or empty `pos.events` returns `false` so conservative
+/// mode (`!force_close_all`) halts in `HaltedForManualReview` with zero reduce-only orders.
 fn is_velo_attributed_position(
     pos: &Position,
     cache: &nautilus_common::cache::Cache,
     velo_cids: &HashSet<ClientOrderId>,
     velo_cloids: &HashSet<String>,
-    persisted_attributed_positions: Option<&BTreeMap<String, Decimal>>,
 ) -> bool {
-    let is_velo_cid = |cid: ClientOrderId| {
+    if pos.events.is_empty() {
+        return false;
+    }
+    let is_velo_non_recon = |cid: ClientOrderId| {
+        if is_reconciliation_order(cache, cid) {
+            return false;
+        }
         velo_cids.contains(&cid)
             || cid.as_str().starts_with("VELO-")
             || velo_cloids.contains(&cid.as_str().to_ascii_lowercase())
             || velo_cloids.contains(&derive_cloid_hex(cid).to_ascii_lowercase())
     };
 
-    let mut has_reconciliation_fill = false;
-
-    if !is_velo_cid(pos.opening_order_id) {
-        if persisted_attributed_positions.is_some()
-            && is_reconciliation_order(cache, pos.opening_order_id)
-        {
-            has_reconciliation_fill = true;
-        } else {
-            return false;
-        }
-    }
-
-    for fill in &pos.events {
-        if !is_velo_cid(fill.client_order_id) {
-            if persisted_attributed_positions.is_some()
-                && is_reconciliation_order(cache, fill.client_order_id)
-            {
-                has_reconciliation_fill = true;
-            } else {
-                return false;
-            }
-        }
-    }
-
-    if !has_reconciliation_fill {
-        return true;
-    }
-
-    let Some(persisted_map) = persisted_attributed_positions else {
-        return false;
-    };
-    let inst_str = pos.instrument_id.to_string();
-    let Some(&persisted_signed) = persisted_map.get(&inst_str) else {
-        return false;
-    };
-    if persisted_signed.is_zero() {
+    if !is_velo_non_recon(pos.opening_order_id) {
         return false;
     }
-    let current_abs = pos.quantity.as_decimal().abs();
-    if current_abs.is_zero() {
-        return true;
-    }
-    let current_signed = match pos.side {
-        PositionSide::Short => -current_abs,
-        _ => current_abs,
-    };
-    current_signed.is_sign_positive() == persisted_signed.is_sign_positive()
-        && current_signed.abs() <= persisted_signed.abs()
+
+    pos.events
+        .iter()
+        .all(|fill| is_velo_non_recon(fill.client_order_id))
 }
 
 fn try_report_from_persisted(
@@ -2428,6 +2517,7 @@ fn try_report_from_persisted(
             parsed.force_close_all, task.force_close_all
         ));
     }
+    validate_report_scope(&parsed)?;
     parsed.state = task.state;
     parsed.created_at_ms = task.created_at_ms;
     parsed.updated_at_ms = task.updated_at_ms;
@@ -2450,6 +2540,7 @@ fn fallback_terminal_report(
         created_at_ms: task.created_at_ms,
         updated_at_ms: task.updated_at_ms,
         verified_at_ms: None,
+        scope: NukeScope::All,
         instrument_scope: None,
         attributed_instruments: Vec::new(),
         attributed_positions: BTreeMap::new(),
@@ -2614,14 +2705,72 @@ mod tests {
                 ))
                 .unwrap(),
             ),
-            ..base
+            ..base.clone()
         };
         assert!(try_report_from_persisted(&valid, "HYPERLIQUID-001").is_ok());
         assert!(try_report_from_persisted(&valid, "OTHER-ACCOUNT").is_err());
+
+        // Missing mandatory `scope` field must fail decoding (never widen to All).
+        let mut missing_scope_val: serde_json::Value =
+            serde_json::from_str(valid.report_json.as_deref().unwrap()).unwrap();
+        missing_scope_val.as_object_mut().unwrap().remove("scope");
+        let missing_scope = PersistedNukeTask {
+            report_json: Some(serde_json::to_string(&missing_scope_val).unwrap()),
+            ..base.clone()
+        };
+        assert!(try_report_from_persisted(&missing_scope, "HYPERLIQUID-001").is_err());
+
+        // Valid BTC-scoped report succeeds, but stripping `instrument_scope` or mismatching fails.
+        let mut btc_report =
+            fallback_terminal_report(&base, 1, NukeTaskState::Canceling, String::new());
+        btc_report.scope = NukeScope::Instrument {
+            instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+        };
+        btc_report.instrument_scope = Some("BTC-USD-PERP.HYPERLIQUID".into());
+        let valid_btc = PersistedNukeTask {
+            report_json: Some(serde_json::to_string(&btc_report).unwrap()),
+            ..base.clone()
+        };
+        assert!(try_report_from_persisted(&valid_btc, "HYPERLIQUID-001").is_ok());
+
+        let mut stripped_inst_scope = serde_json::to_value(&btc_report).unwrap();
+        stripped_inst_scope
+            .as_object_mut()
+            .unwrap()
+            .remove("instrument_scope");
+        let stripped_task = PersistedNukeTask {
+            report_json: Some(serde_json::to_string(&stripped_inst_scope).unwrap()),
+            ..base.clone()
+        };
+        assert!(try_report_from_persisted(&stripped_task, "HYPERLIQUID-001").is_err());
+
+        // `scope: All` combined with `instrument_scope: Some(...)` must fail validation.
+        let mut conflicting =
+            fallback_terminal_report(&base, 1, NukeTaskState::Canceling, String::new());
+        conflicting.scope = NukeScope::All;
+        conflicting.instrument_scope = Some("BTC-USD-PERP.HYPERLIQUID".into());
+        let conflicting_task = PersistedNukeTask {
+            report_json: Some(serde_json::to_string(&conflicting).unwrap()),
+            ..base.clone()
+        };
+        assert!(try_report_from_persisted(&conflicting_task, "HYPERLIQUID-001").is_err());
+
+        // Empty or unparseable instrument in `NukeScope::Instrument` must fail validation.
+        let mut empty_inst =
+            fallback_terminal_report(&base, 1, NukeTaskState::Canceling, String::new());
+        empty_inst.scope = NukeScope::Instrument {
+            instrument: String::new(),
+        };
+        empty_inst.instrument_scope = Some(String::new());
+        let empty_task = PersistedNukeTask {
+            report_json: Some(serde_json::to_string(&empty_inst).unwrap()),
+            ..base
+        };
+        assert!(try_report_from_persisted(&empty_task, "HYPERLIQUID-001").is_err());
     }
 
     #[test]
-    fn is_velo_attributed_position_rejects_mixed_external_fills_and_excess_recovery_qty() {
+    fn is_velo_attributed_position_requires_continuous_non_reconciliation_velo_fills() {
         use nautilus_common::cache::Cache;
         use nautilus_model::{
             enums::{LiquiditySide, OrderType, TimeInForce},
@@ -2677,8 +2826,27 @@ mod tests {
             )
         };
 
-        // 1. Fresh nuke (`None`): Velo opening fill + external fill in `pos.events` MUST fail!
         let mut cache = Cache::default();
+
+        // 1. Pure continuous in-process Velo fills -> attributed.
+        let mut pure_velo = Position::new(&inst, make_fill("VELO-MKT-1", "1", "0.0040"));
+        assert!(is_velo_attributed_position(
+            &pure_velo,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+        ));
+
+        // 2. Empty `pos.events` -> unattributed.
+        pure_velo.events.clear();
+        assert!(!is_velo_attributed_position(
+            &pure_velo,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+        ));
+
+        // 3. Velo opening fill + external fill in `pos.events` -> unattributed.
         let mut mixed_pos = Position::new(&inst, make_fill("VELO-MKT-1", "1", "0.0040"));
         mixed_pos.apply(&make_fill("777999", "2", "0.0050"));
         assert!(!is_velo_attributed_position(
@@ -2686,22 +2854,9 @@ mod tests {
             &cache,
             &HashSet::new(),
             &HashSet::new(),
-            None
         ));
 
-        // Even during crash recovery with persisted qty >= total, a non-RECONCILIATION external
-        // fill in `pos.events` MUST still fail attribution!
-        let persisted_large = BTreeMap::from([(inst_id.to_string(), Decimal::new(50, 3))]);
-        assert!(!is_velo_attributed_position(
-            &mixed_pos,
-            &cache,
-            &HashSet::new(),
-            &HashSet::new(),
-            Some(&persisted_large)
-        ));
-
-        // 2. Crash recovery (`Some`): synthetic `RECONCILIATION` fill passes ONLY when sign matches
-        //    AND `current_qty.abs() <= persisted_qty.abs()`.
+        // 4. Synthetic `RECONCILIATION` fill -> ALWAYS unattributed (no size-cap bypass!).
         let recon_cid = ClientOrderId::from("recon-synth-1");
         let recon_order = OrderAny::Market(MarketOrder::new(
             TraderId::from("TRADER-1"),
@@ -2709,7 +2864,7 @@ mod tests {
             inst_id,
             recon_cid,
             OrderSide::Buy,
-            Quantity::from("0.0040"),
+            Quantity::from("0.0030"),
             TimeInForce::Gtc,
             UUID4::new(),
             0.into(),
@@ -2726,41 +2881,107 @@ mod tests {
         ));
         cache.add_order(recon_order, None, None, false).unwrap();
 
-        let recon_pos_ok = Position::new(&inst, make_fill("recon-synth-1", "10", "0.0040"));
-        let persisted_exact = BTreeMap::from([(inst_id.to_string(), Decimal::new(4, 3))]);
-        let persisted_smaller = BTreeMap::from([(inst_id.to_string(), Decimal::new(2, 3))]);
-        let persisted_short = BTreeMap::from([(inst_id.to_string(), Decimal::new(-4, 3))]);
+        let recon_pos = Position::new(&inst, make_fill("recon-synth-1", "10", "0.0030"));
+        assert!(!is_velo_attributed_position(
+            &recon_pos,
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+        ));
 
-        // Fresh nuke (`None`) rejects RECONCILIATION fill; recovery with exact persisted qty passes.
+        // Even if a RECONCILIATION-tagged order carried a VELO- prefix, tag check rejects it.
+        let recon_velo_cid = ClientOrderId::from("VELO-RECON-1");
+        let recon_velo_order = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-1"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            recon_velo_cid,
+            OrderSide::Buy,
+            Quantity::from("0.0030"),
+            TimeInForce::Gtc,
+            UUID4::new(),
+            0.into(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![Ustr::from("RECONCILIATION")]),
+        ));
+        cache
+            .add_order(recon_velo_order, None, None, false)
+            .unwrap();
+        let recon_velo_pos = Position::new(&inst, make_fill("VELO-RECON-1", "11", "0.0030"));
         assert!(!is_velo_attributed_position(
-            &recon_pos_ok,
+            &recon_velo_pos,
             &cache,
             &HashSet::new(),
             &HashSet::new(),
-            None
         ));
-        assert!(is_velo_attributed_position(
-            &recon_pos_ok,
-            &cache,
-            &HashSet::new(),
-            &HashSet::new(),
-            Some(&persisted_exact)
-        ));
-        // Larger current qty than persisted qty -> rejected.
-        assert!(!is_velo_attributed_position(
-            &recon_pos_ok,
-            &cache,
-            &HashSet::new(),
-            &HashSet::new(),
-            Some(&persisted_smaller)
-        ));
-        // Opposite sign -> rejected.
-        assert!(!is_velo_attributed_position(
-            &recon_pos_ok,
-            &cache,
-            &HashSet::new(),
-            &HashSet::new(),
-            Some(&persisted_short)
-        ));
+    }
+
+    #[test]
+    fn reduce_latest_twap_states_selects_latest_and_breaks_ties_conservatively() {
+        use nautilus_core::UnixNanos;
+        use nautilus_model::types::Quantity;
+
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mk =
+            |twap_id: Option<u64>, status: VenueTwapStatus, ts_event: u64| VenueTwapHistoryEntry {
+                twap_id,
+                instrument_id: btc,
+                side: OrderSide::Buy,
+                quantity: Quantity::from("0.0500"),
+                executed_qty: Quantity::from("0.0100"),
+                executed_notional: Decimal::from(500),
+                minutes: 10,
+                reduce_only: false,
+                randomize: false,
+                status,
+                ts_created: UnixNanos::from(1_000),
+                ts_event: UnixNanos::from(ts_event),
+            };
+
+        // Both [older Activated, newer Finished] and [newer Finished, older Activated] -> Finished.
+        let older_first = reduce_latest_twap_states(vec![
+            mk(Some(101), VenueTwapStatus::Activated, 1_000),
+            mk(Some(101), VenueTwapStatus::Finished, 2_000),
+        ]);
+        assert_eq!(older_first.len(), 1);
+        assert_eq!(older_first[0].status, VenueTwapStatus::Finished);
+
+        let newer_first = reduce_latest_twap_states(vec![
+            mk(Some(101), VenueTwapStatus::Finished, 2_000),
+            mk(Some(101), VenueTwapStatus::Activated, 1_000),
+        ]);
+        assert_eq!(newer_first.len(), 1);
+        assert_eq!(newer_first[0].status, VenueTwapStatus::Finished);
+
+        // Equal timestamps: conservative tie-break keeps non-terminal over terminal in both orders!
+        let tie_a = reduce_latest_twap_states(vec![
+            mk(Some(202), VenueTwapStatus::Finished, 5_000),
+            mk(Some(202), VenueTwapStatus::WaitingForTrigger, 5_000),
+        ]);
+        assert_eq!(tie_a[0].status, VenueTwapStatus::WaitingForTrigger);
+
+        let tie_b = reduce_latest_twap_states(vec![
+            mk(Some(202), VenueTwapStatus::WaitingForTrigger, 5_000),
+            mk(Some(202), VenueTwapStatus::Finished, 5_000),
+        ]);
+        assert_eq!(tie_b[0].status, VenueTwapStatus::WaitingForTrigger);
+
+        // Rows with `twap_id: None`: terminal dropped, non-terminal/unknown preserved fail-closed!
+        let no_id = reduce_latest_twap_states(vec![
+            mk(None, VenueTwapStatus::Finished, 1_000),
+            mk(None, VenueTwapStatus::WaitingForTrigger, 2_000),
+            mk(None, VenueTwapStatus::Unknown, 3_000),
+        ]);
+        assert_eq!(no_id.len(), 2);
+        assert_eq!(no_id[0].status, VenueTwapStatus::WaitingForTrigger);
+        assert_eq!(no_id[1].status, VenueTwapStatus::Unknown);
     }
 }

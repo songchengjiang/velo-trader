@@ -3554,7 +3554,9 @@ impl LiveNodeContext {
             }
             if matches!(
                 row.status,
-                velo_venues::VenueTwapStatus::Activated | velo_venues::VenueTwapStatus::Unknown
+                velo_venues::VenueTwapStatus::Activated
+                    | velo_venues::VenueTwapStatus::WaitingForTrigger
+                    | velo_venues::VenueTwapStatus::Unknown
             ) {
                 let ref_px = self
                     .resolve_twap_startup_ref_px(row.instrument_id, Some(row))

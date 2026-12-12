@@ -38,7 +38,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::{
     data_dir::intent_db_path_in,
     dsl::compile as parse_command,
-    protocol::{Environment, ExchangeResult, NukeReport, NukeTaskState},
+    protocol::{Environment, ExchangeResult, NukeReport, NukeScope, NukeTaskState},
 };
 use velo_engine::{PersistedNukeTask, VeloIntentDatabase};
 use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
@@ -1573,7 +1573,13 @@ fn scenario_3_real_subprocess_crash_restart_continuation() {
         run_velo_cli(
             &data_dir_nuke,
             &ns_nuke,
-            &["--environment", "testnet", "nuke", "--all"],
+            &[
+                "--environment",
+                "testnet",
+                "nuke",
+                "--all",
+                "--force-close-all",
+            ],
         )
     });
 
@@ -2083,12 +2089,15 @@ fn regression_2_scoped_crash_recovery_and_scoped_pending_intents() {
                 task_id: "nuke-scoped-btc-1".into(),
                 account_id: ctx.account_id.to_string(),
                 state: NukeTaskState::Canceling,
-                force_close_all: false,
+                force_close_all: true,
                 latched: true,
                 owner_epoch: ctx.owner_epoch(),
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_000_010,
                 verified_at_ms: None,
+                scope: NukeScope::Instrument {
+                    instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                },
                 instrument_scope: Some("BTC-USD-PERP.HYPERLIQUID".into()),
                 attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
                 attributed_positions: BTreeMap::from([(
@@ -2108,7 +2117,7 @@ fn regression_2_scoped_crash_recovery_and_scoped_pending_intents() {
                 task_id: crashed_report.task_id.clone(),
                 account_id: crashed_report.account_id.clone(),
                 state: crashed_report.state,
-                force_close_all: false,
+                force_close_all: true,
                 created_at_ms: crashed_report.created_at_ms,
                 updated_at_ms: crashed_report.updated_at_ms,
                 report_json: Some(serde_json::to_string(&crashed_report).unwrap()),
@@ -2174,6 +2183,9 @@ fn regression_2_scoped_crash_recovery_and_scoped_pending_intents() {
                 created_at_ms: bad_ts,
                 updated_at_ms: bad_ts + 10,
                 verified_at_ms: None,
+                scope: NukeScope::Instrument {
+                    instrument: "corrupt-unparseable-instrument".into(),
+                },
                 instrument_scope: Some("corrupt-unparseable-instrument".into()),
                 attributed_instruments: Vec::new(),
                 attributed_positions: BTreeMap::new(),
@@ -2908,6 +2920,7 @@ fn regression_8_conservative_mixed_fill_attribution_fresh_and_crash_recovery() {
                     created_at_ms: 1_800_000_000_000,
                     updated_at_ms: 1_800_000_000_010,
                     verified_at_ms: None,
+                    scope: NukeScope::All,
                     instrument_scope: None,
                     attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
                     attributed_positions: BTreeMap::from([(
@@ -2970,4 +2983,675 @@ fn regression_8_conservative_mixed_fill_attribution_fresh_and_crash_recovery() {
             );
         });
     }
+}
+
+/// Regression 9 [R2 P1 #1]: Stripping `instrument_scope` OR the mandatory `scope` discriminator
+/// from a persisted BTC-scoped `nuke_tasks` row (even with `force_close_all = 1`) MUST halt
+/// fail-closed in `HaltedForManualReview` BEFORE dispatching any cancel or reduce-only orders,
+/// leaving unrelated ETH positions and orders completely untouched.
+#[test]
+fn regression_9_missing_or_stripped_scope_discriminator_halts_before_dispatch() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg9.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    // Session 1: Open ETH 0.050 + resting ETH limit order 0.020, persist a valid BTC-scoped
+    // `force_close_all = true` in-progress task, then strip `instrument_scope` directly in SQLite.
+    let db_path_s1 = db_path.clone();
+    run_with_mock_venue(
+        Arc::clone(&state),
+        db_path.clone(),
+        |ctx, state| async move {
+            ctx.execute_manual_command(&parse_command("buy 0.050").unwrap(), Some("ETH"))
+                .await
+                .expect("open ETH");
+            ctx.execute_manual_command(
+                &parse_command("limit buy 0.020 at 2800").unwrap(),
+                Some("ETH"),
+            )
+            .await
+            .expect("limit ETH");
+            assert_eq!(state.coin_szi("ETH"), Decimal::new(50, 3));
+            assert_eq!(state.open_order_count(), 1);
+
+            let btc_report = NukeReport {
+                task_id: "nuke-strip-inst-scope-1".into(),
+                account_id: ctx.account_id.to_string(),
+                state: NukeTaskState::Canceling,
+                force_close_all: true,
+                latched: true,
+                owner_epoch: ctx.owner_epoch(),
+                created_at_ms: 1_900_000_000_000,
+                updated_at_ms: 1_900_000_000_010,
+                verified_at_ms: None,
+                scope: NukeScope::Instrument {
+                    instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                },
+                instrument_scope: Some("BTC-USD-PERP.HYPERLIQUID".into()),
+                attributed_instruments: Vec::new(),
+                attributed_positions: BTreeMap::new(),
+                frozen_participants: Vec::new(),
+                canceled_orders: Vec::new(),
+                reconciled_fills: Vec::new(),
+                close_attempts: Vec::new(),
+                external_orders_untouched: Vec::new(),
+                residual_positions: Vec::new(),
+                pending_intents: Vec::new(),
+                failure_reasons: Vec::new(),
+            };
+            let db = ctx.intent_db.as_ref().expect("intent db");
+            db.upsert_nuke_task(&PersistedNukeTask {
+                task_id: btc_report.task_id.clone(),
+                account_id: btc_report.account_id.clone(),
+                state: btc_report.state,
+                force_close_all: true,
+                created_at_ms: btc_report.created_at_ms,
+                updated_at_ms: btc_report.updated_at_ms,
+                report_json: Some(serde_json::to_string(&btc_report).unwrap()),
+            })
+            .expect("persist btc task");
+            db.flush_writes().unwrap();
+
+            // Strip `instrument_scope` from `report_json` directly in SQLite.
+            let mut stripped = serde_json::to_value(&btc_report).unwrap();
+            stripped.as_object_mut().unwrap().remove("instrument_scope");
+            let conn = Connection::open_with_flags(
+                &db_path_s1,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE nuke_tasks SET report_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&stripped).unwrap(),
+                    btc_report.task_id
+                ],
+            )
+            .unwrap();
+        },
+    );
+
+    // Session 2: Stripped `instrument_scope` MUST halt in `HaltedForManualReview` with ZERO venue
+    // actions dispatched, leaving ETH untouched! Then write a newer row with `scope` removed.
+    let actions_before_s2 = state.actions().len();
+    let db_path_s2 = db_path.clone();
+    run_with_mock_venue(
+        Arc::clone(&state),
+        db_path.clone(),
+        |ctx, state| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(summary) = ctx.recovery_status().nuke_task
+                    && summary.task_id == "nuke-strip-inst-scope-1"
+                    && summary.state == NukeTaskState::HaltedForManualReview
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ctx.risk_gate.settings().paused);
+            assert_eq!(
+                state.actions().len(),
+                actions_before_s2,
+                "stripped instrument_scope must halt before any cancel/close dispatch"
+            );
+            assert_eq!(state.coin_szi("ETH"), Decimal::new(50, 3));
+            assert_eq!(state.open_order_count(), 1);
+
+            // Persist a newer BTC-scoped forced nuke row and strip `scope` discriminator.
+            let db = ctx.intent_db.as_ref().expect("intent db");
+            let latest = db.load_latest_nuke_task().unwrap().unwrap();
+            let ts = latest.updated_at_ms + 1_000;
+            let btc_report_2 = NukeReport {
+                task_id: "nuke-strip-scope-enum-2".into(),
+                account_id: ctx.account_id.to_string(),
+                state: NukeTaskState::Reducing,
+                force_close_all: true,
+                latched: true,
+                owner_epoch: ctx.owner_epoch(),
+                created_at_ms: ts,
+                updated_at_ms: ts + 10,
+                verified_at_ms: None,
+                scope: NukeScope::Instrument {
+                    instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+                },
+                instrument_scope: Some("BTC-USD-PERP.HYPERLIQUID".into()),
+                attributed_instruments: Vec::new(),
+                attributed_positions: BTreeMap::new(),
+                frozen_participants: Vec::new(),
+                canceled_orders: Vec::new(),
+                reconciled_fills: Vec::new(),
+                close_attempts: Vec::new(),
+                external_orders_untouched: Vec::new(),
+                residual_positions: Vec::new(),
+                pending_intents: Vec::new(),
+                failure_reasons: Vec::new(),
+            };
+            let mut stripped_both = serde_json::to_value(&btc_report_2).unwrap();
+            stripped_both.as_object_mut().unwrap().remove("scope");
+            stripped_both
+                .as_object_mut()
+                .unwrap()
+                .remove("instrument_scope");
+            db.upsert_nuke_task(&PersistedNukeTask {
+                task_id: btc_report_2.task_id.clone(),
+                account_id: btc_report_2.account_id.clone(),
+                state: btc_report_2.state,
+                force_close_all: true,
+                created_at_ms: btc_report_2.created_at_ms,
+                updated_at_ms: btc_report_2.updated_at_ms,
+                report_json: Some(serde_json::to_string(&stripped_both).unwrap()),
+            })
+            .expect("persist scope-stripped task");
+            db.flush_writes().unwrap();
+            let _ = db_path_s2;
+        },
+    );
+
+    // Session 3: Missing `scope` discriminator MUST also halt in `HaltedForManualReview` with ZERO
+    // venue actions dispatched, leaving ETH position and ETH resting order untouched!
+    let actions_before_s3 = state.actions().len();
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(summary) = ctx.recovery_status().nuke_task
+                && summary.task_id == "nuke-strip-scope-enum-2"
+                && summary.state == NukeTaskState::HaltedForManualReview
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ctx.risk_gate.settings().paused);
+        assert_eq!(
+            state.actions().len(),
+            actions_before_s3,
+            "missing scope discriminator must halt before any cancel/close dispatch"
+        );
+        assert_eq!(state.coin_szi("ETH"), Decimal::new(50, 3));
+        assert_eq!(state.open_order_count(), 1);
+    });
+}
+
+/// Regression 10 [R2 P1 #2]: Exact Reviewer repro — Velo opens 0.004 BTC long -> `velod` restarts
+/// -> while down, external trader flattens 0.004 BTC and opens external 0.003 BTC long ->
+/// conservative crash recovery AND conservative `nuke --all` MUST halt fail-closed
+/// (`HaltedForManualReview`) and NOT submit a reduce-only close for the external 0.003 BTC long,
+/// while an ordinary continuous in-process Velo position still closes cleanly in conservative mode.
+#[test]
+fn regression_10_restart_external_flatten_reopen_halts_conservative_nuke() {
+    // Part A: Post-restart flatten (0.004 -> 0) + external reopen (0 -> 0.003) halts fail-closed.
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("reg10a.sqlite3");
+        let state = MockVenueState::new(Decimal::ZERO);
+
+        // Session 1: Velo opens 0.004 BTC long and persists an in-progress conservative nuke with
+        // `attributed_positions = { BTC: 0.004 }`.
+        run_with_mock_venue(
+            Arc::clone(&state),
+            db_path.clone(),
+            |ctx, state| async move {
+                ctx.execute_manual_command(&parse_command("buy 0.004").unwrap(), Some("BTC"))
+                    .await
+                    .expect("open 0.004 BTC Velo position");
+                wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+                assert_eq!(state.coin_szi("BTC"), Decimal::new(4, 3));
+
+                ctx.risk_gate
+                    .set_paused(true, Some(&ctx.risk_engine))
+                    .expect("persist pause");
+                let crashed_report = NukeReport {
+                    task_id: "nuke-restart-reopen-1".into(),
+                    account_id: ctx.account_id.to_string(),
+                    state: NukeTaskState::Canceling,
+                    force_close_all: false,
+                    latched: true,
+                    owner_epoch: ctx.owner_epoch(),
+                    created_at_ms: 1_900_000_000_000,
+                    updated_at_ms: 1_900_000_000_010,
+                    verified_at_ms: None,
+                    scope: NukeScope::All,
+                    instrument_scope: None,
+                    attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
+                    attributed_positions: BTreeMap::from([(
+                        "BTC-USD-PERP.HYPERLIQUID".into(),
+                        Decimal::new(4, 3),
+                    )]),
+                    frozen_participants: Vec::new(),
+                    canceled_orders: Vec::new(),
+                    reconciled_fills: Vec::new(),
+                    close_attempts: Vec::new(),
+                    external_orders_untouched: Vec::new(),
+                    residual_positions: Vec::new(),
+                    pending_intents: Vec::new(),
+                    failure_reasons: Vec::new(),
+                };
+                let db = ctx.intent_db.as_ref().expect("intent db");
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: crashed_report.task_id.clone(),
+                    account_id: crashed_report.account_id.clone(),
+                    state: crashed_report.state,
+                    force_close_all: false,
+                    created_at_ms: crashed_report.created_at_ms,
+                    updated_at_ms: crashed_report.updated_at_ms,
+                    report_json: Some(serde_json::to_string(&crashed_report).unwrap()),
+                })
+                .expect("persist crashed conservative nuke");
+                db.flush_writes().unwrap();
+            },
+        );
+
+        // While velod is down, external trader flattens Velo's 0.004 BTC long and opens an
+        // external 0.003 BTC long (smaller same-side qty than pre-crash 0.004!).
+        state.set_coin_szi("BTC", Decimal::ZERO);
+        state.set_coin_szi("BTC", Decimal::new(3, 3));
+        let actions_before_restart = state.actions().len();
+
+        // Session 2: Crash recovery MUST halt fail-closed with ZERO reduce-only close orders!
+        run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(summary) = ctx.recovery_status().nuke_task
+                    && summary.task_id == "nuke-restart-reopen-1"
+                    && summary.state == NukeTaskState::HaltedForManualReview
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for conservative crash recovery halt; status={:?}",
+                    ctx.recovery_status().nuke_task
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ctx.risk_gate.settings().paused);
+            assert_eq!(state.coin_szi("BTC"), Decimal::new(3, 3));
+            assert_eq!(
+                state.actions().len(),
+                actions_before_restart,
+                "conservative crash recovery must NOT close external 0.003 BTC long"
+            );
+
+            // A fresh conservative `nuke --all` after restart MUST ALSO halt fail-closed without
+            // closing the post-restart external 0.003 BTC long!
+            let fresh = ctx
+                .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+                .await
+                .expect("fresh conservative nuke after restart");
+            let Some(ExchangeResult::Nuke(fresh_report)) = fresh.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert_eq!(fresh_report.state, NukeTaskState::HaltedForManualReview);
+            assert!(fresh_report.close_attempts.is_empty());
+            assert_eq!(state.coin_szi("BTC"), Decimal::new(3, 3));
+            assert_eq!(state.actions().len(), actions_before_restart);
+        });
+    }
+
+    // Part B: Continuous in-process Velo-opened 0.004 BTC long (no restart gap) still closes
+    // cleanly to `CompletedLatched` in conservative mode.
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("reg10b.sqlite3");
+        let state = MockVenueState::new(Decimal::ZERO);
+
+        run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+            ctx.execute_manual_command(&parse_command("buy 0.004").unwrap(), Some("BTC"))
+                .await
+                .expect("open 0.004 BTC in-process");
+            wait_for_position_qty(&ctx, Decimal::new(4, 3)).await;
+
+            let res = ctx
+                .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+                .await
+                .expect("in-process conservative nuke");
+            let Some(ExchangeResult::Nuke(report)) = res.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+            assert_eq!(report.close_attempts.len(), 1);
+            assert_eq!(state.coin_szi("BTC"), Decimal::ZERO);
+        });
+    }
+}
+
+/// Regression 11 [R2 P1 #3]: Trigger-waiting (`waitingForTrigger`) and unrecognized (`Unknown`)
+/// native TWAPs MUST NEVER survive verified `CompletedLatched`:
+/// - External `waitingForTrigger` halts conservative mode; Velo-owned `waitingForTrigger` is
+///   canceled; stubborn `waitingForTrigger` prevents `CompletedLatched` even in `--force-close-all`
+///   until confirmed terminal (`terminated`).
+/// - Unrecognized (`Unknown`) TWAP status fails closed (`HaltedForManualReview`) in BOTH
+///   conservative and `--force-close-all` modes.
+#[test]
+fn regression_11_waiting_for_trigger_and_unknown_twap_statuses_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg11.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        let waiting_row = |twap_id: u64, status: &str| {
+            json!({
+                "state": {
+                    "coin": "BTC",
+                    "user": TEST_ACCOUNT_ADDR,
+                    "side": "B",
+                    "sz": "0.05",
+                    "executedSz": "0.0",
+                    "executedNtl": "0.0",
+                    "minutes": 15,
+                    "reduceOnly": false,
+                    "randomize": false,
+                    "timestamp": 1_700_000_000_000u64
+                },
+                "status": {
+                    "status": status
+                },
+                "time": 1_700_000_000_000u64,
+                "twapId": twap_id
+            })
+        };
+
+        // 11A: External `waitingForTrigger` TWAP in conservative mode -> HaltedForManualReview!
+        state
+            .active_twaps
+            .lock()
+            .unwrap()
+            .push(waiting_row(51_001, "waitingForTrigger"));
+        let cons_ext = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with external waitingForTrigger TWAP");
+        let Some(ExchangeResult::Nuke(cons_ext_report)) = cons_ext.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            cons_ext_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "external waitingForTrigger TWAP must halt conservative nuke: {cons_ext_report:?}"
+        );
+        assert!(cons_ext_report.verified_at_ms.is_none());
+        assert!(
+            cons_ext_report
+                .external_orders_untouched
+                .iter()
+                .any(|o| o.venue_order_id.as_deref() == Some("twap:51001")),
+            "expected untouched external waitingForTrigger TWAP: {:?}",
+            cons_ext_report.external_orders_untouched
+        );
+
+        // 11B: Force mode while venue keeps `waitingForTrigger` stubbornly queued ->
+        // MUST NOT reach CompletedLatched!
+        state
+            .keep_twap_activated_on_cancel
+            .store(true, Ordering::SeqCst);
+        let force_stubborn = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force nuke with stubborn waitingForTrigger TWAP");
+        let Some(ExchangeResult::Nuke(stubborn_report)) = force_stubborn.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            stubborn_report.state,
+            NukeTaskState::HaltedForManualReview,
+            "remaining waitingForTrigger TWAP must prevent CompletedLatched: {stubborn_report:?}"
+        );
+        assert!(stubborn_report.verified_at_ms.is_none());
+        assert!(
+            stubborn_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("51001")),
+            "expected failure reason referencing TWAP 51001: {:?}",
+            stubborn_report.failure_reasons
+        );
+
+        // Once cancel transitions `waitingForTrigger` -> `terminated`, force mode reaches
+        // `CompletedLatched`!
+        state
+            .keep_twap_activated_on_cancel
+            .store(false, Ordering::SeqCst);
+        let force_ok = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force nuke canceling waitingForTrigger TWAP");
+        let Some(ExchangeResult::Nuke(force_ok_report)) = force_ok.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            force_ok_report.state,
+            NukeTaskState::CompletedLatched,
+            "{force_ok_report:?}"
+        );
+        assert!(force_ok_report.verified_at_ms.is_some());
+
+        // 11C: Velo-owned `waitingForTrigger` TWAP in conservative mode -> canceled and reaches
+        // `CompletedLatched`!
+        {
+            let db = ctx.intent_db.as_ref().expect("intent db");
+            let seq = db
+                .record_native_attempt(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    "TWAP BUY 0.05 BTC",
+                )
+                .unwrap();
+            db.resolve_native_accepted(seq, "51003").unwrap();
+            db.flush_writes().unwrap();
+        }
+        state.active_twaps.lock().unwrap().clear();
+        state
+            .active_twaps
+            .lock()
+            .unwrap()
+            .push(waiting_row(51_003, "waitingForTrigger"));
+        let cons_velo = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke canceling Velo-owned waitingForTrigger TWAP");
+        let Some(ExchangeResult::Nuke(cons_velo_report)) = cons_velo.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(
+            cons_velo_report.state,
+            NukeTaskState::CompletedLatched,
+            "Velo-owned waitingForTrigger TWAP should cancel cleanly in conservative mode: {cons_velo_report:?}"
+        );
+
+        // 11D: Unrecognized (`Unknown`, e.g. `"paused"`) TWAP status -> fails closed
+        // (`HaltedForManualReview`) in BOTH conservative and `--force-close-all` modes!
+        state.active_twaps.lock().unwrap().clear();
+        state
+            .active_twaps
+            .lock()
+            .unwrap()
+            .push(waiting_row(51_002, "paused"));
+
+        let cons_unk = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect("conservative nuke with unknown TWAP status");
+        let Some(ExchangeResult::Nuke(cons_unk_report)) = cons_unk.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(cons_unk_report.state, NukeTaskState::HaltedForManualReview);
+        assert!(cons_unk_report.verified_at_ms.is_none());
+
+        let force_unk = ctx
+            .execute_manual_command(
+                &parse_command("nuke --all --force-close-all").unwrap(),
+                None,
+            )
+            .await
+            .expect("force nuke with unknown TWAP status");
+        let Some(ExchangeResult::Nuke(force_unk_report)) = force_unk.exchange else {
+            panic!("expected Nuke report");
+        };
+        assert_eq!(force_unk_report.state, NukeTaskState::HaltedForManualReview);
+        assert!(force_unk_report.verified_at_ms.is_none());
+        assert!(
+            force_unk_report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("51002")),
+            "expected unknown TWAP failure reason: {:?}",
+            force_unk_report.failure_reasons
+        );
+    });
+}
+
+/// Regression 12 [R2 P2 #4]: Latest-state-per-`twap_id` reduction — when TWAP history contains
+/// BOTH an older `Activated` row and a newer `Finished` row for the same `twap_id` (in either
+/// order), conservative mode does NOT falsely halt, force mode does NOT send a `twapCancel`, and
+/// both reach `CompletedLatched`.
+#[test]
+fn regression_12_twap_history_selects_latest_state_per_twap_id() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg12.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, state| async move {
+        let older_activated = json!({
+            "state": {
+                "coin": "BTC",
+                "user": TEST_ACCOUNT_ADDR,
+                "side": "B",
+                "sz": "0.05",
+                "executedSz": "0.01",
+                "executedNtl": "500.0",
+                "minutes": 10,
+                "reduceOnly": false,
+                "randomize": false,
+                "timestamp": 1_700_000_000_000u64
+            },
+            "status": { "status": "activated" },
+            "time": 1_700_000_000_000u64,
+            "twapId": 61_001u64
+        });
+        let newer_finished = json!({
+            "state": {
+                "coin": "BTC",
+                "user": TEST_ACCOUNT_ADDR,
+                "side": "B",
+                "sz": "0.05",
+                "executedSz": "0.05",
+                "executedNtl": "2500.0",
+                "minutes": 10,
+                "reduceOnly": false,
+                "randomize": false,
+                "timestamp": 1_700_000_000_000u64
+            },
+            "status": { "status": "finished" },
+            "time": 1_700_000_060_000u64,
+            "twapId": 61_001u64
+        });
+
+        for ordering in [
+            vec![older_activated.clone(), newer_finished.clone()],
+            vec![newer_finished, older_activated],
+        ] {
+            *state.active_twaps.lock().unwrap() = ordering;
+            let actions_before = state.actions().len();
+
+            let cons = ctx
+                .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+                .await
+                .expect("conservative nuke with finished TWAP history");
+            let Some(ExchangeResult::Nuke(cons_report)) = cons.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert_eq!(
+                cons_report.state,
+                NukeTaskState::CompletedLatched,
+                "older Activated row must not cause false conservative halt: {cons_report:?}"
+            );
+            assert!(cons_report.external_orders_untouched.is_empty());
+
+            let force = ctx
+                .execute_manual_command(
+                    &parse_command("nuke --all --force-close-all").unwrap(),
+                    None,
+                )
+                .await
+                .expect("force nuke with finished TWAP history");
+            let Some(ExchangeResult::Nuke(force_report)) = force.exchange else {
+                panic!("expected Nuke report");
+            };
+            assert_eq!(
+                force_report.state,
+                NukeTaskState::CompletedLatched,
+                "{force_report:?}"
+            );
+            for act in &state.actions()[actions_before..] {
+                assert_ne!(
+                    act.get("type").and_then(Value::as_str),
+                    Some("twapCancel"),
+                    "already-finished TWAP must NOT receive a twapCancel: {act:?}"
+                );
+            }
+        }
+    });
+}
+
+/// Regression 13 [R2 P2 #5]: `CompletedLatched` MUST NOT be published to the in-memory status
+/// cache (`query status`) if the durable terminal SQLite `upsert_nuke_task` write is rejected.
+#[test]
+fn regression_13_rejected_terminal_sqlite_write_never_publishes_completed_latched() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg13.sqlite3");
+    let state = MockVenueState::new(Decimal::ZERO);
+
+    let db_path_inner = db_path.clone();
+    run_with_mock_venue(Arc::clone(&state), db_path, |ctx, _state| async move {
+        // Install a SQLite trigger that rejects ONLY the terminal `completed_latched` write,
+        // allowing every preceding phase (including `verifying`) to commit durably.
+        {
+            let conn = Connection::open_with_flags(
+                &db_path_inner,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .expect("open SQLite");
+            conn.execute_batch(
+                "CREATE TRIGGER reject_completed_latched
+                 BEFORE UPDATE ON nuke_tasks
+                 WHEN NEW.state = 'completed_latched'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated terminal nuke_tasks write rejection');
+                 END;",
+            )
+            .expect("install rejection trigger");
+        }
+
+        let err = ctx
+            .execute_manual_command(&parse_command("nuke --all").unwrap(), None)
+            .await
+            .expect_err("terminal SQLite write rejection must surface as CommandError");
+        assert_eq!(err.code, "nuke_persist_failed", "{err:?}");
+
+        // In-memory `query status` cache MUST NOT report `CompletedLatched` while SQLite is at
+        // `Verifying`!
+        let status_task = ctx
+            .recovery_status()
+            .nuke_task
+            .expect("nuke_task summary present");
+        assert_ne!(
+            status_task.state,
+            NukeTaskState::CompletedLatched,
+            "query status must never claim CompletedLatched after rejected SQLite write: {status_task:?}"
+        );
+        assert_eq!(status_task.state, NukeTaskState::Verifying);
+
+        let db = ctx.intent_db.as_ref().expect("intent db");
+        let persisted = db.load_latest_nuke_task().unwrap().unwrap();
+        assert_eq!(persisted.state, NukeTaskState::Verifying);
+        assert!(ctx.risk_gate.settings().paused);
+    });
 }

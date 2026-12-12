@@ -567,6 +567,18 @@ pub struct NukeResidualPosition {
     pub unattributed: bool,
 }
 
+/// Explicit persisted execution scope for an emergency `nuke` task.
+///
+/// Stored unconditionally in `nuke_tasks.report_json` (without `#[serde(default)]`) so
+/// crash recovery never widens a corrupted or truncated single-instrument report to
+/// account-wide liquidation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NukeScope {
+    All,
+    Instrument { instrument: String },
+}
+
 /// Structured result returned by `nuke [--all] [--force-close-all]` and persisted in
 /// SQLite `nuke_tasks.report_json`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -581,6 +593,7 @@ pub struct NukeReport {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at_ms: Option<u64>,
+    pub scope: NukeScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1372,6 +1385,7 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_500,
             verified_at_ms: None,
+            scope: NukeScope::All,
             instrument_scope: None,
             attributed_instruments: vec!["BTC-USD-PERP.HYPERLIQUID".into()],
             attributed_positions: std::collections::BTreeMap::from([(
@@ -1422,10 +1436,35 @@ mod tests {
         let wire = serde_json::to_value(ExchangeResult::Nuke(report.clone())).unwrap();
         assert_eq!(wire["kind"], "nuke");
         assert_eq!(wire["data"]["state"], "halted_for_manual_review");
-        let ExchangeResult::Nuke(decoded) = serde_json::from_value(wire).unwrap() else {
+        assert_eq!(wire["data"]["scope"]["kind"], "all");
+        let ExchangeResult::Nuke(decoded) = serde_json::from_value(wire.clone()).unwrap() else {
             panic!("expected Nuke report");
         };
         assert_eq!(decoded, report);
+
+        // Missing mandatory `scope` field must fail deserialization (never defaulting to All).
+        let mut missing_scope = wire["data"].clone();
+        missing_scope.as_object_mut().unwrap().remove("scope");
+        assert!(
+            serde_json::from_value::<NukeReport>(missing_scope).is_err(),
+            "NukeReport missing `scope` must fail deserialization"
+        );
+
+        let scoped_report = NukeReport {
+            scope: NukeScope::Instrument {
+                instrument: "BTC-USD-PERP.HYPERLIQUID".into(),
+            },
+            instrument_scope: Some("BTC-USD-PERP.HYPERLIQUID".into()),
+            ..report.clone()
+        };
+        let scoped_wire = serde_json::to_value(&scoped_report).unwrap();
+        assert_eq!(scoped_wire["scope"]["kind"], "instrument");
+        assert_eq!(
+            scoped_wire["scope"]["instrument"],
+            "BTC-USD-PERP.HYPERLIQUID"
+        );
+        let decoded_scoped: NukeReport = serde_json::from_value(scoped_wire).unwrap();
+        assert_eq!(decoded_scoped, scoped_report);
 
         let status = ExchangeResult::RecoveryStatus(RecoveryStatus {
             nuke_task: Some(report.to_status_summary(true)),

@@ -11,13 +11,7 @@
 //! - `CryptoPerpetual.info["maxLeverage"]` population and enforcement.
 //! - `VenueRegistry`, `CredentialsStore`, and `HyperliquidDataGates`.
 
-use std::{
-    cell::RefCell,
-    collections::HashSet,
-    num::NonZeroU32,
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::RefCell, collections::HashSet, num::NonZeroU32, rc::Rc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
@@ -31,10 +25,7 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_hyperliquid::{
-    common::{
-        consts::HYPERLIQUID_VENUE,
-        enums::HyperliquidEnvironment,
-    },
+    common::{consts::HYPERLIQUID_VENUE, enums::HyperliquidEnvironment},
     config::HyperliquidExecutionClientConfig,
     execution::HyperliquidExecutionClient,
     http::{
@@ -57,13 +48,13 @@ use nautilus_model::{
     },
     events::{AccountState, OrderEventAny},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId,
-        Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId, Venue,
+        VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::{
-        LimitOrder, Order, OrderAny, OrderList, StopMarketOrder, TrailingStopMarketOrder,
-        MarketIfTouchedOrder,
+        LimitOrder, MarketIfTouchedOrder, Order, OrderAny, OrderList, StopMarketOrder,
+        TrailingStopMarketOrder,
     },
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
@@ -83,8 +74,7 @@ use velo_venues::{
     VenueRegistry, VenueTwapParams,
 };
 
-const TEST_PRIVATE_KEY: &str =
-    "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const TEST_ACCOUNT_ADDR: &str = "0x1111111111111111111111111111111111111111";
 
 fn btc_perp_meta() -> PerpMeta {
@@ -457,7 +447,10 @@ fn frontend_open_orders_recognizes_position_tpsl_and_filters_others() {
     .unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].oid, 1001);
-    assert_eq!(parsed[0].kind, nautilus_hyperliquid::velo::HyperliquidPositionProtectionKind::StopLoss);
+    assert_eq!(
+        parsed[0].kind,
+        nautilus_hyperliquid::velo::HyperliquidPositionProtectionKind::StopLoss
+    );
     assert!(parsed[0].is_position_tpsl);
     assert!(parsed[0].quantity.is_zero());
 }
@@ -564,7 +557,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
 
         let second = next_ws_post(&mut socket).await;
         assert_eq!(second["request"]["payload"]["action"]["type"], "order");
-        assert_eq!(second["request"]["payload"]["action"]["orders"][0]["r"], true);
+        assert_eq!(
+            second["request"]["payload"]["action"]["orders"][0]["r"],
+            true
+        );
         send_post_ok(
             &mut socket,
             &second["id"],
@@ -580,7 +576,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
 
     // 1. Recovering: standard opening order denied immediately.
     let order1 = make_limit_order("ORD-RECOVER-1", OrderSide::Buy, "0.010", "45000", false);
-    h.cache.borrow_mut().add_order(order1.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(order1.clone(), None, None, false)
+        .unwrap();
     h.client
         .submit_order(SubmitOrder::new(
             TraderId::from("TRADER-001"),
@@ -598,7 +597,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
         ))
         .unwrap();
     let ev = next_order_event(&mut h.exec_rx).await;
-    assert!(matches!(ev, OrderEventAny::Denied(_)), "expected Denied, got {ev:?}");
+    assert!(
+        matches!(ev, OrderEventAny::Denied(_)),
+        "expected Denied, got {ev:?}"
+    );
 
     // 2. Recovering: SubmitOrderList gates BEFORE per-order conversion (even with unconvertible unknown instrument).
     let bad_order = OrderAny::Limit(LimitOrder::new(
@@ -635,7 +637,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
         vec![bad_order.client_order_id()],
         UnixNanos::from(1),
     );
-    h.cache.borrow_mut().add_order(bad_order.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(bad_order.clone(), None, None, false)
+        .unwrap();
     h.cache.borrow_mut().add_order_list(list.clone()).unwrap();
     h.client
         .submit_order_list(SubmitOrderList::new(
@@ -688,7 +693,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
     h.gates.set_opening_paused(true);
 
     let open_ord = make_limit_order("ORD-HALT-OPEN", OrderSide::Buy, "0.010", "45000", false);
-    h.cache.borrow_mut().add_order(open_ord.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(open_ord.clone(), None, None, false)
+        .unwrap();
     h.client
         .submit_order(SubmitOrder::new(
             TraderId::from("TRADER-001"),
@@ -712,7 +720,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
     }
 
     let reduce_ord = make_limit_order("ORD-HALT-REDUCE", OrderSide::Sell, "0.010", "55000", true);
-    h.cache.borrow_mut().add_order(reduce_ord.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(reduce_ord.clone(), None, None, false)
+        .unwrap();
     h.client
         .submit_order(SubmitOrder::new(
             TraderId::from("TRADER-001"),
@@ -730,7 +741,10 @@ async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_b
         ))
         .unwrap();
     let ev = next_order_event(&mut h.exec_rx).await;
-    assert!(matches!(ev, OrderEventAny::Submitted(_)), "expected Submitted for reduce_only, got {ev:?}");
+    assert!(
+        matches!(ev, OrderEventAny::Submitted(_)),
+        "expected Submitted for reduce_only, got {ev:?}"
+    );
     timeout(Duration::from_secs(5), done_rx.recv())
         .await
         .expect("timed out waiting for reduce_only order on server");
@@ -791,7 +805,10 @@ async fn shared_action_window_enforces_limit_across_standard_orders_and_extensio
 
     // Slot 1: standard Nautilus LimitOrder.
     let ord = make_limit_order("ORD-SLOT-1", OrderSide::Buy, "0.010", "45000", false);
-    h.cache.borrow_mut().add_order(ord.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(ord.clone(), None, None, false)
+        .unwrap();
     h.client
         .submit_order(SubmitOrder::new(
             TraderId::from("TRADER-001"),
@@ -1004,8 +1021,14 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
         vec![sl.client_order_id(), tp.client_order_id()],
         UnixNanos::from(1),
     );
-    h.cache.borrow_mut().add_order(sl.clone(), None, None, false).unwrap();
-    h.cache.borrow_mut().add_order(tp.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(sl.clone(), None, None, false)
+        .unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(tp.clone(), None, None, false)
+        .unwrap();
     h.cache.borrow_mut().add_order_list(list.clone()).unwrap();
 
     let params: Params = serde_json::from_value(json!({ PARAMS_CLOSE_POSITION: true })).unwrap();
@@ -1024,8 +1047,14 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
             None,
         ))
         .unwrap();
-    assert!(matches!(next_order_event(&mut h.exec_rx).await, OrderEventAny::Submitted(_)));
-    assert!(matches!(next_order_event(&mut h.exec_rx).await, OrderEventAny::Submitted(_)));
+    assert!(matches!(
+        next_order_event(&mut h.exec_rx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    assert!(matches!(
+        next_order_event(&mut h.exec_rx).await,
+        OrderEventAny::Submitted(_)
+    ));
 
     // 2. Submit TrailingStopMarket order
     let tsm = OrderAny::TrailingStopMarket(
@@ -1061,7 +1090,10 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
         )
         .unwrap(),
     );
-    h.cache.borrow_mut().add_order(tsm.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(tsm.clone(), None, None, false)
+        .unwrap();
     let tsm_params: Params =
         serde_json::from_value(json!({ PARAMS_TRAILING_RETRACEMENT_PCT: "1.25" })).unwrap();
     h.client
@@ -1080,7 +1112,10 @@ async fn close_position_sends_zero_size_position_tpsl_and_trailing_stop_routes_n
             None,
         ))
         .unwrap();
-    assert!(matches!(next_order_event(&mut h.exec_rx).await, OrderEventAny::Submitted(_)));
+    assert!(matches!(
+        next_order_event(&mut h.exec_rx).await,
+        OrderEventAny::Submitted(_)
+    ));
     match next_order_event(&mut h.exec_rx).await {
         OrderEventAny::Accepted(acc) => {
             assert_eq!(acc.venue_order_id, VenueOrderId::from("9007199254740995"));
@@ -1178,7 +1213,10 @@ async fn timed_out_action_holds_shared_slot_until_ack_and_disconnect_denies_orde
     h.client.disconnect().await.unwrap();
     server.await.unwrap();
     let disc_ord = make_limit_order("ORD-DISC-1", OrderSide::Buy, "0.010", "45000", false);
-    h.cache.borrow_mut().add_order(disc_ord.clone(), None, None, false).unwrap();
+    h.cache
+        .borrow_mut()
+        .add_order(disc_ord.clone(), None, None, false)
+        .unwrap();
     h.client
         .submit_order(SubmitOrder::new(
             TraderId::from("TRADER-001"),
@@ -1205,4 +1243,235 @@ async fn timed_out_action_holds_shared_slot_until_ack_and_disconnect_denies_orde
         }
         other => panic!("expected Denied when disconnected, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn query_open_orders_multi_dex_bounded_concurrency_and_fail_closed() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use nautilus_model::{identifiers::Symbol, instruments::CryptoPerpetual};
+
+    let fail_dex_12 = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fail_dex_12_srv = Arc::clone(&fail_dex_12);
+    let in_flight_srv = Arc::clone(&in_flight);
+    let peak_srv = Arc::clone(&peak_in_flight);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let fail_flag = Arc::clone(&fail_dex_12_srv);
+            let cur_in_flight = Arc::clone(&in_flight_srv);
+            let peak = Arc::clone(&peak_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(0);
+                let body = &buf[end..buf.len().min(end + content_len)];
+                let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+                let resp_json = match parsed["type"].as_str().unwrap_or("") {
+                    "meta" => json!({
+                        "universe": [{ "name": "BTC", "szDecimals": 3, "maxLeverage": 50 }],
+                        "collateralToken": 0
+                    }),
+                    "allPerpMetas" => json!([{
+                        "universe": [{ "name": "BTC", "szDecimals": 3, "maxLeverage": 50 }],
+                        "collateralToken": 0
+                    }]),
+                    "spotMeta" => json!({"tokens": [], "universe": []}),
+                    "outcomeMeta" => json!({"outcomes": [], "questions": []}),
+                    "perpDexs" => json!([null]),
+                    "userAbstraction" => json!("default"),
+                    "clearinghouseState" => json!({
+                        "assetPositions": [],
+                        "crossMaintenanceMarginUsed": "0",
+                        "crossMarginSummary": {
+                            "accountValue": "10000",
+                            "totalMarginUsed": "0",
+                            "totalNtlPos": "0",
+                            "totalRawUsd": "10000"
+                        },
+                        "marginSummary": {
+                            "accountValue": "10000",
+                            "totalMarginUsed": "0",
+                            "totalNtlPos": "0",
+                            "totalRawUsd": "10000"
+                        },
+                        "time": 1700000000000_u64,
+                        "withdrawable": "10000"
+                    }),
+                    "spotClearinghouseState" => json!({"balances": []}),
+                    "frontendOpenOrders" => {
+                        let active = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(active, Ordering::SeqCst);
+                        // 25 DEXes * 450ms = 11.25s if run serially (exceeds 10s nuke deadline),
+                        // but finishes in ~1.8s under bounded concurrency (8).
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                        let dex = parsed.get("dex").and_then(Value::as_str);
+                        if dex == Some("dex12") && fail_flag.load(Ordering::SeqCst) {
+                            json!({ "error": "simulated dex12 outage" })
+                        } else if let Some(dex_name) = dex {
+                            let idx: u64 = dex_name.trim_start_matches("dex").parse().unwrap_or(99);
+                            json!([{
+                                "coin": format!("{dex_name}:ASSET"),
+                                "side": "B",
+                                "limitPx": "100.0",
+                                "sz": "1.0",
+                                "origSz": "1.0",
+                                "oid": 500_000 + idx,
+                                "cloid": null,
+                                "reduceOnly": false
+                            }])
+                        } else {
+                            json!([{
+                                "coin": "BTC",
+                                "side": "A",
+                                "limitPx": "55000.0",
+                                "sz": "0.010",
+                                "origSz": "0.010",
+                                "oid": 500_000_u64,
+                                "cloid": null,
+                                "reduceOnly": false
+                            }])
+                        }
+                    }
+                    _ => json!([]),
+                };
+                let body_str = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+    let http_url = format!("http://{addr}/info");
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", ws_listener.local_addr().unwrap());
+    let _ws_srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut socket = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                if let Ok(val) = serde_json::from_str::<Value>(&text)
+                    && val["method"] == "subscribe"
+                {
+                    let ack = json!({"channel": "subscriptionResponse", "data": val});
+                    let _ = socket.send(Message::Text(ack.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true).await;
+
+    // Build 25 perpetual instruments across default DEX + 24 HIP-3 DEXes (`dex01`..`dex24`).
+    let mut instruments = vec![btc_perp_instrument()];
+    for i in 1..=24_u32 {
+        let raw = format!("dex{i:02}:ASSET");
+        let inst_id =
+            InstrumentId::new(Symbol::from(format!("{raw}-USD-PERP")), *HYPERLIQUID_VENUE);
+        let perp = CryptoPerpetual::builder()
+            .instrument_id(inst_id)
+            .raw_symbol(Symbol::from(raw))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(2)
+            .size_precision(3)
+            .price_increment(Price::from("0.01"))
+            .size_increment(Quantity::from("0.001"))
+            .ts_event(UnixNanos::from(1))
+            .ts_init(UnixNanos::from(1))
+            .build()
+            .unwrap();
+        instruments.push(InstrumentAny::CryptoPerpetual(perp));
+    }
+
+    // 1. Healthy multi-DEX sweep completes well under 10s (serial would exceed 11.25s!)
+    //    and returns all 25 open orders with bounded concurrency (<= 8).
+    let start = tokio::time::Instant::now();
+    let orders = timeout(
+        Duration::from_secs(6),
+        h.extension.query_open_orders(&instruments),
+    )
+    .await
+    .expect("bounded-concurrency multi-DEX query_open_orders must finish well within 6s")
+    .expect("all 25 DEXes must succeed");
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        orders.len(),
+        25,
+        "expected 1 open order from each of 25 DEXes"
+    );
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak > 1 && peak <= 8,
+        "expected bounded concurrency in 2..=8, got peak={peak} (elapsed={elapsed:?})"
+    );
+    let oids: HashSet<String> = orders.into_iter().map(|o| o.venue_order_id).collect();
+    for expected in 500_000_u64..=500_024_u64 {
+        assert!(
+            oids.contains(&expected.to_string()),
+            "missing order {expected} from multi-DEX sweep"
+        );
+    }
+
+    // 2. Single-DEX error payload MUST fail closed (never silently dropping a DEX!).
+    fail_dex_12.store(true, Ordering::SeqCst);
+    let err = timeout(
+        Duration::from_secs(6),
+        h.extension.query_open_orders(&instruments),
+    )
+    .await
+    .expect("failing multi-DEX query must still finish promptly")
+    .expect_err("single-DEX error must fail closed");
+    assert!(
+        matches!(
+            err,
+            VenueError::InvalidSnapshot { .. } | VenueError::Transport { .. }
+        ),
+        "unexpected error variant: {err:?}"
+    );
+
+    let _ = h.client.disconnect().await;
 }
