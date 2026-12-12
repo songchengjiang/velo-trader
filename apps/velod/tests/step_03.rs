@@ -1123,3 +1123,386 @@ fn scenario_8_crashed_wal_v1_without_shm_recovers_migrates_and_backs_up_cleanly(
         .unwrap();
     assert_eq!(backup_native_intent, "twap buy 0.75 15m");
 }
+
+/// Captures a genuine DELETE-mode SQLite database at committed `(owner_epoch = 10,
+/// restored_requires_reconcile = 0)` paired with a real hot rollback `-journal` from an
+/// uncommitted write transaction (whose dirty pages have spilled into the main file).
+fn capture_real_hot_journal_db(scratch: &Path, account_id: AccountId, dest_db: &Path) -> PathBuf {
+    let live_src = scratch.join(format!("hot-journal-src-{}.sqlite3", next_namespace("hj")));
+    let live_journal = PathBuf::from(format!("{}-journal", live_src.display()));
+    let dest_journal = PathBuf::from(format!("{}-journal", dest_db.display()));
+
+    // Initialize clean v2 schema and set committed (owner_epoch = 10, restored_requires_reconcile = 0).
+    drop(VeloIntentDatabase::open(&live_src, account_id).unwrap());
+    {
+        let conn = Connection::open(&live_src).unwrap();
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"));
+        conn.pragma_update(None, "synchronous", "FULL").unwrap();
+        conn.execute(
+            "UPDATE db_meta SET owner_epoch = 10, restored_requires_reconcile = 0, last_backup_ms = NULL WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Open an uncommitted write transaction with tiny cache so SQLite spills pre-image pages
+    // into `-journal` and dirty pages into the main DB file, then snapshot (db + -journal).
+    {
+        let conn = Connection::open(&live_src).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.pragma_update(None, "synchronous", "FULL").unwrap();
+        conn.pragma_update(None, "cache_size", 1).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn.execute(
+            "UPDATE db_meta SET owner_epoch = 10, restored_requires_reconcile = 0, last_backup_ms = 999999 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let pad = "X".repeat(2048);
+        for i in 0..32 {
+            conn.execute(
+                "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json)
+                 VALUES (?1, ?2, 'pending', 0, 1700000000000, 1700000000000, ?3)",
+                params![format!("hot-task-{i}"), account_id.as_str(), pad],
+            )
+            .unwrap();
+        }
+        let journal_bytes = fs::read(&live_journal)
+            .expect("genuine hot rollback journal must exist during spilled uncommitted tx");
+        assert!(
+            journal_bytes.len() >= 512,
+            "expected non-empty hot rollback journal, got {} bytes",
+            journal_bytes.len()
+        );
+        // SQLite rollback journal magic header bytes.
+        assert_eq!(
+            &journal_bytes[..8],
+            &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+            "captured -journal must be a genuine SQLite rollback journal"
+        );
+
+        fs::copy(&live_src, dest_db).unwrap();
+        fs::copy(&live_journal, &dest_journal).unwrap();
+    }
+
+    dest_journal
+}
+
+#[test]
+fn scenario_9_real_hot_rollback_journal_restore_preserves_epoch_floor_and_crash_boundary() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // Create a clean backup at owner_epoch = 1.
+    let backup_src = scratch.path().join("backup-src.sqlite3");
+    let backup_path = scratch.path().join("epoch1-backup.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&backup_src, account_id).unwrap();
+        assert_eq!(db.owner_epoch(), 1);
+        db.backup_to(&backup_path).unwrap();
+    }
+
+    // Verify our captured hot journal genuinely requires rollback (read-only open fails,
+    // read-write open rolls back cleanly to committed epoch 10).
+    let probe_db = scratch.path().join("probe.sqlite3");
+    let _probe_journal = capture_real_hot_journal_db(scratch.path(), account_id, &probe_db);
+    {
+        let ro_probe = Connection::open_with_flags(
+            &probe_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let ro_query: Result<i64, _> =
+            ro_probe.query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            });
+        assert!(
+            ro_query.is_err(),
+            "read-only query on a genuine hot rollback journal should fail with SQLITE_READONLY_ROLLBACK"
+        );
+    }
+    {
+        let rw_probe = Connection::open(&probe_db).unwrap();
+        let (epoch, restored, last_backup): (i64, i64, Option<i64>) = rw_probe
+            .query_row(
+                "SELECT owner_epoch, restored_requires_reconcile, last_backup_ms FROM db_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((epoch, restored, last_backup), (10, 0, None));
+    }
+
+    // Sub-case A: Restore epoch-1 backup over genuine hot-journal target at committed epoch 10.
+    // Must compute owner_epoch = 11 (NOT 2) and must NOT let the hot journal replay (10, 0).
+    let target_a = scratch.path().join("target-a.sqlite3");
+    let target_a_journal = capture_real_hot_journal_db(scratch.path(), account_id, &target_a);
+    assert!(target_a_journal.exists());
+
+    let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &target_a).unwrap();
+    assert_eq!(receipt.previous_owner_epoch, 10);
+    assert_eq!(receipt.new_owner_epoch, 11);
+    assert!(receipt.restored_requires_reconcile);
+    assert!(
+        !target_a_journal.exists(),
+        "hot -journal must be gone after restore"
+    );
+    assert!(!PathBuf::from(format!("{}-wal", target_a.display())).exists());
+    assert!(!PathBuf::from(format!("{}-shm", target_a.display())).exists());
+
+    let reopened = VeloIntentDatabase::open(&target_a, account_id).unwrap();
+    assert_eq!(reopened.owner_epoch(), 11);
+    assert!(reopened.restored_requires_reconcile());
+    assert!(reopened.health_snapshot().integrity_ok);
+    drop(reopened);
+
+    // Sub-case B: Interruption boundary right AFTER target rename and BEFORE post-publish
+    // cleanup. Even if the process crashes at this exact instant, ZERO live sidecars exist next
+    // to target_path and reopening immediately yields (owner_epoch=11, restored_requires_reconcile=1).
+    let target_b = scratch.path().join("target-b.sqlite3");
+    let target_b_journal = capture_real_hot_journal_db(scratch.path(), account_id, &target_b);
+    let target_b_wal = PathBuf::from(format!("{}-wal", target_b.display()));
+    let target_b_shm = PathBuf::from(format!("{}-shm", target_b.display()));
+    let mut hook_ran = false;
+
+    let receipt_b = VeloIntentDatabase::restore_from_backup_with_after_publish_hook_for_test(
+        &backup_path,
+        &target_b,
+        |published| {
+            hook_ran = true;
+            assert!(
+                !target_b_journal.exists(),
+                "live -journal MUST already be evacuated before target publication"
+            );
+            assert!(
+                !target_b_wal.exists(),
+                "live -wal MUST already be evacuated before target publication"
+            );
+            assert!(
+                !target_b_shm.exists(),
+                "live -shm MUST already be evacuated before target publication"
+            );
+            let conn = Connection::open(published).unwrap();
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            let (epoch, restored): (i64, i64) = conn
+                .query_row(
+                    "SELECT owner_epoch, restored_requires_reconcile FROM db_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(epoch, 11);
+            assert_eq!(restored, 1);
+        },
+    )
+    .unwrap();
+    assert!(hook_ran);
+    assert_eq!(receipt_b.previous_owner_epoch, 10);
+    assert_eq!(receipt_b.new_owner_epoch, 11);
+}
+
+#[test]
+fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_byte_untouched() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // Prepare a valid epoch-1 backup and a valid epoch-10 target with a live -journal sidecar.
+    let src_db_path = scratch.path().join("src.sqlite3");
+    let backup_path = scratch.path().join("backup-epoch1.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
+        db.backup_to(&backup_path).unwrap();
+    }
+
+    let target_path = scratch.path().join("locked-target.sqlite3");
+    let target_journal = capture_real_hot_journal_db(scratch.path(), account_id, &target_path);
+    let original_target_bytes = fs::read(&target_path).unwrap();
+    let original_journal_bytes = fs::read(&target_journal).unwrap();
+
+    // Sub-case A: Lock `<target>-journal` without `FILE_SHARE_DELETE` (allowing read-only staging
+    // so `read_target_owner_epoch_strict` succeeds, then blocking `EvacuatedSidecars::evacuate`
+    // rename/delete!), and also verify full `share_mode(0)` fails closed untouched.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+
+        // A1: Allow reads (`FILE_SHARE_READ`) but deny delete/rename -> reaches pre-publish
+        // sidecar evacuation and MUST fail closed with `db_restore_failed`, leaving target untouched.
+        let no_delete_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&target_journal)
+            .unwrap();
+        let err = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path)
+            .expect_err("restore with undeletable -journal MUST fail closed at sidecar evacuation");
+        assert_eq!(err.code(), "db_restore_failed");
+        drop(no_delete_handle);
+
+        assert_eq!(
+            fs::read(&target_path).unwrap(),
+            original_target_bytes,
+            "failed restore MUST leave original target bytes 100% untouched"
+        );
+        assert_eq!(
+            fs::read(&target_journal).unwrap(),
+            original_journal_bytes,
+            "failed restore MUST roll back / preserve original -journal bytes"
+        );
+
+        // A2: Exclusive `share_mode(0)` (even read blocked) -> fails closed at strict target epoch
+        // inspection with `db_restore_target_unreadable`, also leaving target 100% untouched.
+        let exclusive_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target_journal)
+            .unwrap();
+        let err_excl = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path)
+            .expect_err("restore with unreadable -journal MUST fail closed");
+        assert_eq!(err_excl.code(), "db_restore_target_unreadable");
+        drop(exclusive_handle);
+
+        assert_eq!(fs::read(&target_path).unwrap(), original_target_bytes);
+        assert_eq!(fs::read(&target_journal).unwrap(), original_journal_bytes);
+    }
+
+    // Sub-case B: `backup_to` targeting an existing backup whose `-journal` is locked.
+    let live_db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
+    let dest_backup = scratch.path().join("existing-backup.sqlite3");
+    let dest_journal = PathBuf::from(format!("{}-journal", dest_backup.display()));
+    live_db.backup_to(&dest_backup).unwrap();
+    fs::write(&dest_journal, b"locked-stale-backup-journal").unwrap();
+    let original_backup_bytes = fs::read(&dest_backup).unwrap();
+    let original_dest_journal_bytes = fs::read(&dest_journal).unwrap();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&dest_journal)
+            .unwrap();
+        let err = live_db
+            .backup_to(&dest_backup)
+            .expect_err("backup_to with locked destination -journal MUST fail closed");
+        assert_eq!(err.code(), "db_backup_failed");
+        drop(locked_handle);
+
+        assert_eq!(
+            fs::read(&dest_backup).unwrap(),
+            original_backup_bytes,
+            "failed backup_to MUST leave existing valid backup bytes 100% untouched"
+        );
+        assert_eq!(
+            fs::read(&dest_journal).unwrap(),
+            original_dest_journal_bytes,
+            "failed backup_to MUST preserve destination -journal on rollback"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = scratch.path().join("ro-dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_target = ro_dir.join("target.sqlite3");
+        fs::copy(&target_path, &ro_target).unwrap();
+        let ro_orig = fs::read(&ro_target).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = VeloIntentDatabase::restore_from_backup(&backup_path, &ro_target)
+            .expect_err("restore into read-only dir must fail closed");
+        assert_eq!(err.code(), "db_restore_failed");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(&ro_target).unwrap(), ro_orig);
+    }
+}
+
+#[test]
+fn scenario_11_restore_target_epoch_floor_and_i64_max_exhaustion_guards() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // Prepare a valid backup at owner_epoch = 3.
+    let src_path = scratch.path().join("epoch3-src.sqlite3");
+    let backup_epoch3 = scratch.path().join("backup-epoch3.sqlite3");
+    drop(VeloIntentDatabase::open(&src_path, account_id).unwrap());
+    {
+        let conn = Connection::open(&src_path).unwrap();
+        conn.execute("UPDATE db_meta SET owner_epoch = 3 WHERE id = 1", [])
+            .unwrap();
+    }
+    {
+        let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+        assert_eq!(db.owner_epoch(), 3);
+        db.backup_to(&backup_epoch3).unwrap();
+    }
+
+    // Sub-case A: Missing target -> succeeds cleanly with owner_epoch == backup_epoch + 1 (4).
+    let missing_target = scratch.path().join("does-not-exist.sqlite3");
+    assert!(!missing_target.exists());
+    let missing_receipt =
+        VeloIntentDatabase::restore_from_backup(&backup_epoch3, &missing_target).unwrap();
+    assert_eq!(missing_receipt.previous_owner_epoch, 3);
+    assert_eq!(missing_receipt.new_owner_epoch, 4);
+    assert!(missing_receipt.restored_requires_reconcile);
+    let opened_missing = VeloIntentDatabase::open(&missing_target, account_id).unwrap();
+    assert_eq!(opened_missing.owner_epoch(), 4);
+    assert!(opened_missing.restored_requires_reconcile());
+    drop(opened_missing);
+
+    // Sub-case B: Corrupt/unreadable existing target -> FAILS CLOSED (never guesses epoch 0)
+    // and leaves existing target bytes untouched!
+    let corrupt_target = scratch.path().join("corrupt-target.sqlite3");
+    let garbage = b"NOT A VALID SQLITE DATABASE BYTES";
+    fs::write(&corrupt_target, garbage).unwrap();
+    let corrupt_err = VeloIntentDatabase::restore_from_backup(&backup_epoch3, &corrupt_target)
+        .expect_err("corrupt existing target must fail closed instead of defaulting epoch to 0");
+    assert_eq!(corrupt_err.code(), "db_restore_target_unreadable");
+    assert_eq!(fs::read(&corrupt_target).unwrap(), garbage);
+
+    // Sub-case C: Target at owner_epoch == i64::MAX -> FAILS CLOSED with db_owner_epoch_exhausted
+    // BEFORE replacing target, leaving target bytes 100% untouched!
+    let maxed_target = scratch.path().join("maxed-target.sqlite3");
+    drop(VeloIntentDatabase::open(&maxed_target, account_id).unwrap());
+    {
+        let conn = Connection::open(&maxed_target).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.execute(
+            "UPDATE db_meta SET owner_epoch = ?1 WHERE id = 1",
+            params![i64::MAX],
+        )
+        .unwrap();
+    }
+    let maxed_target_bytes = fs::read(&maxed_target).unwrap();
+    let max_target_err = VeloIntentDatabase::restore_from_backup(&backup_epoch3, &maxed_target)
+        .expect_err("target at i64::MAX must reject numeric exhaustion");
+    assert_eq!(max_target_err.code(), "db_owner_epoch_exhausted");
+    assert_eq!(fs::read(&maxed_target).unwrap(), maxed_target_bytes);
+
+    // Sub-case D: Backup at owner_epoch == i64::MAX against normal epoch-2 target -> FAILS CLOSED
+    // with db_owner_epoch_exhausted BEFORE replacing target, leaving target bytes untouched!
+    let maxed_backup = scratch.path().join("maxed-backup.sqlite3");
+    fs::copy(&maxed_target, &maxed_backup).unwrap();
+    let normal_target = scratch.path().join("normal-target.sqlite3");
+    drop(VeloIntentDatabase::open(&normal_target, account_id).unwrap());
+    {
+        let conn = Connection::open(&normal_target).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.execute("UPDATE db_meta SET owner_epoch = 2 WHERE id = 1", [])
+            .unwrap();
+    }
+    let normal_target_bytes = fs::read(&normal_target).unwrap();
+    let max_backup_err = VeloIntentDatabase::restore_from_backup(&maxed_backup, &normal_target)
+        .expect_err("backup at i64::MAX must reject numeric exhaustion");
+    assert_eq!(max_backup_err.code(), "db_owner_epoch_exhausted");
+    assert_eq!(fs::read(&normal_target).unwrap(), normal_target_bytes);
+}

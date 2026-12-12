@@ -203,6 +203,13 @@ pub enum IntentDbError {
         target_path: PathBuf,
         detail: String,
     },
+    RestoreTargetUnreadable {
+        target_path: PathBuf,
+        detail: String,
+    },
+    OwnerEpochExhausted {
+        floor: u64,
+    },
     WalRequired {
         mode: String,
     },
@@ -231,6 +238,8 @@ impl IntentDbError {
             Self::MigrationFailed { .. } => "db_migration_failed",
             Self::BackupFailed { .. } => "db_backup_failed",
             Self::RestoreFailed { .. } => "db_restore_failed",
+            Self::RestoreTargetUnreadable { .. } => "db_restore_target_unreadable",
+            Self::OwnerEpochExhausted { .. } => "db_owner_epoch_exhausted",
             Self::WalRequired { .. } => "db_wal_required",
             Self::WriterStopped { .. } => "db_writer_stopped",
             Self::Io { .. } => "db_io_error",
@@ -305,6 +314,21 @@ impl fmt::Display for IntentDbError {
                 self.code(),
                 target_path.display(),
                 backup_path.display()
+            ),
+            Self::RestoreTargetUnreadable {
+                target_path,
+                detail,
+            } => write!(
+                f,
+                "{}: existing restore target '{}' is unreadable or corrupt; refusing to guess owner_epoch: {detail}",
+                self.code(),
+                target_path.display()
+            ),
+            Self::OwnerEpochExhausted { floor } => write!(
+                f,
+                "{}: owner_epoch floor {floor} has reached SQLite signed 64-bit INTEGER limit ({}); cannot increment safely",
+                self.code(),
+                i64::MAX
             ),
             Self::WalRequired { mode } => write!(
                 f,
@@ -746,6 +770,7 @@ impl VeloIntentDatabase {
 
         let meta = apply_migrations_and_load_meta(
             &mut conn,
+            path,
             account_id,
             detected_version,
             target_version,
@@ -1013,21 +1038,51 @@ impl VeloIntentDatabase {
         })
     }
 
-    /// Validates `backup_path` read-only, stages a migrated copy with strictly incremented
-    /// `owner_epoch` and `restored_requires_reconcile = 1`, verifies integrity, and atomically
-    /// replaces `target_path` while clearing stale `-wal`/`-shm`/`-journal` sidecars.
+    /// Validates `backup_path` read-only, establishes a strict target `owner_epoch` floor under an
+    /// exclusive cross-process lock, stages a migrated `DELETE`-mode copy with strictly incremented
+    /// `owner_epoch` (guarded against SQLite `i64::MAX` exhaustion) and
+    /// `restored_requires_reconcile = 1`, verifies integrity, evacuates ALL live sidecars
+    /// (`-journal`, `-wal`, `-shm`) BEFORE publishing `target_path`, and atomically replaces
+    /// `target_path`.
     ///
-    /// If any validation or staging step fails, `target_path` and its `-wal`/`-shm`/`-journal`
-    /// files are left completely untouched.
+    /// If ANY validation, epoch check, sidecar evacuation, or target replace fails, any
+    /// already-evacuated sidecars are rolled back and `target_path` plus its sidecars remain 100%
+    /// untouched.
     ///
     /// # Errors
     ///
-    /// Returns [`IntentDbError::RestoreFailed`] if `backup_path` is missing, corrupt, newer than
-    /// this binary, checksum-tampered, or cannot be staged/replaced cleanly.
+    /// Returns [`IntentDbError::RestoreFailed`], [`IntentDbError::RestoreTargetUnreadable`], or
+    /// [`IntentDbError::OwnerEpochExhausted`].
     pub fn restore_from_backup(
         backup_path: &Path,
         target_path: &Path,
     ) -> Result<DbRestoreReceipt, IntentDbError> {
+        Self::restore_from_backup_inner(backup_path, target_path, None::<fn(&Path)>)
+    }
+
+    /// Test hook allowing integration tests to inspect filesystem state at the exact interruption
+    /// boundary immediately after publishing `target_path` and BEFORE post-publish rollback-file
+    /// cleanup runs.
+    #[doc(hidden)]
+    pub fn restore_from_backup_with_after_publish_hook_for_test<F>(
+        backup_path: &Path,
+        target_path: &Path,
+        after_publish_hook: F,
+    ) -> Result<DbRestoreReceipt, IntentDbError>
+    where
+        F: FnOnce(&Path),
+    {
+        Self::restore_from_backup_inner(backup_path, target_path, Some(after_publish_hook))
+    }
+
+    fn restore_from_backup_inner<F>(
+        backup_path: &Path,
+        target_path: &Path,
+        after_publish_hook: Option<F>,
+    ) -> Result<DbRestoreReceipt, IntentDbError>
+    where
+        F: FnOnce(&Path),
+    {
         let restore_err = |detail: String| IntentDbError::RestoreFailed {
             backup_path: backup_path.to_path_buf(),
             target_path: target_path.to_path_buf(),
@@ -1077,9 +1132,15 @@ impl VeloIntentDatabase {
         ensure_private_dir(target_parent)
             .map_err(|e| restore_err(format!("cannot prepare target directory: {e}")))?;
 
-        // 2. Best-effort read of existing target's owner_epoch (strictly read-only, dropped
-        //    before any file replacement so Windows file handles are released).
-        let target_existing_epoch = read_owner_epoch_readonly_best_effort(target_path);
+        // 2. Acquire exclusive cross-process lock on target_path for epoch floor read + staging +
+        //    pre-publish sidecar evacuation + atomic target publish.
+        let _op_lock = acquire_db_op_lock(target_path)
+            .map_err(|e| restore_err(format!("failed to acquire exclusive restore lock: {e}")))?;
+
+        // Establish strict target owner_epoch floor (stages hot -journal/-wal in a private temp
+        // dir so SQLite recovers the true committed epoch without mutating live files; fails
+        // closed on corrupt/unreadable existing targets instead of guessing 0).
+        let target_existing_epoch = read_target_owner_epoch_strict(target_path)?;
 
         // 3. Stage clean copy of backup_path into a unique temp file in target_parent.
         let staged_path = unique_temp_path(target_parent, target_path, "restore");
@@ -1088,7 +1149,7 @@ impl VeloIntentDatabase {
             .map_err(|e| restore_err(format!("cannot create staged restore file: {e}")))?;
 
         let (previous_owner_epoch, new_owner_epoch) = {
-            let src = open_source_db_for_readonly_or_staged_wal(backup_path, true)
+            let src = open_source_db_for_readonly_or_staged_recovery(backup_path, true)
                 .map_err(|e| restore_err(format!("cannot open backup read-only: {e}")))?;
 
             let mut staged_conn = Connection::open(&staged_path)
@@ -1110,7 +1171,7 @@ impl VeloIntentDatabase {
             let tx = staged_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| restore_err(format!("failed to start staged restore tx: {e}")))?;
-            let now_ms = current_unix_ms() as i64;
+            let now_ms = i64::try_from(current_unix_ms()).unwrap_or(i64::MAX);
             if backup_version < CURRENT_SCHEMA_VERSION {
                 apply_pending_migrations_in_tx(
                     &tx,
@@ -1127,17 +1188,25 @@ impl VeloIntentDatabase {
                 [],
             )
             .map_err(|e| restore_err(format!("failed to initialize staged db_meta: {e}")))?;
-            let backup_epoch: u64 = tx
+            let raw_backup_epoch: i64 = tx
                 .query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
-                    row.get::<_, i64>(0)
+                    row.get(0)
                 })
-                .map(|v| u64::try_from(v).unwrap_or(1))
                 .map_err(|e| restore_err(format!("failed to read staged owner_epoch: {e}")))?;
-            let prev = target_existing_epoch.max(backup_epoch);
-            let next = prev.saturating_add(1);
+            let backup_epoch = u64::try_from(raw_backup_epoch).map_err(|_| {
+                restore_err(format!(
+                    "backup contains invalid negative owner_epoch ({raw_backup_epoch})"
+                ))
+            })?;
+            let floor = target_existing_epoch.max(backup_epoch);
+            let next_u64 = floor
+                .checked_add(1)
+                .ok_or(IntentDbError::OwnerEpochExhausted { floor })?;
+            let next_i64 = i64::try_from(next_u64)
+                .map_err(|_| IntentDbError::OwnerEpochExhausted { floor })?;
             tx.execute(
                 "UPDATE db_meta SET owner_epoch = ?1, restored_requires_reconcile = 1 WHERE id = 1",
-                params![next as i64],
+                params![next_i64],
             )
             .map_err(|e| restore_err(format!("failed to update staged db_meta: {e}")))?;
             tx.commit()
@@ -1147,36 +1216,37 @@ impl VeloIntentDatabase {
             switch_connection_to_delete_journal_mode(&staged_conn).map_err(restore_err)?;
             verify_integrity_check(&staged_conn, &staged_path)
                 .map_err(|e| restore_err(e.to_string()))?;
-            (prev, next)
+            (floor, next_u64)
         };
 
-        // Ensure staged copy is synced and private before replacing target_path.
+        // Ensure staged copy is synced and private before touching any live target files.
         remove_sqlite_sidecars(&staged_path);
         sync_and_secure_file(&staged_path)
             .map_err(|e| restore_err(format!("failed to sync staged restore file: {e}")))?;
 
-        // 4. Atomically replace target_path first; if rename fails (e.g. target locked),
-        //    original target_path and its -wal/-shm/-journal stay 100% intact.
-        fs::rename(&staged_path, target_path)
-            .map_err(|e| restore_err(format!("atomic replace of target DB failed: {e}")))?;
-        guard.disarm();
-
-        // Remove stale WAL/SHM/rollback-journal sidecars so reopening target_path never replays
-        // old WAL or rollback journal frames over the restored DB.
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = sqlite_sidecar_path(target_path, suffix);
-            match fs::remove_file(&sidecar) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(restore_err(format!(
-                        "restored target DB but failed to remove stale sidecar '{}': {e}",
-                        sidecar.display()
-                    )));
-                }
-            }
-        }
+        // 4. Pre-publish sidecar evacuation: move ALL live sidecars (`-journal`, `-wal`, `-shm`)
+        //    away BEFORE replacing `target_path` so a crash right after rename can NEVER replay a
+        //    hot rollback journal or stale WAL into the replacement DB. If evacuating ANY sidecar
+        //    or replacing `target_path` fails, `EvacuatedSidecars` rolls everything back intact.
+        let nonce = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut evacuated = EvacuatedSidecars::evacuate(target_path, nonce).map_err(restore_err)?;
         sync_dir_best_effort(target_parent);
+
+        if let Err(e) = fs::rename(&staged_path, target_path) {
+            drop(evacuated);
+            return Err(restore_err(format!(
+                "atomic replace of target DB failed: {e}"
+            )));
+        }
+        evacuated.commit();
+        guard.disarm();
+        sync_dir_best_effort(target_parent);
+
+        if let Some(hook) = after_publish_hook {
+            hook(target_path);
+        }
+
+        evacuated.cleanup();
 
         Ok(DbRestoreReceipt {
             target_path: target_path.to_path_buf(),
@@ -1688,6 +1758,121 @@ struct OpenedSourceDb {
     _staged_dir: Option<tempfile::TempDir>,
 }
 
+/// Acquires a cross-process exclusive advisory file lock keyed to `target_path` inside the OS
+/// temp directory so concurrent backup/restore operations targeting the same path serialize
+/// strictly without cluttering `state/` or `backups/`.
+fn acquire_db_op_lock(target_path: &Path) -> Result<fs::File, String> {
+    let normalized = target_path
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .map(|p| match target_path.file_name() {
+            Some(name) => p.join(name),
+            None => p,
+        })
+        .unwrap_or_else(|| target_path.to_path_buf());
+    let digest = Sha256::digest(normalized.to_string_lossy().as_bytes());
+    let mut hash = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hash, "{byte:02x}");
+    }
+    let lock_path = std::env::temp_dir().join(format!("velo-db-op-{hash}.lock"));
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open lock file '{}': {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to acquire lock '{}': {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Transactionally evacuates all live SQLite sidecars (`-journal`, `-wal`, `-shm`) away from
+/// `dest_path` BEFORE publishing a replacement file.
+///
+/// - If evacuating ANY sidecar fails (e.g. locked `-journal` on Windows) or if the subsequent
+///   `fs::rename(&staged, dest_path)` fails, [`Drop`] restores every already-evacuated sidecar
+///   back to its original name so `dest_path` and its sidecars remain 100% untouched.
+/// - Once `dest_path` is published and [`Self::commit`] is called, ZERO live SQLite sidecars
+///   exist next to `dest_path` even if the process crashes immediately before [`Self::cleanup`].
+struct EvacuatedSidecars {
+    moved: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl EvacuatedSidecars {
+    fn evacuate(dest_path: &Path, nonce: u64) -> Result<Self, String> {
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = dest_path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| std::borrow::Cow::Borrowed("velo.sqlite3"));
+        let pid = std::process::id();
+
+        let mut this = Self {
+            moved: Vec::new(),
+            committed: false,
+        };
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let orig = sqlite_sidecar_path(dest_path, suffix);
+            match fs::symlink_metadata(&orig) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(format!(
+                            "refusing to evacuate non-regular sidecar '{}'",
+                            orig.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to inspect sidecar '{}': {e}",
+                        orig.display()
+                    ));
+                }
+            }
+            let evac = parent.join(format!(".{name}.velo-prev.{pid}.{nonce}{suffix}"));
+            fs::rename(&orig, &evac).map_err(|e| {
+                format!(
+                    "failed to evacuate sidecar '{}' before publish: {e}",
+                    orig.display()
+                )
+            })?;
+            this.moved.push((orig, evac));
+        }
+        Ok(this)
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    fn cleanup(mut self) {
+        self.committed = true;
+        for (_, evac) in self.moved.drain(..) {
+            let _ = fs::remove_file(evac);
+        }
+    }
+}
+
+impl Drop for EvacuatedSidecars {
+    fn drop(&mut self) {
+        if !self.committed {
+            for (orig, evac) in self.moved.drain(..).rev() {
+                let _ = fs::rename(evac, orig);
+            }
+        }
+    }
+}
+
 fn file_has_wal_header(path: &Path) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
@@ -1699,7 +1884,11 @@ fn file_has_wal_header(path: &Path) -> bool {
     &header[..16] == b"SQLite format 3\0" && (header[18] == 2 || header[19] == 2)
 }
 
-fn needs_staged_wal_recovery(path: &Path) -> bool {
+fn needs_staged_recovery(path: &Path) -> bool {
+    let journal_path = sqlite_sidecar_path(path, "-journal");
+    if fs::symlink_metadata(&journal_path).is_ok_and(|meta| meta.is_file()) {
+        return true;
+    }
     let wal_path = sqlite_sidecar_path(path, "-wal");
     let has_nonempty_wal =
         fs::symlink_metadata(&wal_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
@@ -1710,27 +1899,43 @@ fn needs_staged_wal_recovery(path: &Path) -> bool {
     file_has_wal_header(path) && !shm_path.exists()
 }
 
-/// Opens `path` read-only when possible, or stages `(db + -wal)` into a private temporary
-/// directory when `allow_staged_wal` is true and the database has an unrecovered `-wal` or WAL
-/// header without `-shm`. Staging allows SQLite to replay WAL frames cleanly while keeping the
-/// original live files 100% byte-for-byte untouched.
-fn open_source_db_for_readonly_or_staged_wal(
+/// Opens `path` read-only when possible, or stages `(db + -journal + -wal)` into a private
+/// temporary directory when `allow_staged` is true and the database has a hot rollback `-journal`,
+/// an unrecovered `-wal`, or a WAL header without `-shm`. Staging allows SQLite to perform genuine
+/// hot-journal rollback and WAL recovery cleanly while keeping the original live files 100%
+/// byte-for-byte untouched.
+fn open_source_db_for_readonly_or_staged_recovery(
     path: &Path,
-    allow_staged_wal: bool,
+    allow_staged: bool,
 ) -> Result<OpenedSourceDb, String> {
-    if allow_staged_wal && needs_staged_wal_recovery(path) {
+    if allow_staged && needs_staged_recovery(path) {
         let staged_dir = tempfile::Builder::new()
             .prefix("velo-db-stage-")
             .tempdir()
-            .map_err(|e| format!("failed to create WAL staging directory: {e}"))?;
+            .map_err(|e| format!("failed to create recovery staging directory: {e}"))?;
         ensure_private_dir(staged_dir.path())
-            .map_err(|e| format!("failed to secure WAL staging directory: {e}"))?;
+            .map_err(|e| format!("failed to secure recovery staging directory: {e}"))?;
 
         let staged_db = staged_dir.path().join("staged.sqlite3");
         fs::copy(path, &staged_db)
             .map_err(|e| format!("failed to stage database file '{}': {e}", path.display()))?;
         ensure_private_file(&staged_db)
             .map_err(|e| format!("failed to secure staged database file: {e}"))?;
+
+        let journal_path = sqlite_sidecar_path(path, "-journal");
+        if let Ok(journal_meta) = fs::symlink_metadata(&journal_path)
+            && journal_meta.is_file()
+        {
+            let staged_journal = sqlite_sidecar_path(&staged_db, "-journal");
+            fs::copy(&journal_path, &staged_journal).map_err(|e| {
+                format!(
+                    "failed to stage rollback journal '{}': {e}",
+                    journal_path.display()
+                )
+            })?;
+            ensure_private_file(&staged_journal)
+                .map_err(|e| format!("failed to secure staged rollback journal: {e}"))?;
+        }
 
         let wal_path = sqlite_sidecar_path(path, "-wal");
         if let Ok(wal_meta) = fs::symlink_metadata(&wal_path)
@@ -1744,7 +1949,7 @@ fn open_source_db_for_readonly_or_staged_wal(
         }
         // Intentionally omit any stale `-shm` so SQLite cleanly rebuilds WAL-index from `-wal`.
         let conn = Connection::open(&staged_db)
-            .map_err(|e| format!("failed to open staged WAL database for recovery: {e}"))?;
+            .map_err(|e| format!("failed to open staged database for recovery: {e}"))?;
         let _ = conn.busy_timeout(Duration::from_secs(5));
         return Ok(OpenedSourceDb {
             conn,
@@ -1803,7 +2008,7 @@ fn inspect_existing_db_readonly(
         return Ok(0);
     }
 
-    let opened = open_source_db_for_readonly_or_staged_wal(path, true).map_err(|detail| {
+    let opened = open_source_db_for_readonly_or_staged_recovery(path, true).map_err(|detail| {
         IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
             detail,
@@ -1898,25 +2103,86 @@ fn inspect_existing_db_readonly(
     })
 }
 
-fn read_owner_epoch_readonly_best_effort(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
+/// Strictly establishes the existing target's committed `owner_epoch` floor under the restore
+/// lock.
+///
+/// - Missing target (`NotFound`) -> `Ok(0)`.
+/// - Empty 0-byte target with no non-empty `-journal`/`-wal` -> `Ok(0)`.
+/// - Existing DB with hot `-journal` or `-wal` -> staged into a private temp directory so SQLite
+///   performs genuine rollback/WAL recovery and returns the exact committed `owner_epoch` without
+///   mutating the live target yet.
+/// - Valid `v1` DB without `db_meta` -> `Ok(1)`.
+/// - Any unreadable, corrupt, unrecognized, or negative-epoch existing target -> FAILS CLOSED with
+///   [`IntentDbError::RestoreTargetUnreadable`] (NEVER silently defaults to `0`).
+fn read_target_owner_epoch_strict(path: &Path) -> Result<u64, IntentDbError> {
+    let target_err = |detail: String| IntentDbError::RestoreTargetUnreadable {
+        target_path: path.to_path_buf(),
+        detail,
     };
-    if !meta.is_file() || meta.len() == 0 {
-        return 0;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(target_err(format!("cannot inspect target path: {e}"))),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(target_err(
+            "existing target path is not a regular non-symlink file".into(),
+        ));
     }
-    let Ok(opened) = open_source_db_for_readonly_or_staged_wal(path, true) else {
-        return 0;
-    };
-    let _ = opened.conn.busy_timeout(Duration::from_secs(2));
-    opened
-        .conn
-        .query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .ok()
-        .and_then(|v| u64::try_from(v).ok())
-        .unwrap_or(0)
+    if meta.len() == 0 {
+        let has_sidecar_data = ["-journal", "-wal"].iter().any(|suffix| {
+            let sidecar = sqlite_sidecar_path(path, suffix);
+            fs::symlink_metadata(&sidecar).is_ok_and(|m| m.is_file() && m.len() > 0)
+        });
+        if has_sidecar_data {
+            return Err(target_err(
+                "0-byte target database has non-empty journal/WAL sidecars".into(),
+            ));
+        }
+        return Ok(0);
+    }
+
+    let opened = open_source_db_for_readonly_or_staged_recovery(path, true)
+        .map_err(|e| target_err(format!("cannot open existing target DB: {e}")))?;
+    verify_integrity_check(&opened.conn, path).map_err(|e| target_err(e.to_string()))?;
+    let tables = list_table_names(&opened.conn, path).map_err(|e| target_err(e.to_string()))?;
+
+    if tables.contains("db_meta") {
+        let raw_epoch: Option<i64> = opened
+            .conn
+            .query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|e| target_err(format!("failed to read target db_meta.owner_epoch: {e}")))?;
+        let Some(raw_epoch) = raw_epoch else {
+            return Err(target_err(
+                "existing target db_meta table is missing singleton row id = 1".into(),
+            ));
+        };
+        return u64::try_from(raw_epoch).map_err(|_| {
+            target_err(format!(
+                "existing target has invalid negative owner_epoch ({raw_epoch})"
+            ))
+        });
+    }
+
+    if tables.contains("order_intents")
+        || tables.contains("account_risk_settings")
+        || tables.contains("native_order_attempts")
+    {
+        return Ok(1);
+    }
+
+    if tables.is_empty() {
+        return Ok(0);
+    }
+
+    Err(target_err(
+        "existing target is an unrecognized SQLite database (missing db_meta and Velo intent tables)"
+            .into(),
+    ))
 }
 
 fn online_backup_file_to_dest<F>(
@@ -1970,7 +2236,7 @@ where
         .map_err(|e| format!("failed to create temporary backup file: {e}"))?;
 
     {
-        let src = open_source_db_for_readonly_or_staged_wal(src_path, allow_staged_wal)?;
+        let src = open_source_db_for_readonly_or_staged_recovery(src_path, allow_staged_wal)?;
 
         let mut dst_conn = Connection::open(&temp_path)
             .map_err(|e| format!("failed to open temporary backup DB: {e}"))?;
@@ -2014,10 +2280,22 @@ where
         .map_err(|e| format!("failed to stat temporary backup file: {e}"))?
         .len();
 
-    fs::rename(&temp_path, dest_path)
-        .map_err(|e| format!("failed to atomically install backup file: {e}"))?;
+    // Acquire exclusive lock and evacuate any destination sidecars (`-journal`, `-wal`, `-shm`)
+    // BEFORE replacing `dest_path` so stale sidecars can never replay into the published backup,
+    // and any failure rolls back evacuated sidecars leaving the prior valid backup intact.
+    let _op_lock = acquire_db_op_lock(dest_path)?;
+    let nonce = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut evacuated = EvacuatedSidecars::evacuate(dest_path, nonce)?;
+    sync_dir_best_effort(parent);
+
+    if let Err(e) = fs::rename(&temp_path, dest_path) {
+        drop(evacuated);
+        return Err(format!("failed to atomically install backup file: {e}"));
+    }
+    evacuated.commit();
     guard.disarm();
     sync_dir_best_effort(parent);
+    evacuated.cleanup();
     Ok(bytes)
 }
 
@@ -2234,6 +2512,7 @@ fn apply_pending_migrations_in_tx(
 
 fn apply_migrations_and_load_meta(
     conn: &mut Connection,
+    path: &Path,
     account_id: AccountId,
     detected_version: u32,
     target_version: u32,
@@ -2247,7 +2526,7 @@ fn apply_migrations_and_load_meta(
             source,
         })?;
 
-    let now_ms = current_unix_ms() as i64;
+    let now_ms = i64::try_from(current_unix_ms()).unwrap_or(i64::MAX);
     if detected_version < target_version {
         apply_pending_migrations_in_tx(&tx, detected_version, target_version, migrations, now_ms)?;
     }
@@ -2264,9 +2543,10 @@ fn apply_migrations_and_load_meta(
 
     if let Some(backup) = pre_migration_backup {
         let backup_path_str = backup.path.to_string_lossy().into_owned();
+        let backup_ts_i64 = i64::try_from(backup.ts_ms).unwrap_or(i64::MAX);
         tx.execute(
             "UPDATE db_meta SET last_backup_ms = ?1, last_backup_path = ?2 WHERE id = 1",
-            params![backup.ts_ms as i64, backup_path_str],
+            params![backup_ts_i64, backup_path_str],
         )
         .map_err(|source| IntentDbError::Sqlite {
             context: "failed to record pre-migration backup metadata".into(),
@@ -2322,26 +2602,27 @@ fn apply_migrations_and_load_meta(
         }
     }
 
-    let meta = tx
+    let (raw_owner_epoch, restored, last_backup_ms): (i64, i64, Option<i64>) = tx
         .query_row(
             "SELECT owner_epoch, restored_requires_reconcile, last_backup_ms
              FROM db_meta WHERE id = 1",
             [],
-            |row| {
-                let owner_epoch: i64 = row.get(0)?;
-                let restored: i64 = row.get(1)?;
-                let last_backup_ms: Option<i64> = row.get(2)?;
-                Ok(DbMetaRow {
-                    owner_epoch: u64::try_from(owner_epoch).unwrap_or(1),
-                    restored_requires_reconcile: restored != 0,
-                    last_backup_ms: last_backup_ms.and_then(|v| u64::try_from(v).ok()),
-                })
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|source| IntentDbError::Sqlite {
             context: "failed to read db_meta row".into(),
             source,
         })?;
+    let owner_epoch =
+        u64::try_from(raw_owner_epoch).map_err(|_| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            detail: format!("invalid negative owner_epoch ({raw_owner_epoch}) in db_meta"),
+        })?;
+    let meta = DbMetaRow {
+        owner_epoch,
+        restored_requires_reconcile: restored != 0,
+        last_backup_ms: last_backup_ms.and_then(|v| u64::try_from(v).ok()),
+    };
 
     tx.commit().map_err(|source| IntentDbError::Sqlite {
         context: "failed to commit migration transaction".into(),
@@ -2910,10 +3191,11 @@ fn execute_single_cmd(
             backup_path,
             reply,
         } => {
+            let ts_ms_i64 = i64::try_from(ts_ms).unwrap_or(i64::MAX);
             let res = conn
                 .execute(
                     "UPDATE db_meta SET last_backup_ms = ?1, last_backup_path = ?2 WHERE id = 1",
-                    params![ts_ms as i64, backup_path],
+                    params![ts_ms_i64, backup_path],
                 )
                 .map(|_| ())
                 .map_err(anyhow::Error::from);

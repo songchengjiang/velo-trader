@@ -5461,3 +5461,341 @@ fn run_hosted_cancellation_during_startup_twap_reconciliation_aborts_watcher_and
         ws_task.abort();
     });
 }
+
+fn read_db_meta_restored_flag(db_path: &std::path::Path) -> i64 {
+    let conn = rusqlite::Connection::open(db_path).expect("open SQLite DB to read db_meta");
+    conn.query_row(
+        "SELECT restored_requires_reconcile FROM db_meta WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .expect("read db_meta.restored_requires_reconcile")
+}
+
+#[test]
+fn restored_reconcile_fails_closed_without_exposure_limit_on_twap_history_or_db_error() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let registry = VenueRegistry::with_defaults();
+
+        // Sub-case A: No exposure limit configured + pending native attempt + venue twapHistory
+        // failing -> startup reconciliation MUST fail closed and keep `restored_requires_reconcile`
+        // active in BOTH memory and SQLite `db_meta` (never clearing on `!needs_account_twap_reconcile`).
+        {
+            let src_path = dir.path().join("no-limit-src.sqlite3");
+            let backup_path = dir.path().join("no-limit-backup.sqlite3");
+            let db_path = dir.path().join("no-limit-restored.sqlite3");
+            {
+                let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+                db.record_native_attempt(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    "twap buy 0.05 5m",
+                )
+                .unwrap();
+                db.backup_to(&backup_path).unwrap();
+            }
+            let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
+            assert!(receipt.restored_requires_reconcile);
+            assert_eq!(read_db_meta_restored_flag(&db_path), 1);
+
+            let state = MockVenueState::new();
+            state.fail_twap_history_times.store(100, Ordering::SeqCst);
+            let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+            let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+            // Explicitly NO `max_market_exposure` limit!
+            let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+            let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+            let state_clone = Arc::clone(&state);
+            let db_path_clone = db_path.clone();
+            host.run_hosted(move |ctx| async move {
+                wait_until_running(&ctx).await;
+                assert!(
+                    state_clone.twap_history_http_count.load(Ordering::SeqCst) >= 1,
+                    "startup restore reconciliation must query twapHistory even without exposure limit"
+                );
+                assert!(
+                    ctx.risk_gate.restored_reconcile_required(),
+                    "restored_requires_reconcile MUST stay true when twapHistory fails without exposure limit"
+                );
+                assert_eq!(
+                    read_db_meta_restored_flag(&db_path_clone),
+                    1,
+                    "db_meta.restored_requires_reconcile MUST remain 1 on disk when twapHistory fails"
+                );
+                let status = ctx.recovery_status();
+                assert_eq!(
+                    status.state,
+                    velo_command::protocol::RecoveryState::WaitingForReconciliation
+                );
+                assert!(status.last_error.is_some());
+
+                // Opening order stays blocked while venue twapHistory fails.
+                let open_cmd = parse_command("limit buy 0.01 at 49000").unwrap();
+                let open_err = ctx
+                    .execute_manual_command(&open_cmd, Some("BTC"))
+                    .await
+                    .expect_err("opening order must be rejected while restored reconcile fails");
+                assert_eq!(open_err.code, "reconciliation_required");
+                assert_eq!(read_db_meta_restored_flag(&db_path_clone), 1);
+
+                // Venue recovers -> retry succeeds and clears latch in memory + SQLite db_meta!
+                state_clone
+                .fail_twap_history_times
+                .store(0, Ordering::SeqCst);
+                assert!(
+                    ctx.try_complete_restored_reconciliation().await,
+                    "reconcile retry must succeed once venue recovers"
+                );
+                assert!(!ctx.risk_gate.restored_reconcile_required());
+                assert_eq!(read_db_meta_restored_flag(&db_path_clone), 0);
+                assert_eq!(
+                    ctx.recovery_status().state,
+                    velo_command::protocol::RecoveryState::Ready
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            http_task.abort();
+            ws_task.abort();
+        }
+
+        // Sub-case B: Pending-attempt DB read failure (no exposure limit) MUST fail closed
+        // instead of converting DB errors into an empty pending list and clearing the restore latch.
+        {
+            let src_path = dir.path().join("db-err-src.sqlite3");
+            let backup_path = dir.path().join("db-err-backup.sqlite3");
+            let db_path = dir.path().join("db-err-restored.sqlite3");
+            {
+                let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+                db.backup_to(&backup_path).unwrap();
+            }
+            VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
+            assert_eq!(read_db_meta_restored_flag(&db_path), 1);
+
+            let state = MockVenueState::new();
+            state.fail_twap_history_times.store(100, Ordering::SeqCst);
+            let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+            let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+            let cfg = make_live_config(http_addr, ws_addr, db_path.clone(), None, None);
+            let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+            let state_clone = Arc::clone(&state);
+            let db_path_clone = db_path.clone();
+            host.run_hosted(move |ctx| async move {
+                wait_until_running(&ctx).await;
+                assert!(ctx.risk_gate.restored_reconcile_required());
+
+                // Corrupt/drop `native_order_attempts` so `db.pending_native_attempts()` returns Err,
+                // then make venue healthy and invoke account reconciliation.
+                {
+                    let conn = rusqlite::Connection::open(&db_path_clone).unwrap();
+                    conn.execute_batch("DROP TABLE native_order_attempts;")
+                        .unwrap();
+                }
+                state_clone
+                .fail_twap_history_times
+                .store(0, Ordering::SeqCst);
+
+                let err = ctx
+                    .reconcile_account_recovery()
+                    .await
+                    .expect_err("pending_native_attempts DB error MUST fail reconciliation closed");
+                assert!(
+                    err.contains("pending native attempts"),
+                    "expected pending native attempts error, got: {err}"
+                );
+                assert!(
+                    ctx.risk_gate.restored_reconcile_required(),
+                    "restored_requires_reconcile MUST stay true after pending-attempt DB read error"
+                );
+                assert_eq!(
+                    read_db_meta_restored_flag(&db_path_clone),
+                    1,
+                    "db_meta.restored_requires_reconcile MUST stay 1 after pending-attempt DB read error"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            http_task.abort();
+            ws_task.abort();
+        }
+    });
+}
+
+#[test]
+fn restored_reconcile_retry_recovers_in_single_run_and_allows_reduce_only_orders_and_twaps() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let registry = VenueRegistry::with_defaults();
+
+        // Create a restored DB with ZERO active TWAPs and `restored_requires_reconcile = 1`.
+        let src_path = dir.path().join("retry-src.sqlite3");
+        let backup_path = dir.path().join("retry-backup.sqlite3");
+        let db_path = dir.path().join("retry-restored.sqlite3");
+        {
+            let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+            db.backup_to(&backup_path).unwrap();
+        }
+        let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
+        assert!(receipt.restored_requires_reconcile);
+        assert_eq!(read_db_meta_restored_flag(&db_path), 1);
+
+        let state = MockVenueState::new();
+        // Hold an open long 0.1 BTC position so `sell ... reduce` orders/TWAPs are valid reductions,
+        // and fail `twapHistory` initially so startup restore reconciliation fails.
+        *state.position_szi.lock().unwrap() = "0.1".to_owned();
+        state.fail_twap_history_times.store(100, Ordering::SeqCst);
+
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        // Exposure limit configured + ZERO active TWAPs (exact Finding 3 + Finding 4 scenario!).
+        let cfg = make_live_config(
+            http_addr,
+            ws_addr,
+            db_path.clone(),
+            None,
+            Some(Decimal::from(50_000)),
+        );
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        let state_clone = Arc::clone(&state);
+        let db_path_clone = db_path.clone();
+        host.run_hosted(move |ctx| async move {
+            // Wait for baseline connection + ordinary Nautilus startup reconciliation + initial
+            // watcher pass (which opens `recovery_gate` even though restore reconcile failed!).
+            wait_until_running(&ctx).await;
+
+            assert!(
+                ctx.recovery_gate.as_ref().unwrap().state().ready,
+                "shared venue recovery_gate MUST be open once ordinary recovery completes"
+            );
+            assert!(
+                ctx.risk_gate.restored_reconcile_required(),
+                "restore latch MUST stay active while venue twapHistory fails"
+            );
+            assert_eq!(read_db_meta_restored_flag(&db_path_clone), 1);
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::WaitingForReconciliation
+            );
+
+            // 1. Opening standard order -> blocked (`reconciliation_required`), NOT sent to venue.
+            let open_order_cmd = parse_command("limit buy 0.01 at 49000").unwrap();
+            let open_order_err = ctx
+                .execute_manual_command(&open_order_cmd, Some("BTC"))
+                .await
+                .expect_err("opening standard order MUST be blocked during restore wait");
+            assert_eq!(open_order_err.code, "reconciliation_required");
+            assert!(
+                state_clone.actions().is_empty(),
+                "blocked opening standard order must not dispatch to venue"
+            );
+
+            // 2. Opening native TWAP -> blocked (`reconciliation_required`), NOT sent to venue.
+            let open_twap_cmd = parse_command("twap buy 0.01 over 5").unwrap();
+            let open_twap_err = ctx
+                .execute_manual_command(&open_twap_cmd, Some("BTC"))
+                .await
+                .expect_err("opening native TWAP MUST be blocked during restore wait");
+            assert_eq!(open_twap_err.code, "reconciliation_required");
+            assert!(
+                state_clone.actions().is_empty(),
+                "blocked opening native TWAP must not dispatch to venue"
+            );
+
+            // 3. Reduce-only standard order -> admitted AND dispatched to mock venue WS!
+            let reduce_order_cmd = parse_command("limit sell 0.01 at 51000 reduce").unwrap();
+            let reduce_order_res = ctx
+                .execute_manual_command(&reduce_order_cmd, Some("BTC"))
+                .await
+                .expect("reduce_only standard order MUST reach venue dispatch during restore wait");
+            assert!(matches!(
+                reduce_order_res.exchange,
+                Some(ExchangeResult::Order(_))
+            ));
+            assert!(
+                state_clone.actions().iter().any(|a| {
+                    a.get("type").and_then(Value::as_str) == Some("order")
+                        && a.pointer("/orders/0/r").and_then(Value::as_bool) == Some(true)
+                }),
+                "reduce_only standard order must be observed on venue WS: {:?}",
+                state_clone.actions()
+            );
+
+            // 4. Reduce-only native TWAP -> admitted AND dispatched to mock venue WS!
+            let reduce_twap_cmd = parse_command("twap sell 0.01 over 5 reduce").unwrap();
+            let reduce_twap_res = ctx
+                .execute_manual_command(&reduce_twap_cmd, Some("BTC"))
+                .await
+                .expect("reduce_only native TWAP MUST reach venue dispatch during restore wait");
+            assert!(matches!(
+                reduce_twap_res.exchange,
+                Some(ExchangeResult::TwapPlaced(ref t)) if t.reduce_only
+            ));
+            assert!(
+                state_clone.actions().iter().any(|a| {
+                    a.get("type").and_then(Value::as_str) == Some("twapOrder")
+                        && a.pointer("/twap/r").and_then(Value::as_bool) == Some(true)
+                }),
+                "reduce_only native TWAP must be observed on venue WS: {:?}",
+                state_clone.actions()
+            );
+
+            // Restore latch is still active because venue twapHistory is still failing.
+            assert!(ctx.risk_gate.restored_reconcile_required());
+            assert_eq!(read_db_meta_restored_flag(&db_path_clone), 1);
+
+            // 5. Venue recovers -> retry succeeds in the SAME live-host run (even with exposure
+            //    limit configured and ZERO active TWAPs!), clearing the latch in memory + SQLite
+            //    db_meta and allowing a subsequent opening order to dispatch to the venue!
+            state_clone
+                .fail_twap_history_times
+                .store(0, Ordering::SeqCst);
+            let recovered_open_res = ctx
+                .execute_manual_command(&open_order_cmd, Some("BTC"))
+                .await
+                .expect("opening order MUST succeed after venue recovers in the same run");
+            assert!(matches!(
+                recovered_open_res.exchange,
+                Some(ExchangeResult::Order(_))
+            ));
+            assert!(
+                !ctx.risk_gate.restored_reconcile_required(),
+                "restored_reconcile_required must be false after recovery"
+            );
+            assert_eq!(
+                read_db_meta_restored_flag(&db_path_clone),
+                0,
+                "db_meta.restored_requires_reconcile must be durably cleared to 0"
+            );
+            assert_eq!(
+                ctx.recovery_status().state,
+                velo_command::protocol::RecoveryState::Ready
+            );
+            assert!(
+                state_clone.actions().iter().any(|a| {
+                    a.get("type").and_then(Value::as_str) == Some("order")
+                        && a.pointer("/orders/0/r").and_then(Value::as_bool) == Some(false)
+                }),
+                "opening standard order after recovery must dispatch to venue WS: {:?}",
+                state_clone.actions()
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
