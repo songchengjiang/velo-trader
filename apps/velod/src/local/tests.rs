@@ -604,6 +604,79 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     assert_eq!(effective.db_health, None);
 }
 
+#[test]
+fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
+    use nautilus_model::identifiers::{AccountId, TraderId};
+
+    let _live_node_guard = velod::live_host::LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&runtime, async {
+        let registry = VenueRegistry::with_defaults();
+        let host = velod::live_host::LiveNodeHost::build_offline_live_for_test(
+            &registry,
+            TraderId::from("TRADER-TESTNET"),
+            registry.default_venue(),
+            AccountId::from("HYPERLIQUID-001"),
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted
+            .wait_until_ready(&ctx, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        for (expr, selected, expected) in [
+            ("query instrument BTC", None, Ok("BTC")),
+            ("query instrument btc", None, Ok("BTC")),
+            ("query instrument BTC", Some("ETH"), Ok("BTC")),
+            ("query instrument", Some("ETH"), Ok("ETH")),
+            ("query instrument", None, Err("instrument_required")),
+            ("query quote", None, Err("instrument_required")),
+            ("query instrument missing", None, Err("unknown_instrument")),
+            (
+                "query instrument missing",
+                Some("ETH"),
+                Err("unknown_instrument"),
+            ),
+        ] {
+            let command = crate::command::compile_result(expr).unwrap();
+            let reply = dispatch_readonly_live(&ctx, command, Environment::Testnet, selected).await;
+            match expected {
+                Ok(symbol) => {
+                    let (false, result) = reply.unwrap() else {
+                        panic!("{expr} must be a read-only query");
+                    };
+                    let Some(ExchangeResult::Instrument(info)) = result.exchange else {
+                        panic!("{expr} must return instrument data");
+                    };
+                    assert_eq!(info.symbol, symbol, "{expr}");
+                    assert_eq!(
+                        info.instrument.to_string(),
+                        format!("{symbol}-USD-PERP.HYPERLIQUID"),
+                        "{expr}"
+                    );
+                }
+                Err(code) => assert_eq!(reply.unwrap_err().code, code, "{expr}"),
+            }
+        }
+        hosted.stop_and_dispose().await.unwrap();
+    });
+}
+
 // =========================================================================
 // Dedicated LocalSet Hot-Swap Test Suite (PR UX-1)
 // =========================================================================

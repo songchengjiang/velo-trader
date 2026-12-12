@@ -1470,7 +1470,7 @@ async fn dispatch_readonly_live(
         Action::Query { target, .. }
             if matches!(target.as_str(), "instrument" | "instruments" | "quote") =>
         {
-            if target != "instruments" && instrument_query.is_none() {
+            if requires_explicit_instrument(&result.command) && instrument_query.is_none() {
                 return Err(instrument_required());
             }
             let res = ctx
@@ -1601,7 +1601,15 @@ fn dispatch_offline(
                     let q = effective.ok_or_else(instrument_required)?;
                     let _ = resolve_fixture(q)?;
                 }
-                _ => {}
+                "status" | "recovery" | "risk" | "pending" | "orders" | "algos" | "positions"
+                | "balance" | "balances" | "order" | "fills" | "history" | "twap" | "funding"
+                | "leverage" => {}
+                other => {
+                    return Err(CommandError::new(
+                        "unsupported_query",
+                        format!("Unsupported query target {other:?} in {environment}"),
+                    ));
+                }
             }
         }
         _ => {
@@ -1634,7 +1642,7 @@ fn requires_explicit_instrument(command: &CompiledCommand) -> bool {
         | Action::Leverage { .. }
         | Action::Margin { .. }
         | Action::IsolatedMargin { .. } => true,
-        Action::Query { target, .. } => matches!(target.as_str(), "quote" | "instrument"),
+        Action::Query { target, .. } => target == "quote",
         _ => false,
     }
 }
