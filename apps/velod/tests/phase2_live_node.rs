@@ -1259,6 +1259,7 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
 
     // Reopen database (simulating restart) and verify order intent reloads
     db.flush_writes().unwrap();
+    drop(db);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -24,7 +24,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender, SyncSender},
     },
@@ -210,6 +210,10 @@ pub enum IntentDbError {
     OwnerEpochExhausted {
         floor: u64,
     },
+    DatabaseInUse {
+        path: PathBuf,
+        detail: String,
+    },
     WalRequired {
         mode: String,
     },
@@ -240,6 +244,7 @@ impl IntentDbError {
             Self::RestoreFailed { .. } => "db_restore_failed",
             Self::RestoreTargetUnreadable { .. } => "db_restore_target_unreadable",
             Self::OwnerEpochExhausted { .. } => "db_owner_epoch_exhausted",
+            Self::DatabaseInUse { .. } => "db_locked",
             Self::WalRequired { .. } => "db_wal_required",
             Self::WriterStopped { .. } => "db_writer_stopped",
             Self::Io { .. } => "db_io_error",
@@ -329,6 +334,12 @@ impl fmt::Display for IntentDbError {
                 "{}: owner_epoch floor {floor} has reached SQLite signed 64-bit INTEGER limit ({}); cannot increment safely",
                 self.code(),
                 i64::MAX
+            ),
+            Self::DatabaseInUse { path, detail } => write!(
+                f,
+                "{}: database '{}' is currently in use by another Velo handle or maintenance operation: {detail}",
+                self.code(),
+                path.display()
             ),
             Self::WalRequired { mode } => write!(
                 f,
@@ -619,6 +630,7 @@ struct IntentDbInner {
     checkpoint_notifier: Option<Arc<CheckpointNotifier>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     checkpoint_thread: Mutex<Option<JoinHandle<()>>>,
+    db_lock: Option<DbFileLock>,
 }
 
 impl Drop for IntentDbInner {
@@ -645,6 +657,9 @@ impl Drop for IntentDbInner {
         {
             let _ = handle.join();
         }
+        // Release the exclusive database ownership lock strictly AFTER both writer and
+        // checkpointer threads have joined and all SQLite connections are closed.
+        drop(self.db_lock.take());
     }
 }
 
@@ -733,6 +748,55 @@ impl VeloIntentDatabase {
             .map(|step| step.version)
             .max()
             .unwrap_or(CURRENT_SCHEMA_VERSION);
+
+        // 0. For all file-backed databases, acquire the shared exclusive ownership lock
+        //    (`<path>.velo.lock` + in-process path registry) BEFORE inspecting/opening SQLite,
+        //    creating pre-migration backups, migrating, or spawning background threads.
+        let db_lock = if is_memory {
+            None
+        } else {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(IntentDbError::IntegrityCheckFailed {
+                        path: path.to_path_buf(),
+                        detail: "refusing to open symlink as SQLite intent database".into(),
+                    });
+                }
+                Ok(meta) if !meta.is_file() => {
+                    return Err(IntentDbError::IntegrityCheckFailed {
+                        path: path.to_path_buf(),
+                        detail: "database path is not a regular file".into(),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(IntentDbError::Io {
+                        context: format!("failed to inspect database path '{}'", path.display()),
+                        source,
+                    });
+                }
+            }
+            Some(
+                DbFileLock::try_acquire_exclusive(path).map_err(|err| match err {
+                    DbLockError::InUse(detail) => IntentDbError::DatabaseInUse {
+                        path: path.to_path_buf(),
+                        detail,
+                    },
+                    DbLockError::InvalidLockFile(detail) => IntentDbError::IntegrityCheckFailed {
+                        path: path.to_path_buf(),
+                        detail,
+                    },
+                    DbLockError::Io(source) => IntentDbError::Io {
+                        context: format!(
+                            "failed to acquire exclusive lock for '{}'",
+                            path.display()
+                        ),
+                        source,
+                    },
+                })?,
+            )
+        };
 
         // 1. Fail-closed read-only inspection on existing non-empty database files BEFORE any
         //    write-capable open or WAL PRAGMA mutation so downgrade/tamper/corrupt files stay
@@ -862,7 +926,7 @@ impl VeloIntentDatabase {
         let committed_for_writer = Arc::clone(&committed_write_count);
         let notifier_for_writer = checkpoint_notifier.clone();
         let health_for_writer = Arc::clone(&health);
-        let writer_handle = thread::Builder::new()
+        let writer_handle = match thread::Builder::new()
             .name("velod-intent-writer".to_owned())
             .spawn(move || {
                 run_writer_loop(
@@ -875,11 +939,21 @@ impl VeloIntentDatabase {
                     notifier_for_writer,
                     health_for_writer,
                 );
-            })
-            .map_err(|source| IntentDbError::Io {
-                context: "failed to spawn velod-intent-writer thread".into(),
-                source,
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(source) => {
+                if let Some(notifier) = &checkpoint_notifier {
+                    notifier.stop();
+                }
+                if let Some(handle) = checkpoint_thread {
+                    let _ = handle.join();
+                }
+                return Err(IntentDbError::Io {
+                    context: "failed to spawn velod-intent-writer thread".into(),
+                    source,
+                });
+            }
+        };
 
         Ok(Self {
             inner: Arc::new(IntentDbInner {
@@ -894,6 +968,7 @@ impl VeloIntentDatabase {
                 checkpoint_notifier,
                 writer_thread: Mutex::new(Some(writer_handle)),
                 checkpoint_thread: Mutex::new(checkpoint_thread),
+                db_lock,
             }),
         })
     }
@@ -959,11 +1034,16 @@ impl VeloIntentDatabase {
     ///
     /// Returns [`IntentDbError`] if flushing, copying, verification, or replacement fails.
     pub fn backup_to(&self, dest_path: &Path) -> Result<DbBackupReceipt, IntentDbError> {
-        self.backup_to_inner(dest_path, None::<fn(&Path) -> Result<(), String>>)
+        self.backup_to_inner(
+            dest_path,
+            None::<fn(&Path) -> Result<(), String>>,
+            None::<fn(&Path) -> Result<(), String>>,
+        )
     }
 
     /// Test hook allowing integration tests to inject a failure after writing the temporary
-    /// backup file and before atomic replacement to prove existing valid backups stay untouched.
+    /// backup file and before destination consolidation / atomic replacement to prove existing
+    /// valid backups stay untouched.
     #[doc(hidden)]
     pub fn backup_to_with_hook_for_test<F>(
         &self,
@@ -973,21 +1053,52 @@ impl VeloIntentDatabase {
     where
         F: FnOnce(&Path) -> Result<(), String>,
     {
-        self.backup_to_inner(dest_path, Some(post_copy_hook))
+        self.backup_to_inner(
+            dest_path,
+            Some(post_copy_hook),
+            None::<fn(&Path) -> Result<(), String>>,
+        )
     }
 
-    fn backup_to_inner<F>(
+    /// Test hook allowing integration tests to inspect filesystem state or simulate a crash
+    /// (`SIGKILL` bypassing `Drop`) immediately AFTER destination WAL->DELETE consolidation and
+    /// right BEFORE the final atomic `staged -> dest_path` publish rename.
+    #[doc(hidden)]
+    pub fn backup_to_with_before_publish_hook_for_test<B>(
+        &self,
+        dest_path: &Path,
+        before_publish_hook: B,
+    ) -> Result<DbBackupReceipt, IntentDbError>
+    where
+        B: FnOnce(&Path) -> Result<(), String>,
+    {
+        self.backup_to_inner(
+            dest_path,
+            None::<fn(&Path) -> Result<(), String>>,
+            Some(before_publish_hook),
+        )
+    }
+
+    fn backup_to_inner<F, B>(
         &self,
         dest_path: &Path,
         post_copy_hook: Option<F>,
+        before_publish_hook: Option<B>,
     ) -> Result<DbBackupReceipt, IntentDbError>
     where
         F: FnOnce(&Path) -> Result<(), String>,
+        B: FnOnce(&Path) -> Result<(), String>,
     {
         if self.inner.path.to_string_lossy() == ":memory:" {
             return Err(IntentDbError::BackupFailed {
                 dest_path: dest_path.to_path_buf(),
                 detail: "cannot create file backup of an in-memory SQLite database".into(),
+            });
+        }
+        if same_db_path(&self.inner.path, dest_path) {
+            return Err(IntentDbError::BackupFailed {
+                dest_path: dest_path.to_path_buf(),
+                detail: "refusing to back up database onto its own live path".into(),
             });
         }
         // Flush all pending FIFO writes so the snapshot includes every committed intent.
@@ -1004,10 +1115,17 @@ impl VeloIntentDatabase {
             Some((schema_version, MIGRATIONS)),
             false,
             post_copy_hook,
+            before_publish_hook,
         )
-        .map_err(|detail| IntentDbError::BackupFailed {
-            dest_path: dest_path.to_path_buf(),
-            detail,
+        .map_err(|err| match err {
+            BackupOpError::InUse(detail) => IntentDbError::DatabaseInUse {
+                path: dest_path.to_path_buf(),
+                detail,
+            },
+            BackupOpError::Failed(detail) => IntentDbError::BackupFailed {
+                dest_path: dest_path.to_path_buf(),
+                detail,
+            },
         })?;
 
         let created_at_ms = current_unix_ms();
@@ -1038,31 +1156,53 @@ impl VeloIntentDatabase {
         })
     }
 
-    /// Validates `backup_path` read-only, establishes a strict target `owner_epoch` floor under an
-    /// exclusive cross-process lock, stages a migrated `DELETE`-mode copy with strictly incremented
-    /// `owner_epoch` (guarded against SQLite `i64::MAX` exhaustion) and
-    /// `restored_requires_reconcile = 1`, verifies integrity, evacuates ALL live sidecars
-    /// (`-journal`, `-wal`, `-shm`) BEFORE publishing `target_path`, and atomically replaces
-    /// `target_path`.
-    ///
-    /// If ANY validation, epoch check, sidecar evacuation, or target replace fails, any
-    /// already-evacuated sidecars are rolled back and `target_path` plus its sidecars remain 100%
-    /// untouched.
+    /// Validates `backup_path` read-only, acquires the shared exclusive database ownership lock on
+    /// `target_path`, establishes a strict target `owner_epoch` floor, stages a migrated
+    /// `DELETE`-mode copy with strictly incremented `owner_epoch` (guarded against SQLite
+    /// `i64::MAX` exhaustion) and `restored_requires_reconcile = 1`, verifies integrity,
+    /// consolidates any existing target WAL/journal into self-contained `DELETE` mode in place so
+    /// neither a pre-publication nor a post-publication crash can discard committed WAL writes or
+    /// replay stale sidecars, and atomically replaces `target_path`.
     ///
     /// # Errors
     ///
-    /// Returns [`IntentDbError::RestoreFailed`], [`IntentDbError::RestoreTargetUnreadable`], or
-    /// [`IntentDbError::OwnerEpochExhausted`].
+    /// Returns [`IntentDbError::DatabaseInUse`], [`IntentDbError::RestoreFailed`],
+    /// [`IntentDbError::RestoreTargetUnreadable`], or [`IntentDbError::OwnerEpochExhausted`].
     pub fn restore_from_backup(
         backup_path: &Path,
         target_path: &Path,
     ) -> Result<DbRestoreReceipt, IntentDbError> {
-        Self::restore_from_backup_inner(backup_path, target_path, None::<fn(&Path)>)
+        Self::restore_from_backup_inner(
+            backup_path,
+            target_path,
+            None::<fn(&Path) -> Result<(), String>>,
+            None::<fn(&Path)>,
+        )
+    }
+
+    /// Test hook allowing integration tests to inspect filesystem state or simulate a crash
+    /// (`SIGKILL` bypassing `Drop`) immediately AFTER target WAL->DELETE consolidation (while
+    /// `DbFileLock` is held) and right BEFORE the final atomic `staged -> target_path` publish
+    /// rename.
+    #[doc(hidden)]
+    pub fn restore_from_backup_with_before_publish_hook_for_test<B>(
+        backup_path: &Path,
+        target_path: &Path,
+        before_publish_hook: B,
+    ) -> Result<DbRestoreReceipt, IntentDbError>
+    where
+        B: FnOnce(&Path) -> Result<(), String>,
+    {
+        Self::restore_from_backup_inner(
+            backup_path,
+            target_path,
+            Some(before_publish_hook),
+            None::<fn(&Path)>,
+        )
     }
 
     /// Test hook allowing integration tests to inspect filesystem state at the exact interruption
-    /// boundary immediately after publishing `target_path` and BEFORE post-publish rollback-file
-    /// cleanup runs.
+    /// boundary immediately after publishing `target_path`.
     #[doc(hidden)]
     pub fn restore_from_backup_with_after_publish_hook_for_test<F>(
         backup_path: &Path,
@@ -1072,15 +1212,22 @@ impl VeloIntentDatabase {
     where
         F: FnOnce(&Path),
     {
-        Self::restore_from_backup_inner(backup_path, target_path, Some(after_publish_hook))
+        Self::restore_from_backup_inner(
+            backup_path,
+            target_path,
+            None::<fn(&Path) -> Result<(), String>>,
+            Some(after_publish_hook),
+        )
     }
 
-    fn restore_from_backup_inner<F>(
+    fn restore_from_backup_inner<B, F>(
         backup_path: &Path,
         target_path: &Path,
+        before_publish_hook: Option<B>,
         after_publish_hook: Option<F>,
     ) -> Result<DbRestoreReceipt, IntentDbError>
     where
+        B: FnOnce(&Path) -> Result<(), String>,
         F: FnOnce(&Path),
     {
         let restore_err = |detail: String| IntentDbError::RestoreFailed {
@@ -1132,10 +1279,18 @@ impl VeloIntentDatabase {
         ensure_private_dir(target_parent)
             .map_err(|e| restore_err(format!("cannot prepare target directory: {e}")))?;
 
-        // 2. Acquire exclusive cross-process lock on target_path for epoch floor read + staging +
-        //    pre-publish sidecar evacuation + atomic target publish.
-        let _op_lock = acquire_db_op_lock(target_path)
-            .map_err(|e| restore_err(format!("failed to acquire exclusive restore lock: {e}")))?;
+        // 2. Acquire the shared exclusive ownership lock on target_path (`<target_path>.velo.lock`
+        //    + in-process registry) BEFORE inspecting target_path, consolidating sidecars, or
+        //    publishing. Fails closed with `db_locked` if any live `VeloIntentDatabase` handle or
+        //    concurrent maintenance operation holds it.
+        let _op_lock = DbFileLock::try_acquire_exclusive(target_path).map_err(|err| match err {
+            DbLockError::InUse(detail) => IntentDbError::DatabaseInUse {
+                path: target_path.to_path_buf(),
+                detail,
+            },
+            DbLockError::InvalidLockFile(detail) => restore_err(detail),
+            DbLockError::Io(e) => restore_err(format!("failed to acquire exclusive lock: {e}")),
+        })?;
 
         // Establish strict target owner_epoch floor (stages hot -journal/-wal in a private temp
         // dir so SQLite recovers the true committed epoch without mutating live files; fails
@@ -1224,29 +1379,27 @@ impl VeloIntentDatabase {
         sync_and_secure_file(&staged_path)
             .map_err(|e| restore_err(format!("failed to sync staged restore file: {e}")))?;
 
-        // 4. Pre-publish sidecar evacuation: move ALL live sidecars (`-journal`, `-wal`, `-shm`)
-        //    away BEFORE replacing `target_path` so a crash right after rename can NEVER replay a
-        //    hot rollback journal or stale WAL into the replacement DB. If evacuating ANY sidecar
-        //    or replacing `target_path` fails, `EvacuatedSidecars` rolls everything back intact.
-        let nonce = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut evacuated = EvacuatedSidecars::evacuate(target_path, nonce).map_err(restore_err)?;
-        sync_dir_best_effort(target_parent);
+        // 4. Crash-safe pre-publication transition: pre-flight check sidecars, consolidate any
+        //    existing target WAL/journal into self-contained `DELETE` mode in place and `fsync`
+        //    it so ZERO live sidecars remain BEFORE renaming `staged_path -> target_path`.
+        //    - Crash before consolidation: original `target_path` + sidecars recover 100% of WAL.
+        //    - Crash after consolidation, before rename: `target_path` ALREADY holds 100% of
+        //      committed WAL writes durably in self-contained `DELETE` mode with zero sidecars.
+        //    - Crash after rename: ZERO live sidecars exist, so new restored DB opens cleanly.
+        consolidate_dest_and_clear_sidecars(target_path).map_err(restore_err)?;
 
-        if let Err(e) = fs::rename(&staged_path, target_path) {
-            drop(evacuated);
-            return Err(restore_err(format!(
-                "atomic replace of target DB failed: {e}"
-            )));
+        if let Some(hook) = before_publish_hook {
+            hook(target_path).map_err(restore_err)?;
         }
-        evacuated.commit();
+
+        fs::rename(&staged_path, target_path)
+            .map_err(|e| restore_err(format!("atomic replace of target DB failed: {e}")))?;
         guard.disarm();
         sync_dir_best_effort(target_parent);
 
         if let Some(hook) = after_publish_hook {
             hook(target_path);
         }
-
-        evacuated.cleanup();
 
         Ok(DbRestoreReceipt {
             target_path: target_path.to_path_buf(),
@@ -1758,119 +1911,164 @@ struct OpenedSourceDb {
     _staged_dir: Option<tempfile::TempDir>,
 }
 
-/// Acquires a cross-process exclusive advisory file lock keyed to `target_path` inside the OS
-/// temp directory so concurrent backup/restore operations targeting the same path serialize
-/// strictly without cluttering `state/` or `backups/`.
-fn acquire_db_op_lock(target_path: &Path) -> Result<fs::File, String> {
-    let normalized = target_path
+static ACTIVE_DB_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+enum DbLockError {
+    InUse(String),
+    InvalidLockFile(String),
+    Io(io::Error),
+}
+
+enum BackupOpError {
+    InUse(String),
+    Failed(String),
+}
+
+fn db_lock_path(db_path: &Path) -> PathBuf {
+    sqlite_sidecar_path(db_path, ".velo.lock")
+}
+
+fn normalize_db_lock_key(path: &Path) -> PathBuf {
+    let parent = path
         .parent()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .map(|p| match target_path.file_name() {
-            Some(name) => p.join(name),
-            None => p,
-        })
-        .unwrap_or_else(|| target_path.to_path_buf());
-    let digest = Sha256::digest(normalized.to_string_lossy().as_bytes());
-    let mut hash = String::with_capacity(16);
-    for byte in &digest[..8] {
-        let _ = write!(&mut hash, "{byte:02x}");
-    }
-    let lock_path = std::env::temp_dir().join(format!("velo-db-op-{hash}.lock"));
-    let mut options = fs::OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| {
+        if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(parent))
+                .unwrap_or_else(|_| parent.to_path_buf())
+        }
+    });
+    let joined = match path.file_name() {
+        Some(name) => canonical_parent.join(name),
+        None => canonical_parent,
+    };
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        PathBuf::from(joined.to_string_lossy().to_lowercase())
     }
-    let file = options
-        .open(&lock_path)
-        .map_err(|e| format!("failed to open lock file '{}': {e}", lock_path.display()))?;
-    file.lock()
-        .map_err(|e| format!("failed to acquire lock '{}': {e}", lock_path.display()))?;
-    Ok(file)
+    #[cfg(not(windows))]
+    {
+        joined
+    }
 }
 
-/// Transactionally evacuates all live SQLite sidecars (`-journal`, `-wal`, `-shm`) away from
-/// `dest_path` BEFORE publishing a replacement file.
+fn same_db_path(a: &Path, b: &Path) -> bool {
+    normalize_db_lock_key(a) == normalize_db_lock_key(b)
+}
+
+/// Shared exclusive database ownership lock guarding a SQLite file path across BOTH:
+/// - In-process handles (`ACTIVE_DB_LOCKS`, keyed on normalized parent + filename), and
+/// - Cross-process OS exclusive locks (`std::fs::File::try_lock` on `<db_path>.velo.lock`, using
+///   `flock` on Unix and `LockFileEx` on Windows).
 ///
-/// - If evacuating ANY sidecar fails (e.g. locked `-journal` on Windows) or if the subsequent
-///   `fs::rename(&staged, dest_path)` fails, [`Drop`] restores every already-evacuated sidecar
-///   back to its original name so `dest_path` and its sidecars remain 100% untouched.
-/// - Once `dest_path` is published and [`Self::commit`] is called, ZERO live SQLite sidecars
-///   exist next to `dest_path` even if the process crashes immediately before [`Self::cleanup`].
-struct EvacuatedSidecars {
-    moved: Vec<(PathBuf, PathBuf)>,
-    committed: bool,
+/// The `<db_path>.velo.lock` file is intentionally kept on disk across drop to avoid Unix `flock`
+/// unlink-inode races, and backup retention ignores `.velo.lock`.
+struct DbFileLock {
+    key: PathBuf,
+    file: Option<fs::File>,
 }
 
-impl EvacuatedSidecars {
-    fn evacuate(dest_path: &Path, nonce: u64) -> Result<Self, String> {
-        let parent = dest_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = dest_path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_else(|| std::borrow::Cow::Borrowed("velo.sqlite3"));
-        let pid = std::process::id();
+struct InProcessKeyGuard(Option<PathBuf>);
 
-        let mut this = Self {
-            moved: Vec::new(),
-            committed: false,
-        };
-        for suffix in ["-journal", "-wal", "-shm"] {
-            let orig = sqlite_sidecar_path(dest_path, suffix);
-            match fs::symlink_metadata(&orig) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(format!(
-                            "refusing to evacuate non-regular sidecar '{}'",
-                            orig.display()
-                        ));
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "failed to inspect sidecar '{}': {e}",
-                        orig.display()
-                    ));
-                }
-            }
-            let evac = parent.join(format!(".{name}.velo-prev.{pid}.{nonce}{suffix}"));
-            fs::rename(&orig, &evac).map_err(|e| {
-                format!(
-                    "failed to evacuate sidecar '{}' before publish: {e}",
-                    orig.display()
-                )
-            })?;
-            this.moved.push((orig, evac));
-        }
-        Ok(this)
-    }
-
-    fn commit(&mut self) {
-        self.committed = true;
-    }
-
-    fn cleanup(mut self) {
-        self.committed = true;
-        for (_, evac) in self.moved.drain(..) {
-            let _ = fs::remove_file(evac);
-        }
-    }
-}
-
-impl Drop for EvacuatedSidecars {
+impl Drop for InProcessKeyGuard {
     fn drop(&mut self) {
-        if !self.committed {
-            for (orig, evac) in self.moved.drain(..).rev() {
-                let _ = fs::rename(evac, orig);
-            }
+        if let Some(key) = self.0.take() {
+            let mut active = ACTIVE_DB_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&key);
         }
     }
+}
+
+impl DbFileLock {
+    fn try_acquire_exclusive(db_path: &Path) -> Result<Self, DbLockError> {
+        let lock_path = db_lock_path(db_path);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(DbLockError::InvalidLockFile(format!(
+                        "refusing to use non-regular lock file '{}'",
+                        lock_path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(DbLockError::Io(err)),
+        }
+
+        let key = normalize_db_lock_key(db_path);
+        {
+            let mut active = ACTIVE_DB_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.insert(key.clone()) {
+                return Err(DbLockError::InUse(format!(
+                    "database path '{}' is already held by an active handle or maintenance operation in this process",
+                    db_path.display()
+                )));
+            }
+        }
+        let mut key_guard = InProcessKeyGuard(Some(key));
+
+        let mut options = fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path).map_err(DbLockError::Io)?;
+        let file_meta = file.metadata().map_err(DbLockError::Io)?;
+        if !file_meta.is_file() {
+            return Err(DbLockError::InvalidLockFile(format!(
+                "lock path '{}' is not a regular file",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+
+        match file.try_lock() {
+            Ok(()) => {
+                let key = key_guard.0.take().expect("in-process key guard armed");
+                Ok(Self {
+                    key,
+                    file: Some(file),
+                })
+            }
+            Err(fs::TryLockError::WouldBlock) => Err(DbLockError::InUse(format!(
+                "exclusive OS lock '{}' is held by another process",
+                lock_path.display()
+            ))),
+            Err(fs::TryLockError::Error(err)) => Err(DbLockError::Io(err)),
+        }
+    }
+}
+
+impl Drop for DbFileLock {
+    fn drop(&mut self) {
+        // Release the OS exclusive lock strictly BEFORE removing the key from `ACTIVE_DB_LOCKS`
+        // so another thread in the same process never races a half-closed OS file handle.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let mut active = ACTIVE_DB_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+    }
+}
+
+fn file_has_sqlite_header(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    io::Read::read_exact(&mut file, &mut header).is_ok() && &header == b"SQLite format 3\0"
 }
 
 fn file_has_wal_header(path: &Path) -> bool {
@@ -1882,6 +2080,319 @@ fn file_has_wal_header(path: &Path) -> bool {
         return false;
     }
     &header[..16] == b"SQLite format 3\0" && (header[18] == 2 || header[19] == 2)
+}
+
+fn preflight_check_regular_writable_removable(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect {label} '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing to modify non-regular {label} '{}'",
+            path.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_DATA: u32 = 0x0001;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const DELETE: u32 = 0x0001_0000;
+        // Exclusive open requiring read + write + delete access fails closed BEFORE modifying any
+        // byte of `dest_path` if ANY external handle keeps the file open (even read-only without
+        // FILE_SHARE_DELETE).
+        fs::OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | DELETE)
+            .share_mode(0)
+            .open(path)
+            .map_err(|e| {
+                format!(
+                    "{label} '{}' is locked or cannot be modified/removed before publish: {e}",
+                    path.display()
+                )
+            })?;
+    }
+    #[cfg(not(windows))]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| {
+                format!(
+                    "{label} '{}' cannot be opened read-write before publish: {e}",
+                    path.display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn any_sqlite_sidecar_exists(base: &Path) -> Result<bool, String> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = sqlite_sidecar_path(base, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect sidecar '{}': {e}",
+                    sidecar.display()
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Crash-safe pre-publication transition called strictly under `DbFileLock` on `dest_path`.
+///
+/// 1. Pre-flight validates `dest_path` (if present) and every existing sidecar (`-journal`, `-wal`,
+///    `-shm`) BEFORE mutating any byte of `dest_path`, failing closed on symlinks/directories or
+///    externally locked sidecars.
+/// 2. If `dest_path` is an existing non-empty valid SQLite DB with any sidecars present, opens
+///    `dest_path` directly in place, recovers any hot rollback journal or uncheckpointed WAL,
+///    runs `PRAGMA wal_checkpoint(TRUNCATE)` verifying full completion (`busy == 0` and
+///    `checkpointed == log` whenever `log >= 0`), switches `PRAGMA journal_mode = DELETE`, closes
+///    the connection, and calls `sync_all()` on `dest_path`.
+/// 3. Verifies ZERO SQLite sidecars (`-journal`, `-wal`, `-shm`) remain next to `dest_path` before
+///    the caller performs the final atomic `fs::rename(&staged, dest_path)`.
+///
+/// As a result, a crash at ANY point before `fs::rename` preserves 100% of committed WAL writes
+/// durably inside `dest_path`, and a crash at ANY point after `fs::rename` sees zero stale
+/// sidecars next to the published replacement file.
+fn consolidate_dest_and_clear_sidecars(dest_path: &Path) -> Result<(), String> {
+    let (dest_exists, dest_len) = match fs::symlink_metadata(dest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to replace non-regular destination '{}'",
+                    dest_path.display()
+                ));
+            }
+            (true, meta.len())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (false, 0),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect destination '{}': {e}",
+                dest_path.display()
+            ));
+        }
+    };
+
+    let has_sidecars = any_sqlite_sidecar_exists(dest_path)?;
+    if !has_sidecars {
+        if dest_exists {
+            preflight_check_regular_writable_removable(dest_path, "destination database")?;
+        }
+        return Ok(());
+    }
+
+    // Step 1: Pre-flight verify EVERY existing sidecar AND dest_path BEFORE modifying any byte!
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = sqlite_sidecar_path(dest_path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => preflight_check_regular_writable_removable(&sidecar, "sidecar")?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect sidecar '{}': {e}",
+                    sidecar.display()
+                ));
+            }
+        }
+    }
+    if dest_exists {
+        preflight_check_regular_writable_removable(dest_path, "destination database")?;
+    }
+
+    // Step 2: Consolidate existing valid SQLite destination into self-contained `DELETE` mode
+    //         in place, or remove stale sidecars if destination is missing/empty/non-SQLite.
+    if dest_exists && dest_len > 0 && file_has_sqlite_header(dest_path) {
+        let was_wal = file_has_wal_header(dest_path);
+        {
+            let conn = Connection::open(dest_path).map_err(|e| {
+                format!(
+                    "failed to open destination '{}' for WAL->DELETE consolidation: {e}",
+                    dest_path.display()
+                )
+            })?;
+            conn.busy_timeout(Duration::from_secs(5)).map_err(|e| {
+                format!("failed to set busy_timeout during destination consolidation: {e}")
+            })?;
+
+            // Trigger SQLite atomic recovery (hot rollback -journal or uncheckpointed -wal
+            // without -shm) before checkpointing and mode transition.
+            let _: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+                .map_err(|e| {
+                    format!(
+                        "failed to recover destination '{}' before publish: {e}",
+                        dest_path.display()
+                    )
+                })?;
+
+            let (busy, log, checkpointed): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|e| {
+                    format!(
+                        "failed to checkpoint destination WAL '{}': {e}",
+                        dest_path.display()
+                    )
+                })?;
+            if busy != 0 {
+                return Err(format!(
+                    "destination WAL checkpoint was busy for '{}' (busy={busy}, log={log}, checkpointed={checkpointed})",
+                    dest_path.display()
+                ));
+            }
+            if log >= 0 && checkpointed != log {
+                return Err(format!(
+                    "destination WAL checkpoint was incomplete for '{}' (log={log}, checkpointed={checkpointed})",
+                    dest_path.display()
+                ));
+            }
+
+            let mode: String = conn
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+                .map_err(|e| {
+                    format!(
+                        "failed to switch destination '{}' journal_mode to DELETE: {e}",
+                        dest_path.display()
+                    )
+                })?;
+            if !mode.eq_ignore_ascii_case("delete") {
+                return Err(format!(
+                    "expected destination '{}' journal_mode=DELETE before publish, got {mode}",
+                    dest_path.display()
+                ));
+            }
+
+            // If a stale -journal sat beside a WAL-mode DB, SQLite ignored it while in WAL mode;
+            // execute a read now that the DB is in DELETE mode so SQLite cleans up any stale
+            // rollback journal cleanly.
+            let journal_path = sqlite_sidecar_path(dest_path, "-journal");
+            if fs::symlink_metadata(&journal_path).is_ok() {
+                let _: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+                    .map_err(|e| {
+                        format!(
+                            "failed to verify destination '{}' after DELETE transition: {e}",
+                            dest_path.display()
+                        )
+                    })?;
+            }
+        }
+
+        // Durably flush consolidated main DB file before touching any remaining stray sidecars.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dest_path)
+            .map_err(|e| {
+                format!(
+                    "failed to open consolidated destination '{}' for fsync: {e}",
+                    dest_path.display()
+                )
+            })?;
+        file.sync_all().map_err(|e| {
+            format!(
+                "failed to fsync consolidated destination '{}': {e}",
+                dest_path.display()
+            )
+        })?;
+        drop(file);
+
+        if file_has_wal_header(dest_path) {
+            return Err(format!(
+                "destination '{}' still has WAL header after DELETE consolidation",
+                dest_path.display()
+            ));
+        }
+
+        let journal_path = sqlite_sidecar_path(dest_path, "-journal");
+        if fs::symlink_metadata(&journal_path).is_ok() {
+            return Err(format!(
+                "destination rollback journal '{}' still exists after DELETE consolidation",
+                journal_path.display()
+            ));
+        }
+
+        let wal_path = sqlite_sidecar_path(dest_path, "-wal");
+        if fs::symlink_metadata(&wal_path).is_ok() {
+            if was_wal {
+                return Err(format!(
+                    "destination WAL '{}' still exists after WAL->DELETE consolidation",
+                    wal_path.display()
+                ));
+            }
+            // Destination was already in DELETE mode (never used -wal), so this is a stray file
+            // with zero committed WAL frames for `dest_path`.
+            fs::remove_file(&wal_path).map_err(|e| {
+                format!(
+                    "failed to remove stray WAL '{}' next to DELETE-mode destination: {e}",
+                    wal_path.display()
+                )
+            })?;
+        }
+
+        let shm_path = sqlite_sidecar_path(dest_path, "-shm");
+        if fs::symlink_metadata(&shm_path).is_ok() {
+            // Only remove an orphan -shm once `dest_path` is confirmed self-contained DELETE mode
+            // with neither -wal nor -journal present.
+            fs::remove_file(&shm_path).map_err(|e| {
+                format!(
+                    "failed to remove orphan SHM '{}' after DELETE consolidation: {e}",
+                    shm_path.display()
+                )
+            })?;
+        }
+    } else {
+        // Missing, 0-byte, or non-SQLite garbage destination: no committed SQLite WAL writes exist
+        // to preserve, so remove any stale sidecars after pre-flight verification.
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let sidecar = sqlite_sidecar_path(dest_path, suffix);
+            match fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to remove stale sidecar '{}' before publish: {e}",
+                        sidecar.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    // Step 3: Final invariant check — ZERO sidecars may exist before atomic publish rename.
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = sqlite_sidecar_path(dest_path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "sidecar '{}' still exists before atomic publish",
+                    sidecar.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to verify removal of sidecar '{}': {e}",
+                    sidecar.display()
+                ));
+            }
+        }
+    }
+
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_dir_best_effort(parent);
+    Ok(())
 }
 
 fn needs_staged_recovery(path: &Path) -> bool {
@@ -2185,37 +2696,45 @@ fn read_target_owner_epoch_strict(path: &Path) -> Result<u64, IntentDbError> {
     ))
 }
 
-fn online_backup_file_to_dest<F>(
+fn online_backup_file_to_dest<F, B>(
     src_path: &Path,
     dest_path: &Path,
     expected_schema: Option<(u32, &[MigrationStep])>,
     allow_staged_wal: bool,
     post_copy_hook: Option<F>,
-) -> Result<u64, String>
+    before_publish_hook: Option<B>,
+) -> Result<u64, BackupOpError>
 where
     F: FnOnce(&Path) -> Result<(), String>,
+    B: FnOnce(&Path) -> Result<(), String>,
 {
+    if same_db_path(src_path, dest_path) {
+        return Err(BackupOpError::Failed(
+            "refusing to back up database onto its own path".into(),
+        ));
+    }
+
     match fs::symlink_metadata(dest_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(format!(
+                return Err(BackupOpError::Failed(format!(
                     "refusing to overwrite symlink '{}'",
                     dest_path.display()
-                ));
+                )));
             }
             if meta.is_dir() {
-                return Err(format!(
+                return Err(BackupOpError::Failed(format!(
                     "backup destination '{}' is a directory",
                     dest_path.display()
-                ));
+                )));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(format!(
+            return Err(BackupOpError::Failed(format!(
                 "cannot inspect destination '{}': {e}",
                 dest_path.display()
-            ));
+            )));
         }
     }
 
@@ -2224,78 +2743,97 @@ where
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ensure_private_dir(parent).map_err(|e| {
-        format!(
+        BackupOpError::Failed(format!(
             "failed to prepare backup directory '{}': {e}",
             parent.display()
-        )
+        ))
+    })?;
+
+    // Acquire the shared exclusive ownership lock on `dest_path` BEFORE inspecting `dest_path`,
+    // staging/consolidating sidecars, or publishing.
+    let _dest_lock = DbFileLock::try_acquire_exclusive(dest_path).map_err(|err| match err {
+        DbLockError::InUse(detail) => BackupOpError::InUse(detail),
+        DbLockError::InvalidLockFile(detail) => BackupOpError::Failed(detail),
+        DbLockError::Io(e) => {
+            BackupOpError::Failed(format!("failed to acquire exclusive destination lock: {e}"))
+        }
     })?;
 
     let temp_path = unique_temp_path(parent, dest_path, "backup");
     let mut guard = TempFileGuard::new(temp_path.clone());
-    ensure_private_file(&temp_path)
-        .map_err(|e| format!("failed to create temporary backup file: {e}"))?;
+    ensure_private_file(&temp_path).map_err(|e| {
+        BackupOpError::Failed(format!("failed to create temporary backup file: {e}"))
+    })?;
 
     {
-        let src = open_source_db_for_readonly_or_staged_recovery(src_path, allow_staged_wal)?;
+        let src = open_source_db_for_readonly_or_staged_recovery(src_path, allow_staged_wal)
+            .map_err(BackupOpError::Failed)?;
 
-        let mut dst_conn = Connection::open(&temp_path)
-            .map_err(|e| format!("failed to open temporary backup DB: {e}"))?;
-        dst_conn
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(|e| format!("failed to configure temporary backup busy_timeout: {e}"))?;
+        let mut dst_conn = Connection::open(&temp_path).map_err(|e| {
+            BackupOpError::Failed(format!("failed to open temporary backup DB: {e}"))
+        })?;
+        dst_conn.busy_timeout(Duration::from_secs(5)).map_err(|e| {
+            BackupOpError::Failed(format!(
+                "failed to configure temporary backup busy_timeout: {e}"
+            ))
+        })?;
 
         {
-            let backup = Backup::new(&src.conn, &mut dst_conn)
-                .map_err(|e| format!("failed to initialize SQLite online backup: {e}"))?;
+            let backup = Backup::new(&src.conn, &mut dst_conn).map_err(|e| {
+                BackupOpError::Failed(format!("failed to initialize SQLite online backup: {e}"))
+            })?;
             backup
                 .run_to_completion(64, Duration::from_millis(5), None)
-                .map_err(|e| format!("SQLite online backup transfer failed: {e}"))?;
+                .map_err(|e| {
+                    BackupOpError::Failed(format!("SQLite online backup transfer failed: {e}"))
+                })?;
         }
         drop(src);
 
         // `rusqlite::backup::Backup` copies page 1 verbatim from WAL-mode sources, which leaves
         // WAL header bytes (0x02, 0x02) on the destination. Switch explicitly to `DELETE` journal
         // mode so every backup is a clean, self-contained single-file SQLite image.
-        switch_connection_to_delete_journal_mode(&dst_conn)?;
-        verify_integrity_check(&dst_conn, &temp_path).map_err(|e| e.to_string())?;
+        switch_connection_to_delete_journal_mode(&dst_conn).map_err(BackupOpError::Failed)?;
+        verify_integrity_check(&dst_conn, &temp_path)
+            .map_err(|e| BackupOpError::Failed(e.to_string()))?;
         if let Some((expected_ver, migrations)) = expected_schema {
-            let ver = inspect_connection_schema_version(&dst_conn, migrations)?;
+            let ver = inspect_connection_schema_version(&dst_conn, migrations)
+                .map_err(BackupOpError::Failed)?;
             if ver != expected_ver {
-                return Err(format!(
+                return Err(BackupOpError::Failed(format!(
                     "backup schema version mismatch: expected v{expected_ver}, got v{ver}"
-                ));
+                )));
             }
         }
     }
 
     remove_sqlite_sidecars(&temp_path);
     sync_and_secure_file(&temp_path)
-        .map_err(|e| format!("failed to sync temporary backup file: {e}"))?;
+        .map_err(|e| BackupOpError::Failed(format!("failed to sync temporary backup file: {e}")))?;
 
     if let Some(hook) = post_copy_hook {
-        hook(&temp_path)?;
+        hook(&temp_path).map_err(BackupOpError::Failed)?;
     }
 
     let bytes = fs::metadata(&temp_path)
-        .map_err(|e| format!("failed to stat temporary backup file: {e}"))?
+        .map_err(|e| BackupOpError::Failed(format!("failed to stat temporary backup file: {e}")))?
         .len();
 
-    // Acquire exclusive lock and evacuate any destination sidecars (`-journal`, `-wal`, `-shm`)
-    // BEFORE replacing `dest_path` so stale sidecars can never replay into the published backup,
-    // and any failure rolls back evacuated sidecars leaving the prior valid backup intact.
-    let _op_lock = acquire_db_op_lock(dest_path)?;
-    let nonce = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut evacuated = EvacuatedSidecars::evacuate(dest_path, nonce)?;
-    sync_dir_best_effort(parent);
+    // Crash-safe pre-publication transition under `_dest_lock`: pre-flight check sidecars,
+    // consolidate any existing valid SQLite destination WAL/journal into self-contained `DELETE`
+    // mode in place + fsync (or remove stale sidecars for non-SQLite/missing destinations), and
+    // verify ZERO sidecars remain before atomic publish rename.
+    consolidate_dest_and_clear_sidecars(dest_path).map_err(BackupOpError::Failed)?;
 
-    if let Err(e) = fs::rename(&temp_path, dest_path) {
-        drop(evacuated);
-        return Err(format!("failed to atomically install backup file: {e}"));
+    if let Some(hook) = before_publish_hook {
+        hook(dest_path).map_err(BackupOpError::Failed)?;
     }
-    evacuated.commit();
+
+    fs::rename(&temp_path, dest_path).map_err(|e| {
+        BackupOpError::Failed(format!("failed to atomically install backup file: {e}"))
+    })?;
     guard.disarm();
     sync_dir_best_effort(parent);
-    evacuated.cleanup();
     Ok(bytes)
 }
 
@@ -2366,11 +2904,18 @@ fn create_pre_migration_backup(
         None,
         true,
         None::<fn(&Path) -> Result<(), String>>,
+        None::<fn(&Path) -> Result<(), String>>,
     )
-    .map_err(|detail| IntentDbError::PreMigrationBackupFailed {
-        source_path: src_path.to_path_buf(),
-        backup_path: Some(dest_path.clone()),
-        detail,
+    .map_err(|err| match err {
+        BackupOpError::InUse(detail) => IntentDbError::DatabaseInUse {
+            path: dest_path.clone(),
+            detail,
+        },
+        BackupOpError::Failed(detail) => IntentDbError::PreMigrationBackupFailed {
+            source_path: src_path.to_path_buf(),
+            backup_path: Some(dest_path.clone()),
+            detail,
+        },
     })?;
 
     prune_pre_migration_backups(
@@ -4635,16 +5180,26 @@ mod tests {
             1_700_000_000_013,
         ));
         fs::write(&newest, b"newest").unwrap();
+        // Persistent `.velo.lock` sidecar files must be ignored by backup retention pruning.
+        let lock_file = db_lock_path(&newest);
+        fs::write(&lock_file, b"").unwrap();
 
         prune_pre_migration_backups(dir.path(), stem, &newest, PRE_MIGRATION_BACKUP_RETENTION);
 
         assert!(newest.is_file());
         assert!(other.is_file());
+        assert!(
+            lock_file.is_file(),
+            "backup retention pruning must ignore .velo.lock files"
+        );
         let kept: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(&pre_migration_backup_prefix_for_stem(stem)))
+            .filter(|n| {
+                n.starts_with(&pre_migration_backup_prefix_for_stem(stem))
+                    && n.ends_with(".sqlite3")
+            })
             .collect();
         assert_eq!(kept.len(), PRE_MIGRATION_BACKUP_RETENTION);
         // Oldest 3 (..001, ..002, ..003) should have been pruned; ..004..=..013 remain.

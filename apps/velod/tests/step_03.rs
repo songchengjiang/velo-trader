@@ -1506,3 +1506,442 @@ fn scenario_11_restore_target_epoch_floor_and_i64_max_exhaustion_guards() {
     assert_eq!(max_backup_err.code(), "db_owner_epoch_exhausted");
     assert_eq!(fs::read(&normal_target).unwrap(), normal_target_bytes);
 }
+
+/// Captures a WAL-mode v2 SQLite database where the base `.sqlite3` file holds
+/// `(owner_epoch = 10, restored_requires_reconcile = 0)` with zero order/risk rows, while
+/// uncheckpointed committed WAL frames in `-wal` (without `-shm`, reproducing a crash snapshot)
+/// raise `owner_epoch = 11`, `restored_requires_reconcile = 1`, and add a committed order intent
+/// and risk setting.
+fn capture_uncheckpointed_wal_v2_db(
+    scratch: &Path,
+    account_id: AccountId,
+    dest_db: &Path,
+    wal_order_cid: &str,
+    wal_notional: &str,
+) -> PathBuf {
+    let live_src = scratch.join(format!(
+        "uncheckpointed-wal-src-{}.sqlite3",
+        next_namespace("wal")
+    ));
+    let live_wal = PathBuf::from(format!("{}-wal", live_src.display()));
+    let dest_wal = PathBuf::from(format!("{}-wal", dest_db.display()));
+
+    // 1. Seed base file at (owner_epoch = 10, restored_requires_reconcile = 0) and checkpoint.
+    drop(VeloIntentDatabase::open(&live_src, account_id).unwrap());
+    {
+        let conn = Connection::open(&live_src).unwrap();
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute(
+            "UPDATE db_meta SET owner_epoch = 10, restored_requires_reconcile = 0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let (busy, log, ckpt): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(ckpt, log);
+
+        // 2. Commit new state that lives STRICTLY in `-wal` (never checkpointed to main file).
+        let wal_order = sample_limit_order(wal_order_cid);
+        let cid = wal_order.client_order_id();
+        let cloid = deterministic_cloid_hex(cid);
+        let order_json = serde_json::to_string(&wal_order).unwrap();
+        conn.execute(
+            "UPDATE db_meta SET owner_epoch = 11, restored_requires_reconcile = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO order_intents (
+                account_id, client_order_id, cloid, instrument_id, side, qty, price,
+                order_type, reduce_only, client_id, order_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                account_id.as_str(),
+                cid.as_str(),
+                cloid,
+                "BTC-USD-PERP.HYPERLIQUID",
+                "BUY",
+                "0.2500",
+                Some("65000.0"),
+                "LIMIT",
+                0i64,
+                Some("HYPERLIQUID"),
+                order_json,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![account_id.as_str(), wal_notional, "25000", 1i64],
+        )
+        .unwrap();
+
+        assert!(
+            fs::metadata(&live_wal).unwrap().len() > 0,
+            "committed writes must reside in non-empty -wal"
+        );
+        fs::copy(&live_src, dest_db).unwrap();
+        fs::copy(&live_wal, &dest_wal).unwrap();
+    }
+
+    // Sanity-check: base file WITHOUT `-wal` really only has (owner_epoch=10, latch=0, 0 intents),
+    // proving that discarding `-wal` before publication WOULD silently lose committed WAL state!
+    let bare_probe = scratch.join(format!("bare-probe-{}.sqlite3", next_namespace("bare")));
+    fs::copy(dest_db, &bare_probe).unwrap();
+    {
+        let bare_conn = Connection::open(&bare_probe).unwrap();
+        let (bare_epoch, bare_latch): (i64, i64) = bare_conn
+            .query_row(
+                "SELECT owner_epoch, restored_requires_reconcile FROM db_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let bare_orders: i64 = bare_conn
+            .query_row("SELECT COUNT(*) FROM order_intents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((bare_epoch, bare_latch, bare_orders), (10, 0, 0));
+    }
+
+    dest_wal
+}
+
+#[test]
+fn scenario_12_pre_publish_interruption_preserves_committed_wal_writes_on_restore_and_backup() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // Seed a valid epoch-1 backup source with an older order.
+    let src_path = scratch.path().join("src-epoch1.sqlite3");
+    let backup_path = scratch.path().join("backup-epoch1.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+        db.add_order(&sample_limit_order("VELO-BACKUP-OLD-ORDER"), None)
+            .unwrap();
+        db.backup_to(&backup_path).unwrap();
+    }
+
+    // Sub-case A: Pre-publication interruption during `restore_from_backup` (simulating SIGKILL
+    // right before the final `staged -> target_path` rename, bypassing `Drop`).
+    let restore_target = scratch.path().join("restore-wal-target.sqlite3");
+    let restore_target_wal = capture_uncheckpointed_wal_v2_db(
+        scratch.path(),
+        account_id,
+        &restore_target,
+        "VELO-WAL-ONLY-ORDER-RESTORE",
+        "7777",
+    );
+    let restore_target_shm = PathBuf::from(format!("{}-shm", restore_target.display()));
+    let restore_target_journal = PathBuf::from(format!("{}-journal", restore_target.display()));
+    assert!(restore_target_wal.is_file());
+    assert!(!restore_target_shm.exists());
+
+    let mut restore_hook_ran = false;
+    let restore_err = VeloIntentDatabase::restore_from_backup_with_before_publish_hook_for_test(
+        &backup_path,
+        &restore_target,
+        |target| {
+            restore_hook_ran = true;
+            // At the exact instant right BEFORE `fs::rename(&staged, target)` (before ANY Drop
+            // runs, faithfully modeling SIGKILL), zero sidecars may exist and `target` MUST
+            // ALREADY hold 100% of committed WAL writes durably in self-contained DELETE mode!
+            assert!(!restore_target_wal.exists());
+            assert!(!restore_target_shm.exists());
+            assert!(!restore_target_journal.exists());
+            assert_clean_non_wal_sqlite_file(target);
+
+            let ro = Connection::open_with_flags(
+                target,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let (epoch, latch): (i64, i64) = ro
+                .query_row(
+                    "SELECT owner_epoch, restored_requires_reconcile FROM db_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(epoch, 11, "committed WAL owner_epoch=11 MUST be durable");
+            assert_eq!(latch, 1, "committed WAL reconcile latch MUST be durable");
+            let cid: String = ro
+                .query_row("SELECT client_order_id FROM order_intents", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(cid, "VELO-WAL-ONLY-ORDER-RESTORE");
+            let notional: String = ro
+                .query_row(
+                    "SELECT max_order_notional FROM account_risk_settings WHERE account_id = ?1",
+                    params![account_id.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(notional, "7777");
+            Err("simulated SIGKILL before final restore publish rename".into())
+        },
+    )
+    .expect_err("simulated pre-publish interruption must abort restore before rename");
+    assert!(restore_hook_ran);
+    assert_eq!(restore_err.code(), "db_restore_failed");
+
+    // Reopening `restore_target` after pre-publish crash recovers 100% of committed WAL state.
+    {
+        let reopened = VeloIntentDatabase::open(&restore_target, account_id).unwrap();
+        assert_eq!(reopened.owner_epoch(), 11);
+        assert!(reopened.restored_requires_reconcile());
+        let intents = reopened.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].client_order_id,
+            ClientOrderId::from("VELO-WAL-ONLY-ORDER-RESTORE")
+        );
+        let risk = reopened.load_risk_settings().unwrap();
+        assert!(risk.paused);
+        assert_eq!(risk.max_order_notional, Some(Decimal::from(7777)));
+        assert_eq!(risk.max_market_exposure, Some(Decimal::from(25_000)));
+    }
+
+    // Subsequent clean restore succeeds and strictly advances epoch 11 -> 12.
+    let clean_receipt =
+        VeloIntentDatabase::restore_from_backup(&backup_path, &restore_target).unwrap();
+    assert_eq!(clean_receipt.previous_owner_epoch, 11);
+    assert_eq!(clean_receipt.new_owner_epoch, 12);
+    assert!(clean_receipt.restored_requires_reconcile);
+
+    // Sub-case B: Pre-publication interruption during `backup_to` overwriting an existing WAL-mode
+    // destination with committed uncheckpointed WAL frames (bypassing `Drop`).
+    let backup_dest = scratch.path().join("backup-wal-dest.sqlite3");
+    let backup_dest_wal = capture_uncheckpointed_wal_v2_db(
+        scratch.path(),
+        account_id,
+        &backup_dest,
+        "VELO-WAL-ONLY-ORDER-BACKUP-DEST",
+        "8888",
+    );
+    let backup_dest_shm = PathBuf::from(format!("{}-shm", backup_dest.display()));
+    let backup_dest_journal = PathBuf::from(format!("{}-journal", backup_dest.display()));
+
+    let live_src = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+    let mut backup_hook_ran = false;
+    let backup_err = live_src
+        .backup_to_with_before_publish_hook_for_test(&backup_dest, |dest| {
+            backup_hook_ran = true;
+            assert!(!backup_dest_wal.exists());
+            assert!(!backup_dest_shm.exists());
+            assert!(!backup_dest_journal.exists());
+            assert_clean_non_wal_sqlite_file(dest);
+
+            let ro = Connection::open_with_flags(
+                dest,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let (epoch, latch): (i64, i64) = ro
+                .query_row(
+                    "SELECT owner_epoch, restored_requires_reconcile FROM db_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((epoch, latch), (11, 1));
+            let cid: String = ro
+                .query_row("SELECT client_order_id FROM order_intents", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(cid, "VELO-WAL-ONLY-ORDER-BACKUP-DEST");
+            Err("simulated SIGKILL before final backup publish rename".into())
+        })
+        .expect_err("simulated pre-publish interruption must abort backup before rename");
+    assert!(backup_hook_ran);
+    assert_eq!(backup_err.code(), "db_backup_failed");
+
+    // Reopening `backup_dest` after pre-publish crash preserves 100% of committed WAL rows.
+    {
+        let reopened_dest = VeloIntentDatabase::open(&backup_dest, account_id).unwrap();
+        assert_eq!(reopened_dest.owner_epoch(), 11);
+        assert!(reopened_dest.restored_requires_reconcile());
+        let intents = reopened_dest.list_order_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].client_order_id,
+            ClientOrderId::from("VELO-WAL-ONLY-ORDER-BACKUP-DEST")
+        );
+        let risk = reopened_dest.load_risk_settings().unwrap();
+        assert!(risk.paused);
+        assert_eq!(risk.max_order_notional, Some(Decimal::from(8888)));
+    }
+
+    // Sub-case C: `backup_to` overwriting non-SQLite garbage bytes with stale sidecars still
+    // succeeds cleanly, clears stale sidecars, and produces a valid DELETE-mode backup.
+    let garbage_dest = scratch.path().join("garbage-dest.sqlite3");
+    let garbage_wal = PathBuf::from(format!("{}-wal", garbage_dest.display()));
+    let garbage_shm = PathBuf::from(format!("{}-shm", garbage_dest.display()));
+    let garbage_journal = PathBuf::from(format!("{}-journal", garbage_dest.display()));
+    fs::write(&garbage_dest, b"not-a-sqlite-header-garbage-bytes").unwrap();
+    fs::write(&garbage_wal, b"stale-wal").unwrap();
+    fs::write(&garbage_shm, b"stale-shm").unwrap();
+    fs::write(&garbage_journal, b"stale-journal").unwrap();
+    live_src.backup_to(&garbage_dest).unwrap();
+    assert_clean_non_wal_sqlite_file(&garbage_dest);
+    assert!(!garbage_wal.exists());
+    assert!(!garbage_shm.exists());
+    assert!(!garbage_journal.exists());
+}
+
+#[test]
+fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurrent_open() {
+    let scratch = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // Prepare a valid source DB + backup snapshot.
+    let src_path = scratch.path().join("src-live.sqlite3");
+    let backup_path = scratch.path().join("valid-backup.sqlite3");
+    let live_src = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+    live_src
+        .add_order(&sample_limit_order("VELO-LOCK-BACKUP-ORDER"), None)
+        .unwrap();
+    live_src.backup_to(&backup_path).unwrap();
+
+    // 1. Self-backup (`source_path == dest_path`) MUST be explicitly rejected.
+    let self_backup_err = live_src
+        .backup_to(&src_path)
+        .expect_err("backup_to onto its own live source path must be rejected");
+    assert_eq!(self_backup_err.code(), "db_backup_failed");
+
+    // 2. Open a live `VeloIntentDatabase` on `dest_path`:
+    //    - Second `VeloIntentDatabase::open(&dest_path)` MUST fail with `db_locked`.
+    //    - `restore_from_backup(&backup_path, &dest_path)` MUST fail with `db_locked` (dest untouched).
+    //    - `live_src.backup_to(&dest_path)` MUST fail with `db_locked` (dest untouched).
+    let dest_path = scratch.path().join("live-dest.sqlite3");
+    let live_dest = VeloIntentDatabase::open(&dest_path, account_id).unwrap();
+    live_dest
+        .add_order(&sample_limit_order("VELO-LIVE-DEST-ORDER"), None)
+        .unwrap();
+    live_dest.flush_writes().unwrap();
+
+    let double_open_err = VeloIntentDatabase::open(&dest_path, account_id)
+        .expect_err("second concurrent VeloIntentDatabase::open on same path must fail closed");
+    assert_eq!(double_open_err.code(), "db_locked");
+
+    let live_restore_err = VeloIntentDatabase::restore_from_backup(&backup_path, &dest_path)
+        .expect_err("restore_from_backup over live open VeloIntentDatabase must fail closed");
+    assert_eq!(live_restore_err.code(), "db_locked");
+
+    let live_backup_err = live_src
+        .backup_to(&dest_path)
+        .expect_err("backup_to over live open VeloIntentDatabase must fail closed");
+    assert_eq!(live_backup_err.code(), "db_locked");
+
+    // Destination live handle & data remain 100% intact.
+    let live_intents = live_dest.list_order_intents().unwrap();
+    assert_eq!(live_intents.len(), 1);
+    assert_eq!(
+        live_intents[0].client_order_id,
+        ClientOrderId::from("VELO-LIVE-DEST-ORDER")
+    );
+
+    // Once the live destination handle drops, both `backup_to` and `restore_from_backup` succeed.
+    drop(live_dest);
+    live_src.backup_to(&dest_path).unwrap();
+    assert_clean_non_wal_sqlite_file(&dest_path);
+    let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &dest_path).unwrap();
+    assert_eq!(receipt.new_owner_epoch, 2);
+    assert!(receipt.restored_requires_reconcile);
+
+    // 3. While `restore_from_backup` holds `DbFileLock` (via hook + synchronization channel),
+    //    concurrent `VeloIntentDatabase::open(target_path)` and `backup_to(target_path)` MUST fail
+    //    cleanly with `db_locked`, and `open` succeeds once restore finishes and releases the lock.
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let backup_for_thread = backup_path.clone();
+    let target_for_thread = dest_path.clone();
+
+    let restore_thread = thread::spawn(move || {
+        VeloIntentDatabase::restore_from_backup_with_before_publish_hook_for_test(
+            &backup_for_thread,
+            &target_for_thread,
+            |_target| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            },
+        )
+    });
+
+    // Wait until restore thread holds `DbFileLock` on `dest_path`.
+    entered_rx.recv().unwrap();
+
+    let concurrent_open_err = VeloIntentDatabase::open(&dest_path, account_id)
+        .expect_err("concurrent VeloIntentDatabase::open during restore must fail with db_locked");
+    assert_eq!(concurrent_open_err.code(), "db_locked");
+
+    let concurrent_backup_err = live_src
+        .backup_to(&dest_path)
+        .expect_err("concurrent backup_to during restore must fail with db_locked");
+    assert_eq!(concurrent_backup_err.code(), "db_locked");
+
+    // Release restore thread and verify clean completion + reopen succeeds with epoch 3.
+    release_tx.send(()).unwrap();
+    let concurrent_receipt = restore_thread.join().unwrap().unwrap();
+    assert_eq!(concurrent_receipt.previous_owner_epoch, 2);
+    assert_eq!(concurrent_receipt.new_owner_epoch, 3);
+
+    let reopened = VeloIntentDatabase::open(&dest_path, account_id).unwrap();
+    assert_eq!(reopened.owner_epoch(), 3);
+    assert!(reopened.restored_requires_reconcile());
+    drop(reopened);
+
+    // 4. Cross-process OS lock contention proof: holding an OS exclusive lock directly on
+    //    `<path>.velo.lock` (bypassing the in-process registry) MUST also reject `open`,
+    //    `restore_from_backup`, and `backup_to` with `db_locked` until released!
+    let os_locked_target = scratch.path().join("os-locked.sqlite3");
+    drop(VeloIntentDatabase::open(&os_locked_target, account_id).unwrap());
+    let os_lock_path = PathBuf::from(format!("{}.velo.lock", os_locked_target.display()));
+    let os_lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&os_lock_path)
+        .unwrap();
+    os_lock_file.try_lock().unwrap();
+
+    assert_eq!(
+        VeloIntentDatabase::open(&os_locked_target, account_id)
+            .expect_err("OS-locked DB open must fail with db_locked")
+            .code(),
+        "db_locked"
+    );
+    assert_eq!(
+        VeloIntentDatabase::restore_from_backup(&backup_path, &os_locked_target)
+            .expect_err("OS-locked DB restore must fail with db_locked")
+            .code(),
+        "db_locked"
+    );
+    assert_eq!(
+        live_src
+            .backup_to(&os_locked_target)
+            .expect_err("OS-locked DB backup_to must fail with db_locked")
+            .code(),
+        "db_locked"
+    );
+
+    os_lock_file.unlock().unwrap();
+    drop(os_lock_file);
+
+    let os_unlocked_receipt =
+        VeloIntentDatabase::restore_from_backup(&backup_path, &os_locked_target).unwrap();
+    assert_eq!(os_unlocked_receipt.new_owner_epoch, 2);
+    let os_unlocked_db = VeloIntentDatabase::open(&os_locked_target, account_id).unwrap();
+    assert_eq!(os_unlocked_db.owner_epoch(), 2);
+}
