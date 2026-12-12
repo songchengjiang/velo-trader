@@ -1940,18 +1940,29 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                 BridgeTelemetry::default(),
             ))
             .unwrap();
-            let execute = async |command: &velo_command::dsl::CompiledCommand, strategy| {
-                if strategy {
-                    ctx.execute_strategy_command(strategy_id, command, &instrument)
-                        .await
-                } else {
-                    ctx.execute_manual_command(command, Some("BTC")).await
-                }
-            };
             let order = parse_command("limit buy 0.1 at 49000").unwrap();
+            let strategy_order = velo_command::strategy::StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.1".into(),
+                price: "49000".into(),
+                tif: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            };
             for strategy in [false, true] {
-                let result = execute(&order, strategy).await.unwrap();
-                let Some(ExchangeResult::Order(placed)) = result.exchange else {
+                let exchange = if strategy {
+                    ctx.execute_strategy_trade(strategy_id, &strategy_order, &instrument)
+                        .await
+                        .unwrap()
+                        .exchange
+                } else {
+                    ctx.execute_manual_command(&order, Some("BTC"))
+                        .await
+                        .unwrap()
+                        .exchange
+                };
+                let Some(ExchangeResult::Order(placed)) = exchange else {
                     panic!("expected accepted limit order");
                 };
                 let now = get_atomic_clock_realtime().get_time_ns();
@@ -1989,9 +2000,36 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                 } else {
                     placed.venue_order_id.to_string()
                 };
-                for (change, expected_size) in [("size 0.05", "0.05"), ("at 48000", "0.07")] {
-                    let amend = parse_command(&format!("amend {order_id} {change}")).unwrap();
-                    let error = execute(&amend, strategy).await.unwrap_err();
+                for (change, strat_amend, expected_size) in [
+                    (
+                        "size 0.05",
+                        velo_command::strategy::StrategyTrade::Amend {
+                            order_id: order_id.clone(),
+                            price: None,
+                            amount: Some("0.05".into()),
+                        },
+                        "0.05",
+                    ),
+                    (
+                        "at 48000",
+                        velo_command::strategy::StrategyTrade::Amend {
+                            order_id: order_id.clone(),
+                            price: Some("48000".into()),
+                            amount: None,
+                        },
+                        "0.07",
+                    ),
+                ] {
+                    let error = if strategy {
+                        ctx.execute_strategy_trade(strategy_id, &strat_amend, &instrument)
+                            .await
+                            .unwrap_err()
+                    } else {
+                        let amend = parse_command(&format!("amend {order_id} {change}")).unwrap();
+                        ctx.execute_manual_command(&amend, Some("BTC"))
+                            .await
+                            .unwrap_err()
+                    };
                     assert_eq!(
                         error.code,
                         if strategy {
@@ -3942,8 +3980,16 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
                     //     MUST succeed with ZERO synchronous `twapHistory` HTTP calls!
                     let http_before = state2.twap_history_http_count.load(Ordering::SeqCst);
                     for px in ["48000", "48010", "48020"] {
-                        let cmd = parse_command(&format!("limit buy 0.01 at {px}")).unwrap();
-                        ctx.execute_strategy_command(sid, &cmd, &btc)
+                        let trade = velo_command::strategy::StrategyTrade::Limit {
+                            side: OrderSide::Buy,
+                            amount: "0.01".into(),
+                            price: px.into(),
+                            tif: None,
+                            sl: None,
+                            tp: None,
+                            reduce_only: false,
+                        };
+                        ctx.execute_strategy_trade(sid, &trade, &btc)
                             .await
                             .expect("small TS opening order within headroom must succeed");
                     }
@@ -3955,9 +4001,17 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
 
                     // 2b. Over-limit TS opening order ($10k -> $5k + $20k + $1.44k + $10k > $30k)
                     //     AND over-limit manual opening TWAP MUST BOTH be rejected after restart!
-                    let big_ts = parse_command("limit buy 0.2 at 50000").unwrap();
+                    let big_ts = velo_command::strategy::StrategyTrade::Limit {
+                        side: OrderSide::Buy,
+                        amount: "0.2".into(),
+                        price: "50000".into(),
+                        tif: None,
+                        sl: None,
+                        tp: None,
+                        reduce_only: false,
+                    };
                     let ts_err = ctx
-                        .execute_strategy_command(sid, &big_ts, &btc)
+                        .execute_strategy_trade(sid, &big_ts, &btc)
                         .await
                         .expect_err("restarted daemon must enforce restored active TWAP on TS path");
                     assert_eq!(ts_err.code, "risk_market_limit", "got: {ts_err:?}");

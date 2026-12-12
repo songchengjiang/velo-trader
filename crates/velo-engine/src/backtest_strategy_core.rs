@@ -16,13 +16,11 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Money, Price, Quantity},
+    types::Money,
 };
-use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use velo_command::{
-    dsl::{ActionKind, compile},
     protocol::{
         AttachedProtectionState, CommandError, ExchangeResult, InstrumentInfo, InstrumentPage,
         LimitResult, MarketEstimate, MarketProduct, OrderBatchItem, OrderBatchOutcome,
@@ -37,7 +35,7 @@ use velo_command::{
 use crate::{
     backtest_host::validate_historical_instrument,
     bridge::{BacktestCommandRejection, BufferedStrategyCommand},
-    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
+    order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
 };
 
 /// Maximum number of settled historical trade outcomes retained for `after` dependency checks.
@@ -551,11 +549,13 @@ impl BacktestStrategyCore {
     }
 }
 
-/// Plans a strategy trade request into a buffered Nautilus backtest command.
+/// Plans a typed strategy trade request directly into a buffered Nautilus backtest command
+/// without any DSL formatting or re-parsing.
 ///
 /// # Errors
 ///
-/// Returns a [`CommandError`] if the trade parameters, DSL compilation, or order planning fail.
+/// Returns a [`CommandError`] if the trade is unsupported in historical mode or if typed order
+/// validation/planning fails.
 pub fn plan_backtest_trade(
     strategy_id: StrategyId,
     instrument: &InstrumentAny,
@@ -563,115 +563,16 @@ pub fn plan_backtest_trade(
     cache: Option<&Cache>,
     ts_event_ns: u64,
 ) -> Result<BufferedStrategyCommand, CommandError> {
-    match &trade {
-        StrategyTrade::Cancel { order_id } => {
-            return Ok(BufferedStrategyCommand::CancelOrder {
-                client_order_id: ClientOrderId::from(order_id.as_str()),
-            });
-        }
-        StrategyTrade::CancelAll {} => {
-            return Ok(BufferedStrategyCommand::CancelAllOrders {
-                instrument_id: instrument.id(),
-            });
-        }
-        StrategyTrade::Amend {
-            order_id,
-            price,
-            amount,
-        } => {
-            let new_px = price
-                .as_deref()
-                .map(|s| {
-                    s.parse::<Price>()
-                        .map_err(|e| CommandError::new("invalid_input", e.to_string()))
-                })
-                .transpose()?;
-            let new_qty = amount
-                .as_deref()
-                .map(|s| {
-                    s.parse::<Quantity>()
-                        .map_err(|e| CommandError::new("invalid_input", e.to_string()))
-                })
-                .transpose()?;
-            return Ok(BufferedStrategyCommand::ModifyOrder {
-                client_order_id: ClientOrderId::from(order_id.as_str()),
-                quantity: new_qty,
-                price: new_px,
-                trigger_price: None,
-            });
-        }
-        StrategyTrade::Batch { orders } => {
-            let quote = cache.and_then(|c| c.quote(&instrument.id()).copied());
-            let (avail_balance, open_pos, position_id) = cache
-                .map(|c| {
-                    let balance = c
-                        .account_for_venue(&instrument.id().venue)
-                        .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                        .map(|m| m.as_decimal());
-                    let pos = c
-                        .positions_open(
-                            None,
-                            Some(&instrument.id()),
-                            Some(&strategy_id),
-                            None,
-                            None,
-                        )
-                        .into_iter()
-                        .find(|p| !p.quantity.is_zero())
-                        .map(|p| {
-                            let side = match p.side {
-                                PositionSide::Short => OrderSide::Sell,
-                                _ => OrderSide::Buy,
-                            };
-                            ((side, p.quantity.as_decimal().abs()), p.id)
-                        });
-                    match pos {
-                        Some((qty, pid)) => (balance, Some(qty), Some(pid)),
-                        None => (balance, None, None),
-                    }
-                })
-                .unwrap_or((None, None, None));
-            let planned = OrderPlanner::plan_batch(
-                orders,
-                &PlanContext {
-                    trader_id: TraderId::from("TRADER-BT"),
-                    strategy_id,
-                    instrument,
-                    quote,
-                    mark_price: None,
-                    available_quote_balance: avail_balance,
-                    open_position_qty: open_pos,
-                    ts_init: ts_event_ns.into(),
-                },
-            )?;
-            let PlannedSubmission::List {
-                orders,
-                params,
-                risk,
-            } = planned
-            else {
-                return Err(CommandError::new(
-                    "internal",
-                    "Batch planner produced unexpected single submission",
-                ));
-            };
-            let pos_id = if orders.iter().all(Order::is_reduce_only) {
-                position_id
-            } else {
-                None
-            };
-            return Ok(BufferedStrategyCommand::SubmitOrderList {
-                orders,
-                position_id: pos_id,
-                params,
-                risk,
-            });
-        }
-        _ => {}
+    if matches!(
+        trade,
+        StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
+    ) {
+        return Err(CommandError::new(
+            "unsupported_in_mode",
+            "Native venue TWAP is only supported in live mode and is unavailable in backtest/replay",
+        ));
     }
 
-    let (_, expression) = trade_expression(trade)?;
-    let compiled = compile(&expression)?;
     let quote = cache.and_then(|c| c.quote(&instrument.id()).copied());
     let (avail_balance, open_pos, position_id) = cache
         .map(|c| {
@@ -697,8 +598,8 @@ pub fn plan_backtest_trade(
         })
         .unwrap_or((None, None, None));
 
-    let planned = OrderPlanner::plan(
-        &compiled,
+    let planned = OrderPlanner::plan_strategy_trade(
+        &trade,
         &PlanContext {
             trader_id: TraderId::from("TRADER-BT"),
             strategy_id,
@@ -712,29 +613,78 @@ pub fn plan_backtest_trade(
     )?;
 
     match planned {
-        PlannedSubmission::Single {
-            order,
-            params,
-            risk,
+        PlannedStrategyTrade::Cancel { client_order_id } => {
+            Ok(BufferedStrategyCommand::CancelOrder { client_order_id })
+        }
+        PlannedStrategyTrade::CancelAll => Ok(BufferedStrategyCommand::CancelAllOrders {
+            instrument_id: instrument.id(),
+        }),
+        PlannedStrategyTrade::Amend {
+            client_order_id,
+            price,
+            remaining_quantity,
         } => {
-            let pos_id = order.is_reduce_only().then_some(position_id).flatten();
-            Ok(BufferedStrategyCommand::SubmitOrder {
-                order,
-                position_id: pos_id,
-                params,
-                risk,
+            let total_quantity = match remaining_quantity {
+                Some(remaining) => {
+                    if let Some(c) = cache {
+                        let order = c.order(&client_order_id).ok_or_else(|| {
+                            CommandError::new(
+                                "order_not_found",
+                                format!("Order {client_order_id} not found"),
+                            )
+                        })?;
+                        Some(OrderPlanner::amendment_total_quantity(&order, remaining)?)
+                    } else {
+                        Some(remaining)
+                    }
+                }
+                None => None,
+            };
+            Ok(BufferedStrategyCommand::ModifyOrder {
+                client_order_id,
+                quantity: total_quantity,
+                price,
+                trigger_price: None,
             })
         }
-        PlannedSubmission::List {
-            orders,
-            params,
-            risk,
-        } => Ok(BufferedStrategyCommand::SubmitOrderList {
-            orders,
-            position_id: None,
-            params,
-            risk,
-        }),
+        PlannedStrategyTrade::Submit(sub) => match *sub {
+            PlannedSubmission::Single {
+                order,
+                params,
+                risk,
+            } => {
+                let pos_id = order.is_reduce_only().then_some(position_id).flatten();
+                Ok(BufferedStrategyCommand::SubmitOrder {
+                    order,
+                    position_id: pos_id,
+                    params,
+                    risk,
+                })
+            }
+            PlannedSubmission::List {
+                orders,
+                params,
+                risk,
+            } => {
+                let pos_id = if orders.iter().all(Order::is_reduce_only) {
+                    position_id
+                } else {
+                    None
+                };
+                Ok(BufferedStrategyCommand::SubmitOrderList {
+                    orders,
+                    position_id: pos_id,
+                    params,
+                    risk,
+                })
+            }
+        },
+        PlannedStrategyTrade::NativeTwap { .. } | PlannedStrategyTrade::CancelNativeTwap { .. } => {
+            Err(CommandError::new(
+                "unsupported_in_mode",
+                "Native venue TWAP is only supported in live mode and is unavailable in backtest/replay",
+            ))
+        }
     }
 }
 
@@ -1249,245 +1199,6 @@ pub fn confirmed_trade(exchange: &ExchangeResult) -> bool {
     }
 }
 
-/// Converts a non-batch [`StrategyTrade`] into its canonical Velo DSL expression.
-///
-/// # Errors
-///
-/// Returns a [`CommandError`] if any argument fails validation or `trade` is a batch.
-pub fn trade_expression(trade: StrategyTrade) -> Result<(ActionKind, String), CommandError> {
-    let side_text = |side| match side {
-        OrderSide::Buy => "buy",
-        OrderSide::Sell => "sell",
-    };
-    let (kind, mut expression, reduce_only) = match trade {
-        StrategyTrade::Market {
-            side,
-            amount,
-            slippage_bps,
-            sl,
-            tp,
-            reduce_only,
-        } => {
-            let mut expression = format!("market {} {}", side_text(side), trade_number(&amount)?);
-            let slippage = slippage_bps.map(|bps| format!("{bps}bps"));
-            append_trade_options(
-                &mut expression,
-                &[
-                    ("slippage", slippage.as_deref()),
-                    ("sl", sl.as_deref()),
-                    ("tp", tp.as_deref()),
-                ],
-            )?;
-            (ActionKind::Market, expression, reduce_only)
-        }
-        StrategyTrade::Limit {
-            side,
-            amount,
-            price,
-            tif,
-            sl,
-            tp,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "limit {} {} at {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&price)?
-            );
-            if let Some(tif) = tif {
-                expression.push_str(" tif ");
-                expression.push_str(tif.as_str());
-            }
-            append_trade_options(
-                &mut expression,
-                &[("sl", sl.as_deref()), ("tp", tp.as_deref())],
-            )?;
-            (ActionKind::Limit, expression, reduce_only)
-        }
-        StrategyTrade::Stop {
-            side,
-            amount,
-            trigger,
-            limit_price,
-            reduce_only,
-        } => {
-            let mut expression = format!("stop {}", side_text(side));
-            append_trade_options(
-                &mut expression,
-                &[
-                    ("", amount.as_deref()),
-                    ("at", Some(&trigger)),
-                    ("limit", limit_price.as_deref()),
-                ],
-            )?;
-            (ActionKind::Stop, expression, reduce_only)
-        }
-        StrategyTrade::Take {
-            side,
-            amount,
-            trigger,
-            limit_price,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "take {} {} at {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&trigger)?
-            );
-            append_trade_options(&mut expression, &[("limit", limit_price.as_deref())])?;
-            (ActionKind::Take, expression, reduce_only)
-        }
-        StrategyTrade::Scale {
-            side,
-            amount,
-            slices,
-            from,
-            to,
-            cubic,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "scale {} {} into {slices} from {} to {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&from)?,
-                trade_number(&to)?
-            );
-            append_trade_options(&mut expression, &[("cubic", cubic.as_deref())])?;
-            (ActionKind::Scale, expression, reduce_only)
-        }
-        StrategyTrade::Twap {
-            side,
-            amount,
-            minutes,
-            randomize,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "twap {} {} over {minutes}",
-                side_text(side),
-                trade_number(&amount)?
-            );
-            if randomize {
-                expression.push_str(" randomize");
-            }
-            (ActionKind::Twap, expression, reduce_only)
-        }
-        StrategyTrade::Trailing {
-            side,
-            amount,
-            distance,
-            activation_price,
-            reduce_only,
-        } => {
-            let mut expression = format!(
-                "trailing {} {} by {}",
-                side_text(side),
-                trade_number(&amount)?,
-                trade_number(&distance)?
-            );
-            append_trade_options(
-                &mut expression,
-                &[("activate", activation_price.as_deref())],
-            )?;
-            (ActionKind::Trailing, expression, reduce_only)
-        }
-        StrategyTrade::Cancel { order_id } => {
-            validate_order_id(&order_id)?;
-            (ActionKind::Cancel, format!("cancel {order_id}"), false)
-        }
-        StrategyTrade::Amend {
-            order_id,
-            price,
-            amount,
-        } => {
-            validate_order_id(&order_id)?;
-            let mut expression = format!("amend {order_id}");
-            append_trade_options(
-                &mut expression,
-                &[("at", price.as_deref()), ("size", amount.as_deref())],
-            )?;
-            (ActionKind::Amend, expression, false)
-        }
-        StrategyTrade::CancelAll {} => (ActionKind::Cancel, "cancel all".to_owned(), false),
-        StrategyTrade::CancelTwap { twap_id } => {
-            if twap_id.len() > 20
-                || !twap_id.bytes().all(|b| b.is_ascii_digit())
-                || !twap_id.parse::<u64>().is_ok_and(|id| id > 0)
-            {
-                return Err(CommandError::new(
-                    "invalid_argument",
-                    "Expected a positive TWAP ID",
-                ));
-            }
-            (ActionKind::Cancel, format!("cancel twap {twap_id}"), false)
-        }
-        StrategyTrade::Close { amount } => {
-            let mut expression = "close".to_owned();
-            append_trade_options(&mut expression, &[("", amount.as_deref())])?;
-            (ActionKind::Close, expression, false)
-        }
-        StrategyTrade::Protect { amount, sl, tp } => {
-            let mut expression = "protect".to_owned();
-            append_trade_options(
-                &mut expression,
-                &[
-                    ("", amount.as_deref()),
-                    ("sl", Some(&sl)),
-                    ("tp", Some(&tp)),
-                ],
-            )?;
-            (ActionKind::Protect, expression, false)
-        }
-        StrategyTrade::Batch { .. } => {
-            return Err(CommandError::new(
-                "internal",
-                "Batch trades are planned directly without DSL text round-tripping",
-            ));
-        }
-    };
-    if reduce_only {
-        expression.push_str(" reduce");
-    }
-    Ok((kind, expression))
-}
-
-fn append_trade_options(
-    expression: &mut String,
-    options: &[(&str, Option<&str>)],
-) -> Result<(), CommandError> {
-    for &(name, value) in options {
-        if let Some(value) = value {
-            expression.push(' ');
-            if !name.is_empty() {
-                expression.push_str(name);
-                expression.push(' ');
-            }
-            expression.push_str(trade_number(value)?);
-        }
-    }
-    Ok(())
-}
-
-fn trade_number(value: &str) -> Result<&str, CommandError> {
-    let decimal = value
-        .strip_suffix(['$', '%'])
-        .or_else(|| value.strip_suffix("bps"))
-        .unwrap_or(value);
-    if value.len() > 40
-        || !decimal.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || Decimal::from_str_exact(decimal).is_err()
-    {
-        return Err(CommandError::new(
-            "invalid_argument",
-            "Expected a single decimal trade argument",
-        ));
-    }
-    Ok(value)
-}
-
 /// Validates a strategy-provided venue or client order ID.
 ///
 /// # Errors
@@ -1598,5 +1309,71 @@ mod tests {
         }
         assert_eq!(history.len(), 4);
         assert_eq!(history.get(1), None);
+    }
+
+    #[test]
+    fn plan_backtest_trade_rejects_live_only_twap_with_structured_error() {
+        use nautilus_model::{
+            identifiers::{InstrumentId, Symbol},
+            instruments::CryptoPerpetual,
+            types::{Currency, Price, Quantity},
+        };
+
+        let inst = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+                .raw_symbol(Symbol::from("BTC"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDC())
+                .settlement_currency(Currency::USDC())
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.10"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(UnixNanos::from(1u64))
+                .ts_init(UnixNanos::from(1u64))
+                .build()
+                .unwrap(),
+        );
+        let sid = StrategyId::from("STRAT-BT-TWAP");
+
+        let twap_err = plan_backtest_trade(
+            sid,
+            &inst,
+            StrategyTrade::Twap {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                minutes: 10,
+                randomize: false,
+                reduce_only: false,
+            },
+            None,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(twap_err.code, "unsupported_in_mode");
+        assert!(
+            twap_err.message.contains("live mode"),
+            "{}",
+            twap_err.message
+        );
+
+        let cancel_err = plan_backtest_trade(
+            sid,
+            &inst,
+            StrategyTrade::CancelTwap {
+                twap_id: "42".into(),
+            },
+            None,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err.code, "unsupported_in_mode");
+        assert!(
+            cancel_err.message.contains("live mode"),
+            "{}",
+            cancel_err.message
+        );
     }
 }

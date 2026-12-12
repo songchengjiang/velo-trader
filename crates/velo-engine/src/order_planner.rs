@@ -18,9 +18,12 @@ use nautilus_model::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::json;
 use velo_command::{
-    dsl::{Action, CompiledCommand, Expr, Expression, Unit},
+    dsl::{
+        Action, CompiledCommand, Expr, Expression, MAX_NATIVE_TWAP_MINUTES,
+        MIN_NATIVE_TWAP_MINUTES, Unit,
+    },
     protocol::CommandError,
-    strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce},
+    strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
 };
 use velo_venues::{
     PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_ORDER_LIMIT_PRICE_CAP,
@@ -69,6 +72,37 @@ pub enum PlannedSubmission {
         params: Option<Params>,
         risk: Vec<ProposedRiskOrder>,
     },
+}
+
+/// Output of [`OrderPlanner::plan_strategy_trade`]: a typed execution plan derived directly
+/// from [`StrategyTrade`] without any DSL text formatting or re-parsing.
+#[derive(Clone, Debug)]
+pub enum PlannedStrategyTrade {
+    /// Standard Nautilus order or order-list submission ready for `RiskAdmissionGate` and venue
+    /// or simulated execution across Live, Paper, Replay, and Backtest.
+    Submit(Box<PlannedSubmission>),
+    /// Cancel a single strategy-owned order by client or venue order ID.
+    Cancel { client_order_id: ClientOrderId },
+    /// Cancel all open strategy-owned orders for the bound instrument.
+    CancelAll,
+    /// Modify price and/or remaining quantity of an open strategy-owned order.
+    Amend {
+        client_order_id: ClientOrderId,
+        price: Option<Price>,
+        /// Desired new remaining quantity (normalized to instrument step size, strictly positive).
+        /// Callers convert this to Nautilus total quantity via [`OrderPlanner::amendment_total_quantity`].
+        remaining_quantity: Option<Quantity>,
+    },
+    /// Native venue TWAP submission (live venue extension only; unsupported in paper/replay/backtest).
+    NativeTwap {
+        side: OrderSide,
+        quantity: Quantity,
+        minutes: u32,
+        randomize: bool,
+        reduce_only: bool,
+    },
+    /// Native venue TWAP cancellation (live venue extension only; unsupported in paper/replay/backtest).
+    CancelNativeTwap { twap_id: u64 },
 }
 
 /// Stateless venue-agnostic planner converting DSL [`CompiledCommand`]s into Nautilus orders.
@@ -199,6 +233,326 @@ impl OrderPlanner {
         }
     }
 
+    /// Plans a typed [`StrategyTrade`] directly into a [`PlannedStrategyTrade`] without any DSL
+    /// string formatting or re-parsing.
+    ///
+    /// Shared across Live, Paper, Replay, and Backtest so identical strategy trade inputs produce
+    /// identical order plans, decimal quantization, validation errors, and risk proposals.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CommandError`] if any argument, decimal value, order ID, slippage bound,
+    /// price/size increment, or required market/position/balance context is invalid.
+    pub fn plan_strategy_trade(
+        trade: &StrategyTrade,
+        ctx: &PlanContext<'_>,
+    ) -> Result<PlannedStrategyTrade, CommandError> {
+        match trade {
+            StrategyTrade::Market {
+                side,
+                amount,
+                slippage_bps,
+                sl,
+                tp,
+                reduce_only,
+            } => {
+                let amount_expr = parse_strategy_amount(amount, true, true)?;
+                let sl_expr = sl.as_deref().map(parse_strategy_protection).transpose()?;
+                let tp_expr = tp.as_deref().map(parse_strategy_protection).transpose()?;
+                Self::plan_market(
+                    ctx,
+                    *side,
+                    &amount_expr,
+                    false,
+                    None,
+                    *slippage_bps,
+                    sl_expr.as_ref(),
+                    tp_expr.as_ref(),
+                    *reduce_only,
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Limit {
+                side,
+                amount,
+                price,
+                tif,
+                sl,
+                tp,
+                reduce_only,
+            } => {
+                let amount_expr = parse_strategy_amount(amount, true, true)?;
+                let price_expr = parse_strategy_price(price)?;
+                let (time_in_force, post_only) = match tif {
+                    Some(StrategyTimeInForce::Ioc) => (Some(TimeInForce::Ioc), false),
+                    Some(StrategyTimeInForce::Alo) => (Some(TimeInForce::Gtc), true),
+                    Some(StrategyTimeInForce::Gtc) => (Some(TimeInForce::Gtc), false),
+                    None => (None, false),
+                };
+                let sl_expr = sl.as_deref().map(parse_strategy_protection).transpose()?;
+                let tp_expr = tp.as_deref().map(parse_strategy_protection).transpose()?;
+                Self::plan_limit(
+                    ctx,
+                    *side,
+                    &amount_expr,
+                    &price_expr,
+                    time_in_force,
+                    post_only,
+                    sl_expr.as_ref(),
+                    tp_expr.as_ref(),
+                    *reduce_only,
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Stop {
+                side,
+                amount,
+                trigger,
+                limit_price,
+                reduce_only,
+            } => {
+                let amount_expr = amount
+                    .as_deref()
+                    .map(|raw| parse_strategy_amount(raw, true, true))
+                    .transpose()?;
+                let trigger_expr = parse_strategy_price(trigger)?;
+                let limit_expr = limit_price
+                    .as_deref()
+                    .map(parse_strategy_price)
+                    .transpose()?;
+                Self::plan_trigger(
+                    ctx,
+                    *side,
+                    amount_expr.as_ref(),
+                    &trigger_expr,
+                    limit_expr.as_ref(),
+                    true,
+                    *reduce_only,
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Take {
+                side,
+                amount,
+                trigger,
+                limit_price,
+                reduce_only,
+            } => {
+                let amount_expr = parse_strategy_amount(amount, true, true)?;
+                let trigger_expr = parse_strategy_price(trigger)?;
+                let limit_expr = limit_price
+                    .as_deref()
+                    .map(parse_strategy_price)
+                    .transpose()?;
+                Self::plan_trigger(
+                    ctx,
+                    *side,
+                    Some(&amount_expr),
+                    &trigger_expr,
+                    limit_expr.as_ref(),
+                    false,
+                    *reduce_only,
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Scale {
+                side,
+                amount,
+                slices,
+                from,
+                to,
+                cubic,
+                reduce_only,
+            } => {
+                let slices = usize::try_from(*slices)
+                    .ok()
+                    .filter(|&n| (2..=MAX_SCALE_ORDERS).contains(&n))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "Scale slices must be between 2 and {MAX_SCALE_ORDERS}"
+                        ))
+                    })?;
+                let amount_expr = parse_strategy_amount(amount, true, true)?;
+                let from_expr = parse_strategy_price(from)?;
+                let to_expr = parse_strategy_price(to)?;
+                let cubic_expr = cubic.as_deref().map(parse_strategy_scalar).transpose()?;
+                Self::plan_scale_slices(
+                    ctx,
+                    *side,
+                    &amount_expr,
+                    slices,
+                    &from_expr,
+                    &to_expr,
+                    cubic_expr.as_ref(),
+                    *reduce_only,
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Trailing {
+                side,
+                amount,
+                distance,
+                activation_price,
+                reduce_only,
+            } => {
+                let amount_expr = parse_strategy_amount(amount, true, true)?;
+                let distance_expr = parse_strategy_trailing_distance(distance)?;
+                let activation_expr = activation_price
+                    .as_deref()
+                    .map(parse_strategy_price)
+                    .transpose()?;
+                Self::plan_trailing_stop(
+                    ctx,
+                    *side,
+                    &amount_expr,
+                    &distance_expr,
+                    activation_expr.as_ref(),
+                    *reduce_only,
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Close { amount } => {
+                let amount_expr = amount
+                    .as_deref()
+                    .map(|raw| parse_strategy_amount(raw, false, true))
+                    .transpose()?;
+                Self::plan_close(ctx, amount_expr.as_ref())
+                    .map(Box::new)
+                    .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Protect { amount, sl, tp } => {
+                let amount_expr = amount
+                    .as_deref()
+                    .map(|raw| parse_strategy_amount(raw, false, true))
+                    .transpose()?;
+                let sl_expr = parse_strategy_protection(sl)?;
+                let tp_expr = parse_strategy_protection(tp)?;
+                Self::plan_protect(ctx, amount_expr.as_ref(), &sl_expr, &tp_expr)
+                    .map(Box::new)
+                    .map(PlannedStrategyTrade::Submit)
+            }
+            StrategyTrade::Batch { orders } => Self::plan_batch(orders, ctx)
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit),
+            StrategyTrade::Cancel { order_id } => Ok(PlannedStrategyTrade::Cancel {
+                client_order_id: parse_strategy_order_id(order_id)?,
+            }),
+            StrategyTrade::CancelAll {} => Ok(PlannedStrategyTrade::CancelAll),
+            StrategyTrade::Amend {
+                order_id,
+                price,
+                amount,
+            } => {
+                let client_order_id = parse_strategy_order_id(order_id)?;
+                if price.is_none() && amount.is_none() {
+                    return Err(CommandError::new(
+                        "invalid_argument",
+                        "Amend requires at least one of price or amount",
+                    ));
+                }
+                let resolved_price = price
+                    .as_deref()
+                    .map(|raw| {
+                        let expr = parse_strategy_price(raw)?;
+                        resolve_price(ctx.instrument, &expr, None)
+                    })
+                    .transpose()?;
+                let remaining_quantity = amount
+                    .as_deref()
+                    .map(|raw| {
+                        let expr = parse_strategy_amount(raw, false, false)?;
+                        let lit = expr.literal().expect("parsed quantity literal");
+                        let val = Decimal::from_str_exact(lit).map_err(invalid)?;
+                        let qty = ctx
+                            .instrument
+                            .try_make_qty_from_decimal(val, Some(true))
+                            .map_err(invalid)?;
+                        if qty.is_zero() {
+                            return Err(invalid(
+                                "Quantity must be positive at the instrument step size",
+                            ));
+                        }
+                        Ok(qty)
+                    })
+                    .transpose()?;
+                Ok(PlannedStrategyTrade::Amend {
+                    client_order_id,
+                    price: resolved_price,
+                    remaining_quantity,
+                })
+            }
+            StrategyTrade::Twap {
+                side,
+                amount,
+                minutes,
+                randomize,
+                reduce_only,
+            } => {
+                if !(MIN_NATIVE_TWAP_MINUTES..=MAX_NATIVE_TWAP_MINUTES).contains(minutes) {
+                    return Err(CommandError::new(
+                        "invalid_argument",
+                        format!(
+                            "Expected {MIN_NATIVE_TWAP_MINUTES} to {MAX_NATIVE_TWAP_MINUTES} whole minutes"
+                        ),
+                    ));
+                }
+                let amount_expr = parse_strategy_amount(amount, true, true)?;
+                let quantity = if matches!(amount_expr.unit, Unit::Quantity | Unit::Scalar) {
+                    let lit = amount_expr.literal().expect("parsed quantity literal");
+                    let val = Decimal::from_str_exact(lit).map_err(invalid)?;
+                    let qty = ctx
+                        .instrument
+                        .try_make_qty_from_decimal(val, Some(true))
+                        .map_err(invalid)?;
+                    if qty.is_zero() {
+                        return Err(invalid(
+                            "Quantity must be positive at the instrument step size",
+                        ));
+                    }
+                    qty
+                } else {
+                    let ref_price = reference_market_price(ctx, *side)?;
+                    resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?
+                };
+                Ok(PlannedStrategyTrade::NativeTwap {
+                    side: *side,
+                    quantity,
+                    minutes: *minutes,
+                    randomize: *randomize,
+                    reduce_only: *reduce_only,
+                })
+            }
+            StrategyTrade::CancelTwap { twap_id } => Ok(PlannedStrategyTrade::CancelNativeTwap {
+                twap_id: parse_strategy_twap_id(twap_id)?,
+            }),
+        }
+    }
+
+    /// Converts a desired remaining (leaves) amendment quantity into Nautilus's total order
+    /// quantity (`filled_qty + remaining`), rejecting zero or overflowing quantities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CommandError`] if `remaining` is zero or overflows `Quantity`.
+    pub fn amendment_total_quantity(
+        order: &OrderAny,
+        remaining: Quantity,
+    ) -> Result<Quantity, CommandError> {
+        if remaining.is_zero() {
+            return Err(invalid("Amend size must be positive"));
+        }
+        order
+            .filled_qty()
+            .checked_add(remaining)
+            .ok_or_else(|| invalid("Amend size plus filled quantity is out of range"))
+    }
+
     /// Plans a heterogeneous batch of independent strategy orders into a single atomic
     /// Nautilus `OrderList` (`SubmitOrderList` with `grouping = "na"`).
     ///
@@ -235,8 +589,8 @@ impl OrderPlanner {
                     tif,
                     reduce_only,
                 } => {
-                    let price_expr = parse_literal_expr(price)?;
-                    let amount_expr = parse_literal_expr(amount)?;
+                    let price_expr = parse_strategy_price(price)?;
+                    let amount_expr = parse_strategy_amount(amount, true, true)?;
                     let ref_px = reference_mid_price(ctx);
                     let resolved_px = resolve_price(ctx.instrument, &price_expr, ref_px)?;
                     let qty = resolve_quantity(ctx, &amount_expr, resolved_px, *reduce_only)?;
@@ -287,7 +641,7 @@ impl OrderPlanner {
                     reduce_only,
                 } => {
                     validate_slippage_bps(*leg_slippage)?;
-                    let amount_expr = parse_literal_expr(amount)?;
+                    let amount_expr = parse_strategy_amount(amount, true, true)?;
                     let ref_price = reference_market_price(ctx, *side)?;
                     let qty = resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?;
                     let cid = next_client_order_id("BMK");
@@ -345,9 +699,12 @@ impl OrderPlanner {
                             "Batch stop order requires an explicit amount; use single ctx.trade.stop without amount for dynamic whole-position stops",
                         ));
                     }
-                    let trigger_expr = parse_literal_expr(trigger)?;
-                    let limit_expr = limit_price.as_deref().map(parse_literal_expr).transpose()?;
-                    let amount_expr = parse_literal_expr(amount)?;
+                    let trigger_expr = parse_strategy_price(trigger)?;
+                    let limit_expr = limit_price
+                        .as_deref()
+                        .map(parse_strategy_price)
+                        .transpose()?;
+                    let amount_expr = parse_strategy_amount(amount, true, true)?;
                     let ref_px = reference_mid_price(ctx);
                     let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
                     let limit_px = limit_expr
@@ -447,9 +804,12 @@ impl OrderPlanner {
                     limit_price,
                     reduce_only,
                 } => {
-                    let trigger_expr = parse_literal_expr(trigger)?;
-                    let limit_expr = limit_price.as_deref().map(parse_literal_expr).transpose()?;
-                    let amount_expr = parse_literal_expr(amount)?;
+                    let trigger_expr = parse_strategy_price(trigger)?;
+                    let limit_expr = limit_price
+                        .as_deref()
+                        .map(parse_strategy_price)
+                        .transpose()?;
+                    let amount_expr = parse_strategy_amount(amount, true, true)?;
                     let ref_px = reference_mid_price(ctx);
                     let trigger_px = resolve_price(ctx.instrument, &trigger_expr, ref_px)?;
                     let limit_px = limit_expr
@@ -1226,6 +1586,29 @@ impl OrderPlanner {
                     "Scale slices must be between 2 and {MAX_SCALE_ORDERS}"
                 ))
             })?;
+        Self::plan_scale_slices(
+            ctx,
+            side,
+            amount,
+            slices,
+            from_expr,
+            to_expr,
+            cubic_expr,
+            reduce_only,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn plan_scale_slices(
+        ctx: &PlanContext<'_>,
+        side: OrderSide,
+        amount: &Expr,
+        slices: usize,
+        from_expr: &Expr,
+        to_expr: &Expr,
+        cubic_expr: Option<&Expr>,
+        reduce_only: bool,
+    ) -> Result<PlannedSubmission, CommandError> {
         let ref_px = reference_mid_price(ctx);
         let from_px = resolve_price(ctx.instrument, from_expr, ref_px)?;
         let to_px = resolve_price(ctx.instrument, to_expr, ref_px)?;
@@ -1716,27 +2099,176 @@ fn order_notional(qty: Quantity, price: Price) -> Decimal {
     (qty.as_decimal() * price.as_decimal()).normalize()
 }
 
-fn parse_literal_expr(raw: &str) -> Result<Expr, CommandError> {
+fn parse_unsigned_decimal_str<'a>(
+    raw: &'a str,
+    label: &str,
+) -> Result<(&'a str, Decimal), CommandError> {
+    if raw.is_empty() || raw.len() > 40 || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(invalid(format!("Invalid decimal {label}: {raw:?}")));
+    }
+    let val = Decimal::from_str_exact(raw)
+        .map_err(|_| invalid(format!("Invalid decimal {label}: {raw:?}")))?;
+    Ok((raw, val))
+}
+
+fn parse_strategy_amount(
+    raw: &str,
+    allow_quote: bool,
+    allow_percent: bool,
+) -> Result<Expr, CommandError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 40 {
-        return Err(invalid("Expected a single decimal trade argument"));
+        return Err(invalid("Expected a positive decimal trade amount"));
     }
-    let (decimal, unit) = if let Some(d) = trimmed.strip_suffix('$') {
-        (d, Unit::QuoteAmount)
-    } else if let Some(d) = trimmed.strip_suffix('%') {
-        (d, Unit::Percent)
-    } else {
-        (trimmed, Unit::Unspecified)
-    };
-    if Decimal::from_str_exact(decimal).is_err() {
-        return Err(invalid(format!("Invalid decimal trade argument: {raw:?}")));
+    if let Some(decimal) = trimmed.strip_suffix('$') {
+        if !allow_quote {
+            return Err(invalid(
+                "Quote dollar amount ($) is not valid for this trade field",
+            ));
+        }
+        let (decimal, val) = parse_unsigned_decimal_str(decimal, "quote amount")?;
+        if val <= Decimal::ZERO {
+            return Err(invalid("Order amount must be positive"));
+        }
+        return Ok(Expr {
+            unit: Unit::QuoteAmount,
+            value: Expression::Number {
+                decimal: decimal.to_owned(),
+            },
+        });
+    }
+    if let Some(decimal) = trimmed.strip_suffix('%') {
+        if !allow_percent {
+            return Err(invalid(
+                "Percentage amount (%) is not valid for this trade field",
+            ));
+        }
+        let (decimal, val) = parse_unsigned_decimal_str(decimal, "percentage amount")?;
+        if val <= Decimal::ZERO || val > Decimal::ONE_HUNDRED {
+            return Err(invalid("Percentage size must be between 0% and 100%"));
+        }
+        return Ok(Expr {
+            unit: Unit::Percent,
+            value: Expression::Number {
+                decimal: decimal.to_owned(),
+            },
+        });
+    }
+    let (decimal, val) = parse_unsigned_decimal_str(trimmed, "amount")?;
+    if val <= Decimal::ZERO {
+        return Err(invalid("Order amount must be positive"));
     }
     Ok(Expr {
-        unit,
+        unit: Unit::Quantity,
         value: Expression::Number {
             decimal: decimal.to_owned(),
         },
     })
+}
+
+fn parse_strategy_price(raw: &str) -> Result<Expr, CommandError> {
+    let trimmed = raw.trim();
+    let (decimal, val) = parse_unsigned_decimal_str(trimmed, "price")?;
+    if val <= Decimal::ZERO {
+        return Err(invalid("Price must be positive"));
+    }
+    Ok(Expr {
+        unit: Unit::Price,
+        value: Expression::Number {
+            decimal: decimal.to_owned(),
+        },
+    })
+}
+
+fn parse_strategy_protection(raw: &str) -> Result<Expr, CommandError> {
+    let trimmed = raw.trim();
+    if let Some(decimal) = trimmed.strip_suffix('%') {
+        let (decimal, val) = parse_unsigned_decimal_str(decimal, "protection percentage")?;
+        if val <= Decimal::ZERO {
+            return Err(invalid("Protection percentage must be positive"));
+        }
+        return Ok(Expr {
+            unit: Unit::Percent,
+            value: Expression::Number {
+                decimal: decimal.to_owned(),
+            },
+        });
+    }
+    let (decimal, val) = parse_unsigned_decimal_str(trimmed, "protection price")?;
+    if val <= Decimal::ZERO {
+        return Err(invalid("Protection trigger price must be positive"));
+    }
+    Ok(Expr {
+        unit: Unit::Price,
+        value: Expression::Number {
+            decimal: decimal.to_owned(),
+        },
+    })
+}
+
+fn parse_strategy_trailing_distance(raw: &str) -> Result<Expr, CommandError> {
+    let trimmed = raw.trim();
+    if let Some(decimal) = trimmed.strip_suffix('%') {
+        let (decimal, val) = parse_unsigned_decimal_str(decimal, "trailing percentage")?;
+        if val <= Decimal::ZERO {
+            return Err(invalid("Trailing retracement must be positive"));
+        }
+        return Ok(Expr {
+            unit: Unit::Percent,
+            value: Expression::Number {
+                decimal: decimal.to_owned(),
+            },
+        });
+    }
+    let (decimal, val) = parse_unsigned_decimal_str(trimmed, "trailing distance")?;
+    if val <= Decimal::ZERO {
+        return Err(invalid("Trailing retracement must be positive"));
+    }
+    Ok(Expr {
+        unit: Unit::Price,
+        value: Expression::Number {
+            decimal: decimal.to_owned(),
+        },
+    })
+}
+
+fn parse_strategy_scalar(raw: &str) -> Result<Expr, CommandError> {
+    let trimmed = raw.trim();
+    let (decimal, _) = parse_unsigned_decimal_str(trimmed, "scalar")?;
+    Ok(Expr {
+        unit: Unit::Scalar,
+        value: Expression::Number {
+            decimal: decimal.to_owned(),
+        },
+    })
+}
+
+fn parse_strategy_order_id(raw: &str) -> Result<ClientOrderId, CommandError> {
+    if raw.is_empty() || raw.len() > 64 || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(CommandError::new(
+            "invalid_argument",
+            "Expected a valid venue or client order ID",
+        ));
+    }
+    ClientOrderId::new_checked(raw).map_err(|_| {
+        CommandError::new(
+            "invalid_argument",
+            "Expected a valid venue or client order ID",
+        )
+    })
+}
+
+fn parse_strategy_twap_id(raw: &str) -> Result<u64, CommandError> {
+    if raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CommandError::new(
+            "invalid_argument",
+            "Expected a positive TWAP ID",
+        ));
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| CommandError::new("invalid_argument", "Expected a positive TWAP ID"))
 }
 
 #[cfg(test)]
@@ -2185,5 +2717,388 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some(expected_stop_px.normalize().to_string().as_str())
         );
+    }
+
+    #[test]
+    fn plan_strategy_trade_matches_manual_dsl_across_all_standard_order_types() {
+        let inst = test_btc_perp();
+        let quote = QuoteTick::new(
+            inst.id(),
+            Price::from("49999.00"),
+            Price::from("50001.00"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            UnixNanos::from(10u64),
+            UnixNanos::from(10u64),
+        );
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: Some(quote),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(100_000)),
+            open_position_qty: Some((OrderSide::Buy, Decimal::from_str_exact("0.5000").unwrap())),
+            ts_init: UnixNanos::from(10u64),
+        };
+
+        let cases: Vec<(StrategyTrade, &str)> = vec![
+            (
+                StrategyTrade::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.05".into(),
+                    slippage_bps: Some(75),
+                    sl: Some("48500".into()),
+                    tp: Some("52500".into()),
+                    reduce_only: false,
+                },
+                "market buy 0.05 slippage 75bps sl 48500 tp 52500",
+            ),
+            (
+                StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    price: "49500.50".into(),
+                    tif: Some(StrategyTimeInForce::Alo),
+                    sl: Some("2%".into()),
+                    tp: Some("4%".into()),
+                    reduce_only: false,
+                },
+                "limit buy 0.02 at 49500.50 tif alo sl 2% tp 4%",
+            ),
+            (
+                StrategyTrade::Limit {
+                    side: OrderSide::Sell,
+                    amount: "0.02".into(),
+                    price: "50500".into(),
+                    tif: Some(StrategyTimeInForce::Ioc),
+                    sl: None,
+                    tp: None,
+                    reduce_only: true,
+                },
+                "limit sell 0.02 at 50500 tif ioc reduce",
+            ),
+            (
+                StrategyTrade::Stop {
+                    side: OrderSide::Sell,
+                    amount: None,
+                    trigger: "48000".into(),
+                    limit_price: None,
+                    reduce_only: false,
+                },
+                "stop sell at 48000",
+            ),
+            (
+                StrategyTrade::Stop {
+                    side: OrderSide::Buy,
+                    amount: Some("0.1".into()),
+                    trigger: "51000".into(),
+                    limit_price: Some("51050".into()),
+                    reduce_only: false,
+                },
+                "stop buy 0.1 at 51000 limit 51050",
+            ),
+            (
+                StrategyTrade::Take {
+                    side: OrderSide::Sell,
+                    amount: "0.2".into(),
+                    trigger: "53000".into(),
+                    limit_price: Some("52980".into()),
+                    reduce_only: true,
+                },
+                "take sell 0.2 at 53000 limit 52980 reduce",
+            ),
+            (
+                StrategyTrade::Scale {
+                    side: OrderSide::Buy,
+                    amount: "0.2".into(),
+                    slices: 4,
+                    from: "48000".into(),
+                    to: "49500".into(),
+                    cubic: Some("1.5".into()),
+                    reduce_only: false,
+                },
+                "scale buy 0.2 into 4 from 48000 to 49500 cubic 1.5",
+            ),
+            (
+                StrategyTrade::Trailing {
+                    side: OrderSide::Sell,
+                    amount: "0.1".into(),
+                    distance: "2.5%".into(),
+                    activation_price: Some("51000".into()),
+                    reduce_only: true,
+                },
+                "trailing sell 0.1 by 2.5% activate 51000 reduce",
+            ),
+            (
+                StrategyTrade::Trailing {
+                    side: OrderSide::Sell,
+                    amount: "0.1".into(),
+                    distance: "250.5".into(),
+                    activation_price: None,
+                    reduce_only: false,
+                },
+                "trailing sell 0.1 by 250.5",
+            ),
+            (StrategyTrade::Close { amount: None }, "close"),
+            (
+                StrategyTrade::Close {
+                    amount: Some("50%".into()),
+                },
+                "close 50%",
+            ),
+            (
+                StrategyTrade::Protect {
+                    amount: None,
+                    sl: "47000".into(),
+                    tp: "54000".into(),
+                },
+                "protect sl 47000 tp 54000",
+            ),
+            (
+                StrategyTrade::Protect {
+                    amount: Some("0.25".into()),
+                    sl: "47500".into(),
+                    tp: "53500".into(),
+                },
+                "protect 0.25 sl 47500 tp 53500",
+            ),
+        ];
+
+        for (trade, dsl) in cases {
+            let PlannedStrategyTrade::Submit(typed_sub) =
+                OrderPlanner::plan_strategy_trade(&trade, &ctx)
+                    .unwrap_or_else(|e| panic!("typed plan failed for {dsl}: {e:?}"))
+            else {
+                panic!("expected Submit for {dsl}");
+            };
+            let compiled = velo_command::dsl::compile(dsl).unwrap();
+            let manual_sub = OrderPlanner::plan(&compiled, &ctx).unwrap();
+
+            let (t_orders, t_risk) = match *typed_sub {
+                PlannedSubmission::Single { order, risk, .. } => (vec![order], risk),
+                PlannedSubmission::List { orders, risk, .. } => (orders, risk),
+            };
+            let (m_orders, m_risk) = match manual_sub {
+                PlannedSubmission::Single { order, risk, .. } => (vec![order], risk),
+                PlannedSubmission::List { orders, risk, .. } => (orders, risk),
+            };
+
+            assert_eq!(t_orders.len(), m_orders.len(), "order count for {dsl}");
+            for (to, mo) in t_orders.iter().zip(m_orders.iter()) {
+                assert_eq!(to.order_type(), mo.order_type(), "type for {dsl}");
+                assert_eq!(to.order_side(), mo.order_side(), "side for {dsl}");
+                assert_eq!(to.quantity(), mo.quantity(), "qty for {dsl}");
+                assert_eq!(to.price(), mo.price(), "price for {dsl}");
+                assert_eq!(to.trigger_price(), mo.trigger_price(), "trigger for {dsl}");
+                assert_eq!(to.time_in_force(), mo.time_in_force(), "tif for {dsl}");
+                assert_eq!(to.is_post_only(), mo.is_post_only(), "post_only for {dsl}");
+                assert_eq!(
+                    to.is_reduce_only(),
+                    mo.is_reduce_only(),
+                    "reduce_only for {dsl}"
+                );
+                assert_eq!(
+                    to.contingency_type(),
+                    mo.contingency_type(),
+                    "contingency for {dsl}"
+                );
+            }
+            assert_eq!(t_risk.len(), m_risk.len(), "risk len for {dsl}");
+            for (tr, mr) in t_risk.iter().zip(m_risk.iter()) {
+                assert_eq!(tr.instrument_id, mr.instrument_id, "risk inst for {dsl}");
+                assert_eq!(tr.reduce_only, mr.reduce_only, "risk reduce_only for {dsl}");
+                assert_eq!(tr.notional, mr.notional, "risk notional for {dsl}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_strategy_trade_high_precision_quantization_and_validation_errors() {
+        let inst = test_btc_perp(); // price_precision=2, size_precision=4
+        let quote = QuoteTick::new(
+            inst.id(),
+            Price::from("49999.00"),
+            Price::from("50000.00"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            UnixNanos::from(10u64),
+            UnixNanos::from(10u64),
+        );
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: Some(quote),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(100_000)),
+            open_position_qty: Some((OrderSide::Buy, Decimal::from_str_exact("0.5000").unwrap())),
+            ts_init: UnixNanos::from(10u64),
+        };
+
+        // High-precision decimals are quantized directly via Decimal -> Instrument without float/DSL formatting.
+        let PlannedStrategyTrade::Submit(typed_sub) = OrderPlanner::plan_strategy_trade(
+            &StrategyTrade::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01239999".into(),
+                price: "49123.456789".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            },
+            &ctx,
+        )
+        .unwrap() else {
+            panic!("expected submit");
+        };
+        let PlannedSubmission::Single { order, risk, .. } = *typed_sub else {
+            panic!("expected single limit order");
+        };
+        assert_eq!(order.quantity(), Quantity::from("0.0123")); // rounded down to size_increment=0.0001
+        assert_eq!(order.price(), Some(Price::from("49123.50"))); // quantized to price_increment=0.10
+        assert_eq!(
+            risk[0].notional,
+            Some(
+                (Decimal::from_str_exact("0.0123").unwrap()
+                    * Decimal::from_str_exact("49123.50").unwrap())
+                .normalize()
+            )
+        );
+
+        // Amend also quantizes price & remaining quantity deterministically.
+        let PlannedStrategyTrade::Amend {
+            client_order_id,
+            price,
+            remaining_quantity,
+        } = OrderPlanner::plan_strategy_trade(
+            &StrategyTrade::Amend {
+                order_id: "VELO-LMT-1234".into(),
+                price: Some("49123.456789".into()),
+                amount: Some("0.01239999".into()),
+            },
+            &ctx,
+        )
+        .unwrap()
+        else {
+            panic!("expected Amend");
+        };
+        assert_eq!(client_order_id, ClientOrderId::from("VELO-LMT-1234"));
+        assert_eq!(price, Some(Price::from("49123.50")));
+        assert_eq!(remaining_quantity, Some(Quantity::from("0.0123")));
+
+        // Validation error codes must be deterministic across invalid inputs.
+        let invalid_cases: Vec<(StrategyTrade, &str)> = vec![
+            (
+                StrategyTrade::Market {
+                    side: OrderSide::Buy,
+                    amount: "0".into(),
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                },
+                "invalid_input",
+            ),
+            (
+                StrategyTrade::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.00001".into(), // rounds down to 0 at size_precision=4
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                },
+                "invalid_input",
+            ),
+            (
+                StrategyTrade::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01; cancel all".into(),
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                },
+                "invalid_input",
+            ),
+            (
+                StrategyTrade::Market {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    slippage_bps: Some(10_001),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                },
+                "invalid_slippage",
+            ),
+            (
+                StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49000$".into(),
+                    tif: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                },
+                "invalid_input",
+            ),
+            (
+                StrategyTrade::Close {
+                    amount: Some("500$".into()),
+                },
+                "invalid_input",
+            ),
+            (
+                StrategyTrade::Scale {
+                    side: OrderSide::Buy,
+                    amount: "0.1".into(),
+                    slices: 1,
+                    from: "48000".into(),
+                    to: "49000".into(),
+                    cubic: None,
+                    reduce_only: false,
+                },
+                "invalid_input",
+            ),
+            (
+                StrategyTrade::Amend {
+                    order_id: "VELO-LMT-1".into(),
+                    price: None,
+                    amount: None,
+                },
+                "invalid_argument",
+            ),
+            (
+                StrategyTrade::Cancel {
+                    order_id: "bad id with space".into(),
+                },
+                "invalid_argument",
+            ),
+            (
+                StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.1".into(),
+                    minutes: 4,
+                    randomize: false,
+                    reduce_only: false,
+                },
+                "invalid_argument",
+            ),
+            (
+                StrategyTrade::CancelTwap {
+                    twap_id: "0".into(),
+                },
+                "invalid_argument",
+            ),
+        ];
+
+        for (trade, expected_code) in invalid_cases {
+            let err = OrderPlanner::plan_strategy_trade(&trade, &ctx)
+                .expect_err(&format!("expected error for {trade:?}"));
+            assert_eq!(err.code, expected_code, "trade={trade:?} err={err:?}");
+        }
     }
 }

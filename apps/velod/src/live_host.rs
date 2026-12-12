@@ -65,12 +65,12 @@ use velo_command::{
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
         CancelResult, CloseBatchResult, CommandError, CommandResult, DbHealthSummary,
-        ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment,
-        MarginSettings, MarginSettingsChange, OrderBatchItem, OrderBatchOutcome, OrderBatchResult,
-        PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
-        TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
+        ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage, LimitResult,
+        MarginAdjustment, MarginSettings, MarginSettingsChange, MarketEstimate, OrderBatchItem,
+        OrderBatchOutcome, OrderBatchResult, PendingOrder, PendingOrders, PositionDetails,
+        RecoveryState, RecoveryStatus, TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
     },
-    strategy::StrategyBatchOrder,
+    strategy::{StrategyBatchOrder, StrategyTrade},
 };
 use velo_venues::{
     AccountProfile, CredentialsStore, OrderGate, VenueCredentials, VenueEnvironment,
@@ -82,7 +82,7 @@ use crate::{
     manual_desk::{
         MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualDeskWaiters, ManualOrderAck, VeloManualDesk,
     },
-    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
+    order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
     risk_gate::RiskAdmissionGate,
 };
 
@@ -219,6 +219,8 @@ pub struct LiveNodeContext {
     /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
+    /// True when `build_paper` installed a public-data-only `VenueExtension` (no execution key).
+    paper_read_only_extension: bool,
     /// Active accepted native TWAPs submitted by strategies (`(strategy_id, twap_id) -> instrument_id`).
     strategy_native_twaps: Rc<RefCell<HashMap<(StrategyId, u64), InstrumentId>>>,
     /// Pending strategy-submitted native TWAP attempts (`attempt_seq -> (strategy_id, instrument_id)`),
@@ -233,6 +235,14 @@ pub struct LiveNodeContext {
     nuke_inline_wait: Duration,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
+}
+
+/// Typed execution outcome returned by [`LiveNodeContext::execute_strategy_trade`].
+#[derive(Debug, Default)]
+pub struct StrategyTradeExecution {
+    pub exchange: Option<ExchangeResult>,
+    pub limit: Option<LimitResult>,
+    pub market_estimate: Option<MarketEstimate>,
 }
 
 /// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
@@ -830,6 +840,7 @@ impl LiveNodeHost {
             market_gate: registration.market_gate,
             live_execution_enabled: live_options.connect_execution,
             paper_manual_quotes: false,
+            paper_read_only_extension: false,
             strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
@@ -1046,6 +1057,7 @@ impl LiveNodeHost {
             market_gate,
             live_execution_enabled: false,
             paper_manual_quotes: true,
+            paper_read_only_extension: !offline,
             strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
@@ -1300,6 +1312,7 @@ impl LiveNodeHost {
             market_gate: None,
             live_execution_enabled: connect_execution,
             paper_manual_quotes: false,
+            paper_read_only_extension: false,
             strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
@@ -1804,16 +1817,6 @@ impl LiveNodeContext {
         command: &CompiledCommand,
         instrument_query: Option<&str>,
     ) -> Result<CommandResult, CommandError> {
-        self.execute_manual_command_with_owner(command, instrument_query, None)
-            .await
-    }
-
-    async fn execute_manual_command_with_owner(
-        &self,
-        command: &CompiledCommand,
-        instrument_query: Option<&str>,
-        strategy_owner: Option<StrategyId>,
-    ) -> Result<CommandResult, CommandError> {
         let mut result = CommandResult {
             command: command.clone(),
             limit: None,
@@ -2253,14 +2256,6 @@ impl LiveNodeContext {
                 randomize,
             } => {
                 let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
-                let ext = self.require_extension(inst.id().venue)?;
-                let quote = self.query_quote(&inst).await.ok();
-                let ref_px = quote
-                    .map(|q| match side {
-                        OrderSide::Buy => q.ask_price,
-                        _ => q.bid_price,
-                    })
-                    .unwrap_or_else(|| inst.price_increment());
                 let lit = amount
                     .literal()
                     .ok_or_else(|| CommandError::new("invalid_input", "TWAP amount required"))?;
@@ -2269,130 +2264,19 @@ impl LiveNodeContext {
                 let qty = inst
                     .try_make_qty_from_decimal(qty_dec, Some(true))
                     .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
-
-                // Check risk + per-leg submit rate limit BEFORE recording a native recovery
-                // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
-                // Uses optimistic in-memory check first and only reconciles `twapHistory` on
-                // demand if blocked by an active native TWAP reservation.
-                let twap_cid =
-                    ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
-                let proposed = crate::risk_gate::ProposedRiskOrder {
-                    client_order_id: twap_cid,
-                    instrument_id: inst.id(),
-                    reduce_only: command.reduce_only,
-                    notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
-                };
-                self.admit_with_twap_reconcile(&inst, &[proposed], 1)
-                    .await?;
-
-                // Persist native attempt before dispatch for crash recovery!
-                let attempt_intent = if command.reduce_only {
-                    format!("twap {side} {qty} {}m reduce", minutes)
-                } else {
-                    format!("twap {side} {qty} {}m", minutes)
-                };
-                let attempt_seq = match self
-                    .intent_db
-                    .as_ref()
-                    .map(|db| db.record_native_attempt(inst.id(), &attempt_intent))
-                    .transpose()
-                {
-                    Ok(seq) => seq,
-                    Err(e) => {
-                        self.risk_gate.release(&twap_cid);
-                        return Err(CommandError::new("journal_error", e.to_string()));
-                    }
-                };
-                if let (Some(owner), Some(seq)) = (strategy_owner, attempt_seq) {
-                    self.strategy_pending_native_twaps
-                        .borrow_mut()
-                        .insert(seq, (owner, inst.id()));
-                }
-
-                match ext
-                    .submit_native_twap(
+                let placed = self
+                    .execute_native_twap(
                         &inst,
-                        VenueTwapParams {
-                            side: *side,
-                            quantity: qty,
-                            minutes: *minutes,
-                            reduce_only: command.reduce_only,
-                            randomize: *randomize,
-                        },
+                        *side,
+                        qty,
+                        *minutes,
+                        *randomize,
+                        command.reduce_only,
+                        None,
                     )
-                    .await
-                {
-                    Ok(twap_id) => {
-                        if let Some(seq) = attempt_seq {
-                            self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
-                        }
-                        if let Some(owner) = strategy_owner {
-                            self.strategy_native_twaps
-                                .borrow_mut()
-                                .insert((owner, twap_id), inst.id());
-                        }
-                        if !command.reduce_only {
-                            // Conservatively reserve full opening TWAP quantity × live ref price
-                            // until authoritative `twapHistory` confirms terminal status (and
-                            // post-terminal venue position sync if `executed_qty > 0`).
-                            self.risk_gate.bind_native_twap(
-                                &twap_cid,
-                                twap_id,
-                                inst.id(),
-                                qty.as_decimal(),
-                                ref_px.as_decimal(),
-                            );
-                        }
-                        if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
-                            let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
-                        }
-                        result.exchange = Some(ExchangeResult::TwapPlaced(TwapPlacedResult {
-                            twap_id,
-                            instrument: inst.id(),
-                            side: *side,
-                            quantity: qty,
-                            minutes: *minutes,
-                            reduce_only: command.reduce_only,
-                            randomize: *randomize,
-                        }));
-                        return Ok(result);
-                    }
-                    Err(err) => {
-                        if matches!(err, velo_venues::VenueError::OutcomeUnknown { .. }) {
-                            if !command.reduce_only {
-                                // Fail-closed: preserve unknown-receipt opening TWAP exposure
-                                // across live calls and restarts until an operator explicitly
-                                // resolves it via `resolve twap <seq> <twap-id|none>`.
-                                let unknown_cid = attempt_seq
-                                    .map(|seq| {
-                                        ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str())
-                                    })
-                                    .unwrap_or(twap_cid);
-                                if unknown_cid != twap_cid {
-                                    self.risk_gate.release(&twap_cid);
-                                }
-                                self.risk_gate.mark_native_twap_unknown(
-                                    crate::risk_gate::UnknownNativeTwapInput {
-                                        cid: unknown_cid,
-                                        attempt_seq,
-                                        instrument_id: inst.id(),
-                                        qty: Some(qty.as_decimal()),
-                                        fallback_ref_px: ref_px.as_decimal(),
-                                    },
-                                );
-                            }
-                        } else {
-                            if let Some(seq) = attempt_seq {
-                                self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
-                            }
-                            self.risk_gate.release(&twap_cid);
-                            if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
-                                let _ = db.resolve_native_rejected(seq, &err.to_string());
-                            }
-                        }
-                        return Err(venue_err_to_cmd(err));
-                    }
-                }
+                    .await?;
+                result.exchange = Some(ExchangeResult::TwapPlaced(placed));
+                return Ok(result);
             }
             Action::CancelAlgo { parent_id } => {
                 let mgr = self.smart_order_manager().ok_or_else(|| {
@@ -2418,17 +2302,8 @@ impl LiveNodeContext {
             }
             Action::CancelTwap { twap_id } => {
                 let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
-                let ext = self.require_extension(inst.id().venue)?;
-                ext.cancel_native_twap(&inst, *twap_id)
-                    .await
-                    .map_err(venue_err_to_cmd)?;
-                // Cancel ACK carries no cumulative executed quantity — keep full reservation
-                // until authoritative `twapHistory` confirms terminal status (and post-terminal
-                // venue position sync if `executed_qty > 0`).
-                self.risk_gate.mark_native_twap_cancel_requested(*twap_id);
-                result.exchange = Some(ExchangeResult::TwapCancel(TwapCancelResult {
-                    twap_id: *twap_id,
-                }));
+                let cancel = self.execute_cancel_native_twap(&inst, *twap_id).await?;
+                result.exchange = Some(ExchangeResult::TwapCancel(cancel));
                 return Ok(result);
             }
             Action::ResolveTwap {
@@ -2737,26 +2612,249 @@ impl LiveNodeContext {
         fills
     }
 
-    /// Executes a TS strategy trade command through a live [`crate::bridge::VeloStrategyBridge`]
-    /// registered on this [`LiveNode`] (or `VenueExtension` for native TWAP).
-    pub async fn execute_strategy_command(
+    #[expect(clippy::too_many_arguments)]
+    async fn execute_native_twap(
+        &self,
+        inst: &InstrumentAny,
+        side: OrderSide,
+        qty: Quantity,
+        minutes: u32,
+        randomize: bool,
+        reduce_only: bool,
+        strategy_owner: Option<StrategyId>,
+    ) -> Result<TwapPlacedResult, CommandError> {
+        let ext = self.require_extension(inst.id().venue)?;
+        let quote = self.query_quote(inst).await.ok();
+        let ref_px = quote
+            .map(|q| match side {
+                OrderSide::Buy => q.ask_price,
+                _ => q.bid_price,
+            })
+            .unwrap_or_else(|| inst.price_increment());
+
+        // Check risk + per-leg submit rate limit BEFORE recording a native recovery
+        // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
+        // Uses optimistic in-memory check first and only reconciles `twapHistory` on
+        // demand if blocked by an active native TWAP reservation.
+        let twap_cid =
+            ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
+        let proposed = crate::risk_gate::ProposedRiskOrder {
+            client_order_id: twap_cid,
+            instrument_id: inst.id(),
+            reduce_only,
+            notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
+        };
+        self.admit_with_twap_reconcile(inst, &[proposed], 1).await?;
+
+        // Persist native attempt before dispatch for crash recovery!
+        let attempt_intent = if reduce_only {
+            format!("twap {side} {qty} {minutes}m reduce")
+        } else {
+            format!("twap {side} {qty} {minutes}m")
+        };
+        let attempt_seq = match self
+            .intent_db
+            .as_ref()
+            .map(|db| db.record_native_attempt(inst.id(), &attempt_intent))
+            .transpose()
+        {
+            Ok(seq) => seq,
+            Err(e) => {
+                self.risk_gate.release(&twap_cid);
+                return Err(CommandError::new("journal_error", e.to_string()));
+            }
+        };
+        if let (Some(owner), Some(seq)) = (strategy_owner, attempt_seq) {
+            self.strategy_pending_native_twaps
+                .borrow_mut()
+                .insert(seq, (owner, inst.id()));
+        }
+
+        match ext
+            .submit_native_twap(
+                inst,
+                VenueTwapParams {
+                    side,
+                    quantity: qty,
+                    minutes,
+                    reduce_only,
+                    randomize,
+                },
+            )
+            .await
+        {
+            Ok(twap_id) => {
+                if let Some(seq) = attempt_seq {
+                    self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+                }
+                if let Some(owner) = strategy_owner {
+                    self.strategy_native_twaps
+                        .borrow_mut()
+                        .insert((owner, twap_id), inst.id());
+                }
+                if !reduce_only {
+                    // Conservatively reserve full opening TWAP quantity × live ref price
+                    // until authoritative `twapHistory` confirms terminal status (and
+                    // post-terminal venue position sync if `executed_qty > 0`).
+                    self.risk_gate.bind_native_twap(
+                        &twap_cid,
+                        twap_id,
+                        inst.id(),
+                        qty.as_decimal(),
+                        ref_px.as_decimal(),
+                    );
+                }
+                if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
+                    let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
+                }
+                Ok(TwapPlacedResult {
+                    twap_id,
+                    instrument: inst.id(),
+                    side,
+                    quantity: qty,
+                    minutes,
+                    reduce_only,
+                    randomize,
+                })
+            }
+            Err(err) => {
+                if matches!(err, velo_venues::VenueError::OutcomeUnknown { .. }) {
+                    if !reduce_only {
+                        // Fail-closed: preserve unknown-receipt opening TWAP exposure
+                        // across live calls and restarts until an operator explicitly
+                        // resolves it via `resolve twap <seq> <twap-id|none>`.
+                        let unknown_cid = attempt_seq
+                            .map(|seq| ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str()))
+                            .unwrap_or(twap_cid);
+                        if unknown_cid != twap_cid {
+                            self.risk_gate.release(&twap_cid);
+                        }
+                        self.risk_gate.mark_native_twap_unknown(
+                            crate::risk_gate::UnknownNativeTwapInput {
+                                cid: unknown_cid,
+                                attempt_seq,
+                                instrument_id: inst.id(),
+                                qty: Some(qty.as_decimal()),
+                                fallback_ref_px: ref_px.as_decimal(),
+                            },
+                        );
+                    }
+                } else {
+                    if let Some(seq) = attempt_seq {
+                        self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+                    }
+                    self.risk_gate.release(&twap_cid);
+                    if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
+                        let _ = db.resolve_native_rejected(seq, &err.to_string());
+                    }
+                }
+                Err(venue_err_to_cmd(err))
+            }
+        }
+    }
+
+    async fn execute_cancel_native_twap(
+        &self,
+        inst: &InstrumentAny,
+        twap_id: u64,
+    ) -> Result<TwapCancelResult, CommandError> {
+        let ext = self.require_extension(inst.id().venue)?;
+        ext.cancel_native_twap(inst, twap_id)
+            .await
+            .map_err(venue_err_to_cmd)?;
+        // Cancel ACK carries no cumulative executed quantity — keep full reservation
+        // until authoritative `twapHistory` confirms terminal status (and post-terminal
+        // venue position sync if `executed_qty > 0`).
+        self.risk_gate.mark_native_twap_cancel_requested(twap_id);
+        Ok(TwapCancelResult { twap_id })
+    }
+
+    /// Executes a typed TS strategy trade directly through [`OrderPlanner::plan_strategy_trade`],
+    /// `RiskAdmissionGate`, and the strategy's live [`crate::bridge::VeloStrategyBridge`] (or
+    /// `VenueExtension` for live native TWAP) with zero DSL formatting or parsing.
+    pub async fn execute_strategy_trade(
         &self,
         strategy_id: StrategyId,
-        command: &CompiledCommand,
+        trade: &StrategyTrade,
         instrument: &InstrumentAny,
-    ) -> Result<CommandResult, CommandError> {
+    ) -> Result<StrategyTradeExecution, CommandError> {
         self.require_running()?;
-        let mut result = CommandResult {
-            command: command.clone(),
-            limit: None,
-            quote: None,
-            market_estimate: None,
-            exchange: None,
+
+        if let StrategyTrade::Batch { orders } = trade {
+            let batch = self
+                .execute_strategy_batch(strategy_id, orders, instrument)
+                .await?;
+            return Ok(StrategyTradeExecution {
+                exchange: Some(ExchangeResult::OrderBatch(batch)),
+                limit: None,
+                market_estimate: None,
+            });
+        }
+
+        if matches!(
+            trade,
+            StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
+        ) && (self.paper_read_only_extension
+            || !self.extensions.contains_key(&instrument.id().venue))
+        {
+            return Err(CommandError::new(
+                "unsupported_in_mode",
+                "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
+            ));
+        }
+
+        let needs_quote = !matches!(
+            trade,
+            StrategyTrade::Cancel { .. }
+                | StrategyTrade::CancelAll {}
+                | StrategyTrade::Amend { .. }
+                | StrategyTrade::CancelTwap { .. }
+        );
+        let quote = if needs_quote {
+            self.query_quote(instrument).await.ok()
+        } else {
+            None
+        };
+        let (avail_balance, open_pos, open_pos_id) = {
+            let cache = self.cache.borrow();
+            let balance = cache
+                .account(&self.account_id)
+                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
+                .map(|m| m.as_decimal());
+            let pos = cache
+                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
+                .into_iter()
+                .find(|p| !p.quantity.is_zero())
+                .map(|p| {
+                    let side = match p.side {
+                        PositionSide::Short => OrderSide::Sell,
+                        _ => OrderSide::Buy,
+                    };
+                    ((side, p.quantity.as_decimal().abs()), p.id)
+                });
+            match pos {
+                Some((qty, pid)) => (balance, Some(qty), Some(pid)),
+                None => (balance, None, None),
+            }
         };
 
-        match &command.action {
-            Action::Cancel { order_id } => {
-                let cid = ClientOrderId::from(order_id.as_str());
+        let planned = OrderPlanner::plan_strategy_trade(
+            trade,
+            &PlanContext {
+                trader_id: self.trader_id,
+                strategy_id,
+                instrument,
+                quote,
+                mark_price: None,
+                available_quote_balance: avail_balance,
+                open_position_qty: open_pos,
+                ts_init: get_atomic_clock_realtime().get_time_ns(),
+            },
+        )?;
+
+        let mut result = StrategyTradeExecution::default();
+        match planned {
+            PlannedStrategyTrade::Cancel { client_order_id } => {
                 let rx = {
                     let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
                         &strategy_id.inner(),
@@ -2765,15 +2863,14 @@ impl LiveNodeContext {
                         CommandError::new("strategy_not_found", "Strategy bridge is not active")
                     })?;
                     bridge
-                        .cancel_strategy_order(cid, None)
+                        .cancel_strategy_order(client_order_id, None)
                         .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
                     Ok(Ok(ManualActionAck::Confirmed)) => {
                         result.exchange = Some(ExchangeResult::Cancel(CancelResult {
-                            order_id: order_id.to_string(),
+                            order_id: client_order_id.to_string(),
                         }));
-                        return Ok(result);
                     }
                     Ok(Ok(ManualActionAck::Rejected(reason))) => {
                         return Err(CommandError::new("cancel_rejected", reason));
@@ -2786,7 +2883,7 @@ impl LiveNodeContext {
                     }
                 }
             }
-            Action::CancelAll => {
+            PlannedStrategyTrade::CancelAll => {
                 {
                     let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
                         &strategy_id.inner(),
@@ -2806,32 +2903,20 @@ impl LiveNodeContext {
                     omitted: 0,
                     items: vec![],
                 }));
-                return Ok(result);
             }
-            Action::Amend {
-                order_id,
+            PlannedStrategyTrade::Amend {
+                client_order_id,
                 price,
-                amount,
+                remaining_quantity,
             } => {
-                let cid = ClientOrderId::from(order_id.as_str());
-                let new_px = price
-                    .as_ref()
-                    .and_then(|p| p.literal())
-                    .map(|s| {
-                        s.parse::<nautilus_model::types::Price>()
-                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
-                    })
-                    .transpose()?;
-                let new_qty = amount
-                    .as_ref()
-                    .and_then(|a| a.literal())
-                    .map(|s| {
-                        let remaining = s
-                            .parse::<Quantity>()
-                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                let total_qty = remaining_quantity
+                    .map(|remaining| {
                         let cache = self.cache.borrow();
-                        let order = cache.order(&cid).ok_or_else(|| {
-                            CommandError::new("order_not_found", format!("Order {cid} not found"))
+                        let order = cache.order(&client_order_id).ok_or_else(|| {
+                            CommandError::new(
+                                "order_not_found",
+                                format!("Order {client_order_id} not found"),
+                            )
                         })?;
                         amendment_total_quantity(&order, remaining)
                     })
@@ -2844,11 +2929,11 @@ impl LiveNodeContext {
                         CommandError::new("strategy_not_found", "Strategy bridge is not active")
                     })?;
                     bridge
-                        .modify_strategy_order(cid, new_qty, new_px, None, None)
+                        .modify_strategy_order(client_order_id, total_qty, price, None, None)
                         .map_err(|e| CommandError::new("modify_failed", e.to_string()))?
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
-                    Ok(Ok(ManualActionAck::Confirmed)) => return Ok(result),
+                    Ok(Ok(ManualActionAck::Confirmed)) => {}
                     Ok(Ok(ManualActionAck::Rejected(reason))) => {
                         return Err(CommandError::new("modify_rejected", reason));
                     }
@@ -2860,177 +2945,154 @@ impl LiveNodeContext {
                     }
                 }
             }
-            Action::NativeTwap { .. } | Action::CancelTwap { .. } => {
-                return self
-                    .execute_manual_command_with_owner(
-                        command,
-                        Some(instrument.raw_symbol().as_str()),
+            PlannedStrategyTrade::NativeTwap {
+                side,
+                quantity,
+                minutes,
+                randomize,
+                reduce_only,
+            } => {
+                let placed = self
+                    .execute_native_twap(
+                        instrument,
+                        side,
+                        quantity,
+                        minutes,
+                        randomize,
+                        reduce_only,
                         Some(strategy_id),
                     )
-                    .await;
-            }
-            _ => {}
-        }
-
-        let quote = self.query_quote(instrument).await.ok();
-        let (avail_balance, open_pos) = {
-            let cache = self.cache.borrow();
-            let balance = cache
-                .account(&self.account_id)
-                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = cache
-                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    (side, p.quantity.as_decimal().abs())
-                });
-            (balance, pos)
-        };
-        let planned = OrderPlanner::plan(
-            command,
-            &PlanContext {
-                trader_id: self.trader_id,
-                strategy_id,
-                instrument,
-                quote,
-                mark_price: None,
-                available_quote_balance: avail_balance,
-                open_position_qty: open_pos,
-                ts_init: get_atomic_clock_realtime().get_time_ns(),
-            },
-        )?;
-
-        match planned {
-            PlannedSubmission::Single {
-                order,
-                params,
-                risk,
-            } => {
-                self.admit_with_twap_reconcile(instrument, &risk, 1).await?;
-                let pos_id = if order.is_reduce_only() {
-                    let cache = self.cache.borrow();
-                    cache
-                        .positions_open(
-                            None,
-                            Some(&order.instrument_id()),
-                            Some(&strategy_id),
-                            None,
-                            None,
-                        )
-                        .into_iter()
-                        .find(|p| !p.quantity.is_zero())
-                        .map(|p| p.id)
-                } else {
-                    None
-                };
-                let rx = {
-                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
-                        &strategy_id.inner(),
-                    )
-                    .ok_or_else(|| {
-                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
-                    })?;
-                    bridge
-                        .submit_strategy_order(order, pos_id, None, params)
-                        .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
-                };
-                let ack = timeout(ORDER_ACK_TIMEOUT, rx)
-                    .await
-                    .map_err(|_| {
-                        CommandError::new(
-                            "order_outcome_unknown",
-                            "Strategy order timed out waiting for acknowledgment",
-                        )
-                    })?
-                    .map_err(|_| {
-                        CommandError::new(
-                            "order_outcome_unknown",
-                            "Strategy order acknowledgment channel closed",
-                        )
-                    })?;
-                match ack {
-                    ManualOrderAck::Accepted { report, .. }
-                    | ManualOrderAck::Filled { report, .. }
-                    | ManualOrderAck::Canceled { report, .. } => {
-                        if let Some(r) = report {
-                            result.exchange = Some(ExchangeResult::Order(r));
-                        }
-                    }
-                    ManualOrderAck::Denied { reason, .. } => {
-                        return Err(denial_reason_to_cmd(&reason));
-                    }
-                    ManualOrderAck::Rejected { reason, .. } => {
-                        return Err(CommandError::new("order_rejected", reason));
-                    }
-                }
-            }
-            PlannedSubmission::List {
-                orders,
-                params,
-                risk,
-            } => {
-                self.admit_with_twap_reconcile(instrument, &risk, orders.len())
                     .await?;
-                let receivers = {
-                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
-                        &strategy_id.inner(),
-                    )
-                    .ok_or_else(|| {
-                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
-                    })?;
-                    bridge
-                        .submit_strategy_order_list(orders, None, None, params)
-                        .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
-                };
-                let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
-                let acks = join_all(
-                    receivers
-                        .into_iter()
-                        .map(|(_, rx)| async move { timeout_at(deadline, rx).await }),
-                )
-                .await;
-                let mut reports = Vec::with_capacity(acks.len());
-                for ack_res in acks {
-                    let ack = ack_res
+                result.exchange = Some(ExchangeResult::TwapPlaced(placed));
+            }
+            PlannedStrategyTrade::CancelNativeTwap { twap_id } => {
+                let cancel = self.execute_cancel_native_twap(instrument, twap_id).await?;
+                result.exchange = Some(ExchangeResult::TwapCancel(cancel));
+            }
+            PlannedStrategyTrade::Submit(sub) => match *sub {
+                PlannedSubmission::Single {
+                    order,
+                    params,
+                    risk,
+                } => {
+                    self.admit_with_twap_reconcile(instrument, &risk, 1).await?;
+                    let pos_id = order.is_reduce_only().then_some(open_pos_id).flatten();
+                    let rx = {
+                        let mut bridge =
+                            try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                                &strategy_id.inner(),
+                            )
+                            .ok_or_else(|| {
+                                CommandError::new(
+                                    "strategy_not_found",
+                                    "Strategy bridge is not active",
+                                )
+                            })?;
+                        bridge
+                            .submit_strategy_order(order, pos_id, None, params)
+                            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+                    };
+                    let ack = timeout(ORDER_ACK_TIMEOUT, rx)
+                        .await
                         .map_err(|_| {
                             CommandError::new(
                                 "order_outcome_unknown",
-                                "Strategy order list timed out waiting for acknowledgment",
+                                "Strategy order timed out waiting for acknowledgment",
                             )
                         })?
                         .map_err(|_| {
                             CommandError::new(
                                 "order_outcome_unknown",
-                                "Strategy order list acknowledgment channel closed",
+                                "Strategy order acknowledgment channel closed",
                             )
                         })?;
                     match ack {
-                        ManualOrderAck::Accepted {
-                            report: Some(r), ..
+                        ManualOrderAck::Accepted { report, .. }
+                        | ManualOrderAck::Filled { report, .. }
+                        | ManualOrderAck::Canceled { report, .. } => {
+                            if let Some(r) = report {
+                                result.exchange = Some(ExchangeResult::Order(r));
+                            }
                         }
-                        | ManualOrderAck::Filled {
-                            report: Some(r), ..
-                        }
-                        | ManualOrderAck::Canceled {
-                            report: Some(r), ..
-                        } => reports.push(r),
                         ManualOrderAck::Denied { reason, .. } => {
                             return Err(denial_reason_to_cmd(&reason));
                         }
                         ManualOrderAck::Rejected { reason, .. } => {
                             return Err(CommandError::new("order_rejected", reason));
                         }
-                        _ => {}
                     }
                 }
-                result.exchange = Some(ExchangeResult::Orders(reports));
-            }
+                PlannedSubmission::List {
+                    orders,
+                    params,
+                    risk,
+                } => {
+                    self.admit_with_twap_reconcile(instrument, &risk, orders.len())
+                        .await?;
+                    let pos_id = if orders.iter().all(Order::is_reduce_only) {
+                        open_pos_id
+                    } else {
+                        None
+                    };
+                    let receivers = {
+                        let mut bridge =
+                            try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                                &strategy_id.inner(),
+                            )
+                            .ok_or_else(|| {
+                                CommandError::new(
+                                    "strategy_not_found",
+                                    "Strategy bridge is not active",
+                                )
+                            })?;
+                        bridge
+                            .submit_strategy_order_list(orders, pos_id, None, params)
+                            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+                    };
+                    let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
+                    let acks = join_all(
+                        receivers
+                            .into_iter()
+                            .map(|(_, rx)| async move { timeout_at(deadline, rx).await }),
+                    )
+                    .await;
+                    let mut reports = Vec::with_capacity(acks.len());
+                    for ack_res in acks {
+                        let ack = ack_res
+                            .map_err(|_| {
+                                CommandError::new(
+                                    "order_outcome_unknown",
+                                    "Strategy order list timed out waiting for acknowledgment",
+                                )
+                            })?
+                            .map_err(|_| {
+                                CommandError::new(
+                                    "order_outcome_unknown",
+                                    "Strategy order list acknowledgment channel closed",
+                                )
+                            })?;
+                        match ack {
+                            ManualOrderAck::Accepted {
+                                report: Some(r), ..
+                            }
+                            | ManualOrderAck::Filled {
+                                report: Some(r), ..
+                            }
+                            | ManualOrderAck::Canceled {
+                                report: Some(r), ..
+                            } => reports.push(r),
+                            ManualOrderAck::Denied { reason, .. } => {
+                                return Err(denial_reason_to_cmd(&reason));
+                            }
+                            ManualOrderAck::Rejected { reason, .. } => {
+                                return Err(CommandError::new("order_rejected", reason));
+                            }
+                            _ => {}
+                        }
+                    }
+                    result.exchange = Some(ExchangeResult::Orders(reports));
+                }
+            },
         }
 
         Ok(result)
@@ -4732,19 +4794,7 @@ fn amendment_total_quantity(
     order: &OrderAny,
     remaining: Quantity,
 ) -> Result<Quantity, CommandError> {
-    // Nautilus modifies the total order size. The command gives the desired leaves.
-    if remaining.is_zero() {
-        return Err(CommandError::new(
-            "invalid_input",
-            "Amend size must be positive",
-        ));
-    }
-    order.filled_qty().checked_add(remaining).ok_or_else(|| {
-        CommandError::new(
-            "invalid_input",
-            "Amend size plus filled quantity is out of range",
-        )
-    })
+    OrderPlanner::amendment_total_quantity(order, remaining)
 }
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {
@@ -5189,10 +5239,16 @@ mod tests {
                 let inst = ctx.resolve_instrument("btc").unwrap();
                 let strat_a = StrategyId::from("VELO-STRAT-TWAP-SRC");
 
-                // Submit accepted native TWAP via the strategy execution path (`:1858 -> :1367`).
-                let cmd = velo_command::dsl::compile("twap buy 0.01 over 10 for btc").unwrap();
+                // Submit accepted native TWAP via the typed strategy execution path.
+                let trade = StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    minutes: 10,
+                    randomize: false,
+                    reduce_only: false,
+                };
                 let res = ctx
-                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap();
                 assert!(matches!(
@@ -5357,9 +5413,15 @@ mod tests {
                 let strat_a = StrategyId::from("VELO-STRAT-UNK-TWAP");
 
                 // 1. Strategy submits native TWAP and gets `OutcomeUnknown`.
-                let cmd = velo_command::dsl::compile("twap buy 0.01 over 10 for btc").unwrap();
+                let trade = StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    minutes: 10,
+                    randomize: false,
+                    reduce_only: false,
+                };
                 let submit_err = ctx
-                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap_err();
                 assert_eq!(submit_err.code, "twap_submit_unknown");
@@ -5543,8 +5605,14 @@ mod tests {
                 let inst = ctx.resolve_instrument("btc").unwrap();
                 let strat_a = StrategyId::from("VELO-STRAT-OLD-TWAP");
 
-                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
-                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                let trade = StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    minutes: 5,
+                    randomize: false,
+                    reduce_only: false,
+                };
+                ctx.execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap();
 
@@ -5689,11 +5757,17 @@ mod tests {
                 let inst = ctx.resolve_instrument("btc").unwrap();
                 let strat_a = StrategyId::from("VELO-STRAT-MULTI-TWAP");
 
-                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
-                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                let trade = StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    minutes: 5,
+                    randomize: false,
+                    reduce_only: false,
+                };
+                ctx.execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap();
-                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                ctx.execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap();
 
@@ -5880,16 +5954,22 @@ mod tests {
                 ctx.extensions.insert(venue, mock_ext.clone());
                 let inst = ctx.resolve_instrument("btc").unwrap();
                 let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");
-                let cmd = velo_command::dsl::compile("twap buy 0.01 over 5 for btc").unwrap();
+                let trade = StrategyTrade::Twap {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    minutes: 5,
+                    randomize: false,
+                    reduce_only: false,
+                };
 
                 // Case 1: Submit TWAP A (4242, accepted) and TWAP B (OutcomeUnknown -> resolved to 7777
                 // while TWAP A's cancel RPC is blocked). TWAP B cannot be canceled, so handover MUST
                 // catch TWAP-7777 and hold fail-closed instead of returning Ok!
-                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                ctx.execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap();
                 let _ = ctx
-                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap_err();
                 let seq_b = ctx
@@ -5943,11 +6023,11 @@ mod tests {
                 // Case 2: Repeat with TWAP 5252 (accepted) + TWAP C (OutcomeUnknown -> resolved to
                 // 8888 while 5252's cancel is blocked), where 8888 CAN be canceled: handover loops,
                 // cancels + verifies BOTH 5252 and 8888, and returns Ok(2)!
-                ctx.execute_strategy_command(strat_a, &cmd, &inst)
+                ctx.execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap();
                 let _ = ctx
-                    .execute_strategy_command(strat_a, &cmd, &inst)
+                    .execute_strategy_trade(strat_a, &trade, &inst)
                     .await
                     .unwrap_err();
                 let seq_c = ctx
