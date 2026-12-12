@@ -2230,11 +2230,8 @@ fn make_historical_row(
     order_type: &str,
     tif: &str,
     reduce_only: bool,
-    orig_sz: &str,
-    sz: &str,
-    limit_px: &str,
-    status: &str,
-    ts_ms: u64,
+    (orig_sz, sz, limit_px): (&str, &str, &str),
+    (status, ts_ms): (&str, u64),
 ) -> Value {
     json!({
         "order": {
@@ -2295,11 +2292,8 @@ async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_an
         "Limit",
         "Ioc",
         true,
-        "1.0",
-        "1.0",
-        "41625.0",
-        "open",
-        1_796_476_500_660,
+        ("1.0", "1.0", "41625.0"),
+        ("open", 1_796_476_500_660),
     );
     let row_limit_filled = make_historical_row(
         oid_limit,
@@ -2307,11 +2301,8 @@ async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_an
         "Limit",
         "Ioc",
         true,
-        "1.0",
-        "0.02939",
-        "41625.0",
-        "filled",
-        1_796_476_500_671,
+        ("1.0", "0.02939", "41625.0"),
+        ("filled", 1_796_476_500_671),
     );
     let row_single_filled = make_historical_row(
         oid_single_row,
@@ -2319,11 +2310,8 @@ async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_an
         "Stop Market",
         "Ioc",
         true,
-        "1.0",
-        "0.01023",
-        "41625.0",
-        "filled",
-        1_796_476_501_000,
+        ("1.0", "0.01023", "41625.0"),
+        ("filled", 1_796_476_501_000),
     );
 
     let historical_orders = json!([
@@ -2423,11 +2411,8 @@ async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_
             "Limit",
             "Ioc",
             false,
-            "1.0",
-            "0.02939",
-            "41625.0",
-            "filled",
-            1_796_476_510_000,
+            ("1.0", "0.02939", "41625.0"),
+            ("filled", 1_796_476_510_000),
         ),
         // Genuine non-IOC canceled order (`reduceOnly: true`, `tif: Gtc`, `status: canceled`)
         // with missing fills -> MUST NOT clamp.
@@ -2437,11 +2422,8 @@ async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_
             "Limit",
             "Gtc",
             true,
-            "1.0",
-            "0.50000",
-            "41625.0",
-            "canceled",
-            1_796_476_511_000,
+            ("1.0", "0.50000", "41625.0"),
+            ("canceled", 1_796_476_511_000),
         ),
         // Genuine IOC `status: "canceled"` (not venue `filled` with remainder) -> MUST NOT clamp.
         make_historical_row(
@@ -2450,11 +2432,8 @@ async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_
             "Limit",
             "Ioc",
             true,
-            "1.0",
-            "0.50000",
-            "41625.0",
-            "canceled",
-            1_796_476_512_000,
+            ("1.0", "0.50000", "41625.0"),
+            ("canceled", 1_796_476_512_000),
         ),
     ]);
     let user_fills = json!([
@@ -2534,11 +2513,8 @@ async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_
         "Limit",
         "Ioc",
         true,
-        "1.0",
-        "0.02939",
-        "41625.0",
-        "filled",
-        1_796_476_520_000,
+        ("1.0", "0.02939", "41625.0"),
+        ("filled", 1_796_476_520_000),
     )]);
     let mut capped_fills = Vec::with_capacity(2_000);
     capped_fills.push(make_fill_row(
