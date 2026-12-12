@@ -56,7 +56,7 @@ use velo_command::{
         ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment,
         MarginSettings, MarginSettingsChange, OrderBatchItem, OrderBatchOutcome, OrderBatchResult,
         PendingOrder, PendingOrders, PositionDetails, RecoveryState, RecoveryStatus,
-        ServiceStatusReport, TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
+        TwapCancelResult, TwapHistoryRow, TwapPlacedResult,
     },
     strategy::StrategyBatchOrder,
 };
@@ -616,7 +616,9 @@ impl LiveNodeHost {
                                     }
                                 }
                             }
-                            if let Some(gate) = &ready_ctx.recovery_gate {
+                            if !ready_ctx.risk_gate.restored_reconcile_required()
+                                && let Some(gate) = &ready_ctx.recovery_gate
+                            {
                                 gate.open(gate.state().generation);
                             }
                             break;
@@ -705,16 +707,6 @@ impl LiveNodeContext {
             .map(VeloIntentDatabase::health_snapshot)
     }
 
-    /// Returns live [`ServiceStatusReport`] combining [`RecoveryStatus`] and optional DB health
-    /// for `query status`.
-    #[must_use]
-    pub fn service_status(&self) -> ServiceStatusReport {
-        ServiceStatusReport {
-            recovery: self.recovery_status(),
-            db: self.db_health(),
-        }
-    }
-
     /// Dynamically creates and starts a [`crate::bridge::VeloStrategyBridge`] on this `LiveNode`
     /// via Nautilus `Controller::create_strategy(bridge, true)`.
     pub fn attach_strategy(
@@ -793,6 +785,7 @@ impl LiveNodeContext {
             account_configured: self.connection_gate.is_some(),
             execution_connected,
             last_error: None,
+            db: self.db_health(),
         }
     }
 
@@ -1026,10 +1019,7 @@ impl LiveNodeContext {
                             instruments: slice,
                         }));
                     }
-                    "status" => {
-                        result.exchange = Some(ExchangeResult::ServiceStatus(self.service_status()));
-                    }
-                    "recovery" => {
+                    "status" | "recovery" => {
                         result.exchange = Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
                     }
                     "risk" => {
@@ -2903,6 +2893,9 @@ impl LiveNodeContext {
                     } else {
                         self.risk_gate
                             .sync_to_risk_engine(&self.risk_engine, instrument_ids);
+                        if let Some(gate) = &self.recovery_gate {
+                            gate.open(gate.state().generation);
+                        }
                     }
                 }
                 return;

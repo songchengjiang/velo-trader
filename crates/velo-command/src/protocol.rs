@@ -255,7 +255,6 @@ pub enum ExchangeResult {
     Instrument(InstrumentInfo),
     Instruments(InstrumentPage),
     RecoveryStatus(RecoveryStatus),
-    ServiceStatus(ServiceStatusReport),
     RiskStatus(RiskStatus),
     PendingOrders(PendingOrders),
     StrategyRuns(Vec<StrategyStatus>),
@@ -390,14 +389,6 @@ pub struct RecoveryStatus {
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-}
-
-/// Service status payload returned by `query status`, preserving all [`RecoveryStatus`] fields
-/// alongside optional SQLite intent database health for live environments.
-#[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ServiceStatusReport {
-    #[serde(flatten)]
-    pub recovery: RecoveryStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<DbHealthSummary>,
 }
@@ -1060,38 +1051,52 @@ mod tests {
         let round_trip: DaemonInfo = serde_json::from_value(encoded).unwrap();
         assert_eq!(round_trip, with_health);
 
-        let status = ExchangeResult::ServiceStatus(ServiceStatusReport {
-            recovery: RecoveryStatus {
-                state: RecoveryState::Ready,
-                pending_count: 1,
-                native_unconfirmed_count: 0,
-                account_configured: true,
-                execution_connected: true,
-                last_error: None,
-            },
+        let status = ExchangeResult::RecoveryStatus(RecoveryStatus {
+            state: RecoveryState::Ready,
+            pending_count: 1,
+            native_unconfirmed_count: 0,
+            account_configured: true,
+            execution_connected: true,
+            last_error: None,
             db: Some(health.clone()),
         });
         let status_json = serde_json::to_value(&status).unwrap();
-        assert_eq!(status_json["kind"], "service_status");
+        assert_eq!(status_json["kind"], "recovery_status");
         assert_eq!(status_json["data"]["state"], "ready");
         assert_eq!(status_json["data"]["pending_count"], 1);
         assert_eq!(status_json["data"]["account_configured"], true);
         assert_eq!(status_json["data"]["execution_connected"], true);
         assert_eq!(status_json["data"]["db"]["schema_version"], 2);
         assert_eq!(status_json["data"]["db"]["owner_epoch"], 3);
-        let ExchangeResult::ServiceStatus(decoded_status) =
+        let ExchangeResult::RecoveryStatus(decoded_status) =
             serde_json::from_value(status_json).unwrap()
         else {
-            panic!("expected ServiceStatus");
+            panic!("expected RecoveryStatus");
         };
-        assert_eq!(decoded_status.recovery.pending_count, 1);
+        assert_eq!(decoded_status.pending_count, 1);
         assert_eq!(decoded_status.db, Some(health));
 
-        let without_db = ExchangeResult::ServiceStatus(ServiceStatusReport {
-            recovery: RecoveryStatus::default(),
-            db: None,
-        });
+        let without_db = ExchangeResult::RecoveryStatus(RecoveryStatus::default());
         let without_db_json = serde_json::to_value(&without_db).unwrap();
+        assert_eq!(without_db_json["kind"], "recovery_status");
         assert!(without_db_json["data"].get("db").is_none());
+
+        // Legacy RecoveryStatus JSON without `"db"` deserializes cleanly with `db: None`.
+        let legacy_status = serde_json::json!({
+            "kind": "recovery_status",
+            "data": {
+                "state": "ready",
+                "pending_count": 0,
+                "native_unconfirmed_count": 0,
+                "account_configured": true,
+                "execution_connected": true
+            }
+        });
+        let ExchangeResult::RecoveryStatus(legacy_decoded) =
+            serde_json::from_value(legacy_status).unwrap()
+        else {
+            panic!("expected legacy RecoveryStatus");
+        };
+        assert_eq!(legacy_decoded.db, None);
     }
 }

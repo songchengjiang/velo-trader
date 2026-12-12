@@ -977,6 +977,7 @@ impl VeloIntentDatabase {
             &self.inner.path,
             dest_path,
             Some((schema_version, MIGRATIONS)),
+            false,
             post_copy_hook,
         )
         .map_err(|detail| IntentDbError::BackupFailed {
@@ -1014,10 +1015,10 @@ impl VeloIntentDatabase {
 
     /// Validates `backup_path` read-only, stages a migrated copy with strictly incremented
     /// `owner_epoch` and `restored_requires_reconcile = 1`, verifies integrity, and atomically
-    /// replaces `target_path` while clearing stale `-wal`/`-shm` sidecars.
+    /// replaces `target_path` while clearing stale `-wal`/`-shm`/`-journal` sidecars.
     ///
-    /// If any validation or staging step fails, `target_path` and its `-wal`/`-shm` files are
-    /// left completely untouched.
+    /// If any validation or staging step fails, `target_path` and its `-wal`/`-shm`/`-journal`
+    /// files are left completely untouched.
     ///
     /// # Errors
     ///
@@ -1087,12 +1088,8 @@ impl VeloIntentDatabase {
             .map_err(|e| restore_err(format!("cannot create staged restore file: {e}")))?;
 
         let (previous_owner_epoch, new_owner_epoch) = {
-            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let src_conn = Connection::open_with_flags(backup_path, ro_flags)
+            let src = open_source_db_for_readonly_or_staged_wal(backup_path, true)
                 .map_err(|e| restore_err(format!("cannot open backup read-only: {e}")))?;
-            src_conn
-                .busy_timeout(Duration::from_secs(5))
-                .map_err(|e| restore_err(format!("failed to set backup busy_timeout: {e}")))?;
 
             let mut staged_conn = Connection::open(&staged_path)
                 .map_err(|e| restore_err(format!("cannot open staged restore DB: {e}")))?;
@@ -1101,13 +1098,13 @@ impl VeloIntentDatabase {
                 .map_err(|e| restore_err(format!("failed to set staged busy_timeout: {e}")))?;
 
             {
-                let backup = Backup::new(&src_conn, &mut staged_conn)
+                let backup = Backup::new(&src.conn, &mut staged_conn)
                     .map_err(|e| restore_err(format!("SQLite backup init failed: {e}")))?;
                 backup
                     .run_to_completion(64, Duration::from_millis(5), None)
                     .map_err(|e| restore_err(format!("SQLite backup copy failed: {e}")))?;
             }
-            drop(src_conn);
+            drop(src);
 
             // Upgrade staged copy to CURRENT_SCHEMA_VERSION if backup was v1.
             let tx = staged_conn
@@ -1147,7 +1144,7 @@ impl VeloIntentDatabase {
                 .map_err(|e| restore_err(format!("failed to commit staged restore tx: {e}")))?;
 
             // Keep restored image as a clean single-file DELETE-mode SQLite file before move.
-            let _ = staged_conn.pragma_update(None, "journal_mode", "DELETE");
+            switch_connection_to_delete_journal_mode(&staged_conn).map_err(restore_err)?;
             verify_integrity_check(&staged_conn, &staged_path)
                 .map_err(|e| restore_err(e.to_string()))?;
             (prev, next)
@@ -1159,13 +1156,14 @@ impl VeloIntentDatabase {
             .map_err(|e| restore_err(format!("failed to sync staged restore file: {e}")))?;
 
         // 4. Atomically replace target_path first; if rename fails (e.g. target locked),
-        //    original target_path and its -wal/-shm stay 100% intact.
+        //    original target_path and its -wal/-shm/-journal stay 100% intact.
         fs::rename(&staged_path, target_path)
             .map_err(|e| restore_err(format!("atomic replace of target DB failed: {e}")))?;
         guard.disarm();
 
-        // Remove stale WAL/SHM sidecars so reopening target_path never replays old WAL frames.
-        for suffix in ["-wal", "-shm"] {
+        // Remove stale WAL/SHM/rollback-journal sidecars so reopening target_path never replays
+        // old WAL or rollback journal frames over the restored DB.
+        for suffix in ["-wal", "-shm", "-journal"] {
             let sidecar = sqlite_sidecar_path(target_path, suffix);
             match fs::remove_file(&sidecar) {
                 Ok(()) => {}
@@ -1685,6 +1683,95 @@ fn list_table_names(conn: &Connection, path: &Path) -> Result<HashSet<String>, I
     Ok(names)
 }
 
+struct OpenedSourceDb {
+    conn: Connection,
+    _staged_dir: Option<tempfile::TempDir>,
+}
+
+fn file_has_wal_header(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    if io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    &header[..16] == b"SQLite format 3\0" && (header[18] == 2 || header[19] == 2)
+}
+
+fn needs_staged_wal_recovery(path: &Path) -> bool {
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    let has_nonempty_wal =
+        fs::symlink_metadata(&wal_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    if has_nonempty_wal {
+        return true;
+    }
+    let shm_path = sqlite_sidecar_path(path, "-shm");
+    file_has_wal_header(path) && !shm_path.exists()
+}
+
+/// Opens `path` read-only when possible, or stages `(db + -wal)` into a private temporary
+/// directory when `allow_staged_wal` is true and the database has an unrecovered `-wal` or WAL
+/// header without `-shm`. Staging allows SQLite to replay WAL frames cleanly while keeping the
+/// original live files 100% byte-for-byte untouched.
+fn open_source_db_for_readonly_or_staged_wal(
+    path: &Path,
+    allow_staged_wal: bool,
+) -> Result<OpenedSourceDb, String> {
+    if allow_staged_wal && needs_staged_wal_recovery(path) {
+        let staged_dir = tempfile::Builder::new()
+            .prefix("velo-db-stage-")
+            .tempdir()
+            .map_err(|e| format!("failed to create WAL staging directory: {e}"))?;
+        ensure_private_dir(staged_dir.path())
+            .map_err(|e| format!("failed to secure WAL staging directory: {e}"))?;
+
+        let staged_db = staged_dir.path().join("staged.sqlite3");
+        fs::copy(path, &staged_db)
+            .map_err(|e| format!("failed to stage database file '{}': {e}", path.display()))?;
+        ensure_private_file(&staged_db)
+            .map_err(|e| format!("failed to secure staged database file: {e}"))?;
+
+        let wal_path = sqlite_sidecar_path(path, "-wal");
+        if let Ok(wal_meta) = fs::symlink_metadata(&wal_path)
+            && wal_meta.is_file()
+        {
+            let staged_wal = sqlite_sidecar_path(&staged_db, "-wal");
+            fs::copy(&wal_path, &staged_wal)
+                .map_err(|e| format!("failed to stage WAL file '{}': {e}", wal_path.display()))?;
+            ensure_private_file(&staged_wal)
+                .map_err(|e| format!("failed to secure staged WAL file: {e}"))?;
+        }
+        // Intentionally omit any stale `-shm` so SQLite cleanly rebuilds WAL-index from `-wal`.
+        let conn = Connection::open(&staged_db)
+            .map_err(|e| format!("failed to open staged WAL database for recovery: {e}"))?;
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        return Ok(OpenedSourceDb {
+            conn,
+            _staged_dir: Some(staged_dir),
+        });
+    }
+
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, ro_flags)
+        .map_err(|e| format!("failed to open SQLite database read-only: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    Ok(OpenedSourceDb {
+        conn,
+        _staged_dir: None,
+    })
+}
+
+fn switch_connection_to_delete_journal_mode(conn: &Connection) -> Result<(), String> {
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+        .map_err(|e| format!("failed to switch backup journal_mode to DELETE: {e}"))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(format!("expected backup journal_mode=DELETE, got {mode}"));
+    }
+    Ok(())
+}
+
 fn inspect_existing_db_readonly(
     path: &Path,
     migrations: &[MigrationStep],
@@ -1716,17 +1803,16 @@ fn inspect_existing_db_readonly(
         return Ok(0);
     }
 
-    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, ro_flags).map_err(|err| {
+    let opened = open_source_db_for_readonly_or_staged_wal(path, true).map_err(|detail| {
         IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
-            detail: format!("failed to open SQLite database read-only: {err}"),
+            detail,
         }
     })?;
-    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let conn = &opened.conn;
 
-    verify_integrity_check(&conn, path)?;
-    let tables = list_table_names(&conn, path)?;
+    verify_integrity_check(conn, path)?;
+    let tables = list_table_names(conn, path)?;
 
     if tables.contains("schema_migrations") {
         let mut stmt = conn
@@ -1819,23 +1905,25 @@ fn read_owner_epoch_readonly_best_effort(path: &Path) -> u64 {
     if !meta.is_file() || meta.len() == 0 {
         return 0;
     }
-    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = Connection::open_with_flags(path, ro_flags) else {
+    let Ok(opened) = open_source_db_for_readonly_or_staged_wal(path, true) else {
         return 0;
     };
-    let _ = conn.busy_timeout(Duration::from_secs(2));
-    conn.query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
-        row.get::<_, i64>(0)
-    })
-    .ok()
-    .and_then(|v| u64::try_from(v).ok())
-    .unwrap_or(0)
+    let _ = opened.conn.busy_timeout(Duration::from_secs(2));
+    opened
+        .conn
+        .query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0)
 }
 
 fn online_backup_file_to_dest<F>(
     src_path: &Path,
     dest_path: &Path,
     expected_schema: Option<(u32, &[MigrationStep])>,
+    allow_staged_wal: bool,
     post_copy_hook: Option<F>,
 ) -> Result<u64, String>
 where
@@ -1882,12 +1970,7 @@ where
         .map_err(|e| format!("failed to create temporary backup file: {e}"))?;
 
     {
-        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let src_conn = Connection::open_with_flags(src_path, ro_flags)
-            .map_err(|e| format!("failed to open source DB read-only: {e}"))?;
-        src_conn
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(|e| format!("failed to configure source DB busy_timeout: {e}"))?;
+        let src = open_source_db_for_readonly_or_staged_wal(src_path, allow_staged_wal)?;
 
         let mut dst_conn = Connection::open(&temp_path)
             .map_err(|e| format!("failed to open temporary backup DB: {e}"))?;
@@ -1896,14 +1979,18 @@ where
             .map_err(|e| format!("failed to configure temporary backup busy_timeout: {e}"))?;
 
         {
-            let backup = Backup::new(&src_conn, &mut dst_conn)
+            let backup = Backup::new(&src.conn, &mut dst_conn)
                 .map_err(|e| format!("failed to initialize SQLite online backup: {e}"))?;
             backup
                 .run_to_completion(64, Duration::from_millis(5), None)
                 .map_err(|e| format!("SQLite online backup transfer failed: {e}"))?;
         }
-        drop(src_conn);
+        drop(src);
 
+        // `rusqlite::backup::Backup` copies page 1 verbatim from WAL-mode sources, which leaves
+        // WAL header bytes (0x02, 0x02) on the destination. Switch explicitly to `DELETE` journal
+        // mode so every backup is a clean, self-contained single-file SQLite image.
+        switch_connection_to_delete_journal_mode(&dst_conn)?;
         verify_integrity_check(&dst_conn, &temp_path).map_err(|e| e.to_string())?;
         if let Some((expected_ver, migrations)) = expected_schema {
             let ver = inspect_connection_schema_version(&dst_conn, migrations)?;
@@ -1999,6 +2086,7 @@ fn create_pre_migration_backup(
         src_path,
         &dest_path,
         None,
+        true,
         None::<fn(&Path) -> Result<(), String>>,
     )
     .map_err(|detail| IntentDbError::PreMigrationBackupFailed {

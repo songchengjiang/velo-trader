@@ -29,7 +29,7 @@ use nautilus_model::{
     orders::{LimitOrder, Order, OrderAny},
     types::{Price, Quantity},
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -38,7 +38,7 @@ use velo_command::{
     ipc::{Endpoint, LocalListener, read_frame, write_frame},
     protocol::{
         ControlRequest, DaemonInfo, Environment, ExchangeResult, IpcRequest, RecoveryState,
-        RecoveryStatus, Reply, ServiceStatusReport,
+        RecoveryStatus, Reply,
     },
 };
 use velo_engine::{
@@ -169,12 +169,42 @@ fn create_legacy_v1_db(path: &Path, account_id: AccountId) -> OrderAny {
     order
 }
 
-fn sqlite_integrity_ok(path: &Path) -> bool {
-    let conn = Connection::open(path).unwrap();
-    let res: String = conn
-        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+fn assert_clean_non_wal_sqlite_file(path: &Path) {
+    let header = fs::read(path).unwrap();
+    assert!(
+        header.len() >= 20 && &header[..16] == b"SQLite format 3\0",
+        "expected valid SQLite header in {}",
+        path.display()
+    );
+    assert_ne!(
+        (header[18], header[19]),
+        (2, 2),
+        "backup {} must not have WAL header bytes (0x02, 0x02)",
+        path.display()
+    );
+    let ro = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let mode: String = ro
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
-    res.eq_ignore_ascii_case("ok")
+    assert!(
+        mode.eq_ignore_ascii_case("delete"),
+        "expected DELETE journal mode on backup {}, got {mode}",
+        path.display()
+    );
+    let integrity: String = ro
+        .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        integrity.eq_ignore_ascii_case("ok"),
+        "expected integrity_check ok on backup {}, got {integrity}",
+        path.display()
+    );
+    assert!(!PathBuf::from(format!("{}-wal", path.display())).exists());
+    assert!(!PathBuf::from(format!("{}-shm", path.display())).exists());
 }
 
 #[test]
@@ -287,7 +317,7 @@ fn scenario_1_legacy_v1_auto_migrates_to_v2_with_pre_migration_backup() {
         fname.starts_with(&expected_prefix) && fname.ends_with(".sqlite3"),
         "unexpected pre-migration backup filename: {fname}"
     );
-    assert!(sqlite_integrity_ok(&backup_path));
+    assert_clean_non_wal_sqlite_file(&backup_path);
 
     // Backup contains original v1 rows (before v2 upgrade).
     let backup_conn = Connection::open(&backup_path).unwrap();
@@ -488,7 +518,7 @@ fn scenario_5_online_backup_under_active_writes_and_failed_backup_preserves_exis
     assert_eq!(receipt.backup_path, backup_path);
     assert_eq!(receipt.schema_version, CURRENT_SCHEMA_VERSION);
     assert!(receipt.bytes > 0);
-    assert!(sqlite_integrity_ok(&backup_path));
+    assert_clean_non_wal_sqlite_file(&backup_path);
     assert_eq!(
         db.health_snapshot().last_backup_ms,
         Some(receipt.created_at_ms)
@@ -557,13 +587,15 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
     db.flush_writes().unwrap();
     drop(db);
 
-    // Simulate active/stale -wal and -shm sidecars sitting alongside target_path.
+    // Simulate active/stale -wal, -shm, and -journal sidecars sitting alongside target_path.
     let wal_path = PathBuf::from(format!("{}-wal", target_path.display()));
     let shm_path = PathBuf::from(format!("{}-shm", target_path.display()));
+    let journal_path = PathBuf::from(format!("{}-journal", target_path.display()));
     fs::write(&wal_path, b"stale-wal-bytes-sentinel").unwrap();
     fs::write(&shm_path, b"stale-shm-bytes-sentinel").unwrap();
+    fs::write(&journal_path, b"stale-rollback-journal-bytes-sentinel").unwrap();
 
-    // 2. Corrupt backup restore must fail closed without damaging target_path or its WAL/SHM.
+    // 2. Corrupt backup restore must fail closed without damaging target_path or its sidecars.
     let corrupt_backup = dir.path().join("corrupt-backup.sqlite3");
     fs::write(&corrupt_backup, b"not-a-valid-sqlite-backup-file").unwrap();
     let target_bytes_before = fs::read(&target_path).unwrap();
@@ -573,15 +605,20 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
     assert_eq!(fs::read(&target_path).unwrap(), target_bytes_before);
     assert!(wal_path.exists());
     assert!(shm_path.exists());
+    assert!(journal_path.exists());
 
     // 3. Valid restore increments owner_epoch strictly, sets restored_requires_reconcile=1,
-    //    and removes stale -wal / -shm sidecars.
+    //    and removes stale -wal / -shm / -journal sidecars.
     let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &target_path).unwrap();
     assert_eq!(receipt.previous_owner_epoch, 1);
     assert_eq!(receipt.new_owner_epoch, 2);
     assert!(receipt.restored_requires_reconcile);
     assert!(!wal_path.exists(), "stale -wal must be removed on restore");
     assert!(!shm_path.exists(), "stale -shm must be removed on restore");
+    assert!(
+        !journal_path.exists(),
+        "stale -journal must be removed on restore"
+    );
 
     // 4. Reopen restored DB and verify Startup Reconcile Gating on RiskAdmissionGate.
     let restored_db = VeloIntentDatabase::open(&target_path, account_id).unwrap();
@@ -728,6 +765,19 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                 IpcRequest::Command(cmd_req) => {
                     assert_eq!(cmd_req.expression, "query status");
                     let compiled = velo_command::dsl::compile("query status").unwrap();
+                    let status_exchange = ExchangeResult::RecoveryStatus(RecoveryStatus {
+                        state: RecoveryState::WaitingForReconciliation,
+                        pending_count: 0,
+                        native_unconfirmed_count: 0,
+                        account_configured: true,
+                        execution_connected: true,
+                        last_error: None,
+                        db: Some(served_health.clone()),
+                    });
+                    let wire_json = serde_json::to_value(&status_exchange).unwrap();
+                    assert_eq!(wire_json["kind"], "recovery_status");
+                    assert_eq!(wire_json["data"]["db"]["schema_version"], 2);
+                    assert_eq!(wire_json["data"]["db"]["owner_epoch"], 2);
                     let reply = Reply::CommandResult {
                         simulated: false,
                         result: velo_command::protocol::CommandResult {
@@ -735,17 +785,7 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                             limit: None,
                             quote: None,
                             market_estimate: None,
-                            exchange: Some(ExchangeResult::ServiceStatus(ServiceStatusReport {
-                                recovery: RecoveryStatus {
-                                    state: RecoveryState::WaitingForReconciliation,
-                                    pending_count: 0,
-                                    native_unconfirmed_count: 0,
-                                    account_configured: true,
-                                    execution_connected: true,
-                                    last_error: None,
-                                },
-                                db: Some(served_health.clone()),
-                            })),
+                            exchange: Some(status_exchange),
                         },
                     };
                     write_frame(&mut stream, &reply).await.unwrap();
@@ -822,7 +862,8 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
     server.await.unwrap();
     drop(live_db);
 
-    // 7b-2. In-memory paper LiveNodeHost reports `db_health() == None` and `service_status().db == None`.
+    // 7b-2. In-memory paper LiveNodeHost reports `db_health() == None` and
+    // `recovery_status().db == None` (omitting `"db"` on the wire).
     {
         let registry = velo_venues::VenueRegistry::with_defaults();
         let venue = registry.default_venue();
@@ -838,7 +879,11 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
         )
         .unwrap();
         assert_eq!(paper_host.ctx.db_health(), None);
-        assert_eq!(paper_host.ctx.service_status().db, None);
+        let paper_status = paper_host.ctx.recovery_status();
+        assert_eq!(paper_status.db, None);
+        let wire = serde_json::to_value(ExchangeResult::RecoveryStatus(paper_status)).unwrap();
+        assert_eq!(wire["kind"], "recovery_status");
+        assert!(wire["data"].get("db").is_none());
         assert_eq!(paper_host.ctx.owner_epoch(), 1);
     }
 
@@ -889,4 +934,192 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
             );
         }
     }
+}
+
+#[test]
+fn scenario_8_crashed_wal_v1_without_shm_recovers_migrates_and_backs_up_cleanly() {
+    let data_dir = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let ns = next_namespace("crashed-wal");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    // 1. Create a live WAL-mode v1 database with `wal_autocheckpoint = 0` so newly committed rows
+    //    reside strictly in `-wal` (not checkpointed to the main DB file yet).
+    let live_src = scratch.path().join("live-v1.sqlite3");
+    let live_wal = PathBuf::from(format!("{}-wal", live_src.display()));
+    let wal_order = sample_limit_order("VELO-CRASHED-WAL-ORDER-1");
+    let crashed_path = intent_db_path_in(data_dir.path(), Environment::Testnet, Some(&ns)).unwrap();
+    let crashed_wal = PathBuf::from(format!("{}-wal", crashed_path.display()));
+    let crashed_shm = PathBuf::from(format!("{}-shm", crashed_path.display()));
+    fs::create_dir_all(crashed_path.parent().unwrap()).unwrap();
+
+    {
+        let conn = Connection::open(&live_src).unwrap();
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+        // Checkpoint only the empty v1 schema so subsequent inserts exist exclusively in `-wal`.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+
+        let cid = wal_order.client_order_id();
+        let cloid = deterministic_cloid_hex(cid);
+        let order_json = serde_json::to_string(&wal_order).unwrap();
+        conn.execute(
+            "INSERT INTO order_intents (
+                account_id, client_order_id, cloid, instrument_id, side, qty, price,
+                order_type, reduce_only, client_id, order_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                account_id.as_str(),
+                cid.as_str(),
+                cloid,
+                "BTC-USD-PERP.HYPERLIQUID",
+                "BUY",
+                "0.2500",
+                Some("65000.0"),
+                "LIMIT",
+                0i64,
+                Some("HYPERLIQUID"),
+                order_json,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![account_id.as_str(), "3333", "9999", 1i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native_order_attempts (account_id, instrument_id, intent, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                account_id.as_str(),
+                "BTC-USD-PERP.HYPERLIQUID",
+                "twap buy 0.75 15m",
+                1_700_000_000_555i64,
+            ],
+        )
+        .unwrap();
+
+        let wal_len = fs::metadata(&live_wal)
+            .expect("live WAL must exist after uncommitted-checkpoint writes")
+            .len();
+        assert!(
+            wal_len > 0,
+            "expected non-empty -wal file before crash copy"
+        );
+
+        // Snapshot (db + non-empty -wal) WITHOUT `-shm` while connection is still open,
+        // faithfully reproducing a power-loss / SIGKILL crash in WAL mode.
+        fs::copy(&live_src, &crashed_path).unwrap();
+        fs::copy(&live_wal, &crashed_wal).unwrap();
+    }
+    assert!(fs::metadata(&crashed_wal).unwrap().len() > 0);
+    assert!(!crashed_shm.exists());
+
+    // 2. Also verify a crashed WAL v99 DB (v99 committed only in `-wal`, no `-shm`) fails closed
+    //    with `db_schema_version_too_new` while leaving BOTH live `db` and `-wal` untouched!
+    let v99_src = scratch.path().join("live-v99.sqlite3");
+    let v99_wal = PathBuf::from(format!("{}-wal", v99_src.display()));
+    let crashed_v99 = scratch.path().join("crashed-v99.sqlite3");
+    let crashed_v99_wal = PathBuf::from(format!("{}-wal", crashed_v99.display()));
+    {
+        drop(VeloIntentDatabase::open(&v99_src, account_id).unwrap());
+        let conn = Connection::open(&v99_src).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
+             VALUES (99, 'future-v99-in-wal', 1700000000999)",
+            [],
+        )
+        .unwrap();
+        assert!(fs::metadata(&v99_wal).unwrap().len() > 0);
+        fs::copy(&v99_src, &crashed_v99).unwrap();
+        fs::copy(&v99_wal, &crashed_v99_wal).unwrap();
+    }
+    let v99_db_bytes = fs::read(&crashed_v99).unwrap();
+    let v99_wal_bytes = fs::read(&crashed_v99_wal).unwrap();
+    let v99_err = VeloIntentDatabase::open(&crashed_v99, account_id)
+        .expect_err("crashed WAL v99 DB must fail closed");
+    assert_eq!(v99_err.code(), "db_schema_version_too_new");
+    assert_eq!(fs::read(&crashed_v99).unwrap(), v99_db_bytes);
+    assert_eq!(fs::read(&crashed_v99_wal).unwrap(), v99_wal_bytes);
+
+    // 3. Open the crashed v1 WAL DB (no `-shm`) via VeloIntentDatabase::open and assert:
+    //    (a) All WAL rows recovered in upgraded v2 DB
+    //    (b) Pre-migration backup is clean single-file DELETE mode containing all WAL rows
+    //    (c) Schema upgraded cleanly to v2.
+    let upgraded = VeloIntentDatabase::open(&crashed_path, account_id).unwrap();
+    let health = upgraded.health_snapshot();
+    assert_eq!(health.schema_version, 2);
+    assert_eq!(health.expected_schema_version, 2);
+    assert!(health.integrity_ok);
+    assert!(health.writable);
+    assert!(health.last_backup_ms.is_some());
+
+    let intents = upgraded.list_order_intents().unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].client_order_id, wal_order.client_order_id());
+
+    let risk = upgraded.load_risk_settings().unwrap();
+    assert!(risk.paused);
+    assert_eq!(risk.max_order_notional, Some(Decimal::from(3333)));
+    assert_eq!(risk.max_market_exposure, Some(Decimal::from(9999)));
+
+    let pending_native = upgraded.pending_native_attempts().unwrap();
+    assert_eq!(pending_native.len(), 1);
+    assert_eq!(pending_native[0].intent, "twap buy 0.75 15m");
+    drop(upgraded);
+
+    let raw = Connection::open(&crashed_path).unwrap();
+    let backup_path_str: String = raw
+        .query_row(
+            "SELECT last_backup_path FROM db_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let max_ver: u32 = raw
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(max_ver, 2);
+    drop(raw);
+
+    let backup_path = PathBuf::from(backup_path_str);
+    assert_eq!(
+        backup_path.parent(),
+        Some(backups_dir_in(data_dir.path()).as_path())
+    );
+    assert_clean_non_wal_sqlite_file(&backup_path);
+
+    let backup_ro = Connection::open_with_flags(
+        &backup_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let backup_cid: String = backup_ro
+        .query_row("SELECT client_order_id FROM order_intents", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(backup_cid, "VELO-CRASHED-WAL-ORDER-1");
+    let backup_notional: String = backup_ro
+        .query_row(
+            "SELECT max_order_notional FROM account_risk_settings",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(backup_notional, "3333");
+    let backup_native_intent: String = backup_ro
+        .query_row("SELECT intent FROM native_order_attempts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(backup_native_intent, "twap buy 0.75 15m");
 }

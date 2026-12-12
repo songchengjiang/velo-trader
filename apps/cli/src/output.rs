@@ -10,8 +10,7 @@ use velo_command::{
         AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
         CloseBatchResult, CommandResult, DaemonInfo, DbHealthSummary, ExchangeResult,
         InstrumentInfo, MarketProduct, ProtectedEntryResult, ProtectionKind, RecoveryState,
-        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, ServiceStatusReport,
-        TwapHistoryRow,
+        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, TwapHistoryRow,
     },
     strategy::StrategyStatus,
 };
@@ -208,9 +207,8 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             );
             write_instruments(output, &title, &page.instruments)
         }
-        ExchangeResult::RecoveryStatus(status) => write_service_status(output, status, None),
-        ExchangeResult::ServiceStatus(ServiceStatusReport { recovery, db }) => {
-            write_service_status(output, recovery, db.as_ref())
+        ExchangeResult::RecoveryStatus(status) => {
+            write_service_status(output, status, status.db.as_ref())
         }
         ExchangeResult::RiskStatus(status) => table(
             output,
@@ -1207,6 +1205,7 @@ mod tests {
                 account_configured: true,
                 execution_connected: false,
                 last_error: Some("Venue unavailable".into()),
+                db: None,
             }),
         )
         .unwrap();
@@ -1976,15 +1975,13 @@ mod tests {
         let mut service_out = Vec::new();
         write_exchange(
             &mut service_out,
-            &ExchangeResult::ServiceStatus(ServiceStatusReport {
-                recovery: RecoveryStatus {
-                    state: RecoveryState::Ready,
-                    pending_count: 0,
-                    native_unconfirmed_count: 0,
-                    account_configured: true,
-                    execution_connected: true,
-                    last_error: None,
-                },
+            &ExchangeResult::RecoveryStatus(RecoveryStatus {
+                state: RecoveryState::Ready,
+                pending_count: 0,
+                native_unconfirmed_count: 0,
+                account_configured: true,
+                execution_connected: true,
+                last_error: None,
                 db: Some(db),
             }),
         )
