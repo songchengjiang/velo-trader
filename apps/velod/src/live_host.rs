@@ -185,6 +185,19 @@ pub struct LiveNodeHost {
     pub ctx: LiveNodeContext,
 }
 
+impl Drop for LiveNodeHost {
+    fn drop(&mut self) {
+        // Nautilus `LiveNode` does not dispose itself on `Drop`. Without explicit disposal,
+        // thread-local `MessageBus` handlers and actor/component registries retain
+        // `Rc<RefCell<Cache>>` (and any attached `VeloIntentDatabase` with its background
+        // writer/checkpointer threads) until process exit. On Windows, `ExitProcess` terminates
+        // background threads before running main-thread TLS destructors, which causes
+        // `IntentDbInner::drop` -> `JoinHandle::join()` to panic in `std/src/thread/lifecycle.rs`
+        // ("threads should not terminate unexpectedly") and abort with `0xC0000409`.
+        self.node.dispose();
+    }
+}
+
 impl LiveNodeHost {
     /// Builds a [`LiveNode`] configured with Velo's minimal persistence invariants:
     /// `load_state = false, save_state = false, exec_engine.load_cache = true, exec_engine.reconciliation = true`.
@@ -262,7 +275,15 @@ impl LiveNodeHost {
         let registration =
             plugin.register_live_clients(builder, cfg.credentials.as_ref(), &live_options)?;
 
-        let mut node = registration.builder.build()?;
+        let mut node = match registration.builder.build() {
+            Ok(node) => node,
+            Err(err) => {
+                if let Some(bus) = msgbus::try_get_message_bus() {
+                    bus.borrow_mut().dispose();
+                }
+                return Err(err);
+            }
+        };
 
         let manual_waiters = ManualDeskWaiters::new();
         let manual_desk = VeloManualDesk::new(
@@ -270,7 +291,10 @@ impl LiveNodeHost {
             risk_gate.clone(),
             intent_db.clone(),
         );
-        node.add_strategy(manual_desk)?;
+        if let Err(err) = node.add_strategy(manual_desk) {
+            node.dispose();
+            return Err(err);
+        }
 
         if let Some(gate) = &registration.opening_gate {
             risk_gate.register_opening_gate(gate.clone());
@@ -446,11 +470,22 @@ impl LiveNodeHost {
             }),
         )?;
 
-        let mut node = builder.build()?;
+        let mut node = match builder.build() {
+            Ok(node) => node,
+            Err(err) => {
+                if let Some(bus) = msgbus::try_get_message_bus() {
+                    bus.borrow_mut().dispose();
+                }
+                return Err(err);
+            }
+        };
 
         let manual_waiters = ManualDeskWaiters::new();
         let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
-        node.add_strategy(manual_desk)?;
+        if let Err(err) = node.add_strategy(manual_desk) {
+            node.dispose();
+            return Err(err);
+        }
 
         let node_handle = node.handle();
         let kernel = node.kernel();
@@ -513,7 +548,26 @@ impl LiveNodeHost {
         //    `RiskEngine::TradingState::Reducing`.
         // 2) Once LiveNode reaches Running (post-reconciliation), sync risk limits + paused state
         //    into `RiskEngine` and open the venue `recovery_gate`.
-        let watcher = tokio::task::spawn_local(async move {
+        struct WatcherGuard(Option<tokio::task::JoinHandle<()>>);
+
+        impl WatcherGuard {
+            async fn finish(&mut self, cancel: oneshot::Sender<()>) {
+                let _ = cancel.send(());
+                if let Some(handle) = self.0.take() {
+                    let _ = handle.await;
+                }
+            }
+        }
+
+        impl Drop for WatcherGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
+        let mut watcher = WatcherGuard(Some(tokio::task::spawn_local(async move {
             let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
             let mut claimed: std::collections::HashSet<InstrumentId> =
                 std::collections::HashSet::new();
@@ -569,24 +623,25 @@ impl LiveNodeHost {
                     }
                 }
             }
-        });
+        })));
 
         let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));
         let mut host_fut = Box::pin(host_task(ctx));
 
         let host_result = tokio::select! {
             node_res = &mut node_fut => {
-                let _ = ready_cancel_tx.send(());
-                let _ = watcher.await;
+                watcher.finish(ready_cancel_tx).await;
+                drop(host_fut);
+                drop(node_fut);
                 return node_res;
             }
             host_res = &mut host_fut => host_res,
         };
 
-        let _ = ready_cancel_tx.send(());
-        let _ = watcher.await;
+        watcher.finish(ready_cancel_tx).await;
         stop_handle.stop();
         let node_result = node_fut.await;
+        drop(host_fut);
 
         host_result?;
         node_result
