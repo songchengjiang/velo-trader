@@ -1750,4 +1750,64 @@ fn paper_sim_startup_normalizes_and_enforces_60s_submit_rate_limit() {
         String::from_utf8_lossy(&stop_1.stderr)
     );
     assert!(query_daemon_info_blocking(Environment::Paper, &ns).is_none());
+
+    // 4. Fresh startup with legacy leading-plus `VELO_MAX_ORDER_*_RATE` env vars normalizes cleanly
+    //    and accepts idempotent attach with canonical or signed-positive CLI flags.
+    let start_env_signed = velo_cmd(&ns, data_dir.path())
+        .env("VELO_PAPER_SIM", "1")
+        .env("VELO_MAX_ORDER_SUBMIT_RATE", "100/+00:00:01")
+        .env("VELO_MAX_ORDER_MODIFY_RATE", "+100/+00:+00:+60")
+        .args(["start", "--offline"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        start_env_signed.status.success(),
+        "signed-positive env start failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&start_env_signed.stdout),
+        String::from_utf8_lossy(&start_env_signed.stderr)
+    );
+    let info_signed = query_daemon_info_blocking(Environment::Paper, &ns).unwrap();
+    assert_eq!(
+        info_signed.max_order_submit_rate.as_deref(),
+        Some("100/00:00:01")
+    );
+    assert_eq!(
+        info_signed.max_order_modify_rate.as_deref(),
+        Some("100/00:01:00")
+    );
+
+    let attach_signed = velo_cmd(&ns, data_dir.path())
+        .env("VELO_PAPER_SIM", "1")
+        .args([
+            "start",
+            "--offline",
+            "--max-order-submit-rate",
+            "100/+00:00:01",
+            "--max-order-modify-rate",
+            "100/00:01:00",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        attach_signed.status.success(),
+        "signed-positive attach failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&attach_signed.stdout),
+        String::from_utf8_lossy(&attach_signed.stderr)
+    );
+    assert_eq!(
+        query_daemon_info_blocking(Environment::Paper, &ns)
+            .unwrap()
+            .pid,
+        info_signed.pid
+    );
+
+    let stop_signed = run_velo(&ns, data_dir.path(), &["stop"]);
+    assert!(
+        stop_signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_signed.stderr)
+    );
+    assert!(query_daemon_info_blocking(Environment::Paper, &ns).is_none());
 }

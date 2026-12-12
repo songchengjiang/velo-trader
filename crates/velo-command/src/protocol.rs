@@ -123,18 +123,21 @@ pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
 }
 
 fn parse_ascii_uint<T: FromStr>(part: &str) -> Option<T> {
-    (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| part.parse::<T>().ok())
+    let digits = part.strip_prefix('+').unwrap_or(part);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse::<T>().ok())
         .flatten()
 }
 
 /// Parses a Nautilus-format order rate limit (`<limit>/<HH:MM:SS>`) into
-/// `(limit, window, canonical_spec)` with a positive limit, unsigned ASCII-digit components,
-/// positive total interval duration, and nanosecond-range overflow checking matching Nautilus
+/// `(limit, window, canonical_spec)` with a positive limit, unsigned ASCII-digit components
+/// (preserving Rust/Nautilus acceptance of a single optional leading `+`), positive total
+/// interval duration, and nanosecond-range overflow checking matching Nautilus
 /// `LiveRiskEngineConfig`.
 ///
-/// Non-canonical minute/second rollovers (such as `100/00:00:60` and `100/00:60:00`) are accepted
-/// and canonicalized to `<limit>/<HH:MM:SS>` (e.g. `100/00:01:00` and `100/01:00:00`).
+/// Non-canonical minute/second rollovers and leading `+` prefixes (such as `100/00:00:60`,
+/// `100/00:60:00`, `100/+00:00:01`, and `+100/+00:+00:+60`) are accepted and canonicalized to
+/// `<limit>/<HH:MM:SS>` (e.g. `100/00:01:00`, `100/01:00:00`, and `100/00:00:01`).
 pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration, String), String> {
     let trimmed = input.trim();
     let invalid = || {
@@ -900,6 +903,26 @@ mod tests {
             parse_order_rate_limit("50/100:00:00").unwrap(),
             (50, Duration::from_secs(360_000), "50/100:00:00".to_owned())
         );
+        assert_eq!(
+            parse_order_rate_limit("+100/00:00:01").unwrap(),
+            (100, Duration::from_secs(1), "100/00:00:01".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("100/+00:00:01").unwrap(),
+            (100, Duration::from_secs(1), "100/00:00:01".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("+100/+00:+00:+01").unwrap(),
+            (100, Duration::from_secs(1), "100/00:00:01".to_owned())
+        );
+        assert_eq!(
+            parse_order_rate_limit("+100/+00:+00:+60").unwrap(),
+            (100, Duration::from_secs(60), "100/00:01:00".to_owned())
+        );
+        assert_eq!(
+            validate_order_rate_limit("100/+00:+60:+00").unwrap(),
+            "100/01:00:00"
+        );
         // Exact Nautilus DurationNanos::MAX boundary (u64::MAX / 1_000_000_000 = 18_446_744_073s).
         assert_eq!(
             parse_order_rate_limit("100/5124095:34:33").unwrap(),
@@ -912,14 +935,23 @@ mod tests {
         for bad in [
             "bogus",
             "0/00:00:01",
+            "+0/00:00:01",
             "100/00:00:00",
+            "100/+00:+00:+00",
             "100/00:01",
             "100/00:00:01:00",
             "-1/00:00:01",
-            "+100/00:00:01",
             "100/-00:00:01",
-            "100/+00:00:01",
             "100/00:-1:00",
+            "++100/00:00:01",
+            "100/++00:00:01",
+            "+-100/00:00:01",
+            "-+100/00:00:01",
+            "+/00:00:01",
+            "100/+:00:01",
+            "100/00:+:01",
+            "100/00:00:+",
+            "100/+ 00:00:01",
             "100/00:00:01a",
             "100 /00:00:01",
             "100/ 00:00:01",

@@ -759,6 +759,40 @@ mod tests {
             .unwrap(),
             "100/00:01:00"
         );
+        // Preserve backward compatibility for single optional leading `+` prefixes.
+        let signed_args = Args::try_parse_from([
+            "velod",
+            "--environment",
+            "testnet",
+            "--max-order-submit-rate",
+            "100/+00:00:01",
+            "--max-order-modify-rate",
+            "+100/+00:+00:+60",
+        ])
+        .unwrap();
+        assert_eq!(
+            signed_args.max_order_submit_rate.as_deref(),
+            Some("100/00:00:01")
+        );
+        assert_eq!(
+            signed_args.max_order_modify_rate.as_deref(),
+            Some("100/00:01:00")
+        );
+        assert_eq!(
+            resolve_rate_limit(
+                Some("+100/+00:+60:+00".to_owned()),
+                "VELO_MAX_ORDER_MODIFY_RATE"
+            )
+            .unwrap(),
+            "100/01:00:00"
+        );
+        assert!(
+            resolve_rate_limit(
+                Some("++100/00:00:01".to_owned()),
+                "VELO_MAX_ORDER_SUBMIT_RATE"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -2104,6 +2104,60 @@ mod tests {
             "{mismatch_err}"
         );
 
+        // Legacy daemons reporting signed-positive rate limits (`100/+00:00:01`,
+        // `+100/+00:+00:+60`) must remain compatible with canonical CLI flags and vice versa.
+        let running_legacy_signed = DaemonInfo {
+            max_order_submit_rate: Some("100/+00:00:01".into()),
+            max_order_modify_rate: Some("+100/+00:+00:+60".into()),
+            ..running.clone()
+        };
+        let mut attach_canonical_to_signed = base.clone();
+        attach_canonical_to_signed.max_order_submit_rate = Some("100/00:00:01".into());
+        attach_canonical_to_signed.max_order_modify_rate = Some("100/00:01:00".into());
+        assert!(
+            check_start_compatibility(&running_legacy_signed, &attach_canonical_to_signed).is_ok()
+        );
+
+        let mut start_signed = base.clone();
+        start_signed.max_order_submit_rate = Some("100/+00:00:01".into());
+        start_signed.max_order_modify_rate = Some("+100/+00:+00:+60".into());
+        assert!(validate_start_args(&start_signed).is_ok());
+        assert!(check_start_compatibility(&running_legacy_signed, &start_signed).is_ok());
+        assert_eq!(
+            build_velod_args(&start_signed),
+            vec![
+                "--environment",
+                "testnet",
+                "--execute",
+                "--max-order-submit-rate",
+                "100/00:00:01",
+                "--max-order-modify-rate",
+                "100/00:01:00",
+            ]
+        );
+
+        let mut conflict_signed = base.clone();
+        conflict_signed.max_order_submit_rate = Some("200/+00:00:01".into());
+        let conflict_signed_err =
+            check_start_compatibility(&running_legacy_signed, &conflict_signed)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            conflict_signed_err.contains("running=100/00:00:01, requested=200/00:00:01"),
+            "{conflict_signed_err}"
+        );
+
+        let mut conflict_signed_modify = base.clone();
+        conflict_signed_modify.max_order_modify_rate = Some("+200/+00:+00:+60".into());
+        let conflict_signed_modify_err =
+            check_start_compatibility(&running_legacy_signed, &conflict_signed_modify)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            conflict_signed_modify_err.contains("running=100/00:01:00, requested=200/00:01:00"),
+            "{conflict_signed_modify_err}"
+        );
+
         let mut bogus_submit = auto_start_spec(Environment::Replay);
         bogus_submit.max_order_submit_rate = Some("bogus".into());
         assert!(

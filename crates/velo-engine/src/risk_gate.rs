@@ -1188,6 +1188,18 @@ mod tests {
             parse_order_rate_limit("100/00:01:00").unwrap(),
             (100, Duration::from_secs(60))
         );
+        assert_eq!(
+            parse_order_rate_limit("100/+00:00:01").unwrap(),
+            (100, Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_order_rate_limit("+100/+00:+00:+60").unwrap(),
+            (100, Duration::from_secs(60))
+        );
+
+        let signed_limiter = OrderSubmitRateLimiter::new("+2/+00:+00:+60").unwrap();
+        assert_eq!(signed_limiter.spec, "2/00:01:00");
+        assert_eq!(signed_limiter.window, Duration::from_secs(60));
 
         let mut limiter = OrderSubmitRateLimiter::new("2/00:00:60").unwrap();
         assert_eq!(limiter.spec, "2/00:01:00");
@@ -1217,7 +1229,9 @@ mod tests {
             "100/00:01",
             "100/00:00:01:00",
             "-1/00:00:01",
-            "+100/00:00:01",
+            "++100/00:00:01",
+            "+/00:00:01",
+            "100/+ 00:00:01",
             "100/5124095:34:34",
             "100/18446744073709551615:00:00",
         ] {
