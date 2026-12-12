@@ -14,12 +14,12 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const exec = promisify(execFile);
 const networks = {
   testnet: {
-    name: "testnet", envFile: ".env", journal: ".velo-testnet.sqlite3",
+    name: "testnet", envFile: ".env",
     credentials: ["HYPERLIQUID_TESTNET_PK", "HYPERLIQUID_ACCOUNT_ADDRESS"],
     infoUrl: "https://api.hyperliquid-testnet.xyz/info", evidencePrefix: "hl-acceptance-",
   },
   mainnet: {
-    name: "mainnet", envFile: ".env.mainnet", journal: ".velo-mainnet.sqlite3",
+    name: "mainnet", envFile: ".env.mainnet",
     credentials: ["HYPERLIQUID_PK", "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS"],
     infoUrl: "https://api.hyperliquid.xyz/info", evidencePrefix: "hl-mainnet-acceptance-",
   },
@@ -271,34 +271,41 @@ async function main() {
     assert(args.instrument === undefined, "--instrument applies to --case market");
   }
   const allowed = args.case === "all" ? cases : [args.case];
-  const env = { ...process.env, VELO_IPC_NAMESPACE: `hl-${network.name}-acceptance-${randomUUID()}` };
-  for (const key of credentialKeys) delete env[key];
-  Object.assign(env, readEnvironment(network));
-  const { stdout: rustLib } = await exec("rustc", ["--print", "target-libdir"]);
-  const sep = process.platform === "win32" ? ";" : ":";
-  const libVar = process.platform === "win32" ? "Path"
-    : process.platform === "darwin" ? "DYLD_LIBRARY_PATH" : "LD_LIBRARY_PATH";
-  const inheritedKey = Object.keys(env).find((key) => key.toLowerCase() === libVar.toLowerCase()) ?? libVar;
-  env[inheritedKey] = [rustLib.trim(), resolve(args["bin-dir"]), env[inheritedKey]].filter(Boolean).join(sep);
-
   const target = join(repo, "target");
   mkdirSync(target, { recursive: true });
   const cwd = mkdtempSync(join(target, network.evidencePrefix));
+  const dataDir = join(cwd, "data");
+  mkdirSync(dataDir, { recursive: true });
+  const namespace = `hl-${network.name}-acceptance-${randomUUID()}`;
+  const namespaceHash = createHash("sha256").update(namespace).digest("hex").slice(0, 16);
+  const binDir = resolve(args["bin-dir"]);
+  const binName = (name) => join(binDir, process.platform === "win32" ? `${name}.exe` : name);
+  const env = {
+    ...process.env,
+    VELO_DATA_DIR: dataDir,
+    VELO_IPC_NAMESPACE: namespace,
+    VELO_ALIASES_FILE: join(dataDir, "aliases.json"),
+    VELO_RUNNER: binName("velo-runner"),
+  };
+  for (const key of credentialKeys) delete env[key];
+  Object.assign(env, readEnvironment(network));
+  const sep = process.platform === "win32" ? ";" : ":";
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  env[pathKey] = [binDir, env[pathKey]].filter(Boolean).join(sep);
+
   const evidencePath = join(cwd, "acceptance.json");
-  const session = new Session(resolve(args["bin-dir"]), cwd, env, network, args.instrument?.trim());
-  const library = process.platform === "win32" ? "engine_dylib.dll"
-    : process.platform === "darwin" ? "libengine_dylib.dylib" : "libengine_dylib.so";
-  const [{ stdout: version }, { stdout: status }, cliHash, serviceHash, engineHash] = await Promise.all([
+  const session = new Session(binDir, cwd, env, network, args.instrument?.trim());
+  const [{ stdout: version }, { stdout: status }, cliHash, serviceHash, runnerHash] = await Promise.all([
     exec("git", ["rev-parse", "HEAD"], { cwd: repo }),
     exec("git", ["status", "--porcelain"], { cwd: repo }),
     sha256(session.binary("velo")),
     sha256(session.binary("velod")),
-    sha256(join(session.bin, library)),
+    sha256(session.binary("velo-runner")),
   ]);
   const evidence = { environment: network.name, venue: "Hyperliquid", scenario: args.case,
     instrument: args.case === "market" ? null : market,
     revision: version.trim(), worktreeDirty: status.trim() !== "",
-    binarySha256: { velo: cliHash, velod: serviceHash, engine: engineHash },
+    binarySha256: { velo: cliHash, velod: serviceHash, veloRunner: runnerHash },
     startedAt: new Date().toISOString(), results: [] };
   const save = () => writeFileSync(evidencePath, JSON.stringify(evidence, null, 2) + "\n");
   const emit = (stage, fields) => {
@@ -325,14 +332,25 @@ async function main() {
   }
   const flat = (s) => s.positions.length === 0 && s.active.length === 0
     && latestTwaps(s.twap).every((row) => twapTerminal.test(row.status));
-  const journalPath = join(cwd, network.journal);
-  async function recordedIntents(expressions) {
-    if (!expressions.length || !existsSync(journalPath)) return [];
+  // SQLite v3 intent DB lives under `<VELO_DATA_DIR>/state/velo-<env>.<ns_hash>.sqlite3`.
+  const journalPath = join(dataDir, "state", `velo-${network.name}.${namespaceHash}.sqlite3`);
+  async function recordedIntents(clientOrderIds = null) {
+    if (!existsSync(journalPath)) return [];
     const { DatabaseSync } = await import("node:sqlite");
     const database = new DatabaseSync(journalPath, { readOnly: true });
     try {
-      const intents = database.prepare("SELECT cloid, venue_order_id, rejection FROM order_intents WHERE intent = ?");
-      return expressions.flatMap((expression) => intents.all(expression));
+      if (Array.isArray(clientOrderIds)) {
+        if (!clientOrderIds.length) return [];
+        const stmt = database.prepare(
+          "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only "
+          + "FROM order_intents WHERE client_order_id = ?",
+        );
+        return clientOrderIds.flatMap((cid) => (cid ? stmt.all(cid) : []));
+      }
+      return database.prepare(
+        "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only "
+        + "FROM order_intents",
+      ).all();
     } finally { database.close(); }
   }
 
@@ -383,11 +401,13 @@ async function main() {
     const statusData = status.result?.exchange?.data;
     const pendingData = pending.result?.exchange?.data;
     emit("preflight", { flat: true, sizeStep,
+      dbPath: journalPath,
       status: statusData ? {
         state: statusData.state ?? statusData.recovery_state,
         connected: statusData.execution_connected,
         pendingCount: statusData.pending_count,
         nativeUnconfirmedCount: statusData.native_unconfirmed_count,
+        db: statusData.db ?? null,
       } : status.error ?? null,
       pending: Array.isArray(pendingData) ? pendingData.length
         : pendingData?.orders?.length ?? pending.error ?? null });
@@ -460,6 +480,7 @@ async function main() {
           }).sort();
           const historyIds = async () => venueIds(await session.marketQuery("history", "order_history"));
           const rejectOrder = async (order, code) => {
+            const intentsBefore = (await recordedIntents()).length;
             const openBefore = venueIds(await active());
             const historyBefore = new Set(await historyIds());
             expressions.push(order.expression);
@@ -468,7 +489,7 @@ async function main() {
               assert(failure.exitCode > 0, "CLI must exit with an error for a denied order");
               return true;
             });
-            assert.equal((await recordedIntents([order.expression])).length, 0,
+            assert.equal((await recordedIntents()).length, intentsBefore,
               `${code}: denied order created a submission intent`);
             assert.deepEqual(venueIds(await active()), openBefore, `${code}: open orders changed`);
             const extraIds = (await historyIds()).filter((id) => !historyBefore.has(id) && !own.has(id));
@@ -489,9 +510,10 @@ async function main() {
             assert(oid, "Missing accepted risk scenario order ID");
             let journalCloid;
             if (terminal) {
-              const matches = (await recordedIntents([order.expression]))
-                .filter((intent) => identifier(intent.venue_order_id) === oid);
-              assert(matches.length <= 1, `${phase}: journal contains duplicate venue order IDs`);
+              const matches = receipt.client_order_id
+                ? await recordedIntents([receipt.client_order_id])
+                : [];
+              assert(matches.length <= 1, `${phase}: journal contains duplicate client order IDs`);
               journalCloid = remember(matches[0]?.cloid, role);
               emit("risk_order_acknowledged", { phase, oid, cloid: journalCloid,
                 filledQuantity: receipt.filled_qty });
@@ -754,11 +776,11 @@ async function main() {
       }
 
       try {
-        // A dropped CLI reply may still have a venue CLOID in this run's journal.
+        // A dropped CLI reply may still have a venue CLOID in this run's isolated SQLite v3 intent DB.
         const terminalRequired = new Set();
-        for (const intent of await recordedIntents(expressions)) {
+        for (const intent of await recordedIntents()) {
           if (!own.has(intent.cloid)) remember(intent.cloid);
-          if ((mainnet || name === "risk") && intent.rejection == null) terminalRequired.add(intent.cloid);
+          if (mainnet || name === "risk") terminalRequired.add(intent.cloid);
         }
         if ((mainnet || name === "risk") && (own.size || twapId || twapAttempt) && session.exit) {
           await session.start();
@@ -866,7 +888,7 @@ async function main() {
           assert(Math.abs(ownedNet - quantity) < step / 10,
             "Residual position does not match the fills from this run; no cleanup trade was sent");
           const expression = `sell ${quantity.toFixed(decimals)} slippage 50bps reduce`;
-          const prior = mainnet ? new Set((await recordedIntents([expression])).map((intent) => intent.cloid)) : null;
+          const prior = mainnet ? new Set((await recordedIntents()).map((intent) => intent.cloid)) : null;
           let cleanupOrder;
           try {
             cleanupOrder = await session.query(expression, "order");
@@ -876,7 +898,7 @@ async function main() {
           const cleanupId = remember(cleanupOrder?.venue_order_id, "cleanup");
           if (cleanupId) ownedVenueIds.add(cleanupId);
           if (mainnet) {
-            const pending = (await recordedIntents([expression])).filter((intent) => !prior.has(intent.cloid));
+            const pending = (await recordedIntents()).filter((intent) => !prior.has(intent.cloid));
             assert.equal(pending.length, 1, "Cannot attribute the mainnet cleanup submission");
             const cloid = remember(pending[0].cloid, "cleanup");
             assert(cloid?.startsWith("0x"), "Mainnet cleanup submission has no valid CLOID");
@@ -1025,13 +1047,12 @@ async function acceptMarket(session, instrument, recordedIntents, emit, guard) {
   } catch (error) { failure = error; }
 
   try {
-    const intents = await recordedIntents([expression]);
+    const intents = await recordedIntents();
     assert(intents.length <= 1, "Cannot uniquely attribute the acceptance order");
     const intent = intents[0];
     notes.cloid ??= identifier(intent?.cloid);
-    notes.oid ??= identifier(intent?.venue_order_id);
     const id = notes.oid ?? notes.cloid;
-    if (id && (notes.oid || !intent?.rejection)) {
+    if (id) {
       if (session.exit) await session.start();
       const seen = await byId(id).catch(() => null);
       let cancelError;
@@ -1201,13 +1222,22 @@ async function verifyEvidence() {
 
 if (args.help || (!args.execute && !args["verify-evidence"])) {
   console.log(
-    "node scripts/acceptance-hyperliquid-testnet.mjs --execute [--bin-dir <path>] " +
+    "Phase 1 Hyperliquid Online Regression Runner (UX-1 `connect` hot-swap + isolated SQLite v3 state)\n" +
+    "Note: `velod` starts read-only by default (no `--execute` flag on `velo`/`velod`); this runner\n" +
+    "activates live execution via DSL `connect` and stores its v3 SQLite DB under `<VELO_DATA_DIR>/state/`.\n\n" +
+    "Usage:\n" +
+    "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--bin-dir <path>] " +
     "[--case all|lifecycle|twap|protection|risk] [--protection-wait-seconds <1..900>]\n" +
-    "node scripts/acceptance-hyperliquid-testnet.mjs --execute --case market --instrument <symbol> [--bin-dir <path>]\n" +
-    "node scripts/acceptance-hyperliquid-testnet.mjs --environment mainnet --execute " +
+    "  node scripts/acceptance-hyperliquid-testnet.mjs --execute --case market --instrument <symbol> [--bin-dir <path>]\n" +
+    "  node scripts/acceptance-hyperliquid-testnet.mjs --environment mainnet --execute " +
     "--case lifecycle|risk|market|protection|advanced|position [--instrument <symbol>] [--bin-dir <path>]\n" +
+    "  node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json> [--environment testnet|mainnet]\n\n" +
     "The default environment is testnet. The risk scenario runs separately from all.\n" +
-    "node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json> [--environment testnet|mainnet]",
+    "Phase 1 Testnet Regression Checklist (requires Owner credentials & authorized test window):\n" +
+    "  1. `--case all` (lifecycle restart/reconcile + native twap + linked protection)\n" +
+    "  2. `--case risk` (notional/exposure caps + halt/resume persistence + reduce-only close)\n" +
+    "  3. `--case market --instrument ETH` / `--instrument HYPE/USDC` (multi-market routing)\n" +
+    "  4. `--verify-evidence <acceptance.json>` (independent public Hyperliquid info verification)",
   );
   process.exitCode = args.help ? 0 : 1;
 } else {

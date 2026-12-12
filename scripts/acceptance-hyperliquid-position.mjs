@@ -64,8 +64,10 @@ export async function acceptPosition({
     const row = await session.query(command, "order");
     const oid = remember(row.venue_order_id, side);
     assert(oid && row.reduce_only === (side === "sell"));
-    const journal = (await recordedIntents([command])).filter((intent) => String(intent.venue_order_id) === oid);
-    assert.equal(journal.length, 1, "Order acknowledgement lacks a unique journal entry");
+    const journal = row.client_order_id
+      ? await recordedIntents([row.client_order_id])
+      : [];
+    assert.equal(journal.length, 1, "Order acknowledgement lacks a unique v3 intent entry");
     const cloid = remember(journal[0].cloid, side);
     await findOrder(oid, side, phase, /^filled$/i, cloid);
     return oid;

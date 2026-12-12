@@ -1,0 +1,2524 @@
+//! Stage 10 Unified Headless CLI Acceptance Suite (`step_10`):
+//! End-to-end multi-process acceptance invoking the real compiled `velo`, `velod`, and
+//! `velo-runner` binaries from the same build in isolated temporary workspaces.
+//!
+//! Scenarios:
+//! 1. CLI Surface Hygiene, Binary Isolation & Diagnostics
+//! 2. Paper Trading Day (Multi-CLI Process Lifecycle + Manual Orders + Smart Orders)
+//! 3. Quant Research & Live Strategy Workflow (`bt run`, `bt opt`, `replay`, `strat start/set/cmd/handover`)
+//! 4. SQLite `v2 -> v3` Auto-Migration, Pre-Migration Backup, Read-Only Default Live & `connect`/`disconnect` Hot-Swap
+//! 5. Emergency `nuke --all`, Conservative External-Order Protection, Latch Persistence & Backup Restore Epoch Guard
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use futures_util::{SinkExt, StreamExt};
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_model::{
+    enums::{OrderSide, TimeInForce},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
+    orders::{LimitOrder, Order, OrderAny},
+    types::{Price, Quantity},
+};
+use parquet::arrow::ArrowWriter;
+use rusqlite::{Connection, OpenFlags, params};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use velo_command::{
+    data_dir::{backups_dir_in, intent_db_path_in, pre_migration_backup_prefix},
+    protocol::Environment,
+};
+use velo_engine::{
+    MIGRATIONS, VeloIntentDatabase, intent_db::deterministic_cloid_hex, migration_checksum,
+};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_ACCOUNT_ADDR: &str = "0x0000000000000000000000000000000000000001";
+const WAIT: Duration = Duration::from_secs(25);
+
+static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
+
+fn next_namespace(prefix: &str) -> String {
+    format!(
+        "step10-{prefix}-{}-{}",
+        std::process::id(),
+        NEXT_NS.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn velod_bin() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_BIN_EXE_velod"));
+    assert!(
+        path.is_file(),
+        "velod binary not found at {}; run `cargo build --locked --workspace --bins` first",
+        path.display()
+    );
+    path
+}
+
+fn sibling_bin(name: &str) -> PathBuf {
+    let file_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = velod_bin().with_file_name(&file_name);
+    assert!(
+        path.is_file(),
+        "sibling binary `{file_name}` not found next to velod at {}; run `cargo build --locked --workspace --bins` first",
+        path.display()
+    );
+    path
+}
+
+fn velo_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("VELO_TEST_CLI") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "VELO_TEST_CLI points to missing binary: {}",
+            path.display()
+        );
+        return path;
+    }
+    sibling_bin("velo")
+}
+
+fn velo_runner_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("VELO_RUNNER") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "VELO_RUNNER points to missing binary: {}",
+            path.display()
+        );
+        return path;
+    }
+    sibling_bin("velo-runner")
+}
+
+fn clear_ambient_velo_env(cmd: &mut Command) {
+    for key in [
+        "VELO_DATA_DIR",
+        "VELO_IPC_NAMESPACE",
+        "VELO_ALIASES_FILE",
+        "VELO_PAPER_SIM",
+        "VELO_PAPER_SIM_STATIC_QUOTES",
+        "VELO_TESTNET_HTTP_URL",
+        "VELO_TESTNET_WS_URL",
+        "HYPERLIQUID_TESTNET_PK",
+        "HYPERLIQUID_ACCOUNT_ADDRESS",
+        "HYPERLIQUID_PK",
+        "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+/// Isolated test environment owning a fresh `TempDir` (`data/`, `work/`) and RAII daemon cleanup.
+struct TestEnv {
+    _root: TempDir,
+    data_dir: PathBuf,
+    work_dir: PathBuf,
+    namespace: String,
+    environments: Vec<Environment>,
+    extra_env: Vec<(String, String)>,
+}
+
+impl TestEnv {
+    fn new(prefix: &str, environments: &[Environment]) -> Self {
+        // Eagerly assert all three matching binaries exist before spawning anything.
+        let _ = velod_bin();
+        let _ = velo_bin();
+        let _ = velo_runner_bin();
+
+        let root = TempDir::new().expect("create TempDir");
+        let data_dir = root.path().join("data");
+        let work_dir = root.path().join("work");
+        fs::create_dir_all(&data_dir).expect("create temp data_dir");
+        fs::create_dir_all(&work_dir).expect("create temp work_dir");
+        Self {
+            _root: root,
+            data_dir,
+            work_dir,
+            namespace: next_namespace(prefix),
+            environments: environments.to_vec(),
+            extra_env: Vec::new(),
+        }
+    }
+
+    fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_env.push((key.into(), value.into()));
+        self
+    }
+
+    fn velo_cmd(&self) -> Command {
+        let mut cmd = Command::new(velo_bin());
+        apply_no_window(&mut cmd);
+        clear_ambient_velo_env(&mut cmd);
+        cmd.current_dir(&self.work_dir)
+            .env("VELO_DATA_DIR", &self.data_dir)
+            .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env("VELO_ALIASES_FILE", self.data_dir.join("aliases.json"))
+            .env("VELO_RUNNER", velo_runner_bin());
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn velod_cmd(&self) -> Command {
+        let mut cmd = Command::new(velod_bin());
+        apply_no_window(&mut cmd);
+        clear_ambient_velo_env(&mut cmd);
+        cmd.current_dir(&self.work_dir)
+            .env("VELO_DATA_DIR", &self.data_dir)
+            .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env("VELO_RUNNER", velo_runner_bin());
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn run_velo(&self, args: &[&str]) -> Output {
+        self.velo_cmd()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("execute velo CLI")
+    }
+
+    fn run_velo_ok(&self, args: &[&str]) -> String {
+        let out = self.run_velo(args);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "expected `velo {:?}` to succeed, exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            args,
+            out.status.code()
+        );
+        stdout
+    }
+
+    fn run_velo_err(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        let out = self.run_velo(args);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !out.status.success(),
+            "expected `velo {:?}` to fail, but succeeded!\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            args
+        );
+        (out.status.code(), stdout, stderr)
+    }
+
+    fn spawn_interactive(&self, args: &[&str]) -> InteractiveCli {
+        InteractiveCli::spawn(self, args)
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        for &env in &self.environments {
+            let mut cmd = self.velo_cmd();
+            let _ = cmd
+                .args(["stop", "--environment", env.as_str()])
+                .stdin(Stdio::null())
+                .output();
+        }
+    }
+}
+
+/// Interactive `velo` REPL subprocess with line-buffered stdout/stderr readers and RAII kill guard.
+struct InteractiveCli {
+    child: Child,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl InteractiveCli {
+    fn spawn(env: &TestEnv, args: &[&str]) -> Self {
+        let mut child = env
+            .velo_cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn interactive velo");
+        let stdout = child.stdout.take().expect("interactive stdout");
+        let stderr = child.stderr.take().expect("interactive stderr");
+        let (out_tx, out_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if out_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if err_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdout: out_rx,
+            stderr: err_rx,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().expect("interactive stdin open");
+        writeln!(stdin, "{line}").expect("write line to interactive velo");
+        stdin.flush().expect("flush interactive velo stdin");
+    }
+
+    fn wait_stdout_contains(&self, needle: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.stdout.recv_timeout(remaining) {
+                Ok(line) => {
+                    seen.push(line.clone());
+                    if line.contains(needle) {
+                        // Drain briefly any trailing lines of the same table output.
+                        let settle = Instant::now() + Duration::from_millis(80);
+                        while let Some(rem) = settle.checked_duration_since(Instant::now()) {
+                            match self.stdout.recv_timeout(rem) {
+                                Ok(extra) => seen.push(extra),
+                                Err(_) => break,
+                            }
+                        }
+                        return seen.join("\n");
+                    }
+                }
+                Err(err) => {
+                    let mut errs = Vec::new();
+                    while let Ok(e) = self.stderr.try_recv() {
+                        errs.push(e);
+                    }
+                    panic!(
+                        "timed out waiting for interactive stdout containing {needle:?} ({err})\nstdout:\n{}\nstderr:\n{}",
+                        seen.join("\n"),
+                        errs.join("\n")
+                    );
+                }
+            }
+        }
+    }
+
+    fn drain_stdout(&self) {
+        while self.stdout.try_recv().is_ok() {}
+    }
+
+    fn close(mut self) -> std::process::ExitStatus {
+        self.send("exit");
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll interactive velo") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "interactive velo did not exit cleanly"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for InteractiveCli {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// ============================================================================
+// Table Parsing Helpers (matching `apps/cli/src/output.rs` ASCII `|` tables)
+// ============================================================================
+
+fn parse_table_rows(output: &str) -> Vec<Vec<String>> {
+    output
+        .lines()
+        .filter(|line| line.contains('|'))
+        .map(|line| {
+            line.split('|')
+                .map(|cell| cell.trim().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn has_kv_row(output: &str, key: &str, expected_val: &str) -> bool {
+    parse_table_rows(output)
+        .iter()
+        .any(|cells| cells.len() == 2 && cells[0] == key && cells[1] == expected_val)
+}
+
+fn extract_kv(output: &str, key: &str) -> Option<String> {
+    parse_table_rows(output)
+        .into_iter()
+        .find(|cells| cells.len() == 2 && cells[0] == key)
+        .map(|mut cells| cells.swap_remove(1))
+}
+
+fn extract_column_for_matching_row(
+    output: &str,
+    match_col: usize,
+    match_value: &str,
+    target_col: usize,
+) -> Option<String> {
+    parse_table_rows(output)
+        .into_iter()
+        .find(|cells| cells.get(match_col).map(String::as_str) == Some(match_value))
+        .and_then(|cells| cells.get(target_col).cloned())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn wait_until<T, F>(timeout: Duration, desc: &str, mut f: F) -> T
+where
+    F: FnMut() -> Option<T>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(val) = f() {
+            return val;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {desc}");
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+// ============================================================================
+// Parquet & Strategy Fixture Builders
+// ============================================================================
+
+fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
+    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        rows.len() * 2,
+    )));
+    for &(_, bid, ask) in rows {
+        for px in [bid, ask] {
+            let sides = levels.values();
+            let level = sides.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(px);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("2.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn write_strategy(workdir: &Path, name: &str, source: &str) -> PathBuf {
+    let dir = workdir.join("strategies");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(workdir.join("indicators")).unwrap();
+    let path = dir.join(format!("{name}.ts"));
+    fs::write(&path, source).unwrap();
+    path
+}
+
+// ============================================================================
+// Loopback Mock Hyperliquid HTTP + WebSocket Server (Scenarios 4 & 5)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct MockOpenOrder {
+    oid: u64,
+    cloid: Option<String>,
+    coin: String,
+    side: String,
+    limit_px: String,
+    sz: String,
+}
+
+struct MockVenueState {
+    next_oid: AtomicU64,
+    next_tid: AtomicU64,
+    open_orders: Mutex<Vec<MockOpenOrder>>,
+    positions: Mutex<BTreeMap<String, Decimal>>,
+    received_actions: Mutex<Vec<Value>>,
+}
+
+impl MockVenueState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_oid: AtomicU64::new(92_000),
+            next_tid: AtomicU64::new(600_000),
+            open_orders: Mutex::new(Vec::new()),
+            positions: Mutex::new(BTreeMap::new()),
+            received_actions: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn apply_fill(&self, coin: &str, side: &str, qty: Decimal) {
+        let mut positions = self.positions.lock().unwrap();
+        let entry = positions.entry(coin.to_owned()).or_insert(Decimal::ZERO);
+        if side == "B" {
+            *entry += qty;
+        } else {
+            *entry -= qty;
+        }
+        if entry.is_zero() {
+            positions.remove(coin);
+        }
+    }
+
+    fn coin_szi(&self, coin: &str) -> Decimal {
+        self.positions
+            .lock()
+            .unwrap()
+            .get(coin)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    fn actions(&self) -> Vec<Value> {
+        self.received_actions.lock().unwrap().clone()
+    }
+}
+
+async fn spawn_mock_http_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(0);
+                let body_bytes = &buf[end..buf.len().min(end + content_len)];
+                let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                let ts_now = now_ms();
+
+                let resp_json = match req_type {
+                    "allPerpMetas" => json!([{
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                            { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                        ]
+                    }]),
+                    "meta" => json!({
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                            { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                        ]
+                    }),
+                    "metaAndAssetCtxs" => json!([
+                        {
+                            "universe": [
+                                { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                            ]
+                        },
+                        [
+                            {
+                                "funding": "0.0001",
+                                "openInterest": "1000.0",
+                                "prevDayPx": "50000.0",
+                                "dayNtlVlm": "10000000.0",
+                                "premium": "0.0001",
+                                "oraclePx": "50000.0",
+                                "markPx": "50000.0",
+                                "midPx": "50000.0",
+                                "impactPxs": ["49999.0", "50001.0"]
+                            },
+                            {
+                                "funding": "0.0001",
+                                "openInterest": "5000.0",
+                                "prevDayPx": "3000.0",
+                                "dayNtlVlm": "5000000.0",
+                                "premium": "0.0001",
+                                "oraclePx": "3000.0",
+                                "markPx": "3000.0",
+                                "midPx": "3000.0",
+                                "impactPxs": ["2999.0", "3001.0"]
+                            }
+                        ]
+                    ]),
+                    "spotMeta" => json!({
+                        "tokens": [
+                            { "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }
+                        ],
+                        "universe": []
+                    }),
+                    "perpDexs" => json!([null]),
+                    "clearinghouseState" => {
+                        let positions_snapshot: Vec<(String, Decimal)> = state
+                            .positions
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(_, szi)| !szi.is_zero())
+                            .map(|(c, q)| (c.clone(), *q))
+                            .collect();
+                        let asset_positions: Vec<Value> = positions_snapshot
+                            .into_iter()
+                            .map(|(coin, szi)| {
+                                let (entry_px, liq_px, mult) = if coin == "ETH" {
+                                    ("3000.0", "1500.0", Decimal::from(3_000))
+                                } else {
+                                    ("50000.0", "25000.0", Decimal::from(50_000))
+                                };
+                                let pos_val = (szi.abs() * mult).normalize().to_string();
+                                json!({
+                                    "type": "oneWay",
+                                    "position": {
+                                        "coin": coin,
+                                        "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                        "entryPx": entry_px,
+                                        "leverage": { "type": "cross", "value": 5 },
+                                        "liquidationPx": liq_px,
+                                        "marginUsed": "500.0",
+                                        "maxLeverage": 50,
+                                        "positionValue": pos_val,
+                                        "returnOnEquity": "0.0",
+                                        "szi": szi.normalize().to_string(),
+                                        "unrealizedPnl": "0.0"
+                                    }
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "assetPositions": asset_positions,
+                            "crossMaintenanceMarginUsed": "0.0",
+                            "crossMarginSummary": {
+                                "accountValue": "100000.0",
+                                "totalMarginUsed": "0.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0"
+                            },
+                            "marginSummary": {
+                                "accountValue": "100000.0",
+                                "totalMarginUsed": "0.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0"
+                            },
+                            "time": ts_now,
+                            "withdrawable": "100000.0"
+                        })
+                    }
+                    "frontendOpenOrders" | "openOrders" => {
+                        let orders = state.open_orders.lock().unwrap();
+                        let arr: Vec<Value> = orders
+                            .iter()
+                            .map(|o| {
+                                json!({
+                                    "coin": o.coin,
+                                    "side": o.side,
+                                    "limitPx": o.limit_px,
+                                    "sz": o.sz,
+                                    "oid": o.oid,
+                                    "timestamp": ts_now,
+                                    "origSz": o.sz,
+                                    "cloid": o.cloid,
+                                    "orderType": "Limit",
+                                    "tif": "Gtc",
+                                    "isTrigger": false,
+                                    "isPositionTpsl": false,
+                                    "reduceOnly": false,
+                                    "triggerPx": "0.0",
+                                    "triggerCondition": "N/A",
+                                    "children": []
+                                })
+                            })
+                            .collect();
+                        Value::Array(arr)
+                    }
+                    "orderStatus" => json!({ "status": "unknownOid" }),
+                    "spotClearinghouseState" => json!({ "balances": [] }),
+                    "userAbstraction" => json!("disabled"),
+                    "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding"
+                    | "twapHistory" => json!([]),
+                    "l2Book" => {
+                        let coin = req_json
+                            .get("coin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("BTC");
+                        let (bid, ask) = if coin == "ETH" {
+                            ("2999.0", "3001.0")
+                        } else {
+                            ("49999.0", "50001.0")
+                        };
+                        json!({
+                            "coin": coin,
+                            "time": ts_now,
+                            "levels": [
+                                [{ "px": bid, "sz": "2.0", "n": 1 }],
+                                [{ "px": ask, "sz": "2.0", "n": 1 }]
+                            ]
+                        })
+                    }
+                    "activeAssetData" => {
+                        let coin = req_json
+                            .get("coin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("BTC");
+                        let mark_px = if coin == "ETH" { "3000.0" } else { "50000.0" };
+                        json!({
+                            "user": TEST_ACCOUNT_ADDR,
+                            "coin": coin,
+                            "leverage": { "type": "cross", "value": 5 },
+                            "maxTradeSzs": ["10.0", "10.0"],
+                            "availableToTrade": ["100000.0", "100000.0"],
+                            "markPx": mark_px
+                        })
+                    }
+                    _ => json!({}),
+                };
+
+                let body = serde_json::to_vec(&resp_json).unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_mock_ws_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else {
+                        if let Message::Ping(p) = msg {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "ping" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"channel": "pong"}).to_string().into()))
+                                .await;
+                        }
+                        "subscribe" => {
+                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                            let ack = json!({
+                                "channel": "subscriptionResponse",
+                                "data": {
+                                    "method": "subscribe",
+                                    "subscription": sub
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+
+                            let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
+                            let coin = sub.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                            let (bid, ask) = if coin == "ETH" {
+                                ("2999.0", "3001.0")
+                            } else {
+                                ("49999.0", "50001.0")
+                            };
+                            let ts_now = now_ms();
+                            if sub_type == "bbo" {
+                                let tick = json!({
+                                    "channel": "bbo",
+                                    "data": {
+                                        "coin": coin,
+                                        "time": ts_now,
+                                        "bbo": [
+                                            { "px": bid, "sz": "2.0", "n": 1 },
+                                            { "px": ask, "sz": "2.0", "n": 1 }
+                                        ]
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(tick.to_string().into())).await;
+                            } else if sub_type == "l2Book" {
+                                let book = json!({
+                                    "channel": "l2Book",
+                                    "data": {
+                                        "coin": coin,
+                                        "time": ts_now,
+                                        "levels": [
+                                            [{ "px": bid, "sz": "2.0", "n": 1 }],
+                                            [{ "px": ask, "sz": "2.0", "n": 1 }]
+                                        ]
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(book.to_string().into())).await;
+                            }
+                        }
+                        "post" => {
+                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                            let action = val
+                                .pointer("/request/payload/action")
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            state.received_actions.lock().unwrap().push(action.clone());
+                            let action_type =
+                                action.get("type").and_then(Value::as_str).unwrap_or("");
+                            let ts_now = now_ms();
+                            let mut ws_pushes: Vec<Value> = Vec::new();
+
+                            let response_payload = match action_type {
+                                "order" => {
+                                    let orders = action
+                                        .get("orders")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut statuses = Vec::with_capacity(orders.len());
+                                    let mut updates = Vec::with_capacity(orders.len());
+                                    for o in &orders {
+                                        let oid = state.next_oid.fetch_add(1, Ordering::Relaxed);
+                                        let coin = match o.get("a").and_then(Value::as_u64) {
+                                            Some(1) => "ETH",
+                                            _ => "BTC",
+                                        };
+                                        let cloid = o
+                                            .get("c")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        let side_str = if o
+                                            .get("b")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true)
+                                        {
+                                            "B"
+                                        } else {
+                                            "A"
+                                        };
+                                        let limit_px = o
+                                            .get("p")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("50000.0")
+                                            .to_owned();
+                                        let sz = o
+                                            .get("s")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("0.01")
+                                            .to_owned();
+                                        let sz_dec =
+                                            Decimal::from_str_exact(&sz).unwrap_or(Decimal::ZERO);
+                                        let is_ioc =
+                                            o.pointer("/t/limit/tif").and_then(Value::as_str)
+                                                == Some("Ioc");
+
+                                        if is_ioc {
+                                            let tid =
+                                                state.next_tid.fetch_add(1, Ordering::Relaxed);
+                                            let start_pos =
+                                                state.coin_szi(coin).normalize().to_string();
+                                            state.apply_fill(coin, side_str, sz_dec);
+
+                                            let mut filled = json!({
+                                                "totalSz": sz,
+                                                "avgPx": limit_px,
+                                                "oid": oid,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                filled["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "filled": filled }));
+
+                                            let mut order_obj = json!({
+                                                "coin": coin,
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": "0.0",
+                                                "oid": oid,
+                                                "timestamp": ts_now,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": order_obj,
+                                                "status": "filled",
+                                                "statusTimestamp": ts_now
+                                            }));
+
+                                            let mut fill_obj = json!({
+                                                "coin": coin,
+                                                "px": limit_px,
+                                                "sz": sz,
+                                                "side": side_str,
+                                                "time": ts_now,
+                                                "startPosition": start_pos,
+                                                "dir": if side_str == "B" { "Open Long" } else { "Close Long" },
+                                                "closedPnl": "0.0",
+                                                "hash": format!("0x{tid:016x}"),
+                                                "oid": oid,
+                                                "crossed": true,
+                                                "fee": "0.0",
+                                                "tid": tid,
+                                                "feeToken": "USDC",
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                fill_obj["cloid"] = json!(c);
+                                            }
+                                            ws_pushes.push(json!({
+                                                "channel": "userEvents",
+                                                "data": { "fills": [fill_obj] }
+                                            }));
+                                        } else {
+                                            state.open_orders.lock().unwrap().push(MockOpenOrder {
+                                                oid,
+                                                cloid: cloid.clone(),
+                                                coin: coin.to_owned(),
+                                                side: side_str.to_owned(),
+                                                limit_px: limit_px.clone(),
+                                                sz: sz.clone(),
+                                            });
+                                            let mut resting = json!({ "oid": oid });
+                                            if let Some(ref c) = cloid {
+                                                resting["cloid"] = json!(c);
+                                            }
+                                            statuses.push(json!({ "resting": resting }));
+
+                                            let mut order_obj = json!({
+                                                "coin": coin,
+                                                "side": side_str,
+                                                "limitPx": limit_px,
+                                                "sz": sz,
+                                                "oid": oid,
+                                                "timestamp": ts_now,
+                                                "origSz": sz,
+                                            });
+                                            if let Some(ref c) = cloid {
+                                                order_obj["cloid"] = json!(c);
+                                            }
+                                            updates.push(json!({
+                                                "order": order_obj,
+                                                "status": "open",
+                                                "statusTimestamp": ts_now
+                                            }));
+                                        }
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "order",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                "cancel" | "cancelByCloid" => {
+                                    let mut orders = state.open_orders.lock().unwrap();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    for cancel in action["cancels"].as_array().unwrap() {
+                                        let index = orders.iter().position(|order| {
+                                            cancel["o"].as_u64() == Some(order.oid)
+                                                || order.cloid.as_deref().is_some_and(|cloid| {
+                                                    cancel["cloid"].as_str() == Some(cloid)
+                                                })
+                                        });
+                                        let Some(index) = index else {
+                                            statuses.push(json!({ "error": "order not found" }));
+                                            continue;
+                                        };
+                                        let canceled = orders.remove(index);
+                                        statuses.push(json!("success"));
+                                        updates.push(json!({
+                                            "order": {
+                                                "coin": canceled.coin,
+                                                "side": canceled.side,
+                                                "limitPx": canceled.limit_px,
+                                                "sz": canceled.sz,
+                                                "oid": canceled.oid,
+                                                "cloid": canceled.cloid,
+                                                "origSz": canceled.sz,
+                                                "timestamp": ts_now
+                                            },
+                                            "status": "canceled",
+                                            "statusTimestamp": ts_now
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "cancel",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                _ => json!({
+                                    "status": "ok",
+                                    "response": { "type": "default" }
+                                }),
+                            };
+
+                            let post_resp = json!({
+                                "channel": "post",
+                                "data": {
+                                    "id": req_id,
+                                    "response": {
+                                        "type": "action",
+                                        "payload": response_payload
+                                    }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(post_resp.to_string().into())).await;
+                            for push in ws_pushes {
+                                let _ = ws.send(Message::Text(push.to_string().into())).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+fn seed_v2_intent_db(path: &Path, account_id: AccountId) -> (ClientOrderId, String) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+    conn.execute_batch(MIGRATIONS[1].sql).unwrap();
+    conn.execute(
+        "INSERT INTO schema_migrations (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![
+            1u32,
+            migration_checksum(MIGRATIONS[0].sql),
+            1_700_000_000_000i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO schema_migrations (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![
+            2u32,
+            migration_checksum(MIGRATIONS[1].sql),
+            1_700_000_000_001i64
+        ],
+    )
+    .unwrap();
+
+    let order = OrderAny::Limit(LimitOrder::new(
+        TraderId::from("TRADER-STEP10"),
+        StrategyId::from("STRAT-STEP10"),
+        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+        ClientOrderId::from("VELO-STEP10-V2-SEED-1"),
+        OrderSide::Buy,
+        Quantity::from("0.0100"),
+        Price::from("45000.0"),
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1_700_000_000_000_000_000u64),
+    ));
+    let cid = order.client_order_id();
+    let cloid = deterministic_cloid_hex(cid);
+    let order_json = serde_json::to_string(&order).unwrap();
+    conn.execute(
+        "INSERT INTO order_intents (
+            account_id, client_order_id, cloid, instrument_id, side, qty, price,
+            order_type, reduce_only, client_id, order_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            account_id.as_str(),
+            cid.as_str(),
+            cloid,
+            "BTC-USD-PERP.HYPERLIQUID",
+            "BUY",
+            "0.0100",
+            Some("45000.0"),
+            "LIMIT",
+            0i64,
+            Some("HYPERLIQUID"),
+            order_json,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![account_id.as_str(), "50000", "100000", 0i64],
+    )
+    .unwrap();
+    (cid, cloid)
+}
+
+// ============================================================================
+// Scenario 1 — CLI Surface Hygiene, Binary Isolation & Diagnostics
+// ============================================================================
+
+#[test]
+fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
+    let env = TestEnv::new("s1", &[Environment::Paper]);
+
+    // 1. `velo --help` strictly lists top-level subcommands start/stop/status/backtest (bt)
+    //    and does NOT expose top-level `velo opt`, `velo db`, or `velo connect`.
+    let help = env.run_velo_ok(&["--help"]);
+    for expected in ["start", "stop", "status", "backtest", "bt"] {
+        assert!(
+            help.contains(expected),
+            "velo --help must list `{expected}`:\n{help}"
+        );
+    }
+    for forbidden in ["velo opt", "velo db", "velo connect"] {
+        assert!(
+            !help.contains(forbidden),
+            "velo --help must NOT expose top-level `{forbidden}`:\n{help}"
+        );
+    }
+    assert!(
+        !help.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("opt ")
+                || trimmed.starts_with("db ")
+                || trimmed.starts_with("connect ")
+        }),
+        "velo --help must not list opt/db/connect as top-level subcommands:\n{help}"
+    );
+
+    // 2. Removed `--execute` fails closed on both `velo start --execute` and `velod --execute`
+    //    with clear guidance pointing to DSL `connect`.
+    let (_, _, velo_exec_err) =
+        env.run_velo_err(&["start", "--environment", "testnet", "--execute"]);
+    assert!(
+        velo_exec_err.contains("connect"),
+        "velo start --execute must point to DSL `connect`, got:\n{velo_exec_err}"
+    );
+
+    let velod_exec = env
+        .velod_cmd()
+        .args(["--environment", "testnet", "--execute"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run velod --execute");
+    assert!(
+        !velod_exec.status.success(),
+        "velod --execute must exit non-zero"
+    );
+    let velod_exec_err = String::from_utf8_lossy(&velod_exec.stderr);
+    assert!(
+        velod_exec_err.contains("connect"),
+        "velod --execute must point to DSL `connect`, got:\n{velod_exec_err}"
+    );
+
+    // 3. `velo bt --help`, `velo bt opt --help`, and `velo help` work offline without spawning velod.
+    let bt_help = env.run_velo_ok(&["bt", "--help"]);
+    assert!(
+        bt_help.contains("run") && bt_help.contains("opt"),
+        "velo bt --help must list run and opt:\n{bt_help}"
+    );
+    let opt_help = env.run_velo_ok(&["bt", "opt", "--help"]);
+    assert!(
+        opt_help.contains("--split")
+            && opt_help.contains("--metric")
+            && opt_help.contains("--jobs"),
+        "velo bt opt --help must list optimizer flags:\n{opt_help}"
+    );
+    let dsl_help = env.run_velo_ok(&["help"]);
+    assert!(
+        dsl_help.contains("connect") && dsl_help.contains("chase") && dsl_help.contains("nuke"),
+        "velo help must list DSL commands:\n{dsl_help}"
+    );
+
+    let status_offline = env.run_velo_ok(&["status", "--environment", "paper"]);
+    assert!(
+        status_offline.contains("not running"),
+        "offline help commands must not spawn velod:\n{status_offline}"
+    );
+
+    // 4. Invalid DSL commands (including `$click` without UI source) write diagnostics to stderr
+    //    and exit non-zero cleanly.
+    let paper_env = TestEnv::new("s1-diag", &[Environment::Paper])
+        .with_env("VELO_PAPER_SIM", "1")
+        .with_env("VELO_PAPER_SIM_STATIC_QUOTES", "1");
+    paper_env.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+
+    let (_, _, incomplete_err) = paper_env.run_velo_err(&["--environment", "paper", "buy"]);
+    assert!(
+        !incomplete_err.trim().is_empty(),
+        "incomplete DSL must write diagnostic to stderr"
+    );
+
+    let (_, _, click_err) = paper_env.run_velo_err(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        "limit buy 0.01 at $click",
+    ]);
+    assert!(
+        !click_err.trim().is_empty(),
+        "$click without UI source must write diagnostic to stderr"
+    );
+
+    // Confirm no order was created by the rejected `$click` command.
+    let orders_after = paper_env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
+    assert!(
+        orders_after.contains("No open orders"),
+        "rejected $click must not place any order:\n{orders_after}"
+    );
+
+    paper_env.run_velo_ok(&["stop", "--environment", "paper"]);
+}
+
+// ============================================================================
+// Scenario 2 — Paper Trading Day (Multi-CLI Process Lifecycle + Manual + Smart Orders)
+// ============================================================================
+
+#[test]
+fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
+    let env = TestEnv::new("s2-paper", &[Environment::Paper])
+        .with_env("VELO_PAPER_SIM", "1")
+        .with_env("VELO_PAPER_SIM_STATIC_QUOTES", "1");
+
+    // 1. Start detached paper daemon via real `velo start --environment paper --offline -d`
+    //    and verify `velo status --environment paper` reports healthy `simulated` execution mode.
+    let start_out = env.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+    assert!(
+        start_out.contains("started velod (paper)") && start_out.contains("mode=simulated"),
+        "unexpected start output:\n{start_out}"
+    );
+    let status_out = env.run_velo_ok(&["status", "--environment", "paper"]);
+    assert!(
+        has_kv_row(&status_out, "Environment", "paper")
+            && has_kv_row(&status_out, "Status", "running")
+            && has_kv_row(&status_out, "Execution", "simulated"),
+        "velo status must report healthy simulated mode:\n{status_out}"
+    );
+
+    // 2. Primary interactive CLI session executes `use BTC`, `query quote`, `limit buy 0.010 at 50000`,
+    //    `amend`, `cancel`, `buy` (market) + `protect` + `close`, plus local smart orders.
+    let mut primary = env.spawn_interactive(&["--environment", "paper"]);
+    primary.send("use BTC");
+    let use_out = primary.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    assert!(use_out.contains("BTC-USD-PERP.HYPERLIQUID"), "{use_out}");
+
+    primary.drain_stdout();
+    primary.send("query quote");
+    let quote_out = primary.wait_stdout_contains("50000");
+    assert!(
+        quote_out.contains("50000") && quote_out.contains("50001"),
+        "expected BTC 50000/50001 quote:\n{quote_out}"
+    );
+
+    // Submit resting limit buy 0.010 at 50000 (at bid, below 50001 ask).
+    primary.drain_stdout();
+    primary.send("limit buy 0.010 at 50000");
+    let limit_out = primary.wait_stdout_contains("Order Receipt");
+    let limit_oid = extract_kv(&limit_out, "Order ID")
+        .unwrap_or_else(|| panic!("missing Order ID in:\n{limit_out}"));
+    let limit_cid = extract_kv(&limit_out, "Client Order ID")
+        .unwrap_or_else(|| panic!("missing Client Order ID in:\n{limit_out}"));
+
+    // Independent second `velo` CLI process sees the EXACT same client order ID!
+    let cli2_orders = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
+    assert!(
+        cli2_orders.contains(&limit_cid) && cli2_orders.contains(&limit_oid),
+        "second CLI must observe identical limit client/venue order ID ({limit_cid} / {limit_oid}):\n{cli2_orders}"
+    );
+
+    // Amend resting limit order to 49500 and confirm visibility in second CLI, then cancel.
+    primary.drain_stdout();
+    primary.send(&format!("amend {limit_oid} at 49500"));
+    let amend_out = primary.wait_stdout_contains("49500");
+    assert!(amend_out.contains("49500"), "{amend_out}");
+    let cli2_amended = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
+    assert!(
+        cli2_amended.contains("49500"),
+        "second CLI must see amended price 49500:\n{cli2_amended}"
+    );
+
+    primary.drain_stdout();
+    primary.send(&format!("cancel {limit_oid}"));
+    let _ = primary.wait_stdout_contains("CANCELED");
+    let cli2_empty_orders = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
+    assert!(
+        cli2_empty_orders.contains("No open orders"),
+        "orders must be empty after cancel:\n{cli2_empty_orders}"
+    );
+
+    // Market buy 0.010 + protect + close.
+    primary.drain_stdout();
+    primary.send("buy 0.010");
+    let mkt_out = primary.wait_stdout_contains("Order Receipt");
+    let mkt_oid = extract_kv(&mkt_out, "Order ID")
+        .unwrap_or_else(|| panic!("missing market Order ID:\n{mkt_out}"));
+    let mkt_cid = extract_kv(&mkt_out, "Client Order ID")
+        .unwrap_or_else(|| panic!("missing market Client Order ID:\n{mkt_out}"));
+    assert!(
+        mkt_cid.starts_with("VELO-"),
+        "unexpected market CID: {mkt_cid}"
+    );
+
+    let cli2_pos = env.run_velo_ok(&["--environment", "paper", "query positions for BTC"]);
+    assert!(
+        cli2_pos.contains("BTC-USD-PERP.HYPERLIQUID") && cli2_pos.contains("0.01"),
+        "second CLI must observe LONG 0.010 BTC position:\n{cli2_pos}"
+    );
+    let cli2_fills = env.run_velo_ok(&["--environment", "paper", "query fills for BTC"]);
+    assert!(
+        cli2_fills.contains(&mkt_oid) && cli2_fills.contains("50001.0"),
+        "second CLI must observe market buy fill for {mkt_oid}:\n{cli2_fills}"
+    );
+
+    primary.drain_stdout();
+    primary.send("protect sl 48000 tp 52000");
+    let prot_out = primary.wait_stdout_contains("52000.0");
+    assert!(
+        prot_out.contains("STOP_MARKET")
+            && prot_out.contains("MARKET_IF_TOUCHED")
+            && prot_out.contains("48000.0")
+            && prot_out.contains("52000.0"),
+        "protect must submit SL & TP legs:\n{prot_out}"
+    );
+    let cli2_prot_orders = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
+    assert!(
+        cli2_prot_orders.contains("48000") && cli2_prot_orders.contains("52000"),
+        "second CLI must observe SL/TP protection orders:\n{cli2_prot_orders}"
+    );
+
+    // Cancel protection orders & close position cleanly.
+    primary.drain_stdout();
+    primary.send("cancel all");
+    let _ = primary.wait_stdout_contains("Cancel");
+    primary.drain_stdout();
+    primary.send("close");
+    let _ = primary.wait_stdout_contains("Order Receipt");
+
+    let cli2_pos_flat = env.run_velo_ok(&["--environment", "paper", "query positions for BTC"]);
+    assert!(
+        cli2_pos_flat.contains("No open positions"),
+        "position must be net zero after close:\n{cli2_pos_flat}"
+    );
+
+    // 3. Local smart orders: swarm, local twap, passive chase + `query algos` + `cancel algo`.
+    primary.drain_stdout();
+    primary.send("swarm buy 0.006 into 3 irregular seed 42 over 0");
+    let swarm_out = primary.wait_stdout_contains("Parent ID");
+    let swarm_id = extract_kv(&swarm_out, "Parent ID")
+        .unwrap_or_else(|| panic!("missing swarm Parent ID:\n{swarm_out}"));
+
+    wait_until(Duration::from_secs(10), "swarm completion", || {
+        let out = env.run_velo_ok(&["--environment", "paper", "query algos for BTC"]);
+        let status = extract_column_for_matching_row(&out, 0, &swarm_id, 4);
+        (status.as_deref() == Some("completed")).then_some(out)
+    });
+
+    primary.drain_stdout();
+    primary.send("twap buy 0.004 into 2 over 0.2");
+    let twap_out = primary.wait_stdout_contains("Parent ID");
+    let twap_id = extract_kv(&twap_out, "Parent ID")
+        .unwrap_or_else(|| panic!("missing local twap Parent ID:\n{twap_out}"));
+
+    wait_until(Duration::from_secs(10), "local twap completion", || {
+        let out = env.run_velo_ok(&["--environment", "paper", "query algos for BTC"]);
+        let status = extract_column_for_matching_row(&out, 0, &twap_id, 4);
+        (status.as_deref() == Some("completed")).then_some(out)
+    });
+
+    primary.drain_stdout();
+    primary.send("chase buy 0.010 to 40000");
+    let chase_out = primary.wait_stdout_contains("Parent ID");
+    let chase_id = extract_kv(&chase_out, "Parent ID")
+        .unwrap_or_else(|| panic!("missing chase Parent ID:\n{chase_out}"));
+
+    // Independent second CLI queries algos and sees all 3 smart orders (with chase active).
+    let cli2_algos = env.run_velo_ok(&["--environment", "paper", "query algos for BTC"]);
+    assert!(
+        cli2_algos.contains(&swarm_id)
+            && cli2_algos.contains(&twap_id)
+            && cli2_algos.contains(&chase_id),
+        "second CLI must see swarm, twap, and chase parent IDs:\n{cli2_algos}"
+    );
+    assert_eq!(
+        extract_column_for_matching_row(&cli2_algos, 0, &chase_id, 4).as_deref(),
+        Some("active"),
+        "chase should be active:\n{cli2_algos}"
+    );
+
+    // Cancel chase via CLI, then verify halt blocks opening orders while permitting queries/cancels/reduce-only.
+    primary.drain_stdout();
+    primary.send(&format!("cancel algo {chase_id}"));
+    let cancel_algo_out = primary.wait_stdout_contains("canceled");
+    assert!(
+        has_kv_row(&cancel_algo_out, "Status", "canceled"),
+        "chase must transition to canceled:\n{cancel_algo_out}"
+    );
+
+    // Halt while holding the 0.010 BTC position from swarm (0.006) + twap (0.004).
+    primary.drain_stdout();
+    primary.send("halt");
+    let halt_out = primary.wait_stdout_contains("Trading Pause");
+    assert!(has_kv_row(&halt_out, "Trading Pause", "On"), "{halt_out}");
+
+    // Opening order MUST be rejected while halted.
+    let (_, _, halted_buy_err) = env.run_velo_err(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        "limit buy 0.005 at 49000",
+    ]);
+    assert!(
+        halted_buy_err.contains("risk_paused") || halted_buy_err.to_lowercase().contains("paused"),
+        "opening order while halted must fail with risk_paused:\n{halted_buy_err}"
+    );
+
+    // Queries and reduce-only close MUST remain permitted while halted!
+    let cli2_halted_bal = env.run_velo_ok(&["--environment", "paper", "query balance"]);
+    assert!(cli2_halted_bal.contains("USDC"), "{cli2_halted_bal}");
+
+    primary.drain_stdout();
+    primary.send("close");
+    let _ = primary.wait_stdout_contains("Order Receipt");
+
+    // Resume restores opening orders.
+    primary.drain_stdout();
+    primary.send("resume");
+    let resume_out = primary.wait_stdout_contains("Trading Pause");
+    assert!(
+        has_kv_row(&resume_out, "Trading Pause", "Off"),
+        "{resume_out}"
+    );
+
+    let resumed_order = env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        "limit buy 0.005 at 49000",
+    ]);
+    let resumed_oid = extract_kv(&resumed_order, "Order ID")
+        .unwrap_or_else(|| panic!("missing Order ID after resume:\n{resumed_order}"));
+    env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--instrument",
+        "BTC",
+        &format!("cancel {resumed_oid}"),
+    ]);
+
+    // Independent second CLI confirms final shared state: zero open orders, net zero position,
+    // consistent fills, algos, and balance/fee state.
+    let final_orders = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
+    let final_positions = env.run_velo_ok(&["--environment", "paper", "query positions for BTC"]);
+    let final_fills = env.run_velo_ok(&["--environment", "paper", "query fills for BTC"]);
+    let final_balance = env.run_velo_ok(&["--environment", "paper", "query balance"]);
+    let final_algos = env.run_velo_ok(&["--environment", "paper", "query algos for BTC"]);
+
+    assert!(final_orders.contains("No open orders"), "{final_orders}");
+    assert!(
+        final_positions.contains("No open positions"),
+        "{final_positions}"
+    );
+    assert!(
+        final_fills.contains(&mkt_oid) && final_fills.contains("USDC"),
+        "fills must contain manual and smart-order fills with fees:\n{final_fills}"
+    );
+    let fill_rows = parse_table_rows(&final_fills)
+        .into_iter()
+        .filter(|cells| cells.first().map(String::as_str) == Some("BTC-USD-PERP.HYPERLIQUID"))
+        .count();
+    assert!(
+        fill_rows >= 7,
+        "expected >= 7 BTC fills (manual buy+close + 3 swarm + 2 twap + close), got {fill_rows}:\n{final_fills}"
+    );
+    assert!(final_balance.contains("USDC"), "{final_balance}");
+    assert!(
+        final_algos.contains(&swarm_id)
+            && final_algos.contains(&twap_id)
+            && final_algos.contains(&chase_id),
+        "{final_algos}"
+    );
+
+    // Close primary interactive CLI and cleanly stop daemon.
+    let exit_status = primary.close();
+    assert!(exit_status.success(), "primary CLI exit: {exit_status}");
+
+    let stop_out = env.run_velo_ok(&["stop", "--environment", "paper"]);
+    assert!(stop_out.contains("stopped velod (paper)"), "{stop_out}");
+    let status_stopped = env.run_velo_ok(&["status", "--environment", "paper"]);
+    assert!(
+        status_stopped.contains("not running"),
+        "status after stop must report not running:\n{status_stopped}"
+    );
+}
+
+// ============================================================================
+// Scenario 3 — Quant Research & Live Strategy Workflow
+// (`bt run`, `bt opt`, `replay`, `strat start/set/cmd/handover`)
+// ============================================================================
+
+#[test]
+fn scenario_3_quant_research_opt_replay_and_live_strategy_workflow() {
+    let env = TestEnv::new("s3-quant", &[Environment::Replay, Environment::Paper])
+        .with_env("VELO_PAPER_SIM", "1")
+        .with_env("VELO_PAPER_SIM_STATIC_QUOTES", "1");
+
+    // 1. Build deterministic local BTC L2 Parquet fixture (60 frames spanning 6 hours, 6 min apart)
+    //    with clean oscillatory price waves so train / validate / holdout splits all have trades
+    //    and non-degenerate Sharpe statistics.
+    let base_ms: i64 = 1_700_000_000_000;
+    let step_ms: i64 = 6 * 60 * 1_000; // 6 minutes -> 60 frames = 6 hours
+    let frame_prices: Vec<(i64, String, String)> = (0..60)
+        .map(|i| {
+            let phase = i % 6;
+            let mid = match phase {
+                0 => 50_000,
+                1 => 50_150,
+                2 => 50_300,
+                3 => 50_200,
+                4 => 49_950,
+                _ => 50_050,
+            } + (i / 6) * 40;
+            (
+                base_ms + i * step_ms,
+                format!("{:.1}", mid as f64 - 1.0),
+                format!("{:.1}", mid as f64 + 1.0),
+            )
+        })
+        .collect();
+    let borrowed_rows: Vec<(i64, &str, &str)> = frame_prices
+        .iter()
+        .map(|(t, b, a)| (*t, b.as_str(), a.as_str()))
+        .collect();
+    let parquet_path = env.work_dir.join("btc_l2_step10.parquet");
+    write_l2_parquet(&parquet_path, &borrowed_rows);
+
+    // 2. Write TS strategy fixtures using `@velo/strategy-sdk` declaring typed `params`,
+    //    `on_param_change`, and `registerCommand`, plus a handover target strategy.
+    let alpha_path = write_strategy(
+        &env.work_dir,
+        "quant_alpha",
+        r#"
+import { VeloStrategy, registerCommand } from "@velo/strategy-sdk";
+
+let lastMid = 0;
+
+registerCommand({
+  name: "inspect_alpha",
+  description: "Return live param version and params",
+  execute(ctx) {
+    return {
+      strategy: "quant_alpha",
+      version: ctx.paramVersion,
+      params: ctx.params,
+      lastMid,
+    };
+  },
+});
+
+export default VeloStrategy({
+  params: {
+    trigger_delta: { type: "number", default: 50, min: 10, max: 500 },
+    qty: { type: "decimal", default: "0.01", min: "0.001", max: "1.0" },
+  },
+  on_param_change(ctx, nextParams, version) {
+    ctx.log(`alpha_param_v${version}:delta=${nextParams.trigger_delta}:qty=${nextParams.qty}`);
+  },
+  on_quote(ctx, quote) {
+    const mid = (Number(quote.bid_price) + Number(quote.ask_price)) / 2;
+    if (lastMid === 0) {
+      lastMid = mid;
+      return;
+    }
+    const diff = mid - lastMid;
+    const openPositions = ctx.query.positions();
+    const hasPos = Array.isArray(openPositions) && openPositions.length > 0;
+    if (diff >= ctx.params.trigger_delta && !hasPos) {
+      ctx.trade.market({ side: "BUY", amount: ctx.params.qty });
+    } else if (diff <= -ctx.params.trigger_delta && hasPos) {
+      ctx.trade.market({ side: "SELL", amount: ctx.params.qty, reduce_only: true });
+    }
+    lastMid = mid;
+  },
+});
+"#,
+    );
+
+    let _beta_path = write_strategy(
+        &env.work_dir,
+        "quant_beta",
+        r#"
+import { VeloStrategy, registerCommand } from "@velo/strategy-sdk";
+
+registerCommand({
+  name: "whoami_beta",
+  description: "Identify handover target strategy",
+  execute() {
+    return { strategy: "quant_beta" };
+  },
+});
+
+export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log("quant_beta_started");
+  },
+  on_quote() {},
+});
+"#,
+    );
+
+    let parquet_str = parquet_path.to_string_lossy().into_owned();
+    let alpha_str = alpha_path.to_string_lossy().into_owned();
+    let from_str = base_ms.to_string();
+    let to_str = (base_ms + 60 * step_ms).to_string();
+
+    // 3. Headless Backtest (`velo bt run --json --param ...`): exact determinism & param propagation.
+    let bt_run_1 = env.run_velo_ok(&[
+        "bt",
+        "run",
+        "--json",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &alpha_str,
+        "--param",
+        "trigger_delta=50",
+        "--param",
+        "qty=0.01",
+    ]);
+    let bt_run_2 = env.run_velo_ok(&[
+        "bt",
+        "run",
+        "--json",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &alpha_str,
+        "--param",
+        "trigger_delta=50",
+        "--param",
+        "qty=0.01",
+    ]);
+    let sum1: Value = serde_json::from_str(&bt_run_1)
+        .unwrap_or_else(|e| panic!("invalid bt run #1 JSON ({e}):\n{bt_run_1}"));
+    let sum2: Value = serde_json::from_str(&bt_run_2)
+        .unwrap_or_else(|e| panic!("invalid bt run #2 JSON ({e}):\n{bt_run_2}"));
+    assert_eq!(sum1["status"], json!("completed"), "{sum1}");
+    assert_eq!(sum2["status"], json!("completed"), "{sum2}");
+    assert_eq!(
+        sum1["summary"], sum2["summary"],
+        "two independent bt runs must produce identical BacktestSummary"
+    );
+    assert_eq!(sum1["summary"]["frames"], json!(60));
+    assert!(
+        sum1["summary"]["fill_count"].as_u64().unwrap_or(0) > 0,
+        "expected trades at trigger_delta=50:\n{sum1}"
+    );
+
+    // Different `--param` (trigger_delta=500) suppresses trades, proving `--param` propagation.
+    let bt_run_high = env.run_velo_ok(&[
+        "bt",
+        "run",
+        "--json",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &alpha_str,
+        "--param",
+        "trigger_delta=500",
+        "--param",
+        "qty=0.01",
+    ]);
+    let sum_high: Value = serde_json::from_str(&bt_run_high).expect("valid bt run high JSON");
+    assert_eq!(sum_high["status"], json!("completed"), "{sum_high}");
+    assert_eq!(
+        sum_high["summary"]["fill_count"],
+        json!(0),
+        "trigger_delta=500 must propagate and yield zero trades:\n{sum_high}"
+    );
+
+    // 4. Unified Optimizer (`velo bt opt --json --param ... --split 60/20/20 --metric sharpe --jobs 2 --top 2`).
+    let opt_args = [
+        "bt",
+        "opt",
+        "--json",
+        "--parquet",
+        &parquet_str,
+        "--from",
+        &from_str,
+        "--to",
+        &to_str,
+        "--strategy",
+        &alpha_str,
+        "--param",
+        "trigger_delta=50,120,250",
+        "--param",
+        "qty=0.01",
+        "--split",
+        "60/20/20",
+        "--metric",
+        "sharpe",
+        "--return-bucket-ms",
+        "600000",
+        "--jobs",
+        "2",
+        "--top",
+        "2",
+    ];
+    let opt_out_1 = env.run_velo_ok(&opt_args);
+    let opt_out_2 = env.run_velo_ok(&opt_args);
+    let opt1: Value = serde_json::from_str(&opt_out_1)
+        .unwrap_or_else(|e| panic!("invalid opt #1 JSON ({e}):\n{opt_out_1}"));
+    let opt2: Value = serde_json::from_str(&opt_out_2)
+        .unwrap_or_else(|e| panic!("invalid opt #2 JSON ({e}):\n{opt_out_2}"));
+
+    assert_eq!(opt1["metric"], json!("sharpe"));
+    assert_eq!(opt1["total_trials"], json!(3));
+    assert!(
+        opt1["windows"]["train"].is_object()
+            && opt1["windows"]["validate"].is_object()
+            && opt1["windows"]["holdout"].is_object(),
+        "opt report must include train/validate/holdout windows:\n{opt1}"
+    );
+    let trials1 = opt1["trials"].as_array().expect("opt1 trials array");
+    let trials2 = opt2["trials"].as_array().expect("opt2 trials array");
+    assert_eq!(trials1.len(), 3);
+    // Deterministic ranking order across runs.
+    let ranks1: Vec<_> = trials1.iter().map(|t| (&t["rank"], &t["params"])).collect();
+    let ranks2: Vec<_> = trials2.iter().map(|t| (&t["rank"], &t["params"])).collect();
+    assert_eq!(ranks1, ranks2, "optimizer ranking must be deterministic");
+    // Top 2 trials evaluated on holdout with `holdout_status == "completed"`.
+    assert_eq!(trials1[0]["holdout_status"], json!("completed"));
+    assert_eq!(trials1[1]["holdout_status"], json!("completed"));
+    assert!(
+        trials1[2]["holdout_status"].is_null(),
+        "rank 3 outside --top 2 should not run holdout:\n{}",
+        trials1[2]
+    );
+
+    // 5. Interactive Replay (`velo start --environment replay -d`):
+    //    load Parquet -> start -> pause -> smart order + `query algos` -> `halt`/`resume` -> stop.
+    let replay_parquet = env.work_dir.join("btc_replay_step10.parquet");
+    write_l2_parquet(
+        &replay_parquet,
+        &[
+            (1_000, "50000.0", "50002.0"),
+            (2_000, "50005.0", "50007.0"),
+            (3_000, "50010.0", "50012.0"),
+            (4_000, "50015.0", "50017.0"),
+            (5_000, "50020.0", "50022.0"),
+            (6_000, "50025.0", "50027.0"),
+            (7_000, "50030.0", "50032.0"),
+            (8_000, "50035.0", "50037.0"),
+        ],
+    );
+
+    env.run_velo_ok(&["start", "--environment", "replay", "-d"]);
+    let replay_path_escaped = replay_parquet.to_string_lossy().replace('\\', "/");
+    env.run_velo_ok(&[
+        "--environment",
+        "replay",
+        &format!("replay input \"{replay_path_escaped}\" from 1000 to 9000 speed 1"),
+    ]);
+    env.run_velo_ok(&["--environment", "replay", "replay start"]);
+    // Wait briefly for frame 0 to populate the quote, then pause cleanly.
+    wait_until(Duration::from_secs(10), "replay frame 0 quote", || {
+        let out = env.run_velo(&[
+            "--environment",
+            "replay",
+            "--instrument",
+            "BTC",
+            "query quote",
+        ]);
+        out.status.success().then_some(())
+    });
+    env.run_velo_ok(&["--environment", "replay", "replay pause"]);
+
+    let replay_swarm = env.run_velo_ok(&[
+        "--environment",
+        "replay",
+        "swarm buy 0.006 into 3 irregular seed 7 over 2 for BTC",
+    ]);
+    let replay_algo_id = extract_kv(&replay_swarm, "Parent ID")
+        .unwrap_or_else(|| panic!("missing replay swarm Parent ID:\n{replay_swarm}"));
+    let replay_algos = env.run_velo_ok(&["--environment", "replay", "query algos for BTC"]);
+    assert!(
+        replay_algos.contains(&replay_algo_id),
+        "replay query algos must list {replay_algo_id}:\n{replay_algos}"
+    );
+
+    let replay_halt = env.run_velo_ok(&["--environment", "replay", "halt"]);
+    assert!(
+        has_kv_row(&replay_halt, "Trading Pause", "On"),
+        "{replay_halt}"
+    );
+    let (_, _, replay_halted_err) = env.run_velo_err(&[
+        "--environment",
+        "replay",
+        "limit buy 0.005 at 49000 for BTC",
+    ]);
+    assert!(
+        replay_halted_err.contains("risk_paused")
+            || replay_halted_err.to_lowercase().contains("paused"),
+        "replay opening order while halted must fail closed:\n{replay_halted_err}"
+    );
+    let replay_resume = env.run_velo_ok(&["--environment", "replay", "resume"]);
+    assert!(
+        has_kv_row(&replay_resume, "Trading Pause", "Off"),
+        "{replay_resume}"
+    );
+
+    env.run_velo_ok(&["--environment", "replay", "replay stop"]);
+    env.run_velo_ok(&["stop", "--environment", "replay"]);
+    let replay_stopped = env.run_velo_ok(&["status", "--environment", "replay"]);
+    assert!(replay_stopped.contains("not running"), "{replay_stopped}");
+
+    // 6. Live-hosted TS Strategy in Paper (`velo start --environment paper --offline -d`):
+    //    strat start -> strat set (valid + atomic out-of-bounds reject) ->
+    //    strat commands + strat cmd + shorthand -> handover -> strat stop * -> velo stop.
+    env.run_velo_ok(&["start", "--environment", "paper", "--offline", "-d"]);
+    let workdir_str = env.work_dir.to_string_lossy().into_owned();
+
+    let strat_start_out = env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--workdir",
+        &workdir_str,
+        "strat start quant_alpha for btc",
+    ]);
+    let run_id = extract_column_for_matching_row(&strat_start_out, 0, "quant_alpha", 2)
+        .unwrap_or_else(|| panic!("missing quant_alpha run_id in:\n{strat_start_out}"));
+
+    wait_until(Duration::from_secs(15), "quant_alpha Running", || {
+        let out = env.run_velo_ok(&["--environment", "paper", &format!("strat status {run_id}")]);
+        let state = extract_column_for_matching_row(&out, 2, &run_id, 4);
+        (state.as_deref() == Some("running")).then_some(out)
+    });
+
+    // Valid atomic `strat set` increments param version 1 -> 2.
+    env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        &format!("strat set {run_id} trigger_delta=125 qty=0.02 version 1"),
+    ]);
+
+    // Out-of-bounds `strat set` rejects atomically without mutating version or params.
+    let (_, _, oob_err) = env.run_velo_err(&[
+        "--environment",
+        "paper",
+        &format!("strat set {run_id} trigger_delta=9999 qty=0.03 version 2"),
+    ]);
+    assert!(
+        oob_err.contains("invalid_strategy_param"),
+        "out-of-bounds strat set must fail with invalid_strategy_param:\n{oob_err}"
+    );
+
+    // `strat commands` discovers `inspect_alpha`.
+    let cmds_out = env.run_velo_ok(&["--environment", "paper", "strat commands"]);
+    assert!(
+        cmds_out.contains("inspect_alpha") && cmds_out.contains(&run_id),
+        "strat commands must list inspect_alpha for {run_id}:\n{cmds_out}"
+    );
+
+    // Invoke via explicit `strat cmd <run_id> inspect_alpha` AND direct shorthand `inspect_alpha`.
+    let explicit_cmd_out = env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        &format!("strat cmd {run_id} inspect_alpha"),
+    ]);
+    let explicit_data: Value =
+        serde_json::from_str(&extract_kv(&explicit_cmd_out, "Data").expect("Data row"))
+            .expect("valid Data JSON");
+    assert_eq!(explicit_data["version"], json!(2));
+    assert_eq!(
+        explicit_data["params"]["trigger_delta"].as_f64(),
+        Some(125.0)
+    );
+    assert_eq!(explicit_data["params"]["qty"], json!("0.02"));
+
+    let shorthand_out = env.run_velo_ok(&["--environment", "paper", "inspect_alpha"]);
+    let shorthand_data: Value =
+        serde_json::from_str(&extract_kv(&shorthand_out, "Data").expect("Data row"))
+            .expect("valid shorthand Data JSON");
+    assert_eq!(shorthand_data["version"], json!(2));
+    assert_eq!(shorthand_data["strategy"], json!("quant_alpha"));
+
+    // Handover `quant_alpha` -> `quant_beta`: clean freeze -> order check -> run_epoch 1 -> 2 -> target Running.
+    let handover_out = env.run_velo_ok(&[
+        "--environment",
+        "paper",
+        "--workdir",
+        &workdir_str,
+        &format!("handover {run_id} to quant_beta"),
+    ]);
+    assert!(
+        has_kv_row(&handover_out, "From Run ID", &run_id)
+            && has_kv_row(&handover_out, "Old Epoch", "1")
+            && has_kv_row(&handover_out, "New Epoch", "2"),
+        "handover must advance run_epoch 1 -> 2:\n{handover_out}"
+    );
+    let to_run_id = extract_kv(&handover_out, "To Run ID")
+        .unwrap_or_else(|| panic!("missing To Run ID in:\n{handover_out}"));
+    assert_ne!(to_run_id, run_id);
+
+    wait_until(Duration::from_secs(15), "quant_beta Running", || {
+        let out = env.run_velo_ok(&[
+            "--environment",
+            "paper",
+            &format!("strat status {to_run_id}"),
+        ]);
+        let state = extract_column_for_matching_row(&out, 2, &to_run_id, 4);
+        (state.as_deref() == Some("running")).then_some(out)
+    });
+
+    // Confirm handover target custom command works.
+    let beta_cmd = env.run_velo_ok(&["--environment", "paper", "whoami_beta"]);
+    assert!(beta_cmd.contains("quant_beta"), "{beta_cmd}");
+
+    env.run_velo_ok(&["--environment", "paper", "strat stop *"]);
+    env.run_velo_ok(&["stop", "--environment", "paper"]);
+}
+
+// ============================================================================
+// Scenario 4 — SQLite `v2 -> v3` Auto-Migration, Pre-Migration Backup,
+// Read-Only Default Live & `connect`/`disconnect` Hot-Swap
+// ============================================================================
+
+#[test]
+fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mock_state = MockVenueState::new();
+    let (http_addr, ws_addr, _handles) = rt.block_on(async {
+        let (h_addr, h_handle) = spawn_mock_http_server(Arc::clone(&mock_state)).await;
+        let (w_addr, w_handle) = spawn_mock_ws_server(Arc::clone(&mock_state)).await;
+        (h_addr, w_addr, (h_handle, w_handle))
+    });
+
+    let env = TestEnv::new("s4-v2v3", &[Environment::Testnet])
+        .with_env("VELO_TESTNET_HTTP_URL", format!("http://{http_addr}"))
+        .with_env("VELO_TESTNET_WS_URL", format!("ws://{ws_addr}/ws"))
+        .with_env("HYPERLIQUID_TESTNET_PK", TEST_PRIVATE_KEY)
+        .with_env("HYPERLIQUID_ACCOUNT_ADDRESS", TEST_ACCOUNT_ADDR);
+
+    // 1. Seed a pre-existing v2 SQLite intent DB at `<velo_data_dir>/state/velo-testnet.<ns_hash>.sqlite3`.
+    let db_path = intent_db_path_in(&env.data_dir, Environment::Testnet, Some(&env.namespace))
+        .expect("resolve intent db path");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let (seeded_cid, seeded_cloid) = seed_v2_intent_db(&db_path, account_id);
+
+    // 2. Start detached testnet daemon via real `velo start --environment testnet -d` (read-only default).
+    let start_out = env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
+    assert!(
+        start_out.contains("started velod (testnet)") && start_out.contains("mode=read-only"),
+        "testnet must start read-only by default:\n{start_out}"
+    );
+    let ro_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(
+        has_kv_row(&ro_status, "Execution", "read-only"),
+        "velo status must show read-only before connect:\n{ro_status}"
+    );
+    let pid_before =
+        extract_kv(&ro_status, "PID").expect("velo status must show daemon PID before connect");
+
+    // 3. In read-only mode: `query quote` (for BTC) succeeds while private/mutating commands fail closed
+    //    with `testnet_account_not_configured`.
+    let quote_out = env.run_velo_ok(&[
+        "--environment",
+        "testnet",
+        "--instrument",
+        "BTC",
+        "query quote",
+    ]);
+    assert!(
+        quote_out.contains("49999") && quote_out.contains("50001"),
+        "read-only quote should reflect mock BBO:\n{quote_out}"
+    );
+
+    for denied_cmd in [
+        "query orders for BTC",
+        "query algos for BTC",
+        "chase buy 0.005 to 40000 for BTC",
+        "limit buy 0.001 at 49000 reduce for BTC",
+        "halt",
+        "nuke --all",
+    ] {
+        let (_, _, stderr) = env.run_velo_err(&["--environment", "testnet", denied_cmd]);
+        assert!(
+            stderr.contains("testnet_account_not_configured"),
+            "read-only `{denied_cmd}` must fail closed with testnet_account_not_configured, got:\n{stderr}"
+        );
+    }
+
+    // Plain `buy 0.001 for BTC` in read-only testnet produces a simulated estimate only (zero venue actions!).
+    let ro_preview = env.run_velo_ok(&["--environment", "testnet", "buy 0.001 for BTC"]);
+    assert!(
+        ro_preview.contains("ok (simulated)") && ro_preview.contains("Market Order Estimate"),
+        "read-only plain market buy must only return simulated estimate:\n{ro_preview}"
+    );
+    assert!(
+        mock_state.actions().is_empty(),
+        "read-only mode must dispatch ZERO actions to mock venue: {:?}",
+        mock_state.actions()
+    );
+
+    // 4. Run real `velo --environment testnet connect`:
+    //    transparent v2 -> v3 migration + verified pre-migration online backup + DB health visibility.
+    let connect_out = env.run_velo_ok(&["--environment", "testnet", "connect"]);
+    assert!(
+        has_kv_row(&connect_out, "Mode", "LIVE") && has_kv_row(&connect_out, "State", "Connected"),
+        "connect must activate LIVE mode:\n{connect_out}"
+    );
+
+    // Verify pre-migration backup in `<velo_data_dir>/backups/` passes `PRAGMA integrity_check == ok`
+    // and preserves pre-migration v2 state.
+    let backups_dir = backups_dir_in(&env.data_dir);
+    let prefix = pre_migration_backup_prefix(Environment::Testnet, Some(&env.namespace)).unwrap();
+    let backup_files: Vec<PathBuf> = fs::read_dir(&backups_dir)
+        .unwrap_or_else(|e| panic!("expected backups dir {}: {e}", backups_dir.display()))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(&prefix) && n.contains(".pre-v3-") && n.ends_with(".sqlite3")
+            })
+        })
+        .collect();
+    assert_eq!(
+        backup_files.len(),
+        1,
+        "expected exactly one pre-v3 online backup in {}: {backup_files:?}",
+        backups_dir.display()
+    );
+    {
+        let conn = Connection::open_with_flags(&backup_files[0], OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open pre-v3 backup read-only");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "backup integrity_check must be ok");
+        let max_ver: u32 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(max_ver, 2, "pre-v3 backup must still be at schema v2");
+        let saved_cloid: String = conn
+            .query_row(
+                "SELECT cloid FROM order_intents WHERE client_order_id = ?1",
+                params![seeded_cid.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_cloid, seeded_cloid);
+    }
+
+    // Both `velo status --environment testnet` and `velo --environment testnet 'query status'`
+    // MUST display `v3/v3`, `DB Integrity: ok`, `DB Writable: true`, `DB Owner Epoch: 1`, and LIVE mode.
+    let live_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(
+        has_kv_row(&live_status, "Execution", "LIVE")
+            && has_kv_row(&live_status, "DB Schema", "v3/v3")
+            && has_kv_row(&live_status, "DB Integrity", "ok")
+            && has_kv_row(&live_status, "DB Writable", "true")
+            && has_kv_row(&live_status, "DB Owner Epoch", "1"),
+        "velo status must show v3 DB health & LIVE mode:\n{live_status}"
+    );
+    let query_status = env.run_velo_ok(&["--environment", "testnet", "query status"]);
+    assert!(
+        has_kv_row(&query_status, "DB Schema", "v3/v3")
+            && has_kv_row(&query_status, "DB Integrity", "ok")
+            && has_kv_row(&query_status, "DB Writable", "true")
+            && has_kv_row(&query_status, "DB Owner Epoch", "1"),
+        "query status must show v3 DB health:\n{query_status}"
+    );
+
+    // 5. Submit passive `chase` -> `disconnect` MUST reject fail-closed with `active_algos_present` ->
+    //    `cancel algo <id>` -> `disconnect` succeeds and returns to read-only without dropping IPC!
+    let chase_out = env.run_velo_ok(&[
+        "--environment",
+        "testnet",
+        "chase buy 0.005 to 40000 for BTC",
+    ]);
+    let chase_id = extract_kv(&chase_out, "Parent ID")
+        .unwrap_or_else(|| panic!("missing chase Parent ID:\n{chase_out}"));
+    assert!(has_kv_row(&chase_out, "Status", "active"), "{chase_out}");
+
+    let (_, _, disc_err) = env.run_velo_err(&["--environment", "testnet", "disconnect"]);
+    assert!(
+        disc_err.contains("active_algos_present"),
+        "disconnect with active chase must fail closed with active_algos_present:\n{disc_err}"
+    );
+
+    let cancel_out = env.run_velo_ok(&[
+        "--environment",
+        "testnet",
+        &format!("cancel algo {chase_id}"),
+    ]);
+    assert!(
+        has_kv_row(&cancel_out, "Status", "canceled"),
+        "cancel algo must cancel chase:\n{cancel_out}"
+    );
+
+    let disc_out = env.run_velo_ok(&["--environment", "testnet", "disconnect"]);
+    assert!(
+        has_kv_row(&disc_out, "Mode", "read-only"),
+        "disconnect must return to read-only:\n{disc_out}"
+    );
+
+    let after_disc_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(
+        has_kv_row(&after_disc_status, "Execution", "read-only")
+            && has_kv_row(&after_disc_status, "PID", &pid_before),
+        "disconnect must keep same daemon IPC alive in read-only mode:\n{after_disc_status}"
+    );
+    let quote_after_disc = env.run_velo_ok(&[
+        "--environment",
+        "testnet",
+        "--instrument",
+        "BTC",
+        "query quote",
+    ]);
+    assert!(quote_after_disc.contains("49999"), "{quote_after_disc}");
+
+    env.run_velo_ok(&["stop", "--environment", "testnet"]);
+    let stopped = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(stopped.contains("not running"), "{stopped}");
+}
+
+// ============================================================================
+// Scenario 5 — Emergency `nuke --all`, Conservative External-Order Protection,
+// Latch Persistence & Backup Restore Epoch Guard
+// ============================================================================
+
+#[test]
+fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_guard() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // ------------------------------------------------------------------------
+    // Part A: `nuke --all` with resting Velo order + active SmartOrderManager
+    //         parent + external non-Velo order -> HaltedForManualReview, latch
+    //         persists across restart, explicit `resume` unlatches cleanly.
+    // ------------------------------------------------------------------------
+    {
+        let mock_state = MockVenueState::new();
+        let (http_addr, ws_addr, _handles) = rt.block_on(async {
+            let (h_addr, h_handle) = spawn_mock_http_server(Arc::clone(&mock_state)).await;
+            let (w_addr, w_handle) = spawn_mock_ws_server(Arc::clone(&mock_state)).await;
+            (h_addr, w_addr, (h_handle, w_handle))
+        });
+
+        let env = TestEnv::new("s5-nuke", &[Environment::Testnet])
+            .with_env("VELO_TESTNET_HTTP_URL", format!("http://{http_addr}"))
+            .with_env("VELO_TESTNET_WS_URL", format!("ws://{ws_addr}/ws"))
+            .with_env("HYPERLIQUID_TESTNET_PK", TEST_PRIVATE_KEY)
+            .with_env("HYPERLIQUID_ACCOUNT_ADDRESS", TEST_ACCOUNT_ADDR);
+
+        env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
+        env.run_velo_ok(&["--environment", "testnet", "connect"]);
+
+        // Wait for quote readiness, then place resting Velo limit order + passive chase smart order.
+        let _ = env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            "--instrument",
+            "BTC",
+            "query quote",
+        ]);
+
+        let resting_out = env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            "limit buy 0.005 at 48000 for BTC",
+        ]);
+        let resting_oid: u64 = extract_kv(&resting_out, "Order ID")
+            .expect("resting Order ID")
+            .parse()
+            .expect("numeric resting oid");
+
+        let chase_out = env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            "chase buy 0.005 to 40000 for BTC",
+        ]);
+        let chase_id = extract_kv(&chase_out, "Parent ID").expect("chase Parent ID");
+        // Wait for chase child order to rest on the mock venue.
+        wait_until(
+            Duration::from_secs(10),
+            "chase child resting on mock venue",
+            || (mock_state.open_orders.lock().unwrap().len() >= 2).then_some(()),
+        );
+
+        // Inject an external non-Velo order (`cloid: None`) directly on the venue.
+        let external_oid: u64 = 888_888;
+        mock_state.open_orders.lock().unwrap().push(MockOpenOrder {
+            oid: external_oid,
+            cloid: None,
+            coin: "BTC".to_owned(),
+            side: "B".to_owned(),
+            limit_px: "41000.0".to_owned(),
+            sz: "0.0200".to_owned(),
+        });
+
+        // Execute real `velo --environment testnet 'nuke --all'`.
+        let nuke_out = env.run_velo_ok(&["--environment", "testnet", "nuke --all"]);
+        assert!(
+            has_kv_row(&nuke_out, "State", "Halted for Manual Review")
+                && has_kv_row(&nuke_out, "Mode", "Conservative (Velo-only)")
+                && has_kv_row(&nuke_out, "Account Latched", "true")
+                && has_kv_row(&nuke_out, "External Orders Untouched", "1"),
+            "nuke --all with external order must enter conservative HaltedForManualReview:\n{nuke_out}"
+        );
+
+        // Verify on mock venue: ONLY Velo orders canceled; external order untouched!
+        {
+            let remaining = mock_state.open_orders.lock().unwrap();
+            assert_eq!(
+                remaining.len(),
+                1,
+                "only the external order must remain open after conservative nuke: {remaining:?}"
+            );
+            assert_eq!(remaining[0].oid, external_oid);
+            assert!(
+                !remaining.iter().any(|o| o.oid == resting_oid),
+                "resting Velo order {resting_oid} must be canceled"
+            );
+        }
+        for action in mock_state.actions() {
+            if matches!(
+                action.get("type").and_then(Value::as_str),
+                Some("cancel" | "cancelByCloid")
+            ) && let Some(cancels) = action.get("cancels").and_then(Value::as_array)
+            {
+                for cancel in cancels {
+                    assert_ne!(
+                        cancel.get("o").and_then(Value::as_u64),
+                        Some(external_oid),
+                        "conservative nuke must NEVER cancel external order {external_oid}"
+                    );
+                }
+            }
+        }
+
+        // Verify SmartOrderManager froze the chase parent.
+        let algos_after_nuke =
+            env.run_velo_ok(&["--environment", "testnet", "query algos for BTC"]);
+        let chase_status = extract_column_for_matching_row(&algos_after_nuke, 0, &chase_id, 4);
+        assert!(
+            matches!(
+                chase_status.as_deref(),
+                Some("halted" | "canceled" | "paused")
+            ),
+            "chase must be frozen/halted after nuke --all, got {chase_status:?}:\n{algos_after_nuke}"
+        );
+
+        // Opening order MUST fail closed while latched.
+        let (_, _, latched_err) = env.run_velo_err(&[
+            "--environment",
+            "testnet",
+            "limit buy 0.001 at 47000 for BTC",
+        ]);
+        assert!(
+            latched_err.contains("risk_paused") || latched_err.to_lowercase().contains("paused"),
+            "opening order while nuke-latched must fail closed:\n{latched_err}"
+        );
+
+        // Restart velod (`velo stop` + `velo start -d` + `connect`) and verify latch persists!
+        env.run_velo_ok(&["stop", "--environment", "testnet"]);
+        env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
+        env.run_velo_ok(&["--environment", "testnet", "connect"]);
+
+        let risk_after_restart = env.run_velo_ok(&["--environment", "testnet", "query risk"]);
+        assert!(
+            has_kv_row(&risk_after_restart, "Trading Pause", "On"),
+            "nuke latch must persist across daemon restart:\n{risk_after_restart}"
+        );
+        let (_, _, still_latched_err) = env.run_velo_err(&[
+            "--environment",
+            "testnet",
+            "limit buy 0.001 at 47000 for BTC",
+        ]);
+        assert!(
+            still_latched_err.contains("risk_paused")
+                || still_latched_err.to_lowercase().contains("paused"),
+            "opening order must still fail closed after restart before explicit resume:\n{still_latched_err}"
+        );
+
+        // Explicit `resume` unlatches cleanly and restores opening orders.
+        let resume_out = env.run_velo_ok(&["--environment", "testnet", "resume"]);
+        assert!(
+            has_kv_row(&resume_out, "Trading Pause", "Off"),
+            "resume must clear latch:\n{resume_out}"
+        );
+        let reopened = env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            "limit buy 0.001 at 47000 for BTC",
+        ]);
+        let reopened_oid = extract_kv(&reopened, "Order ID").expect("reopened Order ID");
+        env.run_velo_ok(&[
+            "--environment",
+            "testnet",
+            &format!("cancel {reopened_oid} for BTC"),
+        ]);
+
+        env.run_velo_ok(&["stop", "--environment", "testnet"]);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Backup Restore Epoch Guard — restore backup containing an active
+    //         `smart_order_parents` row -> `owner_epoch` increments 1 -> 2 ->
+    //         reconnect via real `velo`/`velod` -> pre-restore smart order halts
+    //         fail-closed with ZERO child slices dispatched to mock venue!
+    // ------------------------------------------------------------------------
+    {
+        let mock_state = MockVenueState::new();
+        let (http_addr, ws_addr, _handles) = rt.block_on(async {
+            let (h_addr, h_handle) = spawn_mock_http_server(Arc::clone(&mock_state)).await;
+            let (w_addr, w_handle) = spawn_mock_ws_server(Arc::clone(&mock_state)).await;
+            (h_addr, w_addr, (h_handle, w_handle))
+        });
+
+        let env = TestEnv::new("s5-restore", &[Environment::Testnet])
+            .with_env("VELO_TESTNET_HTTP_URL", format!("http://{http_addr}"))
+            .with_env("VELO_TESTNET_WS_URL", format!("ws://{ws_addr}/ws"))
+            .with_env("HYPERLIQUID_TESTNET_PK", TEST_PRIVATE_KEY)
+            .with_env("HYPERLIQUID_ACCOUNT_ADDRESS", TEST_ACCOUNT_ADDR);
+
+        let db_path = intent_db_path_in(&env.data_dir, Environment::Testnet, Some(&env.namespace))
+            .expect("resolve restore db path");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let backup_path = env
+            .data_dir
+            .join("backups")
+            .join("pre-restore-smart.sqlite3");
+        fs::create_dir_all(backup_path.parent().unwrap()).unwrap();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let pre_restore_parent_id = "ALGO-STEP10-RESTORE-1";
+
+        // 1. Seed active smart_order_parents row at owner_epoch = 1 and take online backup.
+        {
+            let db = VeloIntentDatabase::open(&db_path, account_id).expect("open v3 db");
+            assert_eq!(db.owner_epoch(), 1);
+            let parent = smart_orders::SmartOrderParent::new_local_twap(
+                smart_orders::SmartOrderParams {
+                    parent_id: pre_restore_parent_id.to_owned(),
+                    account_id: account_id.to_string(),
+                    instrument_id: "BTC-USD-PERP.HYPERLIQUID".to_owned(),
+                    side: OrderSide::Buy,
+                    reduce_only: false,
+                    total_qty: Decimal::from_str_exact("0.010").unwrap(),
+                    size_increment: Decimal::from_str_exact("0.001").unwrap(),
+                    price_increment: Decimal::from_str_exact("1").unwrap(),
+                    deadline_ms: Some(9_999_999_999_999),
+                    price_bound: None,
+                    owner_epoch: 1,
+                    run_epoch: 1,
+                    seed: 99,
+                    now_ms: 1_700_000_000_000,
+                },
+                4,
+                60_000,
+            )
+            .expect("build LocalTwap parent");
+            let row = velo_engine::smart_order_planner::parent_to_persisted(&parent)
+                .expect("serialize smart order parent");
+            db.upsert_smart_order_parent(&row).unwrap();
+            db.flush_writes().unwrap();
+            db.backup_to(&backup_path).expect("take online backup");
+        }
+
+        // 2. Restore backup via `VeloIntentDatabase::restore_from_backup` -> owner_epoch 1 -> 2.
+        let restore_receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path)
+            .expect("restore backup");
+        assert_eq!(restore_receipt.new_owner_epoch, 2);
+
+        // 3. Boot real `velod` + `velo connect` against restored DB.
+        env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
+        env.run_velo_ok(&["--environment", "testnet", "connect"]);
+
+        let status_after_restore = env.run_velo_ok(&["status", "--environment", "testnet"]);
+        assert!(
+            has_kv_row(&status_after_restore, "DB Owner Epoch", "2")
+                && has_kv_row(&status_after_restore, "DB Schema", "v3/v3")
+                && has_kv_row(&status_after_restore, "DB Integrity", "ok"),
+            "status after restore must report DB Owner Epoch = 2:\n{status_after_restore}"
+        );
+
+        let algos_after_restore =
+            env.run_velo_ok(&["--environment", "testnet", "query algos for BTC"]);
+        assert_eq!(
+            extract_column_for_matching_row(&algos_after_restore, 0, pre_restore_parent_id, 4)
+                .as_deref(),
+            Some("halted"),
+            "pre-restore smart order must halt fail-closed on owner_epoch bump:\n{algos_after_restore}"
+        );
+
+        // Assert ZERO order actions were dispatched to the mock venue!
+        let order_actions: Vec<_> = mock_state
+            .actions()
+            .into_iter()
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("order"))
+            .collect();
+        assert!(
+            order_actions.is_empty(),
+            "restored owner_epoch bump must dispatch ZERO slices to venue, got: {order_actions:?}"
+        );
+
+        env.run_velo_ok(&["stop", "--environment", "testnet"]);
+    }
+}

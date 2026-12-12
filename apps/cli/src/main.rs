@@ -54,7 +54,7 @@ const STRATEGY_LIST_HELP: &str =
     name = "velo",
     version,
     about = "Enter commands for the local velod service",
-    after_help = "Daemon control subcommands: velo start [OPTIONS], velo stop [--environment <ENV>], velo status [--environment <ENV>].\nRun velo help to list DSL commands or velo help replay for historical L2 replay."
+    after_help = "Daemon control subcommands: velo start [OPTIONS], velo stop [--environment <ENV>], velo status [--environment <ENV>].\nHeadless research subcommand: velo backtest (bt) <run|opt> [OPTIONS].\nRun velo help to list DSL commands or velo help replay for historical L2 replay."
 )]
 pub(crate) struct Options {
     /// Select the velod environment (paper, testnet, mainnet, or replay).

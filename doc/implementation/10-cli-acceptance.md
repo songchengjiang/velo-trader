@@ -18,21 +18,25 @@
 | 行情、账户和本地查询 | 从另一个 CLI 读取盘口、余额、仓位、活动委托、历史成交、费用及指定请求的状态。使用固定账户、品种和时间范围查询，账户变化的修订号可追踪，断线后取得一致快照 |
 | 手动交易与风控 | 运行限价买卖、预演、带预期版本的改单、按单号撤单、只减仓、条件表达式和 `risk ... stop`。展示费用、滑点、规则版本和保护能力。纸面覆盖正常与拒绝；测试网逐项启用有场所证据的能力。没有有效点选来源的 `$click` 拒绝求值，终端可直接输入显式价格完成同一业务操作 |
 | 算法与策略 | 用终端提交 TWAP、Chase、Scale、Swarm；查看父子单、预算和到期结果。通过 `strat start/pause/status/set`、本地 `handover` 和一个自定义策略命令，验证参数更新、调度移交、暂停及宿主异常。旧策略代次不能派发新单 |
-| 历史与研究 | 导入或选择本地样本，执行 `replay`、`bt` 和 `opt`。按运行 ID 从终端读取数据覆盖、假设、净收益、回撤与样本外结果；倍速和并行度变化后保持可重现。研究进程仅持有纸面能力 |
+| 历史与研究 | 导入或选择本地样本，执行交互回放 `replay`、无头并行回测 `velo bt run` 与统一参数寻优 `velo bt opt`（含 `--split` 训练/验证/留出切分与 `--metric sharpe` 等）。按运行 ID 或 `--json` 输出读取数据覆盖、假设、净收益、回撤与样本外结果；倍速和并行度变化后保持可重现。研究进程仅持有纸面能力 |
 | 日常处置与恢复 | 对已受理单断线后按原 ID 查询；用 `nuke --all` 查看确认范围、撤单和只减仓的逐项进度、残仓及锁存，再按授权复位。通过终端执行备份或恢复操作、查看对账差异、导出脱敏诊断。恢复旧备份后，旧确认和旧代次均不能发单 |
 
 ## 三个贯穿场景
 
 1. **纸面交易日。** 用 05 的 1,000 USDC 夹具，在主终端预演并提交买 0.010 BTC、限价 50,000。第二个 CLI 应看到相同的客户单号。成交 0.004 后撤余 0.006，再按 51,000 卖出 0.004。用两次独立查询核对最终状态：两笔成交、费用合计 0.20 USDC、净仓和活动挂单为零、抵押余额 1,003.80 USDC。另起一次运行，在发送后丢回执、终止服务并重启，验证场所未多一笔委托。
 2. **量化工作日。** 用同一清单分别以 1 倍、10 倍回放，再运行单策略回测与 09 的 42 组参数寻优。用 CLI 读取两份规范化轨迹摘要及结果，辨别训练、验证和留出区间。加载同一策略版本到纸面账户，热调一项参数、暂停并查询已有子单，保留运行 ID、父单 ID 和参数版本。
-3. **单所测试网。** 复用 07 的显式在线入口和限额。从终端完成真实的委托、查单、撤单和重启对账，独立记录只减仓验证、最终敞口和仍处于未知的订单。原生保护单依场所证据单列。无测试账户时先完成纸面和研究场景，签收状态保持“部分验证”，继续补齐 CLI 内的待验项。
+3. **单所测试网。** 复用 07 的显式在线入口和限额（注：UX-1 已移除 `velo`/`velod` 的 `--execute` 参数，`testnet`/`mainnet` 默认以只读 `ro` 启动，通过 DSL `connect` / `disconnect` 热切换实盘执行并落盘 `<VELO_DATA_DIR>/state/` SQLite v3）。从终端完成真实的委托、查单、撤单、重启对账与 `nuke --all` 熔断，独立记录只减仓验证、最终敞口和仍处于未知的订单。原生保护单依场所证据单列。无测试账户时先完成纸面、研究与回环模拟测试网（`step_10`）场景，签收状态保持“部分验证”，待有授权测试网窗口时复跑 `scripts/acceptance-hyperliquid-testnet.mjs`。
 
 ## 验证入口与交接
 
-以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `velo-runner` 二进制。
+以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `velo-runner` 二进制（单入口守护进程通过 `velo start -d` / `velo status` / `velo stop` 托管，无头回测与寻优通过 `velo bt run` / `velo bt opt` 执行）。
 
 ```powershell
-cargo build --locked --workspace
+cargo build --locked --workspace --bins
+cargo test --locked -p velod --test step_03 -- --test-threads=1
+cargo test --locked -p velod --test step_06 -- --test-threads=1
+cargo test --locked -p velod --test t1_2_strategy_controls -- --test-threads=1
+cargo test --locked -p velod --test t1_1_smart_orders -- --test-threads=1
 cargo test --locked -p velod --test phase2_live_node
 cargo test --locked -p velod --test phase3_controller_bridge
 cargo test --locked -p velod --test phase4_backtest_engine
@@ -40,7 +44,7 @@ cargo test --locked -p velod --test phase4_paper_node
 cargo test --locked -p velod --test phase4_e2e_backtest_replay_paper
 cargo test --locked -p velo-replay --test step_08
 cargo test --locked -p velod --test step_10 -- --list
-cargo test --locked -p velod --test step_10
+cargo test --locked -p velod --test step_10 -- --test-threads=1
 ```
 
 为每个动作保存实际命令、环境、构建版本、正常与失败输出、退出状态、关联 ID 及证据位置。对关键能力只有 AST、帮助文字、测试替身或尚未执行的用例时，回到对应 CLI 工单补齐。将 07 的真实测试网记录与本阶段候选版本核对；适配、签名或订单链发生变化时复跑受影响的在线用例。把支持范围、接口样例、可复用的纸面夹具和已通过的结果写入[实施进度](progress.md)，作为 11～14 的桌面对照基线。

@@ -5,15 +5,15 @@
 | 阶段 | 状态 | 实现版本、实际验证摘要或未决条件 |
 | --- | --- | --- |
 | 01 工程基线 | 已通过（架构已演进） | Rust `1.100.1` + NautilusTrader `0.69.0`（`high-precision`）锁定 workspace 与 IPC 端点互斥已验证。PR #4（`e5a6303`）已退役 `engine-dylib` 改为直接集成，PR #5（`6281fe2`）清理 `-C prefer-dynamic`；历史 Windows DLL 替换记录保留在下方归档 |
-| 02 本地命令与 CLI | 已通过 | `velo-command`（CLI IPC v7.0 + `strategy_wire` v1 + `<velo_data_dir>`）与单入口 `velo`（`apps/cli`，零 V8）支持 `paper`/`testnet`/`mainnet`/`replay` 四环境先连后启单例 `velod` 托管（`start`/`stop`/`status`、多窗口并发共享）、无头并行 `velo backtest run` / `velo bt run`、完整 DSL、本地别名、`--workdir` 与 `--watch` 全屏监看。见[strategy-runtime-v2 落地记录](#strategy-runtime-v2-策略运行时回测解耦与单入口托管pr-7--9--8--10--pr-5)与[阶段 02 记录](#02-cli-回复日志) |
-| 03 事务存储 | 部分验证 | 已落地 `VeloIntentDatabase`（位于 `crates/velo-engine`，实现 Nautilus `CacheDatabaseAdapter`，内置 `rusqlite 0.44.0` / SQLite `3.55.0` WAL，3 张最小表、热路径零写盘、后台 FIFO 64-op 批量写入 + 独立 `PASSIVE` checkpointer + 故障封闭 `IntentPersistenceFence`）；实盘库已统一收口至 `<velo_data_dir>/state/velo-<env>[.<namespace_hash>].sqlite3` 并内置旧 `cwd` 库防丢单迁移保护；完整迁移/在线备份工具留待 14 发行前补齐 |
+| 02 本地命令与 CLI | 已通过 | `velo-command`（CLI IPC v7.0 + `strategy_wire` v1 + `<velo_data_dir>`）与单入口 `velo`（`apps/cli`，零 V8）支持 `paper`/`testnet`/`mainnet`/`replay` 四环境先连后启单例 `velod` 托管（`start`/`stop`/`status`、多窗口并发共享、`velo start` 自动 REPL、UX-1 移除 `--execute` 并落地 DSL `connect`/`disconnect` 热切换）、无头并行 `velo bt run` / `velo bt opt`、完整 DSL、本地别名、`--workdir` 与 `--watch` 全屏监看。见[Phase 1 Track 1 / Track 2 / UX-1 基线总结](#phase-1-track-1--track-2--ux-1-基线总结)与[阶段 02 记录](#02-cli-回复日志) |
+| 03 事务存储 | 已通过 | `VeloIntentDatabase`（位于 `crates/velo-engine`，实现 Nautilus `CacheDatabaseAdapter`，内置 `rusqlite 0.44.0` / SQLite `3.55.0` WAL，热路径零写盘、后台 FIFO 64-op 批量写入 + 独立 `PASSIVE` checkpointer + 故障封闭 `IntentPersistenceFence`）；PR #12（T2-1）落地 `v1 -> v2` 声明式校验和迁移、迁移前自动在线备份、独占 `DbFileLock`、在线 `backup_to` / `restore_from_backup`（`owner_epoch` 递增与恢复对账锁存）及 `query status` / `velo status` 数据库健康视图；PR #22（T1-1）扩展 `v2 -> v3`（`smart_order_parents`）自动迁移与恢复期代次门控；实盘库统一收口至 `<velo_data_dir>/state/velo-<env>[.<namespace_hash>].sqlite3`，`step_03` **15/15** 通过 |
 | 04 行情与夹具 | 已通过 | Nautilus `DataEngine` + `velo-venues`（`l2Book`/`l2`、4 类市场目录、`HyperliquidDataGates` 新鲜度门控）与 `paper_sim`（`FixtureDataClientFactory` + 3-tick 确定性夹具）已整合验证 |
-| 05 纸面交易 | 已通过 | `LiveNode` + `VeloPaperExecClientFactory`（`SimulatedExchange` + `BacktestExecutionClient`）+ `VeloManualDesk` + `RiskAdmissionGate` 同构闭环已由 `phase4_paper_node` 与 `phase4_e2e_backtest_replay_paper` 覆盖 |
-| 06 恢复与熔断 | 已通过（核心闭环） | 已落地统一 128-bit `cloid` 派生与重启恢复、`IntentPersistenceFence` / `PersistenceBarrier` 异步栅栏、按腿数计数的提交速率限额、买单签名限价上限、`halt`/`resume` 联动 `opening_gate` + `RiskEngine::TradingState::Reducing`、保守原生 TWAP 因果快照对账 + HIP-3 全清算所覆盖 + `resolve twap` 显式处置；见[PR #5 架构演进](#pr-5-高频执行优化与严格保守对账)与[历史切片](#06-开仓限额与暂停) |
-| 07 HL 测试网与主网 | 部分验证 | `crates/velo-venues` 插件隔离层 + `vendor/nautilus-hyperliquid/src/velo.rs` 钩子已落地并支持测试网/主网多市场、共享 WS 窗口（可配 `1..=100`）、全单型与扩展操作；历史实盘闭环见[本轮闭环验收](#07-试验账户闭环验收)，架构重构后的新一轮在线测试网全量复验待执行 |
-| 08 历史与回测 | 已通过（核心引擎） | 已落地 `crates/replay` 三层流式 Parquet 管线与共享引擎 `crates/velo-engine` Nautilus `BacktestEngine`（`BacktestHost` + `BacktestStepHandlerFactory` + 两阶段帧边界 + `NextFrameCommandBuffer` + 期末防虚构成交）：无头全速多核并行回测由 `velo backtest run` / `velo-runner run` 承载（输出 `BacktestSummary` 与 `--json`），交互倍速回放由 `velod --environment replay`（`replay_manager.rs`，免 `--execute`）承载；由 `headless_backtest`、`perf_benchmarks`、`phase4_backtest_engine`、`phase4_e2e_backtest_replay_paper`、`step_08` 覆盖；数据集清单版本库与 DuckDB 分析留待后续扩展 |
-| 09 策略与算法 | 部分验证 | 已落地共享 `crates/velo-ts-runtime`（V8 + Oxc + `nautilus-indicators` + `guard.rs` 64 MiB OOM 软中断与代际 Watchdog + 直接 V8 市场事件构造）、唯一含 V8 的 `apps/velo-runner`（`strategy-host` 经 `strategy_wire` v1 二进制专线强隔离运行 + 无头进程内 `run`，取代已退役的 `crates/ts-strategy-host`）、`@velo/strategy-sdk`、`VeloStrategyBridge`（`Controller` 热插拔 + `BacktestStepHandlerFactory` 单次初始化）与 `VeloStrategySupervisor`；本地 `smart-orders`（Chase/Swarm）、热调参 `strat set`、`handover` 与参数寻优 `opt` 待实施 |
-| 10 完整 CLI 签收 | 开发中 | 各单模块、单入口托管与跨模式集成测试（`step_01`、`step_02`、`hyperliquid_phase1`、`phase2_live_node`、`phase3_controller_bridge`、`phase4_*`、`step_08`、`strategy_wire_host`、`headless_backtest`、`perf_benchmarks`、`daemon` 单元测试）已就位；待完成统一无头签收清单（`step_10`）与最新基线在线复验 |
+| 05 纸面交易 | 已通过 | `LiveNode` + `VeloPaperExecClientFactory`（`SimulatedExchange` + `BacktestExecutionClient`）+ `VeloManualDesk` + `RiskAdmissionGate` 同构闭环已由 `phase4_paper_node`、`phase4_e2e_backtest_replay_paper` 与 `step_10` 纸面交易日跨进程验收覆盖 |
+| 06 恢复与熔断 | 已通过 | 已落地统一 128-bit `cloid` 派生与重启恢复、`IntentPersistenceFence` / `PersistenceBarrier` 异步栅栏、按腿数计数的提交速率限额、买单签名限价上限、`halt`/`resume` 联动 `opening_gate` + `RiskEngine::TradingState::Reducing`、保守原生 TWAP 因果快照对账 + HIP-3 全清算所覆盖 + `resolve twap`；PR #17（T2-2）落地崩溃可恢复 `nuke --all`、`EmergencyStopParticipant`（先冻结策略/算法再撤单平仓）、保守外部订单保护（`HaltedForManualReview`）、跨重启锁存持久化与恢复后 `owner_epoch` 校验，`step_06` **20/20** 通过 |
+| 07 HL 测试网与主网 | 部分验证 | `crates/velo-venues` 插件隔离层 + `vendor/nautilus-hyperliquid/src/velo.rs` 钩子已落地并支持测试网/主网多市场、共享 WS 窗口（可配 `1..=100`）、全单型与扩展操作；回环模拟测试网已由 `step_06`、`t1_1_smart_orders` 与 `step_10` 覆盖，在线脚本 `scripts/acceptance-hyperliquid-testnet.mjs` 已对齐 UX-1 与 SQLite v3；历史实盘闭环见[本轮闭环验收](#07-试验账户闭环验收)，架构重构后的新一轮在线测试网全量复验待 Owner 凭据与测试窗口执行 |
+| 08 历史与回测 | 已通过（核心引擎） | 已落地 `crates/replay` 三层流式 Parquet 管线与共享引擎 `crates/velo-engine` Nautilus `BacktestEngine`（`BacktestHost` + `BacktestStepHandlerFactory` + 两阶段帧边界 + `NextFrameCommandBuffer` + 期末防虚构成交）：无头全速多核并行回测由 `velo bt run` / `velo-runner run` 承载（输出 `BacktestSummary` 与 `--json`），统一参数寻优由 `velo bt opt` 承载（PR #18），交互倍速回放由 `velod --environment replay`（`replay_manager.rs`）承载；由 `headless_backtest`、`perf_benchmarks`、`phase4_backtest_engine`、`phase4_e2e_backtest_replay_paper`、`step_08` 与 `step_10` 覆盖；数据集清单版本库与 DuckDB 分析留待后续扩展 |
+| 09 策略与算法 | 已通过 | 已落地共享 `crates/velo-ts-runtime`（V8 + Oxc + `nautilus-indicators` + `guard.rs` 64 MiB OOM 软中断与代际 Watchdog + 直接 V8 市场事件构造）、唯一含 V8 的 `apps/velo-runner`、`@velo/strategy-sdk`、`VeloStrategyBridge` 与 `VeloStrategySupervisor`；PR #16（T1-2）落地热调参 `strat set` 原子批更新与回滚、自定义命令 `registerCommand` / `strat commands` / `strat cmd` / 简写与防重入 `handover`（`run_epoch` 推进）；PR #18（T1-3）落地统一参数寻优 `velo bt opt`（网格搜索、`--split` 训练/验证/留出切分、`--metric sharpe`、并行进程池）；PR #22（T1-1）落地 `crates/smart-orders` 与 `SmartOrderManager`（本地 Chase / Swarm / LocalTwap 父子单调度、SQLite v3 持久化与 `EmergencyStopParticipant` 冻结） |
+| 10 完整 CLI 签收 | 部分验证 | **离线与回环无头 CLI 验收已全部通过**：包括三二进制跨进程统一验收 `apps/velod/tests/step_10.rs`（5/5 场景覆盖 CLI 卫生、纸面交易日多 CLI 协同与智能单、量化研究 `bt run`/`bt opt`/回放/策略热控与 `handover`、SQLite `v2 -> v3` 自动迁移备份与只读/`connect`/`disconnect` 热切换、`nuke --all` 外部单保守保护/锁存持久化与备份恢复 `owner_epoch` 门控）、`step_03`（15/15）、`step_06`（20/20）、UX-1（PR #19）、Windows 无弹窗修复（PR #20）及 Post-PR5 `--release` 性能基线；在线脚本 `scripts/acceptance-hyperliquid-testnet.mjs` 已对齐 UX-1 与 v3 并通过语法/干检。**待执行项**：使用已授权测试网账户与窗口执行最终在线 Hyperliquid 测试网全量回归复验 |
 | 11 VeloUI 编译器 | 待实施 | 规划中（M8 未启动） |
 | 12 桌面工作台 | 待实施 | 规划中（M8 未启动） |
 | 13 工作台扩展 | 待实施 | 规划中（M8 未启动） |
@@ -26,6 +26,29 @@
 使用“待实施、开发中、部分验证、已通过”四种状态。“部分验证”须列出已通过项和未通过或未执行项；“已通过”要求该阶段必交路径有可定位的运行证据。跨平台、场所、设备、部署域分别记，后续回归失败时更新对应行，并注明受影响的下游。
 
 ## 架构演进与最新基线记录
+
+### Phase 1 Track 1 / Track 2 / UX-1 基线总结
+
+在完成 `strategy-runtime-v2`（PR #7～#11）后，Phase 1 Track 1（策略、寻优与智能订单）、Track 2（存储迁移、应急熔断与 CLI 统一签收）及 UX-1 全部合入 `main`：
+
+- **PR #11（`fa29f54`，PR 5）**：`--release` 性能压测基准套件 `perf_benchmarks.rs`、直接 V8 null-prototype 市场事件记录与全仓文档同步。
+- **PR #12（`9a4b18e`，T2-1）**：SQLite `v1 -> v2` 校验和自动迁移、迁移前在线备份、跨进程 `DbFileLock`、`backup_to` / `restore_from_backup`（`owner_epoch` 递增与 `restored_requires_reconcile` 锁存）、`query status` / `velo status` 数据库健康视图及 `apps/velod/tests/step_03.rs`。
+- **PR #13（`c00aeb0`） / PR #14（`8302e36`） / PR #15（`1ceb83d`）**：60s 速率限额窗口规范化、Windows `velod` 实盘超时停机修复、`velo bt` Ctrl-C 退出码修复。
+- **PR #16（`3f677cb`，T1-2）**：`strat set` 原子批量热调参与版本并发守卫、`registerCommand` / `strat commands` / `strat cmd` / 直接简写、防重入 `handover`（冻结 -> 挂单核对 -> `run_epoch` 推进 -> 启动目标）及 `apps/velod/tests/t1_2_strategy_controls.rs`。
+- **PR #17（`6addc2d`，T2-2）**：崩溃可恢复 `nuke --all`、`EmergencyStopParticipant`、外部订单保守保护（`HaltedForManualReview`）、跨重启锁存持久化及 `apps/velod/tests/step_06.rs`。
+- **PR #18（`29c1fae`，T1-3）**：统一无头参数寻优 `velo bt opt`（参数网格、`--split` 训练/验证/留出切分、`--metric sharpe` / `net_pnl` / `calmar`、多进程 `velo-runner` 工作池与确定性排名）。
+- **PR #19（`076d17b`，UX-1）**：彻底移除 `velo` / `velod` 的 `--execute` 标志，确立实盘默认只读（`ro`）、DSL `connect` / `disconnect` 运行期热切换、`velo start` 自动 REPL 与防陈旧模式守卫。
+- **PR #20（`3734c3a`）**：Windows 后台启动与测试全面启用 `CREATE_NO_WINDOW`，消除终端弹窗闪烁。
+- **PR #22（`4faef5b`，T1-1）**：新增 `crates/smart-orders` 与 `SmartOrderManager`（本地 Chase / Swarm / LocalTwap 父子单调度）、SQLite `v2 -> v3`（`smart_order_parents`）自动迁移、恢复期 `owner_epoch` 故障封闭暂停、`nuke --all` 冻结集成与 `disconnect` `active_algos_present` 守卫及 `apps/velod/tests/t1_1_smart_orders.rs`。
+- **PR T2-3（`feat/t2-3-step10-acceptance`）**：新增统一跨进程无头 CLI 验收套件 `apps/velod/tests/step_10.rs`（调用同构建真实 `velo` / `velod` / `velo-runner` 二进制，Windows 全程 `CREATE_NO_WINDOW` 与 RAII 清理守卫）、修复 `velo --help` 补充展示 `velo backtest (bt) <run|opt>`、对齐 `scripts/acceptance-hyperliquid-testnet.mjs` 与 `scripts/acceptance-hyperliquid-position.mjs` 至 UX-1 `connect` 热切换 + 三二进制校验 + `<VELO_DATA_DIR>/state/` SQLite v3 布局，并同步阶段 10 文档。
+  - **本轮实测验证结果（Windows x64，同构建 `cargo build --locked --workspace --bins`）**：
+    - `cargo test --locked -p velod --test step_10 -- --list`：5 tests
+    - `cargo test --locked -p velod --test step_10 -- --test-threads=1`：**5 passed, 0 failed**（14.14s）
+    - `cargo test --locked -p velod --test step_03 -- --test-threads=1`：**15 passed, 0 failed**（1.54s）
+    - `cargo test --locked -p velod --test step_06 -- --test-threads=1`：**20 passed, 0 failed**（21.38s）
+    - `node --check scripts/acceptance-hyperliquid-testnet.mjs`、`node --check scripts/acceptance-hyperliquid-position.mjs`、`node --check scripts/acceptance-hyperliquid-advanced.mjs` 与 `--help` 干检均通过；
+    - 三二进制隔离核对：`cargo tree -p velo-cli -i v8`、`cargo tree -p velo-cli -i velo-engine`、`cargo tree -p velod -i v8` 均为空；
+    - **在线测试网说明**：本轮未在无授权凭据与窗口下执行真实外部 Hyperliquid 测试网下单，最终在线回归复验待 Owner 凭据与测试窗口执行，阶段 10 状态保持“部分验证”。
 
 ### `strategy-runtime-v2` 策略运行时、回测解耦与单入口托管（PR #7 / #9 / #8 / #10 / PR 5）
 
