@@ -24,12 +24,14 @@ use tokio::{
 use ustr::Ustr;
 use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
+    ipc::MAX_FRAME_BYTES,
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CLOSE_UNSUBMITTED_DEADLINE_CODE,
-        CLOSE_UNSUBMITTED_DISCONNECTED_CODE, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
-        CancelResult, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandError,
-        CommandResult, ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage,
-        MarginAdjustment, MarginSettings, MarginSettingsChange, TwapHistoryRow,
+        CLOSE_UNSUBMITTED_DISCONNECTED_CODE, CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
+        CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchItem,
+        CloseBatchOutcome, CloseBatchResult, CommandError, CommandResult, ExchangeResult,
+        FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment, MarginSettings,
+        MarginSettingsChange, TwapHistoryRow,
     },
 };
 
@@ -1183,6 +1185,8 @@ impl LiveNodeContext {
 
         let mut items = Vec::with_capacity(open_positions.len());
         let mut targets = open_positions.into_iter();
+        let mut tier0_bytes: usize = 0;
+        let mut has_incomplete_non_tier0 = false;
         while let Some((inst, pos_side, size)) = targets.next() {
             if is_cancelled(&cancel) {
                 mark_unsubmitted(
@@ -1195,6 +1199,16 @@ impl LiveNodeContext {
             }
             if Instant::now() >= deadline {
                 mark_unsubmitted(&mut items, Some(inst.id()), targets, close_deadline_error());
+                break;
+            }
+            if !can_fit_next_close_submission(tier0_bytes, targets.len(), has_incomplete_non_tier0)
+            {
+                mark_unsubmitted(
+                    &mut items,
+                    Some(inst.id()),
+                    targets,
+                    close_response_budget_error(),
+                );
                 break;
             }
 
@@ -1266,6 +1280,7 @@ impl LiveNodeContext {
                         self.risk_gate.admit_with_leg_count(&cache, &risk, 1)
                     };
                     if let Err(err) = gate_result {
+                        has_incomplete_non_tier0 = true;
                         items.push(CloseBatchItem {
                             instrument: inst.id(),
                             outcome: CloseBatchOutcome::Failed(err),
@@ -1287,6 +1302,19 @@ impl LiveNodeContext {
                             Some(inst.id()),
                             targets,
                             close_deadline_error(),
+                        );
+                        break;
+                    }
+                    if !can_fit_next_close_submission(
+                        tier0_bytes,
+                        targets.len(),
+                        has_incomplete_non_tier0,
+                    ) {
+                        mark_unsubmitted(
+                            &mut items,
+                            Some(inst.id()),
+                            targets,
+                            close_response_budget_error(),
                         );
                         break;
                     }
@@ -1356,16 +1384,29 @@ impl LiveNodeContext {
                         }
                         Err(e) => CloseBatchOutcome::Failed(e),
                     };
-                    items.push(CloseBatchItem {
+                    let item = CloseBatchItem {
                         instrument: inst.id(),
                         outcome,
-                    });
+                    };
+                    if matches!(
+                        item.outcome,
+                        CloseBatchOutcome::Submitted(_) | CloseBatchOutcome::Unknown(_)
+                    ) {
+                        tier0_bytes = tier0_bytes.saturating_add(
+                            serde_json::to_vec(&item)
+                                .map_or(CLOSE_BATCH_NEXT_RECEIPT_RESERVE, |bytes| bytes.len() + 1),
+                        );
+                    } else if item.outcome.is_incomplete() {
+                        has_incomplete_non_tier0 = true;
+                    }
+                    items.push(item);
                     if let Some(reason) = stop_reason {
                         mark_unsubmitted(&mut items, None, targets, reason);
                         break;
                     }
                 }
                 Ok(_) => {
+                    has_incomplete_non_tier0 = true;
                     items.push(CloseBatchItem {
                         instrument: inst.id(),
                         outcome: CloseBatchOutcome::Failed(CommandError::new(
@@ -1375,6 +1416,7 @@ impl LiveNodeContext {
                     });
                 }
                 Err(e) => {
+                    has_incomplete_non_tier0 = true;
                     items.push(CloseBatchItem {
                         instrument: inst.id(),
                         outcome: CloseBatchOutcome::Failed(e),
@@ -1417,6 +1459,34 @@ fn close_disconnected_error() -> CommandError {
     CommandError::new(
         CLOSE_UNSUBMITTED_DISCONNECTED_CODE,
         "Client disconnected before submission; order was not submitted",
+    )
+}
+
+const CLOSE_BATCH_ENVELOPE_RESERVE: usize = 2048;
+const CLOSE_BATCH_NEXT_RECEIPT_RESERVE: usize = 1536;
+const CLOSE_BATCH_SENTINEL_RESERVE: usize = 512;
+
+fn can_fit_next_close_submission(
+    tier0_bytes: usize,
+    remaining_after_current: usize,
+    has_incomplete_non_tier0: bool,
+) -> bool {
+    let sentinel_reserve = if remaining_after_current > 0 || has_incomplete_non_tier0 {
+        CLOSE_BATCH_SENTINEL_RESERVE
+    } else {
+        0
+    };
+    CLOSE_BATCH_ENVELOPE_RESERVE
+        .saturating_add(tier0_bytes)
+        .saturating_add(CLOSE_BATCH_NEXT_RECEIPT_RESERVE)
+        .saturating_add(sentinel_reserve)
+        <= MAX_FRAME_BYTES
+}
+
+fn close_response_budget_error() -> CommandError {
+    CommandError::new(
+        CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
+        "Close batch IPC response frame budget reached before submission; order was not submitted",
     )
 }
 

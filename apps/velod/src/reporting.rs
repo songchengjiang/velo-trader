@@ -40,6 +40,13 @@ impl Reports {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    #[cfg(test)]
+    pub fn capture_for_test() -> (Self, Receiver<Report>) {
+        let (queue, rx) = mpsc::sync_channel(LOG_CAPACITY);
+        let state = Arc::new(State::default());
+        (Self { queue, state }, rx)
+    }
 }
 
 pub struct Reporter {

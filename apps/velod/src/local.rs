@@ -24,10 +24,10 @@ use velo_command::{
     dsl::{Action, CompiledCommand, StrategyCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        AccountConnectionStatus, CancelBatchResult, CancelBatchStatus, CloseBatchItem,
-        CloseBatchOutcome, CloseBatchResult, CloseBatchSummary, CommandError, CommandResult,
-        ControlRequest, DaemonInfo, Environment, ExchangeResult, InstrumentPage, IpcRequest, Reply,
-        Request, is_unsubmitted_close_error,
+        AccountConnectionStatus, CLOSE_RESPONSE_TRUNCATED_CODE, CancelBatchResult,
+        CancelBatchStatus, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CloseBatchSummary,
+        CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
+        InstrumentPage, IpcRequest, Reply, Request, is_unsubmitted_close_error,
     },
 };
 use velo_venues::{BookFeedMode, VenueCredentials};
@@ -1031,13 +1031,17 @@ async fn serve(
     disconnect_watcher.abort();
     let _ = disconnect_watcher.await;
 
+    let recorded_untruncated = record_untruncated_close_report(&mut reply, reports);
+
     if matches!(backend, LocalBackend::Live { .. }) {
         limit_cancel_batch_reply(&mut reply);
     }
     limit_close_batch_reply(&mut reply);
 
     let sent = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
-    reports.send(Report::Command(Box::new(reply)));
+    if !recorded_untruncated {
+        reports.send(Report::Command(Box::new(reply)));
+    }
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
         let reply = Reply::CommandError {
             error: CommandError::new(
@@ -1228,13 +1232,35 @@ fn clip_close_item_message(item: &mut CloseBatchItem) {
     }
 }
 
-fn limit_close_batch_reply(reply: &mut Reply) {
-    let Some(batch) = close_batch_mut(reply) else {
-        return;
-    };
-    if batch.summary.is_none() {
+fn ensure_close_batch_summary(reply: &mut Reply) {
+    if let Some(batch) = close_batch_mut(reply)
+        && batch.summary.is_none()
+    {
         batch.summary = Some(CloseBatchSummary::from_items(&batch.items));
     }
+}
+
+/// Records the full, un-truncated `CloseBatch` reply to `velod`'s structured output log BEFORE
+/// 64 KiB IPC frame compaction so every `Submitted` and `Unknown` order ID remains recoverable.
+fn record_untruncated_close_report(reply: &mut Reply, reports: &Reports) -> bool {
+    if close_batch_mut(reply).is_none() {
+        return false;
+    }
+    ensure_close_batch_summary(reply);
+    match serde_json::to_value(&*reply) {
+        Ok(full_json) => {
+            reports.send(Report::Event(full_json));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn limit_close_batch_reply(reply: &mut Reply) {
+    if close_batch_mut(reply).is_none() {
+        return;
+    }
+    ensure_close_batch_summary(reply);
     if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
         return;
     }
@@ -1243,48 +1269,153 @@ fn limit_close_batch_reply(reply: &mut Reply) {
     let mut candidates = std::mem::take(&mut batch.items);
     batch.omitted += candidates.len();
 
-    // Measure the actual JSON envelope (including `summary` and max-width `omitted`).
-    let Ok(envelope) = serde_json::to_vec(reply) else {
-        return;
-    };
-    let mut payload_bytes = envelope.len();
-    let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+    for item in &mut candidates {
+        clip_close_item_message(item);
+    }
 
     // Preserve irreplaceable Submitted & Unknown receipts first, then Failed, then Unsubmitted,
     // then Flat (stable sort preserves original order within each priority tier).
     candidates.sort_by_key(close_batch_item_priority);
+
+    // Reserve the highest-priority incomplete item (if any) BEFORE packing Tier 0 `Filled` rows
+    // so `items` never becomes all-`Filled` on overflow (guaranteeing legacy v7.0 `8e9a681f`
+    // clients that inspect only visible `items` still exit non-zero).
+    let reserved_incomplete = candidates
+        .iter()
+        .position(|item| item.outcome.is_incomplete())
+        .map(|idx| candidates.remove(idx));
+
+    // Measure the actual JSON envelope (including `summary` and max-width `omitted`).
+    let Ok(envelope) = serde_json::to_vec(reply) else {
+        return;
+    };
+    let reserved_bytes = reserved_incomplete
+        .as_ref()
+        .and_then(|item| serde_json::to_vec(item).ok())
+        .map_or(0, |row| row.len());
+    let mut payload_bytes = envelope.len().saturating_add(reserved_bytes);
+    let has_reserved = reserved_incomplete.is_some();
+
+    let mut kept = Vec::new();
+    let mut first_omitted_instrument = None;
     let mut tier0_full = false;
-    for mut item in candidates {
+    for item in candidates {
         let priority = close_batch_item_priority(&item);
         if tier0_full && priority > 0 {
+            if first_omitted_instrument.is_none() {
+                first_omitted_instrument = Some(item.instrument);
+            }
             break;
         }
-        clip_close_item_message(&mut item);
         let Ok(row) = serde_json::to_vec(&item) else {
             continue;
         };
-        let next_size = payload_bytes + row.len() + usize::from(!batch.items.is_empty());
+        let comma = usize::from(has_reserved || !kept.is_empty());
+        let next_size = payload_bytes + row.len() + comma;
         if next_size <= MAX_FRAME_BYTES {
             payload_bytes = next_size;
-            batch.items.push(item);
-            batch.omitted -= 1;
-        } else if priority == 0 {
-            tier0_full = true;
+            kept.push(item);
         } else {
-            break;
+            if first_omitted_instrument.is_none() {
+                first_omitted_instrument = Some(item.instrument);
+            }
+            if priority == 0 {
+                tier0_full = true;
+            } else {
+                break;
+            }
         }
     }
 
-    // Defensive cap: guarantee the serialized reply never exceeds MAX_FRAME_BYTES.
+    if let Some(sentinel) = reserved_incomplete {
+        let sentinel_priority = close_batch_item_priority(&sentinel);
+        let insert_at = if sentinel_priority == 0 {
+            kept.iter()
+                .position(|item| close_batch_item_priority(item) > 0)
+                .unwrap_or(kept.len())
+        } else {
+            kept.iter()
+                .position(|item| close_batch_item_priority(item) >= sentinel_priority)
+                .unwrap_or(kept.len())
+        };
+        kept.insert(insert_at, sentinel);
+    }
+
+    let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+    let kept_real_count = kept.len();
+    batch.items = kept;
+    batch.omitted = batch.omitted.saturating_sub(kept_real_count);
+
+    // Edge case: synthetic pure-`Filled` overflow where receipts were omitted and no real
+    // incomplete item existed. Append a v7.0-compatible `Failed(close_response_truncated)`
+    // indicator row (without decrementing `omitted`) so legacy v7.0 clients never report false
+    // `ok`/exit-0 when irreplaceable receipts were omitted from the wire frame.
+    if batch.omitted > 0 && !batch.items.iter().any(|item| item.outcome.is_incomplete()) {
+        let indicator_instrument =
+            first_omitted_instrument.or_else(|| batch.items.last().map(|item| item.instrument));
+        if let Some(instrument) = indicator_instrument {
+            loop {
+                let omitted_count = close_batch_mut(reply)
+                    .expect("reply still contains the close batch")
+                    .omitted;
+                let indicator = CloseBatchItem {
+                    instrument,
+                    outcome: CloseBatchOutcome::Failed(CommandError::new(
+                        CLOSE_RESPONSE_TRUNCATED_CODE,
+                        format!(
+                            "{omitted_count} close receipts omitted from 64 KiB IPC frame; check velod output log for full order IDs"
+                        ),
+                    )),
+                };
+                {
+                    let batch =
+                        close_batch_mut(reply).expect("reply still contains the close batch");
+                    batch.items.push(indicator);
+                }
+                if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
+                    break;
+                }
+                let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+                let _ = batch.items.pop();
+                if batch.items.pop().is_none() {
+                    break;
+                }
+                batch.omitted += 1;
+            }
+        }
+    }
+
+    // Defensive cap: guarantee the serialized reply never exceeds MAX_FRAME_BYTES while
+    // preserving at least one incomplete sentinel row if present.
     while let Ok(encoded) = serde_json::to_vec(reply) {
         if encoded.len() <= MAX_FRAME_BYTES {
             break;
         }
         let batch = close_batch_mut(reply).expect("reply still contains the close batch");
-        if batch.items.pop().is_none() {
+        let incomplete_count = batch
+            .items
+            .iter()
+            .filter(|item| item.outcome.is_incomplete())
+            .count();
+        let drop_idx = if incomplete_count == 1 {
+            batch
+                .items
+                .iter()
+                .rposition(|item| !item.outcome.is_incomplete())
+        } else {
+            batch.items.len().checked_sub(1)
+        };
+        let Some(idx) = drop_idx else {
             break;
+        };
+        let dropped = batch.items.remove(idx);
+        let is_synthetic_truncation = matches!(
+            &dropped.outcome,
+            CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+        );
+        if !is_synthetic_truncation {
+            batch.omitted += 1;
         }
-        batch.omitted += 1;
     }
 }
 
@@ -2081,7 +2212,7 @@ mod cancel_batch_tests {
     }
 
     #[test]
-    fn close_batch_overflowing_submitted_items_still_fit_64kib_without_priority_inversion() {
+    fn close_batch_overflowing_submitted_items_preserves_legacy_incomplete_exit_and_full_report() {
         use nautilus_model::{
             enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
             identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
@@ -2089,6 +2220,54 @@ mod cancel_batch_tests {
             types::Quantity,
         };
         use velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE;
+
+        // Exact `8e9a681f` v7.0 wire schema + `main.rs:1265` legacy CLI incomplete check.
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Legacy8e9a681fReply {
+            CommandResult { result: Legacy8e9a681fCommandResult },
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCommandResult {
+            exchange: Option<Legacy8e9a681fExchangeResult>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum Legacy8e9a681fExchangeResult {
+            CloseBatch(Legacy8e9a681fCloseBatchResult),
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchResult {
+            items: Vec<Legacy8e9a681fCloseBatchItem>,
+            #[serde(default)]
+            omitted: usize,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchItem {
+            #[expect(dead_code)]
+            instrument: InstrumentId,
+            outcome: Legacy8e9a681fCloseBatchOutcome,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+        )]
+        enum Legacy8e9a681fCloseBatchOutcome {
+            Flat,
+            Submitted(OrderStatusReport),
+            Failed(CommandError),
+            Unknown(#[expect(dead_code)] CommandError),
+        }
+        let legacy_is_incomplete = |outcome: &Legacy8e9a681fCloseBatchOutcome| match outcome {
+            Legacy8e9a681fCloseBatchOutcome::Flat => false,
+            Legacy8e9a681fCloseBatchOutcome::Submitted(order) => {
+                order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
+            }
+            Legacy8e9a681fCloseBatchOutcome::Failed(_)
+            | Legacy8e9a681fCloseBatchOutcome::Unknown(_) => true,
+        };
 
         let mut items = Vec::with_capacity(350);
         for index in 0..250 {
@@ -2141,7 +2320,13 @@ mod cancel_batch_tests {
             },
         };
 
+        // Record full un-truncated REPORT BEFORE compaction (exact serve() ordering).
+        let (reports, report_rx) = Reports::capture_for_test();
+        assert!(record_untruncated_close_report(&mut reply, &reports));
+
         limit_close_batch_reply(&mut reply);
+        let wire = serde_json::to_vec(&reply).unwrap();
+        assert!(wire.len() <= MAX_FRAME_BYTES);
         let mut frame = Vec::new();
         write_frame_sync(&mut frame, &reply)
             .expect("250-submitted + 100-unsubmitted batch must fit within 64 KiB IPC frame");
@@ -2153,13 +2338,231 @@ mod cancel_batch_tests {
         assert_eq!(summary.filled, 250);
         assert_eq!(summary.unsubmitted, 100);
         assert_eq!(batch.items.len() + batch.omitted, 350);
-        assert!(batch.omitted >= 100);
+        assert!(batch.omitted >= 99);
+
+        // Exactly 1 reserved real `Unsubmitted` row MUST remain alongside the kept `Submitted`
+        // rows so legacy v7.0 clients never see an all-`Filled` `items` list!
+        let kept_submitted = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
+            .count();
+        let kept_unsubmitted = batch
+            .items
+            .iter()
+            .filter(|item| item.outcome.is_unsubmitted())
+            .count();
+        assert!(kept_submitted > 50, "expected many kept Submitted receipts");
+        assert_eq!(
+            kept_unsubmitted, 1,
+            "must reserve exactly 1 real Unsubmitted sentinel when Tier 0 overflows"
+        );
+        assert_eq!(kept_submitted + kept_unsubmitted, batch.items.len());
+
+        // Exact `8e9a681f` v7.0 CLI check MUST evaluate incomplete -> non-zero exit!
+        let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+            serde_json::from_slice(&wire).unwrap();
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) = legacy_res.exchange
+        else {
+            panic!("expected legacy CloseBatch");
+        };
+        assert_eq!(legacy_batch.omitted, batch.omitted);
         assert!(
-            batch
+            legacy_batch
                 .items
                 .iter()
-                .all(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_))),
-            "when Tier 0 fills the frame, zero lower-priority unsubmitted items may overtake dropped Submitted items"
+                .any(|item| legacy_is_incomplete(&item.outcome)),
+            "8e9a681f CLI MUST detect incomplete batch and exit non-zero"
+        );
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+        )));
+
+        // Full un-truncated REPORT recorded BEFORE compaction MUST preserve ALL 250 Submitted IDs!
+        let Report::Event(recorded) = report_rx.try_recv().expect("expected recorded report")
+        else {
+            panic!("expected Report::Event for un-truncated close batch");
+        };
+        let recorded_items = recorded["result"]["exchange"]["data"]["items"]
+            .as_array()
+            .expect("recorded items array");
+        assert_eq!(
+            recorded_items.len(),
+            350,
+            "un-truncated REPORT must preserve all 350 items"
+        );
+        for (index, item) in recorded_items.iter().enumerate().take(250) {
+            assert_eq!(
+                item["outcome"]["data"]["venue_order_id"],
+                format!("{}", 99_000 + index)
+            );
+            assert_eq!(
+                item["outcome"]["data"]["client_order_id"],
+                format!("VELO-CLS-SUB-{index:03}")
+            );
+        }
+    }
+
+    #[test]
+    fn close_batch_pure_filled_overflow_appends_v70_truncation_sentinel_and_preserves_full_report()
+    {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Legacy8e9a681fReply {
+            CommandResult { result: Legacy8e9a681fCommandResult },
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCommandResult {
+            exchange: Option<Legacy8e9a681fExchangeResult>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum Legacy8e9a681fExchangeResult {
+            CloseBatch(Legacy8e9a681fCloseBatchResult),
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchResult {
+            items: Vec<Legacy8e9a681fCloseBatchItem>,
+            #[serde(default)]
+            omitted: usize,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchItem {
+            #[expect(dead_code)]
+            instrument: InstrumentId,
+            outcome: Legacy8e9a681fCloseBatchOutcome,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+        )]
+        enum Legacy8e9a681fCloseBatchOutcome {
+            Flat,
+            Submitted(OrderStatusReport),
+            Failed(CommandError),
+            Unknown(#[expect(dead_code)] CommandError),
+        }
+
+        let mut items = Vec::with_capacity(250);
+        for index in 0..250 {
+            let sym = format!("FIL{index:03}-USD-PERP.HYPERLIQUID");
+            let report = OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from(sym.as_str()),
+                Some(ClientOrderId::from(
+                    format!("VELO-CLS-FIL-{index:03}").as_str(),
+                )),
+                VenueOrderId::new(format!("{}", 88_000 + index)),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                OrderStatus::Filled,
+                Quantity::from("0.0100"),
+                Quantity::from("0.0100"),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            );
+            items.push(CloseBatchItem {
+                instrument: InstrumentId::from(sym.as_str()),
+                outcome: CloseBatchOutcome::Submitted(report),
+            });
+        }
+
+        let mut reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: velo_command::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                    items,
+                ))),
+            },
+        };
+
+        let (reports, report_rx) = Reports::capture_for_test();
+        assert!(record_untruncated_close_report(&mut reply, &reports));
+
+        limit_close_batch_reply(&mut reply);
+        let wire = serde_json::to_vec(&reply).unwrap();
+        assert!(wire.len() <= MAX_FRAME_BYTES);
+        let mut frame = Vec::new();
+        write_frame_sync(&mut frame, &reply).expect("pure-filled overflow must fit 64 KiB frame");
+        let mut decoded: Reply = read_frame_sync(&mut frame.as_slice()).unwrap().unwrap();
+        let batch = close_batch_mut(&mut decoded).unwrap();
+        let summary = batch.summary.unwrap();
+        assert_eq!(summary.total, 250);
+        assert_eq!(summary.submitted, 250);
+        assert_eq!(summary.filled, 250);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.unsubmitted, 0);
+        assert!(batch.omitted > 0);
+        assert!(batch.is_incomplete());
+
+        let kept_real_filled = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
+            .count();
+        let truncation_indicators = batch
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.outcome,
+                    CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                )
+            })
+            .count();
+        assert_eq!(truncation_indicators, 1);
+        assert_eq!(kept_real_filled + batch.omitted, 250);
+
+        // Legacy 8e9a681f CLI MUST see the Failed(close_response_truncated) indicator and exit non-zero!
+        let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+            serde_json::from_slice(&wire).unwrap();
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) = legacy_res.exchange
+        else {
+            panic!("expected legacy CloseBatch");
+        };
+        assert_eq!(legacy_batch.omitted, batch.omitted);
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Submitted(order)
+                if order.order_status == OrderStatus::Filled
+                    && order.filled_qty == Quantity::from("0.0100")
+        )));
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+        )));
+
+        // Un-truncated REPORT preserves all 250 Filled order IDs!
+        let Report::Event(recorded) = report_rx.try_recv().expect("expected recorded report")
+        else {
+            panic!("expected Report::Event");
+        };
+        let recorded_items = recorded["result"]["exchange"]["data"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(recorded_items.len(), 250);
+        assert_eq!(
+            recorded_items[249]["outcome"]["data"]["venue_order_id"],
+            "88249"
         );
     }
 }

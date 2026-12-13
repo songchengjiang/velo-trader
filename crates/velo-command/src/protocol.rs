@@ -979,13 +979,24 @@ pub const CLOSE_UNSUBMITTED_DEADLINE_CODE: &str = "close_deadline_exceeded";
 /// requesting IPC client disconnected before submission.
 pub const CLOSE_UNSUBMITTED_DISCONNECTED_CODE: &str = "client_disconnected";
 
+/// Canonical error code indicating a `close all` leg was guaranteed not submitted because the
+/// 64 KiB IPC response frame budget for submitted receipts was reached before submission.
+pub const CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE: &str = "close_response_budget_exceeded";
+
+/// Canonical error code carried on a synthetic v7.0-compatible indicator row when a `CloseBatch`
+/// reply had to omit receipts to stay within the 64 KiB IPC frame cap and no other incomplete
+/// item was present.
+pub const CLOSE_RESPONSE_TRUNCATED_CODE: &str = "close_response_truncated";
+
 /// Returns `true` when `error` denotes a `close all` leg that was stopped before submission
 /// (guaranteed never sent to the venue).
 #[must_use]
 pub fn is_unsubmitted_close_error(error: &CommandError) -> bool {
     matches!(
         error.code.as_str(),
-        CLOSE_UNSUBMITTED_DEADLINE_CODE | CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+        CLOSE_UNSUBMITTED_DEADLINE_CODE
+            | CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+            | CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE
     )
 }
 
@@ -1928,6 +1939,20 @@ mod tests {
             decoded,
             CloseBatchOutcome::Failed(ref err) if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
         ));
+
+        let budget_unsubmitted = CloseBatchOutcome::unsubmitted(CommandError::new(
+            CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
+            "Close batch IPC response frame budget reached before submission; order was not submitted",
+        ));
+        assert!(budget_unsubmitted.is_unsubmitted());
+        assert!(budget_unsubmitted.is_incomplete());
+        let budget_batch = CloseBatchResult::from_items(vec![CloseBatchItem {
+            instrument: InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"),
+            outcome: budget_unsubmitted,
+        }]);
+        assert_eq!(budget_batch.effective_summary().unsubmitted, 1);
+        assert_eq!(budget_batch.effective_summary().failed, 0);
+        assert!(budget_batch.is_incomplete());
     }
 
     #[test]

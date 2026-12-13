@@ -5921,6 +5921,7 @@ mod hot_swap_tests {
         DeadlineBudget,
         ClientDisconnect,
         LargeBatch321Positions,
+        ResponseFrameBudget250Positions,
     }
 
     fn run_close_all_ipc_scenario(ns_prefix: &str, scenario: CloseAllIpcScenario) {
@@ -5941,7 +5942,10 @@ mod hot_swap_tests {
             sync::{Notify, broadcast},
         };
         use tokio_tungstenite::tungstenite::Message;
-        use velo_command::protocol::{CLOSE_UNSUBMITTED_DEADLINE_CODE, CloseBatchOutcome};
+        use velo_command::protocol::{
+            CLOSE_UNSUBMITTED_DEADLINE_CODE, CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
+            CloseBatchOutcome,
+        };
         use velo_venues::{VenueEnvironment, VenueLiveOptions};
         use velod::live_host::LiveNodeHostConfig;
 
@@ -5970,7 +5974,7 @@ mod hot_swap_tests {
                 ws_tx: broadcast::Sender<Value>,
             }
 
-            let (ws_tx, _) = broadcast::channel(64);
+            let (ws_tx, _) = broadcast::channel(1024);
             let venue_state = Arc::new(CloseAllMockVenue {
                 ch_delay_ms: AtomicU64::new(0),
                 l2_delay_ms: AtomicU64::new(0),
@@ -5985,6 +5989,8 @@ mod hot_swap_tests {
             });
 
             let large_batch_mode = scenario == CloseAllIpcScenario::LargeBatch321Positions;
+            let response_budget_mode =
+                scenario == CloseAllIpcScenario::ResponseFrameBudget250Positions;
             let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let http_addr = http_listener.local_addr().unwrap();
             let http_state = Arc::clone(&venue_state);
@@ -6039,6 +6045,17 @@ mod hot_swap_tests {
                                 }));
                             }
                             u
+                        } else if response_budget_mode {
+                            (0..250)
+                                .map(|idx| {
+                                    json!({
+                                        "name": format!("POS{idx:03}"),
+                                        "szDecimals": 2,
+                                        "maxLeverage": 20,
+                                        "onlyIsolated": false
+                                    })
+                                })
+                                .collect()
                         } else {
                             vec![
                                 json!({ "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }),
@@ -6069,6 +6086,12 @@ mod hot_swap_tests {
                                         c.push(json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }));
                                     }
                                     c
+                                } else if response_budget_mode {
+                                    (0..250)
+                                        .map(|_| {
+                                            json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] })
+                                        })
+                                        .collect()
                                 } else {
                                     vec![
                                         json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] }),
@@ -6135,6 +6158,12 @@ mod hot_swap_tests {
                                         pos.push(make_pos(&format!("POS{idx:03}"), "100.0", "1.0", "100.0"));
                                     }
                                     pos
+                                } else if response_budget_mode {
+                                    (0..250)
+                                        .map(|idx| {
+                                            make_pos(&format!("POS{idx:03}"), "100.0", "1.0", "100.0")
+                                        })
+                                        .collect()
                                 } else {
                                     vec![
                                         make_pos("BTC", "50000.0", "0.01", "500.0"),
@@ -6228,10 +6257,14 @@ mod hot_swap_tests {
                                                     omit_reply = true;
                                                     continue;
                                                 }
-                                                let coin = match asset {
-                                                    1 => "ETH",
-                                                    2 => "SOL",
-                                                    _ => "BTC",
+                                                let coin = if response_budget_mode {
+                                                    format!("POS{asset:03}")
+                                                } else {
+                                                    match asset {
+                                                        1 => "ETH".to_owned(),
+                                                        2 => "SOL".to_owned(),
+                                                        _ => "BTC".to_owned(),
+                                                    }
                                                 };
                                                 let oid = state.next_oid.fetch_add(1, Ordering::SeqCst);
                                                 let tid = state.next_tid.fetch_add(1, Ordering::SeqCst);
@@ -6424,9 +6457,13 @@ mod hot_swap_tests {
                 CloseAllIpcScenario::DeadlineBudget => Duration::from_millis(450),
                 CloseAllIpcScenario::ClientDisconnect => Duration::from_secs(10),
                 CloseAllIpcScenario::LargeBatch321Positions => Duration::from_millis(400),
+                CloseAllIpcScenario::ResponseFrameBudget250Positions => Duration::from_secs(30),
             };
             let registry = Arc::new(VenueRegistry::with_defaults());
-            let presets = default_presets();
+            let mut presets = default_presets();
+            if response_budget_mode {
+                presets.max_order_submit_rate = "500/00:00:01".into();
+            }
             let factory: Box<dyn LiveHostFactory> = Box::new(CloseAllMockFactory {
                 registry: Arc::clone(&registry),
                 db_path: db_path.clone(),
@@ -6472,8 +6509,14 @@ mod hot_swap_tests {
             let ns = next_ns(ns_prefix);
             let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
-            let reporter = Reporter::start().unwrap();
-            let reports = reporter.sender();
+            let (reports, captured_reports_rx, _reporter_guard) = if response_budget_mode {
+                let (reports, rx) = Reports::capture_for_test();
+                (reports, Some(rx), None)
+            } else {
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                (reports, None, Some(reporter))
+            };
             let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
 
             let server = tokio::task::spawn_local({
@@ -6809,6 +6852,201 @@ mod hot_swap_tests {
                     assert_eq!(submitted[0]["s"], "0.01");
                     assert_eq!(submitted[0]["r"], true);
                 }
+                CloseAllIpcScenario::ResponseFrameBudget250Positions => {
+                    // 250 open positions whose full Filled receipts would exceed 64 KiB.
+                    // Pre-submission response-frame budgeting in `close_all_positions` must stop
+                    // submitting BEFORE exceeding 64 KiB so ZERO submitted/unknown receipts are
+                    // omitted from the wire reply, remaining positions are never sent to the venue,
+                    // and at least one visible `Failed(close_response_budget_exceeded)` row ensures
+                    // both new CLI and legacy 8e9a681f v7.0 CLI exit non-zero.
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let reply: Reply = timeout(Duration::from_secs(20), read_frame(&mut client))
+                        .await
+                        .expect("250-position close all must return cleanly before timeout")
+                        .expect("response-budgeted close all must fit under 64 KiB")
+                        .expect("non-empty reply");
+
+                    let wire_bytes = serde_json::to_vec(&reply).unwrap();
+                    assert!(
+                        wire_bytes.len() <= MAX_FRAME_BYTES,
+                        "replied close all frame must be <= 64 KiB, got {}",
+                        wire_bytes.len()
+                    );
+
+                    // Exact 8e9a681f v7.0 client schema + main.rs:1265 exit-code predicate.
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "event", rename_all = "snake_case")]
+                    enum Legacy8e9a681fReply {
+                        CommandResult {
+                            result: Legacy8e9a681fCommandResult,
+                        },
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCommandResult {
+                        exchange: Option<Legacy8e9a681fExchangeResult>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                    enum Legacy8e9a681fExchangeResult {
+                        CloseBatch(Legacy8e9a681fCloseBatchResult),
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchResult {
+                        items: Vec<Legacy8e9a681fCloseBatchItem>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchItem {
+                        #[expect(dead_code)]
+                        instrument: InstrumentId,
+                        outcome: Legacy8e9a681fCloseBatchOutcome,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+                    #[expect(
+                        clippy::large_enum_variant,
+                        reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+                    )]
+                    enum Legacy8e9a681fCloseBatchOutcome {
+                        Flat,
+                        Submitted(nautilus_model::reports::OrderStatusReport),
+                        Failed(CommandError),
+                        Unknown(#[expect(dead_code)] CommandError),
+                    }
+
+                    let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+                        serde_json::from_slice(&wire_bytes).expect(
+                            "8e9a681f v7.0 client must deserialize response-budgeted batch reply",
+                        );
+                    let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) =
+                        legacy_res.exchange
+                    else {
+                        panic!("expected legacy CloseBatch");
+                    };
+                    let legacy_exits_nonzero = legacy_batch.items.iter().any(|item| match &item.outcome {
+                        Legacy8e9a681fCloseBatchOutcome::Failed(_)
+                        | Legacy8e9a681fCloseBatchOutcome::Unknown(_) => true,
+                        Legacy8e9a681fCloseBatchOutcome::Submitted(r) => {
+                            r.order_status != OrderStatus::Filled || r.filled_qty < r.quantity
+                        }
+                        Legacy8e9a681fCloseBatchOutcome::Flat => false,
+                    });
+                    assert!(
+                        legacy_exits_nonzero,
+                        "8e9a681f v7.0 CLI inspecting only visible items must exit non-zero"
+                    );
+                    assert!(legacy_batch.items.iter().any(|item| matches!(
+                        &item.outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE
+                    )));
+
+                    let Reply::CommandResult { simulated, result } = reply else {
+                        panic!("expected CloseBatch CommandResult, got: {reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete(), "new CLI must exit non-zero");
+                    let summary = batch
+                        .summary
+                        .expect("response-budgeted close batch must carry truthful summary");
+                    assert_eq!(summary.total, 250);
+                    assert!(
+                        summary.submitted > 0 && summary.submitted < 250,
+                        "expected pre-submission frame budget to stop partway through 250 positions: {summary:?}"
+                    );
+                    assert_eq!(summary.filled, summary.submitted);
+                    assert_eq!(summary.incomplete, 0);
+                    assert_eq!(summary.unknown, 0);
+                    assert_eq!(summary.failed, 0);
+                    assert_eq!(summary.unsubmitted, 250 - summary.submitted);
+                    assert_eq!(batch.items.len() + batch.omitted, 250);
+
+                    // ZERO submitted/unknown receipts may be omitted from the IPC reply!
+                    let kept_submitted: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter_map(|item| match &item.outcome {
+                            CloseBatchOutcome::Submitted(report) => Some((item.instrument, report)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        kept_submitted.len(),
+                        summary.submitted,
+                        "EVERY submitted order receipt must be present in the IPC reply (zero Tier 0 omission)"
+                    );
+                    for (idx, (_inst, report)) in kept_submitted.iter().enumerate() {
+                        assert_eq!(report.order_status, OrderStatus::Filled);
+                        assert_eq!(report.filled_qty, Quantity::from("1.00"));
+                        assert_eq!(report.venue_order_id.as_str(), (95_000 + idx).to_string());
+                        assert!(report.client_order_id.is_some());
+                    }
+
+                    // At least one visible Failed(close_response_budget_exceeded) unsubmitted row.
+                    let visible_unsubmitted: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            matches!(
+                                &item.outcome,
+                                CloseBatchOutcome::Failed(err)
+                                    if err.code == CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE
+                            )
+                        })
+                        .collect();
+                    assert!(
+                        !visible_unsubmitted.is_empty(),
+                        "must keep at least one visible unsubmitted row for legacy v7.0 CLI"
+                    );
+                    assert!(
+                        visible_unsubmitted
+                            .iter()
+                            .all(|item| item.outcome.is_unsubmitted())
+                    );
+
+                    // Confirm zero post-stop orders and zero automatic retries.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        summary.submitted,
+                        "remaining positions must NEVER be submitted to venue and zero retries may occur"
+                    );
+                    for order in &submitted {
+                        assert_eq!(order["r"], true);
+                        assert_eq!(order["b"], false);
+                        assert_eq!(order["s"], "1");
+                    }
+
+                    // Verify full un-truncated REPORT was recorded before frame compaction.
+                    let rx = captured_reports_rx.expect("report capture must be active");
+                    let mut full_close_batch = None;
+                    while let Ok(report) = rx.try_recv() {
+                        if let Report::Event(val) = report
+                            && let Ok(Reply::CommandResult { result, .. }) =
+                                serde_json::from_value::<Reply>(val)
+                            && let Some(ExchangeResult::CloseBatch(b)) = result.exchange
+                        {
+                            full_close_batch = Some(b);
+                        }
+                    }
+                    let full_batch = full_close_batch
+                        .expect("serve() must record full un-truncated CloseBatch report");
+                    assert_eq!(full_batch.omitted, 0);
+                    assert_eq!(full_batch.items.len(), 250);
+                }
             }
 
             send_shutdown(&endpoint).await;
@@ -6831,7 +7069,8 @@ mod hot_swap_tests {
                     );
                 }
                 CloseAllIpcScenario::ClientDisconnect
-                | CloseAllIpcScenario::LargeBatch321Positions => {
+                | CloseAllIpcScenario::LargeBatch321Positions
+                | CloseAllIpcScenario::ResponseFrameBudget250Positions => {
                     hot_swap.shutdown_active_host().await.unwrap();
                 }
             }
@@ -6859,6 +7098,15 @@ mod hot_swap_tests {
         run_close_all_ipc_scenario(
             "close-all-large-321",
             CloseAllIpcScenario::LargeBatch321Positions,
+        );
+    }
+
+    #[test]
+    fn close_all_pre_submission_response_budget_stops_before_64kib_and_preserves_all_submitted_receipts()
+     {
+        run_close_all_ipc_scenario(
+            "close-all-resp-budget",
+            CloseAllIpcScenario::ResponseFrameBudget250Positions,
         );
     }
 }
