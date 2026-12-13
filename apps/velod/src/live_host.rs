@@ -4967,63 +4967,69 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
+    #[test]
+    fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
         use nautilus_model::{identifiers::Symbol, types::Money};
 
-        let venue = Venue::from("HYPERLIQUID");
-        let host = LiveNodeHost::build_paper(
-            &VenueRegistry::with_defaults(),
-            TraderId::from("TRADER-PAPER"),
-            venue,
-            Money::from("1000 USDC"),
-            true,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
-        let InstrumentAny::CryptoPerpetual(template) = fixture.instrument() else {
-            panic!("fixture must be a perpetual");
-        };
-        for index in (0..51).rev() {
-            let symbol = format!("PAGE{index:02}");
-            let mut instrument = template.clone();
-            instrument.id = InstrumentId::new(Symbol::from(symbol.as_str()), venue);
-            instrument.raw_symbol = Symbol::from(symbol.as_str());
-            host.ctx
-                .cache
-                .borrow_mut()
-                .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
-                .unwrap();
-        }
-
-        for (expression, expected_page, expected_symbols) in [
-            ("query instruments", 1, 0..50),
-            ("query instruments 2", 2, 50..51),
-            ("query instruments 3", 2, 50..51),
-        ] {
-            let command = velo_command::dsl::compile(expression).unwrap();
-            let result = host
-                .ctx
-                .execute_manual_command(&command, None)
-                .await
-                .unwrap();
-            let Some(ExchangeResult::Instruments(page)) = result.exchange else {
-                panic!("expected instrument page for {expression}");
+        let _live_node_guard = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let venue = Venue::from("HYPERLIQUID");
+            let host = LiveNodeHost::build_paper(
+                &VenueRegistry::with_defaults(),
+                TraderId::from("TRADER-PAPER"),
+                venue,
+                Money::from("1000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
+            let InstrumentAny::CryptoPerpetual(template) = fixture.instrument() else {
+                panic!("fixture must be a perpetual");
             };
-            assert_eq!(page.page, expected_page);
-            assert_eq!(page.page_size, 50);
-            assert_eq!(page.total, 51);
-            let symbols: Vec<_> = page.instruments.into_iter().map(|row| row.symbol).collect();
-            assert_eq!(
-                symbols,
-                expected_symbols
-                    .map(|index| format!("PAGE{index:02}"))
-                    .collect::<Vec<_>>()
-            );
-        }
+            for index in (0..51).rev() {
+                let symbol = format!("PAGE{index:02}");
+                let mut instrument = template.clone();
+                instrument.id = InstrumentId::new(Symbol::from(symbol.as_str()), venue);
+                instrument.raw_symbol = Symbol::from(symbol.as_str());
+                host.ctx
+                    .cache
+                    .borrow_mut()
+                    .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+                    .unwrap();
+            }
+
+            for (expression, expected_page, expected_symbols) in [
+                ("query instruments", 1, 0..50),
+                ("query instruments 2", 2, 50..51),
+                ("query instruments 3", 2, 50..51),
+            ] {
+                let command = velo_command::dsl::compile(expression).unwrap();
+                let result = host
+                    .ctx
+                    .execute_manual_command(&command, None)
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Instruments(page)) = result.exchange else {
+                    panic!("expected instrument page for {expression}");
+                };
+                assert_eq!(page.page, expected_page);
+                assert_eq!(page.page_size, 50);
+                assert_eq!(page.total, 51);
+                let symbols: Vec<_> = page.instruments.into_iter().map(|row| row.symbol).collect();
+                assert_eq!(
+                    symbols,
+                    expected_symbols
+                        .map(|index| format!("PAGE{index:02}"))
+                        .collect::<Vec<_>>()
+                );
+            }
+        });
     }
 
     #[test]
