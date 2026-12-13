@@ -2278,8 +2278,16 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
         "velo-runner must carry velo-ts-runtime, v8, and velo-engine-core with zero rusqlite, velo-storage, or velo-venues deps"
     );
 
-    // 1c. Order param constants and market-order limit-price derivation parity between
-    //     `velo-engine-core` and `velo-venues`.
+    // 1c. Order param constants, backtest default chunk size, and market-order limit-price
+    //     derivation parity between `velo-engine-core`, `velo-replay`, and `velo-venues`.
+    assert_eq!(
+        velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES,
+        2_048
+    );
+    assert_eq!(
+        velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES,
+        velo_replay::DEFAULT_CHUNK_FRAMES
+    );
     assert_eq!(
         velo_engine_core::params::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
         velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS

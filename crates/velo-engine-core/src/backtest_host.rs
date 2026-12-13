@@ -546,6 +546,11 @@ impl BacktestHostHandle {
 
     /// Spawns a new `BacktestEngine` job sharing an external cancellation flag and optional
     /// periodic return bucket size in milliseconds for O(1)-memory Sharpe statistics.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed before spawning the backtest thread if `return_bucket_ms == Some(0)` or if
+    /// `venue_cfg`, `source`, and `cfg` disagree on venue, starting balance, or currency.
     pub fn spawn_with_options<S: BacktestDataSource>(
         venue_cfg: SimulatedVenueSpec,
         source: S,
@@ -558,6 +563,7 @@ impl BacktestHostHandle {
         {
             anyhow::bail!("return_bucket_ms must be greater than zero");
         }
+        validate_spawn_config(&venue_cfg, source.instrument(), &cfg)?;
 
         let initial_status = BacktestRunStatus {
             state: ReplayState::Running,
@@ -814,6 +820,72 @@ impl BacktestHostHandle {
         }
         self.backtest_status()
     }
+}
+
+fn validate_spawn_config(
+    venue_cfg: &SimulatedVenueSpec,
+    instrument: &InstrumentAny,
+    cfg: &BacktestRunConfig,
+) -> anyhow::Result<()> {
+    if venue_cfg.venue != cfg.venue {
+        anyhow::bail!(
+            "SimulatedVenueSpec venue ({}) conflicts with BacktestRunConfig venue ({})",
+            venue_cfg.venue,
+            cfg.venue
+        );
+    }
+    let instrument_venue = instrument.id().venue;
+    if instrument_venue != cfg.venue {
+        anyhow::bail!(
+            "BacktestDataSource instrument ({}) belongs to venue ({instrument_venue}) which conflicts with BacktestRunConfig venue ({})",
+            instrument.id(),
+            cfg.venue
+        );
+    }
+    if venue_cfg.starting_balances.is_empty() {
+        anyhow::bail!(
+            "SimulatedVenueSpec starting_balances must not be empty (expected {})",
+            cfg.initial_balance
+        );
+    }
+    if venue_cfg.starting_balances.len() != 1 {
+        anyhow::bail!(
+            "SimulatedVenueSpec starting_balances must contain a single entry matching BacktestRunConfig initial_balance ({}), got {:?}",
+            cfg.initial_balance,
+            venue_cfg.starting_balances
+        );
+    }
+    let sim_balance = venue_cfg.starting_balances[0];
+    if sim_balance.currency != cfg.initial_balance.currency {
+        anyhow::bail!(
+            "SimulatedVenueSpec starting_balance currency ({}) conflicts with BacktestRunConfig initial_balance currency ({})",
+            sim_balance.currency,
+            cfg.initial_balance.currency
+        );
+    }
+    if sim_balance != cfg.initial_balance {
+        anyhow::bail!(
+            "SimulatedVenueSpec starting_balance ({sim_balance}) conflicts with BacktestRunConfig initial_balance ({})",
+            cfg.initial_balance
+        );
+    }
+    if let Some(base_currency) = venue_cfg.base_currency
+        && base_currency != cfg.initial_balance.currency
+    {
+        anyhow::bail!(
+            "SimulatedVenueSpec base_currency ({base_currency}) conflicts with BacktestRunConfig initial_balance currency ({})",
+            cfg.initial_balance.currency
+        );
+    }
+    let settlement_currency = instrument.settlement_currency();
+    if settlement_currency != cfg.initial_balance.currency {
+        anyhow::bail!(
+            "BacktestDataSource instrument ({}) settlement_currency ({settlement_currency}) conflicts with BacktestRunConfig initial_balance currency ({})",
+            instrument.id(),
+            cfg.initial_balance.currency
+        );
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3722,7 +3794,7 @@ fn execute_backtest_manual_command(
 }
 
 /// Default streaming chunk size exported for `backtest` jobs (matches `velo_replay::DEFAULT_CHUNK_FRAMES`).
-pub const BACKTEST_CHUNK_FRAMES: usize = 4_096;
+pub const BACKTEST_CHUNK_FRAMES: usize = 2_048;
 
 #[cfg(test)]
 mod return_stats_tests {
@@ -3976,6 +4048,316 @@ mod return_stats_tests {
         assert_eq!(
             risk_gate.parent_algo_reserved_exposure(&cache, btc_id),
             Decimal::ZERO
+        );
+    }
+
+    struct SpyEmptyStream;
+
+    impl BacktestDataStream for SpyEmptyStream {
+        fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
+            Ok(None)
+        }
+
+        fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
+            Ok(None)
+        }
+    }
+
+    struct SpyDataSource {
+        instrument: InstrumentAny,
+        opened: Arc<AtomicBool>,
+    }
+
+    impl BacktestDataSource for SpyDataSource {
+        fn instrument(&self) -> &InstrumentAny {
+            &self.instrument
+        }
+
+        fn open_stream(
+            self: Box<Self>,
+            _parquet_path: &Path,
+            _from_ms: u64,
+            _to_ms: u64,
+            _chunk_frames: usize,
+        ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
+            self.opened.store(true, Ordering::SeqCst);
+            Ok(Box::new(SpyEmptyStream))
+        }
+    }
+
+    fn test_perp_instrument(instrument_id: &str, settlement_currency: Currency) -> InstrumentAny {
+        use nautilus_core::UnixNanos;
+        use nautilus_model::{
+            identifiers::Symbol,
+            instruments::CryptoPerpetual,
+            types::{Price, Quantity},
+        };
+
+        InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from(instrument_id))
+                .raw_symbol(Symbol::from("BTC"))
+                .base_currency(Currency::BTC())
+                .quote_currency(settlement_currency)
+                .settlement_currency(settlement_currency)
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.10"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(UnixNanos::from(1u64))
+                .ts_init(UnixNanos::from(1u64))
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn test_run_config(venue: Venue, initial_balance: Money) -> BacktestRunConfig {
+        BacktestRunConfig {
+            job_id: 42,
+            trader_id: TraderId::from("TRADER-TEST"),
+            venue,
+            parquet_path: PathBuf::from("unused.parquet"),
+            from_ms: 0,
+            to_ms: 1_000,
+            initial_balance,
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch {
+                chunk_frames: BACKTEST_CHUNK_FRAMES,
+            },
+            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            strategies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn spawn_rejects_conflicting_starting_balance_before_starting_thread() {
+        let venue = Venue::new("HYPERLIQUID");
+        let inst = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+
+        // 1. Conflicting balance amount: 10_000 USDC in spec vs 100_000 USDC in cfg.
+        let opened = Arc::new(AtomicBool::new(false));
+        let res = BacktestHostHandle::spawn(
+            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC())),
+            SpyDataSource {
+                instrument: inst.clone(),
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(venue, Money::new(100_000.0, Currency::USDC())),
+        );
+        let err = match res {
+            Ok(_) => panic!("mismatched starting_balance must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("starting_balance"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !opened.load(Ordering::SeqCst),
+            "engine thread / open_stream must NOT run when starting_balance conflicts"
+        );
+
+        // 2. Empty starting_balances.
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut empty_spec =
+            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+        empty_spec.starting_balances.clear();
+        let err = match BacktestHostHandle::spawn(
+            empty_spec,
+            SpyDataSource {
+                instrument: inst.clone(),
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(venue, Money::new(10_000.0, Currency::USDC())),
+        ) {
+            Ok(_) => panic!("empty starting_balances must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "unexpected error: {err}"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+
+        // 3. Multiple starting_balances entries.
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut multi_spec =
+            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+        multi_spec
+            .starting_balances
+            .push(Money::new(1.0, Currency::BTC()));
+        let err = match BacktestHostHandle::spawn(
+            multi_spec,
+            SpyDataSource {
+                instrument: inst.clone(),
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(venue, Money::new(10_000.0, Currency::USDC())),
+        ) {
+            Ok(_) => panic!("multi-entry starting_balances must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("single entry"),
+            "unexpected error: {err}"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+
+        // 4. Conflicting starting_balance currency (USDT vs USDC).
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut wrong_ccy_spec =
+            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDT()));
+        wrong_ccy_spec.base_currency = Some(Currency::USDT());
+        let err = match BacktestHostHandle::spawn(
+            wrong_ccy_spec,
+            SpyDataSource {
+                instrument: inst.clone(),
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(venue, Money::new(10_000.0, Currency::USDC())),
+        ) {
+            Ok(_) => panic!("mismatched starting_balance currency must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("currency"),
+            "unexpected error: {err}"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+
+        // 5. Conflicting base_currency (USDT vs USDC).
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut wrong_base_spec =
+            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+        wrong_base_spec.base_currency = Some(Currency::USDT());
+        let err = match BacktestHostHandle::spawn(
+            wrong_base_spec,
+            SpyDataSource {
+                instrument: inst,
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(venue, Money::new(10_000.0, Currency::USDC())),
+        ) {
+            Ok(_) => panic!("mismatched base_currency must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("base_currency"),
+            "unexpected error: {err}"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_rejects_conflicting_venue_and_data_source_before_starting_thread() {
+        let hl_venue = Venue::new("HYPERLIQUID");
+        let binance_venue = Venue::new("BINANCE");
+        let balance = Money::new(10_000.0, Currency::USDC());
+        let hl_inst = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let binance_inst = test_perp_instrument("BTC-USD-PERP.BINANCE", Currency::USDC());
+        let usdt_hl_inst = test_perp_instrument("BTC-USDT-PERP.HYPERLIQUID", Currency::USDT());
+
+        // 1. SimulatedVenueSpec venue conflicts with BacktestRunConfig venue.
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut binance_spec = SimulatedVenueSpec::hyperliquid_default(balance);
+        binance_spec.venue = binance_venue;
+        let err = match BacktestHostHandle::spawn(
+            binance_spec,
+            SpyDataSource {
+                instrument: hl_inst,
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(hl_venue, balance),
+        ) {
+            Ok(_) => panic!("mismatched spec/cfg venue must fail closed"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("venue"), "unexpected error: {err}");
+        assert!(!opened.load(Ordering::SeqCst));
+
+        // 2. Data source instrument venue conflicts with configured venue.
+        let opened = Arc::new(AtomicBool::new(false));
+        let err = match BacktestHostHandle::spawn(
+            SimulatedVenueSpec::hyperliquid_default(balance),
+            SpyDataSource {
+                instrument: binance_inst,
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(hl_venue, balance),
+        ) {
+            Ok(_) => panic!("mismatched data-source instrument venue must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("BacktestDataSource instrument"),
+            "unexpected error: {err}"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+
+        // 3. Data source instrument settlement currency conflicts with initial balance currency.
+        let opened = Arc::new(AtomicBool::new(false));
+        let err = match BacktestHostHandle::spawn(
+            SimulatedVenueSpec::hyperliquid_default(balance),
+            SpyDataSource {
+                instrument: usdt_hl_inst,
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(hl_venue, balance),
+        ) {
+            Ok(_) => panic!("mismatched instrument settlement currency must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("settlement_currency"),
+            "unexpected error: {err}"
+        );
+        assert!(!opened.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_accepts_consistent_venue_spec_config_and_data_source() {
+        let venue = Venue::new("HYPERLIQUID");
+        let balance = Money::new(25_000.0, Currency::USDC());
+        let inst = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let opened = Arc::new(AtomicBool::new(false));
+
+        let handle = BacktestHostHandle::spawn(
+            SimulatedVenueSpec::hyperliquid_default(balance),
+            SpyDataSource {
+                instrument: inst,
+                opened: Arc::clone(&opened),
+            },
+            test_run_config(venue, balance),
+        )
+        .expect("consistent venue spec, config, and data source must spawn");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let s = handle.backtest_status();
+            if matches!(
+                s.state,
+                ReplayState::Completed | ReplayState::Failed | ReplayState::Stopped
+            ) {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for empty backtest to complete: {s:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+        assert!(
+            opened.load(Ordering::SeqCst),
+            "consistent config must open backtest stream on engine thread"
+        );
+        assert_eq!(status.configured_initial_balance, Some(balance));
+        assert_eq!(status.job_initial_balance, Some(balance));
+        assert_eq!(
+            status.summary.as_ref().and_then(|s| s.initial_balance),
+            Some(balance)
         );
     }
 }

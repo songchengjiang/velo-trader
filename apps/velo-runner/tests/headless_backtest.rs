@@ -2018,14 +2018,20 @@ export default VeloStrategy({
         "expected on_stop to run on first-batch streaming error: {logs_first:?}"
     );
 
-    // Case 2: 2,048 valid L2 rows (complete chunk 1 where strategy processes all 2,048 quotes
-    // and fills its market buy) followed by a bad price row in chunk 2.
-    // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve actual partial frames & fills!
-    let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(BACKTEST_CHUNK_FRAMES + 1);
-    for i in 0..BACKTEST_CHUNK_FRAMES {
+    // Case 2: Hardcoded 2,048 valid L2 rows (complete default chunk 1 where strategy processes
+    // all 2,048 quotes and fills its market buy) followed by a malformed price at frame 2,049
+    // (index 2,048 -> first frame of chunk 2). Do NOT derive the input length from
+    // `BACKTEST_CHUNK_FRAMES` so any accidental drift away from the 2,048-frame default batch
+    // boundary fails this regression test immediately!
+    // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve all 2,048 processed frames & fills.
+    assert_eq!(BACKTEST_CHUNK_FRAMES, 2_048);
+    assert_eq!(velo_replay::DEFAULT_CHUNK_FRAMES, 2_048);
+    let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(2_049);
+    for i in 0..2_048usize {
         rows.push((T0 + i as i64, "100.0", "100.5"));
     }
-    rows.push((T0 + BACKTEST_CHUNK_FRAMES as i64, "invalid_price", "100.5"));
+    rows.push((T0 + 2_048, "invalid_price", "100.5"));
+    assert_eq!(rows.len(), 2_049);
     let parquet_second_batch = dir.path().join("bad_second_batch.parquet");
     write_l2_parquet(&parquet_second_batch, &rows);
 
@@ -2037,7 +2043,7 @@ export default VeloStrategy({
             "--from",
             &T0.to_string(),
             "--to",
-            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            &(T0 + 2_148).to_string(),
             "--strategy",
             strat.to_str().unwrap(),
             "--json",
@@ -2053,17 +2059,14 @@ export default VeloStrategy({
     );
     let json_second: Value = serde_json::from_slice(&out_second.stdout).unwrap();
     assert_eq!(json_second["status"], "failed", "{json_second}");
-    assert_eq!(
-        json_second["summary"]["frames"], BACKTEST_CHUNK_FRAMES as u64,
-        "{json_second}"
-    );
+    assert_eq!(json_second["summary"]["frames"], 2_048u64, "{json_second}");
     assert_eq!(json_second["summary"]["fill_count"], 1, "{json_second}");
     assert_eq!(
         json_second["strategies"][0]["state"], "stopped",
         "{json_second}"
     );
     assert_eq!(
-        json_second["strategies"][0]["quotes_processed"], BACKTEST_CHUNK_FRAMES as u64,
+        json_second["strategies"][0]["quotes_processed"], 2_048u64,
         "{json_second}"
     );
     let logs_second: Vec<&str> = json_second["strategies"][0]["recent_logs"]
@@ -2077,7 +2080,7 @@ export default VeloStrategy({
         "expected chunk-1 fill receipt in logs: {logs_second:?}"
     );
     assert!(
-        logs_second.contains(&format!("on_stop_seen={BACKTEST_CHUNK_FRAMES}").as_str()),
+        logs_second.contains(&"on_stop_seen=2048"),
         "expected on_stop to run after chunk-2 streaming error: {logs_second:?}"
     );
 
@@ -2090,7 +2093,7 @@ export default VeloStrategy({
             "--from",
             &T0.to_string(),
             "--to",
-            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            &(T0 + 2_148).to_string(),
             "--strategy",
             strat.to_str().unwrap(),
         ])
@@ -2103,7 +2106,7 @@ export default VeloStrategy({
         "human_stdout={human_stdout}"
     );
     assert!(
-        human_stdout.contains(&BACKTEST_CHUNK_FRAMES.to_string()),
+        human_stdout.contains("2048"),
         "expected partial frame count in human summary: {human_stdout}"
     );
     assert!(

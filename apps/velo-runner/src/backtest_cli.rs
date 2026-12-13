@@ -30,15 +30,15 @@ use velo_command::{
 };
 use velo_engine_core::{
     backtest_host::{
-        BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestReturnStats, BacktestRunConfig,
-        BacktestRunMode, MountedBacktestStrategy, MountedHandler, SimulatedVenueSpec,
+        BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, BacktestRunMode,
+        MountedBacktestStrategy, MountedHandler, SimulatedVenueSpec,
         validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
     risk_gate::RiskAdmissionGate,
     strategy_staging::stage_strategy_file,
 };
-use velo_replay::ReplayReader;
+use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader};
 use velo_runner::replay_source::ReplayBacktestSource;
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::default_decoder_for_venue;
@@ -282,7 +282,7 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
         initial_balance,
         latency_ms: args.latency_ms,
         mode: BacktestRunMode::Batch {
-            chunk_frames: BACKTEST_CHUNK_FRAMES,
+            chunk_frames: DEFAULT_CHUNK_FRAMES,
         },
         risk_gate,
         strategies: mounted,
