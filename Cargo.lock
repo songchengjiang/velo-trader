@@ -7118,13 +7118,11 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "nautilus-core",
- "nautilus-hyperliquid",
  "nautilus-model",
  "parquet",
  "rust_decimal",
  "tempfile",
- "thiserror",
+ "velo-venues-core",
 ]
 
 [[package]]
@@ -7149,6 +7147,7 @@ dependencies = [
  "velo-replay",
  "velo-ts-runtime",
  "velo-venues",
+ "velo-venues-core",
 ]
 
 [[package]]
@@ -7189,6 +7188,19 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ustr",
+ "velo-venues-core",
+]
+
+[[package]]
+name = "velo-venues-core"
+version = "0.1.0"
+dependencies = [
+ "nautilus-core",
+ "nautilus-model",
+ "parquet",
+ "rust_decimal",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -7231,6 +7243,7 @@ dependencies = [
  "velo-engine",
  "velo-replay",
  "velo-venues",
+ "velo-venues-core",
 ]
 
 [[package]]

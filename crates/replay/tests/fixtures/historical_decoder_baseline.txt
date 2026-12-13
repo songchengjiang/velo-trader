@@ -1,0 +1,34 @@
+batch frames=2 first_ms=1000 last_ms=1000 last_seq=3
+book BTC-USD-PERP.HYPERLIQUID seq=2 flags=160 event=1000000000 init=1000000000 count=5
+  BTC-USD-PERP.HYPERLIQUID Clear None px=0 sz=0 id=0 seq=2 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Buy) px=42307.0 sz=0.01000 id=0 seq=2 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Buy) px=42306.9 sz=0.00001 id=0 seq=2 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Sell) px=42310.0 sz=1.23456 id=0 seq=2 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Sell) px=42310.1 sz=0.00002 id=0 seq=2 flags=160 event=1000000000 init=1000000000
+quote BTC-USD-PERP.HYPERLIQUID bid=0.01000@42307.0 ask=1.23456@42310.0 event=1000000000 init=1000000000
+book BTC-USD-PERP.HYPERLIQUID seq=3 flags=160 event=1000000000 init=1000000000 count=4
+  BTC-USD-PERP.HYPERLIQUID Clear None px=0 sz=0 id=0 seq=3 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Buy) px=42308.5 sz=3.00000 id=0 seq=3 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Sell) px=42310.0 sz=1.23456 id=0 seq=3 flags=32 event=1000000000 init=1000000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Sell) px=42310.1 sz=0.00002 id=0 seq=3 flags=160 event=1000000000 init=1000000000
+quote BTC-USD-PERP.HYPERLIQUID bid=3.00000@42308.5 ask=1.23456@42310.0 event=1000000000 init=1000000000
+batch frames=1 first_ms=1001 last_ms=1001 last_seq=4
+book BTC-USD-PERP.HYPERLIQUID seq=4 flags=160 event=1001000000 init=1001000000 count=4
+  BTC-USD-PERP.HYPERLIQUID Clear None px=0 sz=0 id=0 seq=4 flags=32 event=1001000000 init=1001000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Buy) px=42307.0 sz=0.01000 id=0 seq=4 flags=32 event=1001000000 init=1001000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Buy) px=42306.9 sz=0.00001 id=0 seq=4 flags=32 event=1001000000 init=1001000000
+  BTC-USD-PERP.HYPERLIQUID Add Some(Sell) px=42307.0 sz=4.00100 id=0 seq=4 flags=160 event=1001000000 init=1001000000
+quote BTC-USD-PERP.HYPERLIQUID bid=0.01000@42307.0 ask=4.00100@42307.0 event=1001000000 init=1001000000
+missing bid: invalid replay row 7: BBO message missing bid level
+missing ask: invalid replay row 7: BBO message missing ask level
+crossed: invalid replay row 7: crossed BTC replay book
+bid order: invalid replay row 7: expected bids and asks in best-price-first order
+ask order: invalid replay row 7: expected bids and asks in best-price-first order
+duplicate price: invalid replay row 7: expected bids and asks in best-price-first order
+price precision: invalid replay row 7: invalid price or size at the BTC replay precision
+size precision: invalid replay row 7: invalid price or size at the BTC replay precision
+zero size: invalid replay row 7: invalid price or size at the BTC replay precision
+negative count: invalid replay row 7: negative order count
+timestamp overflow: invalid replay row 7: time exceeds the native nanosecond range
+bbo price range: invalid replay row 7: Failed to create price from '79228162514264337593543950335' for bbo.bid.px
+deeper size range: invalid replay row 7: Failed to create quantity from '79228162514264337593543950335' for book.bid.sz

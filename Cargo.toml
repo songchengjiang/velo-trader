@@ -9,6 +9,7 @@ members = [
     "crates/velo-engine",
     "crates/velo-ts-runtime",
     "crates/velo-venues",
+    "crates/velo-venues-core",
 ]
 exclude = ["vendor/nautilus-hyperliquid"]
 resolver = "3"
@@ -39,6 +40,7 @@ nautilus-portfolio = { version = "=0.69.0", default-features = false }
 nautilus-risk = { version = "=0.69.0", default-features = false }
 nautilus-system = { version = "=0.69.0", default-features = false }
 nautilus-trading = { version = "=0.69.0", default-features = false }
+parquet = { version = "60.2", default-features = false }
 rmp-serde = "1.3.1"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -53,6 +55,7 @@ velo-engine = { path = "crates/velo-engine" }
 velo-replay = { path = "crates/replay" }
 velo-ts-runtime = { path = "crates/velo-ts-runtime" }
 velo-venues = { path = "crates/velo-venues" }
+velo-venues-core = { path = "crates/velo-venues-core" }
 
 [patch.crates-io]
 nautilus-hyperliquid = { path = "vendor/nautilus-hyperliquid" }

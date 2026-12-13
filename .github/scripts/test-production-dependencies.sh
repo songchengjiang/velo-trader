@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+gate="$(dirname "$0")/check-production-dependencies.sh"
+
+# Shadow Cargo in the child Bash so every failure exercises the complete gate.
+cargo() {
+  if [[ $# != 12 || $1 != tree || $2 != --locked || $3 != --edges || $4 != normal ||
+        $5 != -p || $7 != --prefix || $8 != depth || $9 != --format ||
+        ${10} != ' {p}' || ${11} != --color || ${12} != never ]]; then
+    return 99
+  fi
+  local package=$6
+  if [[ $failure_package == "$package" ]]; then
+    printf '%s' "$fixture"
+    return "$cargo_status"
+  fi
+  printf '0 %s v0.1.0 (D:/source with spaces/%s)\r\n' "$package" "$package"
+  printf '%s\r\n' '1 3d-model v1.2.3-beta.1+build.5' '2 v8-helper v1.0.0' \
+    '1 3d-model v1.2.3-beta.1+build.5 (*)' '1 nautilus-live-tools v1.0.0' \
+    '1 nautilus-hyperliquid-model v1.0.0' '1 velo-venues-core-model v1.0.0'
+}
+export -f cargo
+
+check_case() {
+  local label=$1 failure_package=$2 cargo_status=$3 fixture=$4 expected_status=$5 expected_message=$6
+  export failure_package cargo_status fixture
+  local result=0 output
+  output=$(bash "$gate" 2>&1) || result=$?
+  if [[ $result != "$expected_status" || $output != *"$expected_message"* ]]; then
+    printf 'FAIL %s (exited %s)\n%s\n' "$label" "$result" "$output" >&2
+    exit 1
+  fi
+  printf 'PASS %s\n' "$label"
+}
+
+check_case 'valid names, sources, deduplication and CRLF' '' 0 '' 0 'velo-venues-core passed'
+check_case 'Cargo failure with usable stdout' velo-replay 23 '0 velo-replay v0.1.0' 23 \
+  'Cargo could not list normal dependencies for velo-replay'
+check_case 'empty tree' velo-replay 0 '' 1 'Empty dependency tree for velo-replay'
+check_case 'wrong root' velo-replay 0 '0 velo-venues v0.1.0' 1 'Expected dependency root velo-replay'
+check_case 'malformed descendant' velo-replay 0 $'0 velo-replay v0.1.0\nnot a package' 1 \
+  'Malformed dependency tree for velo-replay at line 2'
+check_case 'invalid depth' velo-replay 0 $'0 velo-replay v0.1.0\n2 innocent v1.0.0' 1 \
+  'Malformed dependency depth for velo-replay at line 2'
+check_case 'unexpanded package' velo-replay 0 $'0 velo-replay v0.1.0\n1 innocent v1.0.0 (*)' 1 \
+  'Unexpanded dependency in velo-replay at line 2'
+check_case 'transitive Hyperliquid dependency' velo-replay 0 \
+  $'0 velo-replay v0.1.0\n1 intermediate v0.1.0\n2 nautilus-hyperliquid v0.69.0' 1 \
+  'velo-replay -> intermediate -> nautilus-hyperliquid'
+check_case 'reverse live plugin dependency' velo-replay 0 \
+  $'0 velo-replay v0.1.0\n1 velo-venues v0.1.0' 1 'velo-replay -> velo-venues'
+for adapter in velo-venues nautilus-live nautilus-network nautilus-hyperliquid tokio-tungstenite; do
+  check_case "transitive $adapter in core" velo-venues-core 0 \
+    "$(printf '0 velo-venues-core v0.1.0\n1 offline-model v0.1.0\n2 %s v0.69.0' "$adapter")" 1 \
+    "velo-venues-core -> offline-model -> $adapter"
+done
+for package in velo-cli velod; do
+  check_case "transitive V8 in $package" "$package" 0 \
+    "$(printf '0 %s v0.1.0\n1 offline-model v0.1.0\n2 v8 v142.2.0' "$package")" 1 \
+    "$package -> offline-model -> v8"
+done

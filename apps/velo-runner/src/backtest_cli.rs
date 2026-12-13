@@ -40,6 +40,7 @@ use velo_engine::{
 use velo_replay::ReplayReader;
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues::VenueRegistry;
+use velo_venues_core::default_decoder_for_venue;
 
 use crate::in_process_ts::InProcessBacktestStepHandlerFactory;
 
@@ -199,7 +200,7 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
 
     let registry = VenueRegistry::with_defaults();
     let venue = registry.default_venue();
-    let decoder = velo_replay::default_decoder_for_venue(venue)
+    let decoder = default_decoder_for_venue(venue)
         .map_err(|err| format!("Failed to initialize historical decoder: {err}"))?;
     let instrument = decoder.instrument().clone();
 
