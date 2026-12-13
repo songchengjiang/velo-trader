@@ -73,10 +73,11 @@ pub enum PauseApplyOutcome {
     /// (`on_halt` / `on_resume`) may run immediately.
     Applied,
     /// This `resume` (`paused == false`) transition won SQLite and is still the latest pause
-    /// control command, but opening is still blocked by an earlier in-flight `halt` latch (or
-    /// transient startup/restore block). Callers should arm deferred resume completion via
-    /// [`RiskAdmissionGate::arm_pending_resume`] instead of invoking `on_resume()` while opening
-    /// is blocked.
+    /// control command, but opening is still blocked (`opening_blocked_locked()` is `true`, e.g.
+    /// due to an earlier in-flight `halt` latch, native TWAP reconciliation under
+    /// `max_market_exposure`, post-restore reconciliation, or startup intent cleanup). Callers
+    /// should arm deferred resume completion via [`RiskAdmissionGate::arm_pending_resume`] instead
+    /// of invoking `on_resume()` while opening is blocked.
     AppliedDeferred { issue_seq: u64, commit_seq: u64 },
     /// A newer commit sequence (or a newer `halt` / `nuke` issued while this `resume` was in
     /// flight) superseded this transition; callers must skip stale side effects.
@@ -308,8 +309,10 @@ struct RiskGateState {
     /// Number of `halt` (`paused = true`) persistence transitions currently in flight; while
     /// non-zero, `opening_blocked_locked()` stays `true` fail-closed.
     in_flight_halts: usize,
-    /// Deferred winning `resume` awaiting release of an earlier in-flight `halt` latch (or
-    /// transient startup/restore block) before invoking `SmartOrderManager::on_resume()`.
+    /// Deferred winning `resume` awaiting `!opening_blocked_locked()` (release of earlier in-flight
+    /// `halt` latches, native TWAP reconciliation under `max_market_exposure`, post-restore
+    /// reconciliation, startup intent cleanup, or any other opening blocker) before invoking
+    /// `SmartOrderManager::on_resume()`.
     pending_resume: Option<PendingResume>,
     /// Optional staged SQLite risk-limit mutation deferred until live host activation succeeds.
     pending_risk_limit_commit: Option<StagedRiskLimitMutation>,
@@ -604,12 +607,6 @@ impl RiskAdmissionGate {
             || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
     }
 
-    fn resume_opening_blocked_locked(guard: &RiskGateState) -> bool {
-        guard.in_flight_halts > 0
-            || guard.restored_reconcile_required
-            || guard.startup_intent_cleanup_blocked
-    }
-
     fn pending_resume_still_latest_locked(guard: &RiskGateState, pending: PendingResume) -> bool {
         !guard.settings.paused
             && guard.paused_commit_seq == pending.commit_seq
@@ -627,8 +624,10 @@ impl RiskAdmissionGate {
     }
 
     /// Arms a deferred winning `resume` keyed to `(issue_seq, commit_seq)` so callers can run
-    /// `on_resume()` once earlier in-flight `halt` latches (or transient startup/restore blocks)
-    /// clear, while re-verifying that this `resume` is still the latest pause control command.
+    /// `on_resume()` once `!opening_blocked_locked()` holds (every opening blocker—including
+    /// in-flight `halt` latches, native TWAP reconciliation under `max_market_exposure`,
+    /// post-restore reconciliation, and startup intent cleanup—has cleared), while re-verifying
+    /// that this `resume` is still the latest pause control command.
     #[must_use]
     pub fn arm_pending_resume(&self, issue_seq: u64, commit_seq: u64) -> PendingResumeArmOutcome {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
@@ -639,7 +638,7 @@ impl RiskAdmissionGate {
         if !Self::pending_resume_still_latest_locked(&guard, candidate) {
             return PendingResumeArmOutcome::Superseded;
         }
-        if !Self::resume_opening_blocked_locked(&guard) {
+        if !Self::opening_blocked_locked(&guard) {
             guard.pending_resume = None;
             return PendingResumeArmOutcome::ReadyNow;
         }
@@ -662,9 +661,10 @@ impl RiskAdmissionGate {
         true
     }
 
-    /// Consumes a deferred winning `resume` once opening is no longer blocked by any in-flight
-    /// `halt` latch (or transient startup/restore block) and verifies it is still the latest
-    /// pause control command.
+    /// Consumes a deferred winning `resume` strictly once `!opening_blocked_locked()` holds
+    /// (every opening blocker has cleared, including in-flight `halt` latches and native TWAP
+    /// reconciliation under `max_market_exposure`) and verifies it is still the latest pause
+    /// control command.
     #[must_use]
     pub fn take_ready_pending_resume(&self) -> bool {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
@@ -675,7 +675,7 @@ impl RiskAdmissionGate {
             guard.pending_resume = None;
             return false;
         }
-        if Self::resume_opening_blocked_locked(&guard) {
+        if Self::opening_blocked_locked(&guard) {
             return false;
         }
         guard.pending_resume = None;
@@ -988,7 +988,7 @@ impl RiskAdmissionGate {
                 if !Self::pending_resume_still_latest_locked(&guard, candidate) {
                     guard.pending_resume = None;
                     PauseApplyOutcome::Superseded
-                } else if Self::resume_opening_blocked_locked(&guard) {
+                } else if Self::opening_blocked_locked(&guard) {
                     PauseApplyOutcome::AppliedDeferred {
                         issue_seq: candidate.issue_seq,
                         commit_seq: candidate.commit_seq,
@@ -3483,6 +3483,122 @@ mod tests {
         assert_eq!(
             gate.parent_algo_reserved_exposure(&empty_cache, inst_id),
             Decimal::from(1_000)
+        );
+    }
+
+    #[test]
+    fn deferred_pending_resume_gates_on_canonical_opening_blocked_including_twap_reconcile() {
+        // 1. With `max_market_exposure` configured, `twap_reconcile_required` keeps a winning
+        //    `resume` deferred both directly and after an unwinding `old_halt` finishes.
+        let gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(10_000)));
+        let init_halt = gate.prepare_set_paused(true, None).unwrap();
+        let (_, init_outcome) = gate.finish_set_paused(init_halt, 1, None);
+        assert_eq!(init_outcome, PauseApplyOutcome::Applied);
+
+        // Arm an older in-flight halt, then win with a newer resume.
+        let old_halt = gate.prepare_set_paused(true, None).unwrap();
+        let resume = gate.prepare_set_paused(false, None).unwrap();
+        let (_, resume_outcome) = gate.finish_set_paused(resume, 3, None);
+        let PauseApplyOutcome::AppliedDeferred {
+            issue_seq,
+            commit_seq,
+        } = resume_outcome
+        else {
+            panic!("expected AppliedDeferred while old_halt is in flight, got {resume_outcome:?}");
+        };
+        assert_eq!(
+            gate.arm_pending_resume(issue_seq, commit_seq),
+            PendingResumeArmOutcome::Armed
+        );
+        assert!(gate.has_pending_resume());
+
+        // Enable native TWAP reconciliation requirement before `old_halt` drains.
+        gate.set_twap_reconcile_required(true);
+        let (_, old_halt_outcome) = gate.finish_set_paused(old_halt, 2, None);
+        assert_eq!(old_halt_outcome, PauseApplyOutcome::Superseded);
+
+        // `in_flight_halts` is now 0, but `twap_reconcile_required` + `max_market_exposure`
+        // keeps opening blocked -> `take_ready_pending_resume` MUST NOT consume it prematurely!
+        assert!(gate.account_reconcile_blocking());
+        assert!(!gate.take_ready_pending_resume());
+        assert!(gate.has_pending_resume());
+
+        // Clearing `twap_reconcile_required` unblocks opening -> consumed strictly once!
+        gate.set_twap_reconcile_required(false);
+        assert!(!gate.account_reconcile_blocking());
+        assert!(gate.take_ready_pending_resume());
+        assert!(!gate.has_pending_resume());
+        assert!(!gate.take_ready_pending_resume());
+
+        // 2. Direct `resume` while `twap_reconcile_required` is already active (no `old_halt`)
+        //    must ALSO return `AppliedDeferred`, remain armed, and be invalidated by a newer `halt`.
+        let halt2 = gate.prepare_set_paused(true, None).unwrap();
+        let (_, halt2_outcome) = gate.finish_set_paused(halt2, 4, None);
+        assert_eq!(halt2_outcome, PauseApplyOutcome::Applied);
+
+        gate.set_twap_reconcile_required(true);
+        let resume2 = gate.prepare_set_paused(false, None).unwrap();
+        let (_, resume2_outcome) = gate.finish_set_paused(resume2, 5, None);
+        let PauseApplyOutcome::AppliedDeferred {
+            issue_seq: issue2,
+            commit_seq: commit2,
+        } = resume2_outcome
+        else {
+            panic!(
+                "expected AppliedDeferred while twap_reconcile_required is active, got {resume2_outcome:?}"
+            );
+        };
+        assert_eq!(
+            gate.arm_pending_resume(issue2, commit2),
+            PendingResumeArmOutcome::Armed
+        );
+        assert!(gate.has_pending_resume());
+        assert!(!gate.take_ready_pending_resume());
+
+        // A newer `halt` arriving before TWAP reconciliation clears invalidates `pending_resume`.
+        let newer_halt = gate.prepare_set_paused(true, None).unwrap();
+        assert!(!gate.has_pending_resume());
+        let (_, newer_halt_outcome) = gate.finish_set_paused(newer_halt, 6, None);
+        assert_eq!(newer_halt_outcome, PauseApplyOutcome::Applied);
+        gate.set_twap_reconcile_required(false);
+        assert!(!gate.take_ready_pending_resume());
+        assert!(!gate.has_pending_resume());
+
+        // 3. Emergency `nuke` arriving while deferred resume waits on TWAP reconciliation also
+        //    invalidates `pending_resume` even after both nuke and TWAP reconciliation clear.
+        gate.set_twap_reconcile_required(true);
+        let resume3 = gate.prepare_set_paused(false, None).unwrap();
+        let (_, resume3_outcome) = gate.finish_set_paused(resume3, 7, None);
+        let PauseApplyOutcome::AppliedDeferred {
+            issue_seq: issue3,
+            commit_seq: commit3,
+        } = resume3_outcome
+        else {
+            panic!("expected AppliedDeferred for resume3, got {resume3_outcome:?}");
+        };
+        assert_eq!(
+            gate.arm_pending_resume(issue3, commit3),
+            PendingResumeArmOutcome::Armed
+        );
+        gate.set_nuke_in_progress(true);
+        assert!(!gate.has_pending_resume());
+        gate.set_nuke_in_progress(false);
+        gate.set_twap_reconcile_required(false);
+        assert!(!gate.take_ready_pending_resume());
+
+        // 4. Without `max_market_exposure`, `twap_reconcile_required` does NOT block opening,
+        //    so `finish_set_paused(false)` applies immediately.
+        let gate_no_cap = RiskAdmissionGate::in_memory(None, None);
+        let h = gate_no_cap.prepare_set_paused(true, None).unwrap();
+        assert_eq!(
+            gate_no_cap.finish_set_paused(h, 1, None).1,
+            PauseApplyOutcome::Applied
+        );
+        gate_no_cap.set_twap_reconcile_required(true);
+        let r = gate_no_cap.prepare_set_paused(false, None).unwrap();
+        assert_eq!(
+            gate_no_cap.finish_set_paused(r, 2, None).1,
+            PauseApplyOutcome::Applied
         );
     }
 }

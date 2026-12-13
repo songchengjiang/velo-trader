@@ -132,6 +132,11 @@ impl LiveNodeContext {
                         }
                         PendingResumeArmOutcome::Armed => {
                             if let Some(mgr) = self.smart_order_manager() {
+                                if !self.risk_gate.is_paused_or_halting()
+                                    && !self.is_nuke_in_progress()
+                                {
+                                    mgr.on_resume_parked_only();
+                                }
                                 mgr.wake_driver_for_pending_resume();
                             }
                         }

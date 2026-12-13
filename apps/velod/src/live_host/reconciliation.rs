@@ -568,7 +568,8 @@ impl LiveNodeContext {
                 self.risk_gate
                     .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = None;
-                if !self.risk_gate.account_reconcile_blocking()
+                if !self.complete_pending_resume_if_ready()
+                    && !self.risk_gate.account_reconcile_blocking()
                     && let Some(mgr) = self.smart_order_manager()
                 {
                     let _ = mgr.complete_deferred_startup_recovery(self);

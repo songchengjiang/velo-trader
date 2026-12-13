@@ -1802,3 +1802,160 @@ fn r5_newer_halt_during_or_after_resume_keeps_parent_paused_with_zero_new_slices
         ws_task.abort();
     });
 }
+
+#[test]
+fn r6_deferred_resume_waits_for_twap_reconciliation_and_respects_newer_halt() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r6-deferred-resume-twap-reconcile.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r6-twap-reconcile");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected smart-order parent");
+        };
+        let parent_id = parent.parent_id;
+        let current_parent = || {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|item| item.parent_id == parent_id)
+                .unwrap()
+        };
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let stored_status = || -> String {
+            raw.query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [&parent_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+        let first_oid = state.open_orders.lock().unwrap()[0].oid;
+        let halt = parse_command("halt").unwrap();
+        let resume = parse_command("resume").unwrap();
+
+        ctx.execute_manual_command(&halt, None).await.unwrap();
+        state.inject_cancel_by_oid(first_oid, 1_700_000_090_000);
+        wait_for(|| current_parent().active_child_id.is_none()).await;
+        wait_for(|| stored_status() == "paused").await;
+        assert_eq!(current_parent().status, "paused");
+
+        // Part A: Arm winning deferred `resume` while `old_halt` is unwinding, then require
+        // native TWAP reconciliation under `max_market_exposure`. Draining `old_halt` MUST NOT
+        // consume `pending_resume` or fail the parent; clearing TWAP reconciliation MUST resume
+        // the parent cleanly to `active` and submit exactly 1 new child slice.
+        mgr.set_test_clock_ms(Some(105_000));
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut old_halt_a = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut old_halt_a).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        let oid_before_a = state.next_oid.load(Ordering::SeqCst);
+        ctx.execute_manual_command(&resume, None).await.unwrap();
+        assert!(ctx.risk_gate.has_pending_resume());
+
+        ctx.risk_gate.set_twap_reconcile_required(true);
+        old_halt_a.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(ctx.risk_gate.account_reconcile_blocking());
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert!(ctx.risk_gate.has_pending_resume());
+        let while_blocked = current_parent();
+        assert_eq!(while_blocked.status, "paused");
+        assert_eq!(while_blocked.last_error, None);
+        assert_eq!(stored_status(), "paused");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_before_a);
+
+        // Clear TWAP reconciliation requirement -> opening gate opens, deferred resume fires once,
+        // parent resumes cleanly to `active`, and mock venue receives exactly 1 new child slice.
+        ctx.risk_gate.set_twap_reconcile_required(false);
+        mgr.set_test_clock_ms(Some(106_000));
+        assert!(ctx.opening_gate.as_ref().unwrap().state().ready);
+        wait_for(|| state.next_oid.load(Ordering::SeqCst) > oid_before_a).await;
+        wait_for(|| stored_status() == "active").await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(!ctx.risk_gate.has_pending_resume());
+        assert_eq!(current_parent().status, "active");
+        assert_eq!(stored_status(), "active");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst) - oid_before_a, 1);
+
+        // Part B: If a newer `halt` arrives BEFORE TWAP reconciliation clears, clearing TWAP
+        // reconciliation MUST NOT resume the parent (0 new slices, remains `paused`).
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+        let second_oid = state.open_orders.lock().unwrap()[0].oid;
+        ctx.execute_manual_command(&halt, None).await.unwrap();
+        state.inject_cancel_by_oid(second_oid, 1_700_000_091_000);
+        wait_for(|| current_parent().active_child_id.is_none()).await;
+        wait_for(|| stored_status() == "paused").await;
+        assert_eq!(current_parent().status, "paused");
+
+        mgr.set_test_clock_ms(Some(108_000));
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut old_halt_b = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut old_halt_b).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        let oid_before_b = state.next_oid.load(Ordering::SeqCst);
+        ctx.execute_manual_command(&resume, None).await.unwrap();
+        assert!(ctx.risk_gate.has_pending_resume());
+
+        ctx.risk_gate.set_twap_reconcile_required(true);
+        old_halt_b.await.unwrap();
+        assert!(ctx.risk_gate.has_pending_resume());
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(current_parent().status, "paused");
+
+        // Newer `halt` arrives before TWAP reconciliation clears -> invalidates `pending_resume`.
+        ctx.execute_manual_command(&halt, None).await.unwrap();
+        assert!(!ctx.risk_gate.has_pending_resume());
+        assert!(ctx.risk_gate.settings().paused);
+
+        ctx.risk_gate.set_twap_reconcile_required(false);
+        mgr.set_test_clock_ms(Some(109_000));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(!ctx.risk_gate.has_pending_resume());
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(current_parent().status, "paused");
+        assert_eq!(stored_status(), "paused");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_before_b);
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}

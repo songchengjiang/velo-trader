@@ -2233,6 +2233,71 @@ impl SmartOrderManager {
         self.state_notify.notify_waiters();
     }
 
+    /// Synchronizes an operator's winning `resume` onto parents still parked in
+    /// `awaiting_startup_reconcile` (`Paused -> Active`) WITHOUT touching or stepping any live
+    /// (non-parked) parent, allocating risk, or dispatching venue orders.
+    pub(crate) fn on_resume_parked_only(&self) {
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let mut terminal_insts = Vec::new();
+        {
+            let mut st = self.state.borrow_mut();
+            let ManagerState {
+                parents,
+                awaiting_startup_reconcile,
+                fenced_instances,
+                last_persist_errors,
+                next_persist_retry_at,
+                last_deferred_recovery_error,
+                next_deferred_recovery_retry_at,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
+                if !awaiting_startup_reconcile.contains(&parent.parent_id) {
+                    continue;
+                }
+                if let Some(owner_sid) = parent.owner_strategy_id.as_deref()
+                    && (fenced_instances.contains(&(
+                        owner_sid.to_owned(),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    )) || !ctx.is_strategy_instance_active_unfrozen(
+                        StrategyId::from(owner_sid),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    ))
+                {
+                    continue;
+                }
+                if parent.resume(now_ms) {
+                    self.finalize_parent_after_transition(
+                        &ctx,
+                        parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                    if parent.status.is_terminal() {
+                        remove_awaiting_startup_reconcile_fields(
+                            awaiting_startup_reconcile,
+                            last_deferred_recovery_error,
+                            next_deferred_recovery_retry_at,
+                            &parent.parent_id,
+                        );
+                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                            terminal_insts.push(inst_id);
+                        }
+                    }
+                }
+            }
+        }
+        for inst_id in terminal_insts {
+            self.maybe_unpin_unused_quotes(inst_id);
+        }
+        self.state_notify.notify_waiters();
+    }
+
     pub(crate) fn wake_driver_for_pending_resume(&self) {
         self.wake_driver.notify_one();
     }
