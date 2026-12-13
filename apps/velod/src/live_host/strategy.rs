@@ -183,32 +183,79 @@ impl LiveNodeContext {
                 price,
                 remaining_quantity,
             } => {
-                let total_qty = remaining_quantity
-                    .map(|remaining| {
-                        let cache = self.cache.borrow();
-                        let order = cache.order(&client_order_id).ok_or_else(|| {
+                let (existing_order, total_qty) = {
+                    let cache = self.cache.borrow();
+                    let order = cache
+                        .order(&client_order_id)
+                        .map(|o| (*o).clone())
+                        .ok_or_else(|| {
                             CommandError::new(
                                 "order_not_found",
                                 format!("Order {client_order_id} not found"),
                             )
                         })?;
-                        amendment_total_quantity(&order, remaining)
-                    })
-                    .transpose()?;
+                    let total = remaining_quantity
+                        .map(|remaining| amendment_total_quantity(&order, remaining))
+                        .transpose()?;
+                    (order, total)
+                };
+                let effective_price = price
+                    .or_else(|| existing_order.price())
+                    .or_else(|| existing_order.trigger_price())
+                    .map_or(rust_decimal::Decimal::ZERO, |p| p.as_decimal());
+                let effective_leaves = remaining_quantity.map_or_else(
+                    || existing_order.leaves_qty().as_decimal(),
+                    |q| q.as_decimal(),
+                );
+                let amend_quote = self.query_quote(instrument).await.ok();
+                {
+                    let book = self.order_book_freshness(instrument.id(), amend_quote);
+                    let cache = self.cache.borrow();
+                    self.risk_gate.reserve_amend_overlap(
+                        &cache,
+                        client_order_id,
+                        instrument.id(),
+                        existing_order.order_side(),
+                        effective_leaves,
+                        effective_price,
+                        existing_order.is_reduce_only(),
+                        Some(&book),
+                    )?;
+                }
                 let rx = {
-                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
-                        &strategy_id.inner(),
-                    )
-                    .ok_or_else(|| {
-                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
-                    })?;
-                    bridge
-                        .modify_strategy_order(client_order_id, total_qty, price, None, None)
-                        .map_err(|e| CommandError::new("modify_failed", e.to_string()))?
+                    let mut bridge = match try_get_actor_unchecked::<
+                        crate::bridge::VeloStrategyBridge,
+                    >(&strategy_id.inner())
+                    {
+                        Some(b) => b,
+                        None => {
+                            self.risk_gate.release_amend_overlap(&client_order_id);
+                            return Err(CommandError::new(
+                                "strategy_not_found",
+                                "Strategy bridge is not active",
+                            ));
+                        }
+                    };
+                    match bridge.modify_strategy_order(
+                        client_order_id,
+                        total_qty,
+                        price,
+                        None,
+                        None,
+                    ) {
+                        Ok(rx) => rx,
+                        Err(e) => {
+                            self.risk_gate.release_amend_overlap(&client_order_id);
+                            return Err(CommandError::new("modify_failed", e.to_string()));
+                        }
+                    }
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
-                    Ok(Ok(ManualActionAck::Confirmed)) => {}
+                    Ok(Ok(ManualActionAck::Confirmed)) => {
+                        self.risk_gate.release_amend_overlap(&client_order_id);
+                    }
                     Ok(Ok(ManualActionAck::Rejected(reason))) => {
+                        self.risk_gate.release_amend_overlap(&client_order_id);
                         return Err(CommandError::new("modify_rejected", reason));
                     }
                     _ => {
@@ -273,22 +320,44 @@ impl LiveNodeContext {
                     params,
                     risk,
                 } => {
-                    self.admit_with_twap_reconcile(instrument, &risk, 1).await?;
+                    self.admit_with_price_guard_and_reconcile(
+                        instrument,
+                        std::slice::from_ref(&order),
+                        params.as_ref(),
+                        quote,
+                        &risk,
+                        1,
+                    )
+                    .await?;
                     let pos_id = order.is_reduce_only().then_some(open_pos_id).flatten();
                     let rx = {
-                        let mut bridge =
-                            try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
-                                &strategy_id.inner(),
-                            )
-                            .ok_or_else(|| {
-                                CommandError::new(
+                        let mut bridge = match try_get_actor_unchecked::<
+                            crate::bridge::VeloStrategyBridge,
+                        >(&strategy_id.inner())
+                        {
+                            Some(b) => b,
+                            None => {
+                                for r in &risk {
+                                    self.risk_gate.release(&r.client_order_id);
+                                }
+                                return Err(CommandError::new(
                                     "strategy_not_found",
                                     "Strategy bridge is not active",
-                                )
-                            })?;
-                        bridge
-                            .submit_strategy_order(order, pos_id, None, params)
-                            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+                                ));
+                            }
+                        };
+                        match bridge.submit_strategy_order(order, pos_id, None, params) {
+                            Ok(rx) => rx,
+                            Err(e) => {
+                                for r in &risk {
+                                    self.risk_gate.release(&r.client_order_id);
+                                }
+                                return Err(CommandError::new(
+                                    "order_submit_failed",
+                                    e.to_string(),
+                                ));
+                            }
+                        }
                     };
                     let ack = timeout(ORDER_ACK_TIMEOUT, rx)
                         .await
@@ -325,27 +394,48 @@ impl LiveNodeContext {
                     params,
                     risk,
                 } => {
-                    self.admit_with_twap_reconcile(instrument, &risk, orders.len())
-                        .await?;
+                    self.admit_with_price_guard_and_reconcile(
+                        instrument,
+                        &orders,
+                        params.as_ref(),
+                        quote,
+                        &risk,
+                        orders.len(),
+                    )
+                    .await?;
                     let pos_id = if orders.iter().all(Order::is_reduce_only) {
                         open_pos_id
                     } else {
                         None
                     };
                     let receivers = {
-                        let mut bridge =
-                            try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
-                                &strategy_id.inner(),
-                            )
-                            .ok_or_else(|| {
-                                CommandError::new(
+                        let mut bridge = match try_get_actor_unchecked::<
+                            crate::bridge::VeloStrategyBridge,
+                        >(&strategy_id.inner())
+                        {
+                            Some(b) => b,
+                            None => {
+                                for r in &risk {
+                                    self.risk_gate.release(&r.client_order_id);
+                                }
+                                return Err(CommandError::new(
                                     "strategy_not_found",
                                     "Strategy bridge is not active",
-                                )
-                            })?;
-                        bridge
-                            .submit_strategy_order_list(orders, pos_id, None, params)
-                            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+                                ));
+                            }
+                        };
+                        match bridge.submit_strategy_order_list(orders, pos_id, None, params) {
+                            Ok(rxs) => rxs,
+                            Err(e) => {
+                                for r in &risk {
+                                    self.risk_gate.release(&r.client_order_id);
+                                }
+                                return Err(CommandError::new(
+                                    "order_submit_failed",
+                                    e.to_string(),
+                                ));
+                            }
+                        }
                     };
                     let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
                     let acks = join_all(
@@ -460,8 +550,15 @@ impl LiveNodeContext {
             ));
         };
 
-        self.admit_with_twap_reconcile(instrument, &risk, orders.len())
-            .await?;
+        self.admit_with_price_guard_and_reconcile(
+            instrument,
+            &orders,
+            params.as_ref(),
+            quote,
+            &risk,
+            orders.len(),
+        )
+        .await?;
 
         let pos_id = if orders.iter().all(Order::is_reduce_only) {
             open_pos_id
@@ -470,14 +567,29 @@ impl LiveNodeContext {
         };
 
         let receivers = {
-            let mut bridge =
-                try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(&strategy_id.inner())
-                    .ok_or_else(|| {
-                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
-                    })?;
-            bridge
-                .submit_strategy_order_list(orders, pos_id, None, params)
-                .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?
+            let mut bridge = match try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                &strategy_id.inner(),
+            ) {
+                Some(b) => b,
+                None => {
+                    for r in &risk {
+                        self.risk_gate.release(&r.client_order_id);
+                    }
+                    return Err(CommandError::new(
+                        "strategy_not_found",
+                        "Strategy bridge is not active",
+                    ));
+                }
+            };
+            match bridge.submit_strategy_order_list(orders, pos_id, None, params) {
+                Ok(rxs) => rxs,
+                Err(e) => {
+                    for r in &risk {
+                        self.risk_gate.release(&r.client_order_id);
+                    }
+                    return Err(CommandError::new("order_submit_failed", e.to_string()));
+                }
+            }
         };
 
         let deadline = Instant::now() + ORDER_ACK_TIMEOUT;

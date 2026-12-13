@@ -16,5 +16,6 @@ pub mod smart_order_planner;
 pub mod strategy_staging;
 
 pub use risk_store::{
-    AccountRiskSettings, NukeStartupStatus, OrderIntentStore, OrderListStageToken, RiskStateStore,
+    AccountRiskSettings, NukeStartupStatus, OrderIntentStore, OrderListStageToken, RiskLimitUpdate,
+    RiskStateStore,
 };

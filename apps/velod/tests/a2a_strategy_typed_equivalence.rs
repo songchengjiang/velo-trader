@@ -802,8 +802,8 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
                 StrategyBatchOrder::Stop {
                     side: OrderSide::Buy,
                     amount: "0.010009".into(),
-                    trigger: "52500.4321".into(),
-                    limit_price: Some("52600.9876".into()),
+                    trigger: "51500.4321".into(),
+                    limit_price: Some("51600.9876".into()),
                     reduce_only: false,
                 },
             ],
@@ -889,6 +889,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     preopened_intent_db: None,
                     max_order_notional,
                     max_market_exposure,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: None,
@@ -1519,7 +1522,7 @@ export default VeloStrategy({
     void ctx.trade.batch({
       orders: [
         { kind: "limit", side: "BUY", amount: "0.011119", price: "48500.5678", tif: "gtc" },
-        { kind: "stop", side: "BUY", amount: "0.010009", trigger: "52500.4321", limit_price: "52600.9876" },
+        { kind: "stop", side: "BUY", amount: "0.010009", trigger: "51500.4321", limit_price: "51600.9876" },
       ],
     }).then((res) => {
       const batch = res.exchange?.data;
@@ -1625,7 +1628,7 @@ export default VeloStrategy({
     assert!(log_strings.contains(&"ok:limit_alo"), "{log_strings:?}");
     assert!(
         log_strings
-            .contains(&"ok:batch:LIMIT:0.01111:48500.6:none|STOP_LIMIT:0.01000:52601.0:52500.4"),
+            .contains(&"ok:batch:LIMIT:0.01111:48500.6:none|STOP_LIMIT:0.01000:51601.0:51500.4"),
         "{log_strings:?}"
     );
     assert!(

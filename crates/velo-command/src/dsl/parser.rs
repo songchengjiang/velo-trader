@@ -409,6 +409,9 @@ impl<'a> Parser<'a> {
     fn connect(&mut self) -> Result<Action, DslError> {
         let mut max_order_notional: Option<Decimal> = None;
         let mut max_market_exposure: Option<Decimal> = None;
+        let mut max_account_exposure: Option<Decimal> = None;
+        let mut max_adverse_price_bps: Option<u32> = None;
+        let mut max_spread_bps: Option<u32> = None;
         let mut clear_risk_limits = false;
         let mut clear_offset: Option<usize> = None;
         let mut ws_action_inflight: Option<u16> = None;
@@ -442,7 +445,7 @@ impl<'a> Parser<'a> {
                     return Err(DslError::new(
                         "conflicting_options",
                         opt_start,
-                        "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                        "clear-risk-limits cannot be combined with max-notional, max-exposure, or max-account-exposure",
                     ));
                 }
                 max_order_notional = Some(amount);
@@ -471,10 +474,81 @@ impl<'a> Parser<'a> {
                     return Err(DslError::new(
                         "conflicting_options",
                         opt_start,
-                        "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                        "clear-risk-limits cannot be combined with max-notional, max-exposure, or max-account-exposure",
                     ));
                 }
                 max_market_exposure = Some(amount);
+            } else if token.is("max-account-exposure") {
+                if max_account_exposure.is_some() {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'max-account-exposure'",
+                    ));
+                }
+                let opt_start = token.start;
+                self.advance();
+                let val_tok = self.next("a positive decimal amount for max-account-exposure")?;
+                let amount = matches!(val_tok.kind, Kind::Number(Unit::Scalar | Unit::QuoteAmount))
+                    .then(|| crate::protocol::parse_risk_decimal(val_tok.text))
+                    .flatten()
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            val_tok.start,
+                            "Expected a positive decimal amount for max-account-exposure",
+                        )
+                    })?;
+                if clear_risk_limits {
+                    return Err(DslError::new(
+                        "conflicting_options",
+                        opt_start,
+                        "clear-risk-limits cannot be combined with max-notional, max-exposure, or max-account-exposure",
+                    ));
+                }
+                max_account_exposure = Some(amount);
+            } else if token.is("max-adverse-bps") {
+                if max_adverse_price_bps.is_some() {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'max-adverse-bps'",
+                    ));
+                }
+                self.advance();
+                let val_tok = self.next("a positive integer in 1..=9999 for max-adverse-bps")?;
+                let bps = (val_tok.kind == Kind::Number(Unit::Scalar))
+                    .then(|| crate::protocol::parse_adverse_price_bps(val_tok.text).ok())
+                    .flatten()
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            val_tok.start,
+                            "Expected a positive integer in 1..=9999 for max-adverse-bps",
+                        )
+                    })?;
+                max_adverse_price_bps = Some(bps);
+            } else if token.is("max-spread-bps") {
+                if max_spread_bps.is_some() {
+                    return Err(DslError::new(
+                        "duplicate_option",
+                        token.start,
+                        "Duplicate option 'max-spread-bps'",
+                    ));
+                }
+                self.advance();
+                let val_tok = self.next("a positive integer in 1..=10000 for max-spread-bps")?;
+                let bps = (val_tok.kind == Kind::Number(Unit::Scalar))
+                    .then(|| crate::protocol::parse_spread_bps(val_tok.text).ok())
+                    .flatten()
+                    .ok_or_else(|| {
+                        DslError::new(
+                            "invalid_argument",
+                            val_tok.start,
+                            "Expected a positive integer in 1..=10000 for max-spread-bps",
+                        )
+                    })?;
+                max_spread_bps = Some(bps);
             } else if token.is("clear-risk-limits") {
                 if clear_risk_limits {
                     return Err(DslError::new(
@@ -483,11 +557,14 @@ impl<'a> Parser<'a> {
                         "Duplicate option 'clear-risk-limits'",
                     ));
                 }
-                if max_order_notional.is_some() || max_market_exposure.is_some() {
+                if max_order_notional.is_some()
+                    || max_market_exposure.is_some()
+                    || max_account_exposure.is_some()
+                {
                     return Err(DslError::new(
                         "conflicting_options",
                         token.start,
-                        "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                        "clear-risk-limits cannot be combined with max-notional, max-exposure, or max-account-exposure",
                     ));
                 }
                 clear_offset = Some(token.start);
@@ -519,17 +596,24 @@ impl<'a> Parser<'a> {
                 return Err(unexpected(token));
             }
         }
-        if clear_risk_limits && (max_order_notional.is_some() || max_market_exposure.is_some()) {
+        if clear_risk_limits
+            && (max_order_notional.is_some()
+                || max_market_exposure.is_some()
+                || max_account_exposure.is_some())
+        {
             return Err(DslError::new(
                 "conflicting_options",
                 clear_offset.unwrap_or(0),
-                "clear-risk-limits cannot be combined with max-notional or max-exposure",
+                "clear-risk-limits cannot be combined with max-notional, max-exposure, or max-account-exposure",
             ));
         }
 
         Ok(Action::Connect {
             max_order_notional,
             max_market_exposure,
+            max_account_exposure,
+            max_adverse_price_bps,
+            max_spread_bps,
             clear_risk_limits,
             ws_action_inflight,
         })

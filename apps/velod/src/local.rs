@@ -101,6 +101,9 @@ pub struct LiveConnectionPresets {
     pub ws_action_inflight: usize,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     pub max_order_submit_rate: String,
     pub max_order_modify_rate: String,
@@ -116,6 +119,9 @@ pub struct LiveHostBuildRequest {
     pub ws_action_inflight: usize,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     pub defer_risk_limit_commit: bool,
     pub max_order_submit_rate: String,
@@ -131,6 +137,9 @@ pub struct LiveHostBuildRequest {
 pub struct ConnectOverrides {
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     pub ws_action_inflight: Option<u16>,
 }
@@ -213,6 +222,9 @@ impl LiveHotSwapController {
             ws_action_inflight: self.presets.ws_action_inflight,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             defer_risk_limit_commit: false,
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
@@ -346,13 +358,23 @@ impl LiveHotSwapController {
                     .unwrap_or(self.presets.ws_action_inflight);
                 let conflict = (overrides.clear_risk_limits
                     && (active_settings.max_order_notional.is_some()
-                        || active_settings.max_market_exposure.is_some()))
+                        || active_settings.max_market_exposure.is_some()
+                        || active_settings.max_account_exposure.is_some()))
                     || overrides
                         .max_order_notional
                         .is_some_and(|v| active_settings.max_order_notional != Some(v))
                     || overrides
                         .max_market_exposure
                         .is_some_and(|v| active_settings.max_market_exposure != Some(v))
+                    || overrides
+                        .max_account_exposure
+                        .is_some_and(|v| active_settings.max_account_exposure != Some(v))
+                    || overrides
+                        .max_adverse_price_bps
+                        .is_some_and(|v| active_settings.effective_max_adverse_price_bps() != v)
+                    || overrides
+                        .max_spread_bps
+                        .is_some_and(|v| active_settings.effective_max_spread_bps() != v)
                     || overrides
                         .ws_action_inflight
                         .is_some_and(|v| active_ws != usize::from(v));
@@ -369,6 +391,9 @@ impl LiveHotSwapController {
                     account_id: Some(slot.ctx.account_id.to_string()),
                     max_order_notional: active_settings.max_order_notional,
                     max_market_exposure: active_settings.max_market_exposure,
+                    max_account_exposure: active_settings.max_account_exposure,
+                    max_adverse_price_bps: Some(active_settings.effective_max_adverse_price_bps()),
+                    max_spread_bps: Some(active_settings.effective_max_spread_bps()),
                     ws_action_inflight: Some(active_ws),
                     db: slot.ctx.db_health(),
                 });
@@ -425,20 +450,29 @@ impl LiveHotSwapController {
         if let Some(db) = &preopened_intent_db {
             let code = self.execution_init_error_code();
             db.load_risk_settings().map_err(|err| {
+                let err_code = err
+                    .downcast_ref::<velod::IntentDbError>()
+                    .map_or(code, |e| e.code());
                 CommandError::new(
-                    code,
+                    err_code,
                     format!("failed to read persisted risk settings: {err}"),
                 )
             })?;
             db.load_latest_nuke_task().map_err(|err| {
+                let err_code = err
+                    .downcast_ref::<velod::IntentDbError>()
+                    .map_or(code, |e| e.code());
                 CommandError::new(
-                    code,
+                    err_code,
                     format!("failed to read persisted emergency stop state: {err}"),
                 )
             })?;
             db.load_active_smart_order_parents().map_err(|err| {
+                let err_code = err
+                    .downcast_ref::<velod::IntentDbError>()
+                    .map_or(code, |e| e.code());
                 CommandError::new(
-                    code,
+                    err_code,
                     format!("failed to read persisted smart orders: {err}"),
                 )
             })?;
@@ -450,42 +484,58 @@ impl LiveHotSwapController {
             .map(usize::from)
             .unwrap_or(self.presets.ws_action_inflight);
         let presets_pending = !self.risk_presets_consumed.load(Ordering::Acquire);
-        let (effective_clear, effective_notional, effective_exposure) = if overrides
-            .clear_risk_limits
-        {
-            (true, None, None)
-        } else if overrides.max_order_notional.is_some() || overrides.max_market_exposure.is_some()
-        {
-            if presets_pending {
-                (
-                    false,
-                    overrides
-                        .max_order_notional
-                        .or(self.presets.max_order_notional),
-                    overrides
-                        .max_market_exposure
-                        .or(self.presets.max_market_exposure),
-                )
+        let (effective_clear, effective_notional, effective_exposure, effective_account_exposure) =
+            if overrides.clear_risk_limits {
+                (true, None, None, None)
+            } else if overrides.max_order_notional.is_some()
+                || overrides.max_market_exposure.is_some()
+                || overrides.max_account_exposure.is_some()
+            {
+                if presets_pending {
+                    (
+                        false,
+                        overrides
+                            .max_order_notional
+                            .or(self.presets.max_order_notional),
+                        overrides
+                            .max_market_exposure
+                            .or(self.presets.max_market_exposure),
+                        overrides
+                            .max_account_exposure
+                            .or(self.presets.max_account_exposure),
+                    )
+                } else {
+                    (
+                        false,
+                        overrides.max_order_notional,
+                        overrides.max_market_exposure,
+                        overrides.max_account_exposure,
+                    )
+                }
+            } else if presets_pending {
+                if self.presets.clear_risk_limits {
+                    (true, None, None, None)
+                } else {
+                    (
+                        false,
+                        self.presets.max_order_notional,
+                        self.presets.max_market_exposure,
+                        self.presets.max_account_exposure,
+                    )
+                }
             } else {
-                (
-                    false,
-                    overrides.max_order_notional,
-                    overrides.max_market_exposure,
-                )
-            }
-        } else if presets_pending {
-            if self.presets.clear_risk_limits {
-                (true, None, None)
-            } else {
-                (
-                    false,
-                    self.presets.max_order_notional,
-                    self.presets.max_market_exposure,
-                )
-            }
+                (false, None, None, None)
+            };
+        let effective_adverse_bps = overrides.max_adverse_price_bps.or(if presets_pending {
+            self.presets.max_adverse_price_bps
         } else {
-            (false, None, None)
-        };
+            None
+        });
+        let effective_spread_bps = overrides.max_spread_bps.or(if presets_pending {
+            self.presets.max_spread_bps
+        } else {
+            None
+        });
 
         // 5. Drain all other in-flight DSL commands (control requests stay unblocked).
         let _drain_permits = tokio::select! {
@@ -527,6 +577,9 @@ impl LiveHotSwapController {
             ws_action_inflight: effective_ws,
             max_order_notional: effective_notional,
             max_market_exposure: effective_exposure,
+            max_account_exposure: effective_account_exposure,
+            max_adverse_price_bps: effective_adverse_bps,
+            max_spread_bps: effective_spread_bps,
             clear_risk_limits: effective_clear,
             defer_risk_limit_commit: true,
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
@@ -563,6 +616,9 @@ impl LiveHotSwapController {
                     info.ws_action_inflight = Some(effective_ws);
                     info.max_order_notional = settings.max_order_notional;
                     info.max_market_exposure = settings.max_market_exposure;
+                    info.max_account_exposure = settings.max_account_exposure;
+                    info.max_adverse_price_bps = Some(settings.effective_max_adverse_price_bps());
+                    info.max_spread_bps = Some(settings.effective_max_spread_bps());
                     info.db_health = db.clone();
                 }
                 let event = match self.environment {
@@ -578,6 +634,9 @@ impl LiveHotSwapController {
                     account_id: Some(account_id),
                     max_order_notional: settings.max_order_notional,
                     max_market_exposure: settings.max_market_exposure,
+                    max_account_exposure: settings.max_account_exposure,
+                    max_adverse_price_bps: Some(settings.effective_max_adverse_price_bps()),
+                    max_spread_bps: Some(settings.effective_max_spread_bps()),
                     ws_action_inflight: Some(effective_ws),
                     db,
                 })
@@ -622,6 +681,21 @@ impl LiveHotSwapController {
                             };
                             info.max_market_exposure = if presets_pending {
                                 self.presets.max_market_exposure
+                            } else {
+                                None
+                            };
+                            info.max_account_exposure = if presets_pending {
+                                self.presets.max_account_exposure
+                            } else {
+                                None
+                            };
+                            info.max_adverse_price_bps = if presets_pending {
+                                self.presets.max_adverse_price_bps
+                            } else {
+                                None
+                            };
+                            info.max_spread_bps = if presets_pending {
+                                self.presets.max_spread_bps
                             } else {
                                 None
                             };
@@ -678,6 +752,9 @@ impl LiveHotSwapController {
                         account_id: None,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         ws_action_inflight: None,
                         db: None,
                     });
@@ -798,6 +875,21 @@ impl LiveHotSwapController {
                     } else {
                         None
                     };
+                    info.max_account_exposure = if presets_pending {
+                        self.presets.max_account_exposure
+                    } else {
+                        None
+                    };
+                    info.max_adverse_price_bps = if presets_pending {
+                        self.presets.max_adverse_price_bps
+                    } else {
+                        None
+                    };
+                    info.max_spread_bps = if presets_pending {
+                        self.presets.max_spread_bps
+                    } else {
+                        None
+                    };
                     info.db_health = None;
                 }
                 reports.send(Report::Event(
@@ -810,6 +902,9 @@ impl LiveHotSwapController {
                     account_id: None,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     ws_action_inflight: None,
                     db: None,
                 })
@@ -1173,6 +1268,9 @@ fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> 
             let settings = slot.ctx.risk_gate.settings();
             info.max_order_notional = settings.max_order_notional;
             info.max_market_exposure = settings.max_market_exposure;
+            info.max_account_exposure = settings.max_account_exposure;
+            info.max_adverse_price_bps = Some(settings.effective_max_adverse_price_bps());
+            info.max_spread_bps = Some(settings.effective_max_spread_bps());
             info.db_health = slot.ctx.db_health();
         }
         if live_venue_exec {
@@ -1689,6 +1787,9 @@ async fn dispatch_request(
         Action::Connect {
             max_order_notional,
             max_market_exposure,
+            max_account_exposure,
+            max_adverse_price_bps,
+            max_spread_bps,
             clear_risk_limits,
             ws_action_inflight,
         } => {
@@ -1714,6 +1815,9 @@ async fn dispatch_request(
                             ConnectOverrides {
                                 max_order_notional: *max_order_notional,
                                 max_market_exposure: *max_market_exposure,
+                                max_account_exposure: *max_account_exposure,
+                                max_adverse_price_bps: *max_adverse_price_bps,
+                                max_spread_bps: *max_spread_bps,
                                 clear_risk_limits: *clear_risk_limits,
                                 ws_action_inflight: *ws_action_inflight,
                             },

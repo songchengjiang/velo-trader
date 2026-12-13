@@ -1,21 +1,58 @@
 use std::sync::{atomic::Ordering, mpsc};
 
-use nautilus_model::identifiers::AccountId;
+use nautilus_model::{enums::OrderSide, identifiers::AccountId};
 use rusqlite::{Connection, params};
-use smart_orders::SmartOrderParent;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use smart_orders::{SmartOrderAlgoState, SmartOrderKind, SmartOrderParent, SmartOrderStatus};
 use velo_command::protocol::CommandError;
 
 use super::{VeloIntentDatabase, writer::DbCommand};
 
-/// Maps a [`SmartOrderParent`] to its SQLite [`PersistedSmartOrderParent`] row.
+/// Internal algorithm state stored in `smart_order_parents.state_json`.
+///
+/// Ownership metadata (`owner_strategy_id`, `owner_epoch`, `run_epoch`) and top-level parent
+/// columns live strictly in first-class SQLite columns and are committed atomically in the same
+/// transaction; `state_json` holds ONLY internal algorithm execution state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedSmartOrderAlgoPayload {
+    size_increment: Decimal,
+    price_increment: Decimal,
+    slice_index: u32,
+    active_child_id: Option<String>,
+    active_child_qty: Decimal,
+    active_child_price: Option<Decimal>,
+    active_child_filled_qty: Decimal,
+    awaiting_cancel_confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancel_target_status: Option<SmartOrderStatus>,
+    algo: SmartOrderAlgoState,
+    last_error: Option<String>,
+}
+
+/// Maps a [`SmartOrderParent`] to its SQLite [`PersistedSmartOrderParent`] row, storing ownership
+/// fields in first-class columns and ONLY internal algorithm state in `state_json`.
 ///
 /// # Errors
 ///
-/// Returns an error if serializing `parent` into JSON fails.
+/// Returns an error if serializing the internal algorithm state payload into JSON fails.
 pub fn parent_to_persisted(
     parent: &SmartOrderParent,
 ) -> Result<PersistedSmartOrderParent, CommandError> {
-    let state_json = serde_json::to_string(parent)
+    let payload = PersistedSmartOrderAlgoPayload {
+        size_increment: parent.size_increment,
+        price_increment: parent.price_increment,
+        slice_index: parent.slice_index,
+        active_child_id: parent.active_child_id.clone(),
+        active_child_qty: parent.active_child_qty,
+        active_child_price: parent.active_child_price,
+        active_child_filled_qty: parent.active_child_filled_qty,
+        awaiting_cancel_confirm: parent.awaiting_cancel_confirm,
+        cancel_target_status: parent.cancel_target_status,
+        algo: parent.algo.clone(),
+        last_error: parent.last_error.clone(),
+    };
+    let state_json = serde_json::to_string(&payload)
         .map_err(|e| CommandError::new("algo_persist_failed", e.to_string()))?;
     Ok(PersistedSmartOrderParent {
         parent_id: parent.parent_id.clone(),
@@ -30,12 +67,136 @@ pub fn parent_to_persisted(
         remaining_qty: parent.remaining_qty.to_string(),
         price_bound: parent.price_bound.map(|p| p.to_string()),
         deadline_ms: parent.deadline_ms,
+        owner_strategy_id: parent.owner_strategy_id.clone(),
         owner_epoch: parent.owner_epoch,
         run_epoch: parent.run_epoch,
         seed: parent.seed,
         state_json,
         created_at_ms: parent.created_at_ms,
         updated_at_ms: parent.updated_at_ms,
+    })
+}
+
+fn parse_kind(raw: &str) -> Result<SmartOrderKind, CommandError> {
+    SmartOrderKind::parse(raw).ok_or_else(|| {
+        CommandError::new(
+            "algo_recovery_failed",
+            format!("invalid smart_order_parents.kind {raw:?}"),
+        )
+    })
+}
+
+fn parse_status(raw: &str) -> Result<SmartOrderStatus, CommandError> {
+    SmartOrderStatus::parse(raw).ok_or_else(|| {
+        CommandError::new(
+            "algo_recovery_failed",
+            format!("invalid smart_order_parents.status {raw:?}"),
+        )
+    })
+}
+
+fn parse_side(raw: &str) -> Result<OrderSide, CommandError> {
+    match raw.to_ascii_uppercase().as_str() {
+        "BUY" => Ok(OrderSide::Buy),
+        "SELL" => Ok(OrderSide::Sell),
+        _ => Err(CommandError::new(
+            "algo_recovery_failed",
+            format!("invalid smart_order_parents.side {raw:?}"),
+        )),
+    }
+}
+
+/// Reconstructs a [`SmartOrderParent`] strictly from first-class SQLite columns and the internal
+/// algorithm state stored in `row.state_json`.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] if any persisted column or `state_json` is invalid.
+pub fn persisted_to_parent(
+    row: &PersistedSmartOrderParent,
+) -> Result<SmartOrderParent, CommandError> {
+    let payload: PersistedSmartOrderAlgoPayload =
+        serde_json::from_str(&row.state_json).map_err(|e| {
+            CommandError::new(
+                "algo_recovery_failed",
+                format!(
+                    "failed to decode internal algorithm state_json for smart order {}: {e}",
+                    row.parent_id
+                ),
+            )
+        })?;
+    let total_qty = Decimal::from_str_exact(&row.total_qty).map_err(|e| {
+        CommandError::new(
+            "algo_recovery_failed",
+            format!(
+                "invalid smart_order_parents.total_qty for {}: {e}",
+                row.parent_id
+            ),
+        )
+    })?;
+    let filled_qty = Decimal::from_str_exact(&row.filled_qty).map_err(|e| {
+        CommandError::new(
+            "algo_recovery_failed",
+            format!(
+                "invalid smart_order_parents.filled_qty for {}: {e}",
+                row.parent_id
+            ),
+        )
+    })?;
+    let remaining_qty = Decimal::from_str_exact(&row.remaining_qty).map_err(|e| {
+        CommandError::new(
+            "algo_recovery_failed",
+            format!(
+                "invalid smart_order_parents.remaining_qty for {}: {e}",
+                row.parent_id
+            ),
+        )
+    })?;
+    let price_bound = row
+        .price_bound
+        .as_deref()
+        .map(Decimal::from_str_exact)
+        .transpose()
+        .map_err(|e| {
+            CommandError::new(
+                "algo_recovery_failed",
+                format!(
+                    "invalid smart_order_parents.price_bound for {}: {e}",
+                    row.parent_id
+                ),
+            )
+        })?;
+
+    Ok(SmartOrderParent {
+        parent_id: row.parent_id.clone(),
+        kind: parse_kind(&row.kind)?,
+        account_id: row.account_id.clone(),
+        instrument_id: row.instrument_id.clone(),
+        side: parse_side(&row.side)?,
+        reduce_only: row.reduce_only,
+        total_qty,
+        filled_qty,
+        remaining_qty,
+        size_increment: payload.size_increment,
+        price_increment: payload.price_increment,
+        slice_index: payload.slice_index,
+        deadline_ms: row.deadline_ms,
+        price_bound,
+        owner_epoch: row.owner_epoch,
+        run_epoch: row.run_epoch,
+        seed: row.seed,
+        owner_strategy_id: row.owner_strategy_id.clone(),
+        status: parse_status(&row.status)?,
+        active_child_id: payload.active_child_id,
+        active_child_qty: payload.active_child_qty,
+        active_child_price: payload.active_child_price,
+        active_child_filled_qty: payload.active_child_filled_qty,
+        awaiting_cancel_confirm: payload.awaiting_cancel_confirm,
+        cancel_target_status: payload.cancel_target_status,
+        algo: payload.algo,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+        last_error: payload.last_error,
     })
 }
 
@@ -54,6 +215,7 @@ pub struct PersistedSmartOrderParent {
     pub remaining_qty: String,
     pub price_bound: Option<String>,
     pub deadline_ms: Option<u64>,
+    pub owner_strategy_id: Option<String>,
     pub owner_epoch: u64,
     pub run_epoch: u64,
     pub seed: u64,
@@ -184,11 +346,12 @@ fn map_smart_order_parent_row(
 ) -> rusqlite::Result<PersistedSmartOrderParent> {
     let reduce_only: i64 = row.get(5)?;
     let deadline_ms: Option<i64> = row.get(11)?;
-    let owner_epoch: i64 = row.get(12)?;
-    let run_epoch: i64 = row.get(13)?;
-    let seed: i64 = row.get(14)?;
-    let created_at_ms: i64 = row.get(16)?;
-    let updated_at_ms: i64 = row.get(17)?;
+    let owner_strategy_id: Option<String> = row.get(12)?;
+    let owner_epoch: i64 = row.get(13)?;
+    let run_epoch: i64 = row.get(14)?;
+    let seed: i64 = row.get(15)?;
+    let created_at_ms: i64 = row.get(17)?;
+    let updated_at_ms: i64 = row.get(18)?;
     Ok(PersistedSmartOrderParent {
         parent_id: row.get(0)?,
         account_id: row.get(1)?,
@@ -202,10 +365,11 @@ fn map_smart_order_parent_row(
         remaining_qty: row.get(9)?,
         price_bound: row.get(10)?,
         deadline_ms: deadline_ms.and_then(|v| u64::try_from(v).ok()),
+        owner_strategy_id,
         owner_epoch: u64::try_from(owner_epoch).unwrap_or(1),
         run_epoch: u64::try_from(run_epoch).unwrap_or(1),
         seed: seed as u64,
-        state_json: row.get(15)?,
+        state_json: row.get(16)?,
         created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
         updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
     })
@@ -218,7 +382,8 @@ pub(super) fn query_load_active_smart_order_parents(
     let mut stmt = conn.prepare_cached(
         "SELECT parent_id, account_id, instrument_id, kind, side, reduce_only, status,
                 total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
-                owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
+                owner_strategy_id, owner_epoch, run_epoch, seed, state_json,
+                created_at_ms, updated_at_ms
          FROM smart_order_parents
          WHERE account_id = ?1
            AND (
@@ -244,7 +409,8 @@ pub(super) fn query_load_smart_order_parents(
     let mut stmt = conn.prepare_cached(
         "SELECT parent_id, account_id, instrument_id, kind, side, reduce_only, status,
                 total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
-                owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
+                owner_strategy_id, owner_epoch, run_epoch, seed, state_json,
+                created_at_ms, updated_at_ms
          FROM smart_order_parents
          WHERE account_id = ?1
          ORDER BY updated_at_ms DESC, parent_id DESC

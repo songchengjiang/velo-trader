@@ -1971,6 +1971,9 @@ fn connect_and_disconnect_parse_options_case_insensitively_and_reject_invalid_fo
             Action::Connect {
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 ws_action_inflight: None,
             }
@@ -1989,12 +1992,15 @@ fn connect_and_disconnect_parse_options_case_insensitively_and_reject_invalid_fo
     }
 
     // All valid connect options (both bare decimals and quote `$` decimals)
-    let full = compile("CONNECT max-notional 1000.50 max-exposure 5000$ ws-inflight 64").unwrap();
+    let full = compile("CONNECT max-notional 1000.50 max-exposure 5000$ max-account-exposure 12000$ max-adverse-bps 350 max-spread-bps 150 ws-inflight 64").unwrap();
     assert_eq!(
         full.action,
         Action::Connect {
             max_order_notional: Some("1000.50".parse().unwrap()),
             max_market_exposure: Some("5000".parse().unwrap()),
+            max_account_exposure: Some("12000".parse().unwrap()),
+            max_adverse_price_bps: Some(350),
+            max_spread_bps: Some(150),
             clear_risk_limits: false,
             ws_action_inflight: Some(64),
         }
@@ -2006,6 +2012,9 @@ fn connect_and_disconnect_parse_options_case_insensitively_and_reject_invalid_fo
         Action::Connect {
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: true,
             ws_action_inflight: Some(100),
         }
@@ -2017,6 +2026,9 @@ fn connect_and_disconnect_parse_options_case_insensitively_and_reject_invalid_fo
         Action::Connect {
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             ws_action_inflight: Some(1),
         }

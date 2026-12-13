@@ -21,7 +21,8 @@ use velo_command::{
     ipc::{Endpoint, FrameError, connect, endpoint_in_use, read_frame, write_frame},
     protocol::{
         CommandError, ControlRequest, DaemonExecutionMode, DaemonInfo, Environment, IpcRequest,
-        Reply, parse_risk_decimal, validate_order_rate_limit,
+        Reply, parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps,
+        validate_order_rate_limit,
     },
 };
 
@@ -122,8 +123,20 @@ pub struct StartArgs {
     #[arg(long, conflicts_with = "offline")]
     pub max_market_exposure: Option<String>,
 
-    /// Clear the stored notional limits for the configured account when `--connect` activates live trading.
-    #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure"])]
+    /// Preset gross opening exposure limit across the entire account, applied on `--connect`.
+    #[arg(long, conflicts_with = "offline")]
+    pub max_account_exposure: Option<String>,
+
+    /// Override opening adverse-direction price protection in basis points (default 500, range 1..=9999).
+    #[arg(long, conflicts_with = "offline")]
+    pub max_adverse_price_bps: Option<String>,
+
+    /// Override abnormal wide-spread guard in basis points (default 200, range 1..=10000).
+    #[arg(long, conflicts_with = "offline")]
+    pub max_spread_bps: Option<String>,
+
+    /// Clear the stored notional and exposure limits for the configured account when `--connect` activates live trading.
+    #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     pub clear_risk_limits: bool,
 }
 
@@ -213,7 +226,7 @@ pub struct StatusArgs {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ControlCommand {
-    Start(StartArgs),
+    Start(Box<StartArgs>),
     Stop(StopArgs),
     Status(StatusArgs),
 }
@@ -292,7 +305,9 @@ pub fn parse_control_command(
     argv.extend(command.iter().skip(1).cloned());
 
     let parsed = match first {
-        "start" => StartArgs::try_parse_from(&argv).map(ControlCommand::Start),
+        "start" => StartArgs::try_parse_from(&argv)
+            .map(Box::new)
+            .map(ControlCommand::Start),
         "stop" => StopArgs::try_parse_from(&argv).map(ControlCommand::Stop),
         "status" => StatusArgs::try_parse_from(&argv).map(ControlCommand::Status),
         _ => unreachable!(),
@@ -383,6 +398,9 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
         book_feed: None,
         max_order_notional: None,
         max_market_exposure: None,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
         clear_risk_limits: false,
     }
 }
@@ -419,6 +437,18 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     if let Some(exposure) = &spec.max_market_exposure {
         args.push("--max-market-exposure".to_owned());
         args.push(exposure.clone());
+    }
+    if let Some(account_exposure) = &spec.max_account_exposure {
+        args.push("--max-account-exposure".to_owned());
+        args.push(account_exposure.clone());
+    }
+    if let Some(adverse_bps) = &spec.max_adverse_price_bps {
+        args.push("--max-adverse-price-bps".to_owned());
+        args.push(adverse_bps.clone());
+    }
+    if let Some(spread_bps) = &spec.max_spread_bps {
+        args.push("--max-spread-bps".to_owned());
+        args.push(spread_bps.clone());
     }
     if spec.clear_risk_limits {
         args.push("--clear-risk-limits".to_owned());
@@ -465,6 +495,32 @@ pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid --max-market-exposure {exposure:?}: Enter a positive decimal amount"),
+        ));
+    }
+    if let Some(account_exposure) = &args.max_account_exposure
+        && parse_risk_decimal(account_exposure).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid --max-account-exposure {account_exposure:?}: Enter a positive decimal amount"
+            ),
+        ));
+    }
+    if let Some(adverse_bps) = &args.max_adverse_price_bps
+        && let Err(err) = parse_adverse_price_bps(adverse_bps)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --max-adverse-price-bps {adverse_bps:?}: {err}"),
+        ));
+    }
+    if let Some(spread_bps) = &args.max_spread_bps
+        && let Err(err) = parse_spread_bps(spread_bps)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --max-spread-bps {spread_bps:?}: {err}"),
         ));
     }
     if let Some(submit_rate) = &args.max_order_submit_rate {
@@ -552,6 +608,45 @@ fn check_start_settings(
                     .max_market_exposure
                     .map_or_else(|| "unset".to_owned(), |v| v.to_string()),
                 req_exposure
+            ));
+        }
+    }
+    if let Some(req_account_exposure) = &requested.max_account_exposure {
+        let matched = parse_risk_decimal(req_account_exposure)
+            .is_some_and(|parsed| existing.max_account_exposure == Some(parsed));
+        if !matched {
+            conflicts.push(format!(
+                "--max-account-exposure (running={}, requested={})",
+                existing
+                    .max_account_exposure
+                    .map_or_else(|| "unset".to_owned(), |v| v.to_string()),
+                req_account_exposure
+            ));
+        }
+    }
+    if let Some(req_adverse_bps) = &requested.max_adverse_price_bps {
+        let matched = parse_adverse_price_bps(req_adverse_bps)
+            .is_ok_and(|parsed| existing.max_adverse_price_bps == Some(parsed));
+        if !matched {
+            conflicts.push(format!(
+                "--max-adverse-price-bps (running={}, requested={})",
+                existing
+                    .max_adverse_price_bps
+                    .map_or_else(|| "default".to_owned(), |v| v.to_string()),
+                req_adverse_bps
+            ));
+        }
+    }
+    if let Some(req_spread_bps) = &requested.max_spread_bps {
+        let matched = parse_spread_bps(req_spread_bps)
+            .is_ok_and(|parsed| existing.max_spread_bps == Some(parsed));
+        if !matched {
+            conflicts.push(format!(
+                "--max-spread-bps (running={}, requested={})",
+                existing
+                    .max_spread_bps
+                    .map_or_else(|| "default".to_owned(), |v| v.to_string()),
+                req_spread_bps
             ));
         }
     }
@@ -2185,6 +2280,9 @@ mod tests {
             log_path: None,
             max_order_notional: Some("100".parse().unwrap()),
             max_market_exposure: Some("500.50".parse().unwrap()),
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
@@ -2240,6 +2338,9 @@ mod tests {
             log_path: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
@@ -2480,6 +2581,9 @@ mod tests {
             log_path: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
@@ -2625,6 +2729,9 @@ mod tests {
             log_path: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
@@ -2675,6 +2782,9 @@ mod tests {
                     log_path: None,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     max_order_submit_rate: None,
                     max_order_modify_rate: None,
                     ws_action_inflight: None,
@@ -2763,6 +2873,9 @@ mod tests {
             log_path: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
@@ -3437,6 +3550,9 @@ mod tests {
             log_path: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: None,

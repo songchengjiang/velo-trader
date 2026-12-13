@@ -109,6 +109,15 @@ pub(crate) fn write_daemon_status(output: &mut impl Write, info: &DaemonInfo) ->
     if let Some(limit) = info.max_market_exposure {
         rows.push(field("Max Market Exposure", limit));
     }
+    if let Some(limit) = info.max_account_exposure {
+        rows.push(field("Max Account Exposure", limit));
+    }
+    if let Some(bps) = info.max_adverse_price_bps {
+        rows.push(field("Max Adverse Price (bps)", bps));
+    }
+    if let Some(bps) = info.max_spread_bps {
+        rows.push(field("Max Spread (bps)", bps));
+    }
     if let Some(db) = &info.db_health {
         push_db_health_rows(&mut rows, db);
     }
@@ -176,6 +185,20 @@ fn write_account_connection(
                 .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
         ));
     }
+    if status.connected || status.max_account_exposure.is_some() {
+        rows.push(field(
+            "Max Account Exposure",
+            status
+                .max_account_exposure
+                .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
+        ));
+    }
+    if let Some(bps) = status.max_adverse_price_bps {
+        rows.push(field("Max Adverse Price (bps)", bps));
+    }
+    if let Some(bps) = status.max_spread_bps {
+        rows.push(field("Max Spread (bps)", bps));
+    }
     if let Some(db) = &status.db {
         push_db_health_rows(&mut rows, db);
     }
@@ -204,6 +227,9 @@ fn write_service_status(
             optional(status.last_error.as_deref()),
         ),
     ];
+    if status.orphan_open_order_count > 0 {
+        rows.push(field("Orphan Open Orders", status.orphan_open_order_count));
+    }
     if let Some(db) = db {
         push_db_health_rows(&mut rows, db);
     }
@@ -303,11 +329,8 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             write_service_status(output, status, status.db.as_ref())
         }
         ExchangeResult::AccountConnection(status) => write_account_connection(output, status),
-        ExchangeResult::RiskStatus(status) => table(
-            output,
-            "Trading Risk",
-            ["Field", "Value"],
-            [
+        ExchangeResult::RiskStatus(status) => {
+            let mut rows = vec![
                 field("Trading Pause", if status.paused { "On" } else { "Off" }),
                 field("Limit Currency", "Instrument quote currency"),
                 field(
@@ -322,9 +345,21 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
                         .max_market_exposure
                         .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
                 ),
-            ],
-            "",
-        ),
+                field(
+                    "Max Account Exposure",
+                    status
+                        .max_account_exposure
+                        .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
+                ),
+            ];
+            if let Some(bps) = status.max_adverse_price_bps {
+                rows.push(field("Max Adverse Price (bps)", bps));
+            }
+            if let Some(bps) = status.max_spread_bps {
+                rows.push(field("Max Spread (bps)", bps));
+            }
+            table(output, "Trading Risk", ["Field", "Value"], rows, "")
+        }
         ExchangeResult::PendingOrders(pending) => {
             let title = format!(
                 "Pending Orders ({} of {} shown)",
@@ -1788,6 +1823,9 @@ mod tests {
                 paused: true,
                 max_order_notional: Some("125.50".parse().unwrap()),
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: Some(500),
+                max_spread_bps: Some(200),
             }),
         )
         .unwrap();
@@ -1813,6 +1851,7 @@ mod tests {
                 state: RecoveryState::WaitingForReconciliation,
                 pending_count: 2,
                 native_unconfirmed_count: 1,
+                orphan_open_order_count: 0,
                 account_configured: true,
                 execution_connected: false,
                 last_error: Some("Venue unavailable".into()),
@@ -2565,6 +2604,9 @@ mod tests {
             log_path: Some("/tmp/velod-testnet.log".into()),
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
@@ -2593,6 +2635,7 @@ mod tests {
                 state: RecoveryState::Ready,
                 pending_count: 0,
                 native_unconfirmed_count: 0,
+                orphan_open_order_count: 0,
                 account_configured: true,
                 execution_connected: true,
                 last_error: None,
@@ -2633,6 +2676,9 @@ mod tests {
                 account_id: Some("HYPERLIQUID-001".into()),
                 max_order_notional: Some("1000".parse().unwrap()),
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: Some(500),
+                max_spread_bps: Some(200),
                 ws_action_inflight: Some(64),
                 db: Some(db),
             }),
@@ -2661,6 +2707,9 @@ mod tests {
                 account_id: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 ws_action_inflight: None,
                 db: None,
             }),
@@ -2682,6 +2731,9 @@ mod tests {
             log_path: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: None,
@@ -2829,6 +2881,7 @@ mod tests {
                 state: RecoveryState::Ready,
                 pending_count: 0,
                 native_unconfirmed_count: 0,
+                orphan_open_order_count: 0,
                 account_configured: true,
                 execution_connected: true,
                 last_error: None,

@@ -363,6 +363,9 @@ fn build_host_config(
         preopened_intent_db: None,
         max_order_notional: None,
         max_market_exposure: None,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
         clear_risk_limits: false,
         defer_risk_limit_commit: false,
         max_order_submit_rate: None,
@@ -397,7 +400,8 @@ fn startup_recovery_cleans_terminal_partial_fill_ioc_and_stays_clean_across_rest
         let cid = ClientOrderId::from("VELO-S6-REDUCE-IOC-1");
         let cloid = deterministic_cloid_hex(cid);
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             let order = make_limit_order(
                 cid.as_str(),
                 OrderSide::Sell,
@@ -540,7 +544,8 @@ fn startup_recovery_retains_open_missing_mismatched_and_incomplete_fill_rows() {
         let cloid_short_fills = deterministic_cloid_hex(cid_short_fills);
 
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             for order in [
                 make_limit_order(
                     cid_open.as_str(),
@@ -707,7 +712,8 @@ fn startup_recovery_fifo_delete_failure_keeps_opening_gate_closed_with_diagnosti
         let cid = ClientOrderId::from("VELO-S6-DELETE-FAIL-1");
         let cloid = deterministic_cloid_hex(cid);
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             let order = make_limit_order(
                 cid.as_str(),
                 OrderSide::Sell,
@@ -856,7 +862,12 @@ fn startup_recovery_holds_ready_and_blocks_opening_until_fifo_delete_commits() {
         let cid = ClientOrderId::from("VELO-S6-COMMIT-BARRIER-1");
         let cloid = deterministic_cloid_hex(cid);
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(
+                &db_path,
+                velod::Environment::Testnet,
+                account_id,
+            )
+            .unwrap();
             let order = make_limit_order(
                 cid.as_str(),
                 OrderSide::Sell,
@@ -1126,7 +1137,8 @@ fn startup_recovery_retains_down_clamped_reduce_only_ioc_with_partial_user_fills
         let cloid_complete = deterministic_cloid_hex(cid_complete);
 
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             for cid in [cid_clamped, cid_complete] {
                 let order = make_limit_order(
                     cid.as_str(),

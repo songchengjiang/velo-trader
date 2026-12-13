@@ -681,6 +681,7 @@ impl LiveNodeContext {
             state,
             pending_count,
             native_unconfirmed_count,
+            orphan_open_order_count: self.risk_gate.orphan_open_order_count(),
             account_configured: self.connection_gate.is_some(),
             execution_connected,
             last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
@@ -743,6 +744,7 @@ impl LiveNodeContext {
             state,
             pending_count,
             native_unconfirmed_count,
+            orphan_open_order_count: self.risk_gate.orphan_open_order_count(),
             account_configured: self.connection_gate.is_some(),
             execution_connected,
             last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
@@ -751,6 +753,23 @@ impl LiveNodeContext {
             }),
             db: self.db_health(),
             nuke_task,
+        }
+    }
+
+    /// Builds a strict [`velo_engine_core::risk_gate::OrderBookFreshness`] snapshot from the
+    /// current realtime clock, market-data feed readiness gate, and two-sided quote.
+    #[must_use]
+    pub fn order_book_freshness(
+        &self,
+        _instrument_id: InstrumentId,
+        quote: Option<nautilus_model::data::QuoteTick>,
+    ) -> velo_engine_core::risk_gate::OrderBookFreshness {
+        let feed_ready = self.market_gate.as_ref().is_none_or(|g| g.state().ready);
+        velo_engine_core::risk_gate::OrderBookFreshness {
+            quote,
+            now_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
+            feed_connected: feed_ready,
+            sequence_recovered: feed_ready,
         }
     }
 

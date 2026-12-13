@@ -1476,6 +1476,9 @@ fn make_live_config(
         preopened_intent_db: None,
         max_order_notional,
         max_market_exposure,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
         clear_risk_limits: false,
         defer_risk_limit_commit: false,
         max_order_submit_rate: None,
@@ -1502,7 +1505,7 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join(".velo-testnet.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id).unwrap();
     assert_eq!(db.write_count(), 0);
 
     let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
@@ -1585,7 +1588,8 @@ fn intent_db_hot_path_performs_zero_disk_writes_and_reloads_pre_submission_inten
         .enable_all()
         .build()
         .unwrap();
-    let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let reopened =
+        VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id).unwrap();
     let loaded = rt.block_on(reopened.load_orders()).unwrap();
     assert!(loaded.contains_key(&cid));
     assert_eq!(reopened.list_order_intents().unwrap().len(), 1);
@@ -2896,16 +2900,17 @@ fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
             let btc = ctx.resolve_instrument("BTC").unwrap();
             // Seed deterministic exact bid=50000.00 / ask=50000.00 quote in LiveNode Cache
             // so each market leg's outbound Hyperliquid IOC limit price is exact.
+            let now_ns = get_atomic_clock_realtime().get_time_ns();
             ctx.cache
                 .borrow_mut()
                 .add_quote(QuoteTick::new(
                     btc.id(),
-                    Price::from("50000.00"),
+                    Price::from("49999.00"),
                     Price::from("50000.00"),
                     Quantity::from("1.0000"),
                     Quantity::from("1.0000"),
-                    UnixNanos::from(1_700_000_000_000_000_000u64),
-                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                    now_ns,
+                    now_ns,
                 ))
                 .unwrap();
 
@@ -2996,7 +3001,7 @@ fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
                 .collect();
             assert_eq!(
                 wire_prices,
-                vec!["50050", "51000", "50250", "49900", "48000"],
+                vec!["50050", "51000", "50250", "49899", "48000"],
                 "Each market leg must derive its outbound IOC limit price from its own slippage_bps cap"
             );
             for (idx, order) in wire_orders.iter().take(4).enumerate() {
@@ -5724,15 +5729,16 @@ fn batch_buy_market_and_trigger_market_signed_prices_never_exceed_risk_budget() 
             wait_until_running(&ctx).await;
             let btc = ctx.resolve_instrument("BTC").unwrap();
 
-            // Seed exact quote: bid = 49999.00, ask = 50000.00.
+            // Seed exact fresh quote: bid = 49999.00, ask = 50000.00.
+            let now_ns = get_atomic_clock_realtime().get_time_ns();
             let initial_quote = QuoteTick::new(
                 btc.id(),
                 Price::from("49999.00"),
                 Price::from("50000.00"),
                 Quantity::from("5.0000"),
                 Quantity::from("5.0000"),
-                UnixNanos::from(1_700_000_001_000_000_000u64),
-                UnixNanos::from(1_700_000_001_000_000_000u64),
+                now_ns,
+                now_ns,
             );
             ctx.cache.borrow_mut().add_quote(initial_quote).unwrap();
 
@@ -6109,7 +6115,9 @@ fn restored_reconcile_fails_closed_without_exposure_limit_on_twap_history_or_db_
             let backup_path = dir.path().join("no-limit-backup.sqlite3");
             let db_path = dir.path().join("no-limit-restored.sqlite3");
             {
-                let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&src_path, velod::Environment::Testnet, account_id)
+                        .unwrap();
                 db.record_native_attempt(
                     InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                     "twap buy 0.05 5m",
@@ -6193,7 +6201,9 @@ fn restored_reconcile_fails_closed_without_exposure_limit_on_twap_history_or_db_
             let backup_path = dir.path().join("db-err-backup.sqlite3");
             let db_path = dir.path().join("db-err-restored.sqlite3");
             {
-                let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&src_path, velod::Environment::Testnet, account_id)
+                        .unwrap();
                 db.backup_to(&backup_path).unwrap();
             }
             VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
@@ -6264,7 +6274,8 @@ fn restored_reconcile_retry_recovers_in_single_run_and_allows_reduce_only_orders
         let backup_path = dir.path().join("retry-backup.sqlite3");
         let db_path = dir.path().join("retry-restored.sqlite3");
         {
-            let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&src_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             db.backup_to(&backup_path).unwrap();
         }
         let receipt = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
@@ -6860,9 +6871,12 @@ fn high_fanout_http_fallback_exceeding_20s_completes_to_ready_with_wave_scaled_b
                 }
             })
             .await
-            .expect(
-                "65-DEX >20s HTTP fallback sweep must complete to Ready under wave-scaled budget",
-            );
+            .unwrap_or_else(|_| {
+                panic!(
+                    "65-DEX >20s HTTP fallback sweep must complete to Ready under wave-scaled budget; status={:?}",
+                    ctx.recovery_status()
+                )
+            });
             let elapsed = started.elapsed();
 
             assert!(
@@ -7279,6 +7293,27 @@ fn startup_reconcile_keeps_truly_open_partially_filled_order_open_and_mixed_ioc_
 
             let open_gtc_oid = 777_000_001_u64;
             let open_gtc_cloid = "0x0000000000000000000000000000aa01";
+            // Seed local ownership in SQLite (`native_order_attempts`) so startup orphan
+            // reconciliation attributes this pre-existing partially-filled GTC order to Velo
+            // rather than latching as an external orphan (without injecting a synthetic OrderAny JSON).
+            {
+                let seed_db = velod::intent_db::VeloIntentDatabase::open(
+                    &db_path,
+                    velo_command::protocol::Environment::Testnet,
+                    AccountId::from("HYPERLIQUID-001"),
+                )
+                .unwrap();
+                let seq = seed_db
+                    .record_native_attempt(
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                        "limit buy 0.10000 at 50000.0",
+                    )
+                    .unwrap();
+                seed_db
+                    .resolve_native_accepted(seq, &open_gtc_oid.to_string())
+                    .unwrap();
+                seed_db.flush_writes().unwrap();
+            }
             *state.raw_frontend_open_orders.lock().unwrap() = Some(vec![json!({
                 "coin": "BTC",
                 "side": "B",

@@ -9,6 +9,8 @@ use nautilus_model::identifiers::{AccountId, TraderId, Venue};
 use nautilus_system::controller::Controller;
 use rust_decimal::Decimal;
 use tokio::time::Instant;
+use velo_command::protocol::Environment;
+use velo_engine_core::RiskLimitUpdate;
 use velo_venues::{VenueEnvironment, VenueLiveOptions, VenueRegistry};
 
 use crate::{
@@ -33,6 +35,14 @@ fn dispose_newly_installed_message_bus(prior_bus: Option<&Rc<RefCell<msgbus::Mes
     }
 }
 
+fn env_from_venue_env(venue_env: VenueEnvironment) -> Environment {
+    match venue_env {
+        VenueEnvironment::Mainnet => Environment::Mainnet,
+        VenueEnvironment::Testnet => Environment::Testnet,
+        VenueEnvironment::Paper => Environment::Paper,
+    }
+}
+
 impl LiveNodeHost {
     /// Builds a [`LiveNode`] configured with Velo's minimal persistence invariants:
     /// `load_state = false, save_state = false, exec_engine.load_cache = true, exec_engine.reconciliation = true`.
@@ -43,32 +53,63 @@ impl LiveNodeHost {
     pub fn build(registry: &VenueRegistry, cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
         let intent_db = match (cfg.preopened_intent_db, &cfg.intent_db_path) {
             (Some(db), _) => Some(db),
-            (None, Some(path)) => Some(VeloIntentDatabase::open(path, cfg.account_id)?),
+            (None, Some(path)) => Some(VeloIntentDatabase::open(
+                path,
+                env_from_venue_env(cfg.venue_env),
+                cfg.account_id,
+            )?),
             (None, None) => None,
         };
 
+        let limit_update = RiskLimitUpdate {
+            max_order_notional: cfg.max_order_notional,
+            max_market_exposure: cfg.max_market_exposure,
+            max_account_exposure: cfg.max_account_exposure,
+            max_adverse_price_bps: cfg.max_adverse_price_bps,
+            max_spread_bps: cfg.max_spread_bps,
+        };
         let risk_gate = match &intent_db {
             Some(db) if cfg.defer_risk_limit_commit => RiskAdmissionGate::with_store_staged_limits(
                 Arc::new(db.clone()),
                 cfg.clear_risk_limits,
-                cfg.max_order_notional,
-                cfg.max_market_exposure,
+                limit_update,
             )?,
             Some(db) => {
                 if cfg.clear_risk_limits {
                     db.clear_risk_limits()?;
-                } else if cfg.max_order_notional.is_some() || cfg.max_market_exposure.is_some() {
-                    db.configure_risk_limits(cfg.max_order_notional, cfg.max_market_exposure)?;
+                    if cfg.max_adverse_price_bps.is_some() || cfg.max_spread_bps.is_some() {
+                        db.configure_risk_limits(RiskLimitUpdate {
+                            max_adverse_price_bps: cfg.max_adverse_price_bps,
+                            max_spread_bps: cfg.max_spread_bps,
+                            ..RiskLimitUpdate::default()
+                        })?;
+                    }
+                } else if !limit_update.is_empty() {
+                    db.configure_risk_limits(limit_update)?;
                 }
                 RiskAdmissionGate::with_store(Arc::new(db.clone()))?
             }
-            None => RiskAdmissionGate::in_memory(cfg.max_order_notional, cfg.max_market_exposure),
+            None => {
+                RiskAdmissionGate::in_memory_with_settings(velo_engine_core::AccountRiskSettings {
+                    paused: false,
+                    max_order_notional: cfg.max_order_notional,
+                    max_market_exposure: cfg.max_market_exposure,
+                    max_account_exposure: cfg.max_account_exposure,
+                    max_adverse_price_bps: cfg.max_adverse_price_bps,
+                    max_spread_bps: cfg.max_spread_bps,
+                })
+            }
         };
-        if cfg.live_options.connect_execution && risk_gate.settings().max_market_exposure.is_some()
-        {
-            // Fail-closed from birth until startup account-wide `twapHistory` + post-`twapHistory`
-            // authoritative position reconciliation succeeds.
-            risk_gate.set_twap_reconcile_required(true);
+        if cfg.live_options.connect_execution {
+            // Independent external orphan open-order latch armed from birth regardless of whether
+            // exposure limits are configured or whether the DB is fresh.
+            risk_gate.set_orphan_reconcile_required(true);
+            let settings = risk_gate.settings();
+            if settings.max_market_exposure.is_some() || settings.max_account_exposure.is_some() {
+                // Fail-closed from birth until startup account-wide `twapHistory` +
+                // post-`twapHistory` authoritative position reconciliation succeeds.
+                risk_gate.set_twap_reconcile_required(true);
+            }
         }
 
         let mut node_config = LiveNodeConfig {
@@ -289,6 +330,11 @@ impl LiveNodeHost {
     ) -> anyhow::Result<Self> {
         let account_id = AccountId::from(format!("{venue}-PAPER-001").as_str());
         let risk_gate = RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure);
+        if offline
+            && std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES").is_some_and(|value| value == "1")
+        {
+            risk_gate.set_price_freshness_budget(Some(Duration::from_secs(3600)));
+        }
 
         let mut node_config = LiveNodeConfig {
             environment: NautilusEnvironment::Live,
@@ -538,22 +584,30 @@ impl LiveNodeHost {
     ) -> anyhow::Result<Self> {
         let intent_db = match (preopened_intent_db, intent_db_path) {
             (Some(db), _) => Some(db),
-            (None, Some(path)) => Some(VeloIntentDatabase::open(path, account_id)?),
+            (None, Some(path)) => Some(VeloIntentDatabase::open(
+                path,
+                Environment::Testnet,
+                account_id,
+            )?),
             (None, None) => None,
         };
 
+        let limit_update = RiskLimitUpdate {
+            max_order_notional,
+            max_market_exposure,
+            ..RiskLimitUpdate::default()
+        };
         let risk_gate = match &intent_db {
             Some(db) if defer_risk_limit_commit => RiskAdmissionGate::with_store_staged_limits(
                 Arc::new(db.clone()),
                 clear_risk_limits,
-                max_order_notional,
-                max_market_exposure,
+                limit_update,
             )?,
             Some(db) => {
                 if clear_risk_limits {
                     db.clear_risk_limits()?;
-                } else if max_order_notional.is_some() || max_market_exposure.is_some() {
-                    db.configure_risk_limits(max_order_notional, max_market_exposure)?;
+                } else if !limit_update.is_empty() {
+                    db.configure_risk_limits(limit_update)?;
                 }
                 RiskAdmissionGate::with_store(Arc::new(db.clone()))?
             }

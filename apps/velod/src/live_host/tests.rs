@@ -144,7 +144,12 @@ fn handover_intent_db_check_fails_closed_for_cache_absent_intents() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("intents.sqlite");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(
+        &db_path,
+        velo_command::protocol::Environment::Testnet,
+        account_id,
+    )
+    .unwrap();
     let inst_btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let inst_eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
     let strat_a = StrategyId::from("VELO-STRAT-A");
@@ -347,7 +352,11 @@ fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cach
 
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+            ctx.intent_db = Some(VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )?);
             ctx.extensions.insert(venue, mock_ext_ref.clone());
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-TWAP-SRC");
@@ -520,7 +529,11 @@ fn handover_tracks_strategy_native_twap_across_outcome_unknown_and_resolve_twap(
 
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+            ctx.intent_db = Some(VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )?);
             ctx.extensions.insert(venue, mock_ext.clone());
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-UNK-TWAP");
@@ -1063,7 +1076,11 @@ fn handover_catches_native_twap_resolved_during_in_flight_handover() {
 
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+            ctx.intent_db = Some(VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )?);
             ctx.extensions.insert(venue, mock_ext.clone());
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");

@@ -41,6 +41,7 @@ pub(super) enum DbPathError {
     InvalidPath(String),
     Symlink(String),
     NotRegularFile(String),
+    HardLink(String),
     Io(io::Error),
 }
 
@@ -167,7 +168,7 @@ fn check_open_file_not_hard_linked(
 ) -> Result<(), DbPathError> {
     let links = file_hard_link_count_from_file(file).map_err(DbPathError::Io)?;
     if links > 1 {
-        return Err(DbPathError::InvalidPath(format!(
+        return Err(DbPathError::HardLink(format!(
             "refusing to use hard-linked {label} '{}' (link count = {links})",
             path.display()
         )));
@@ -199,7 +200,7 @@ fn check_file_not_hard_linked(path: &Path, label: &str) -> Result<(), DbPathErro
         use std::os::unix::fs::MetadataExt;
         let links = meta.nlink();
         if links > 1 {
-            return Err(DbPathError::InvalidPath(format!(
+            return Err(DbPathError::HardLink(format!(
                 "refusing to use hard-linked {label} '{}' (link count = {links})",
                 path.display()
             )));
@@ -514,7 +515,11 @@ impl DbFileLock {
         match check_file_not_hard_linked(&lock_path, "lock file") {
             Ok(()) => {}
             Err(DbPathError::InvalidPath(detail)) => return Err(DbLockError::InvalidPath(detail)),
-            Err(DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail)) => {
+            Err(
+                DbPathError::Symlink(detail)
+                | DbPathError::NotRegularFile(detail)
+                | DbPathError::HardLink(detail),
+            ) => {
                 return Err(DbLockError::InvalidLockFile(detail));
             }
             Err(DbPathError::Io(err)) => return Err(DbLockError::Io(err)),
@@ -562,9 +567,9 @@ impl DbFileLock {
                     let _ = file.unlock();
                     return Err(match err {
                         DbPathError::InvalidPath(detail) => DbLockError::InvalidPath(detail),
-                        DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
-                            DbLockError::InvalidLockFile(detail)
-                        }
+                        DbPathError::Symlink(detail)
+                        | DbPathError::NotRegularFile(detail)
+                        | DbPathError::HardLink(detail) => DbLockError::InvalidLockFile(detail),
                         DbPathError::Io(err) => DbLockError::Io(err),
                     });
                 }
@@ -574,9 +579,9 @@ impl DbFileLock {
                     let _ = file.unlock();
                     return Err(match err {
                         DbPathError::InvalidPath(detail) => DbLockError::InvalidPath(detail),
-                        DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
-                            DbLockError::InvalidLockFile(detail)
-                        }
+                        DbPathError::Symlink(detail)
+                        | DbPathError::NotRegularFile(detail)
+                        | DbPathError::HardLink(detail) => DbLockError::InvalidLockFile(detail),
                         DbPathError::Io(err) => DbLockError::Io(err),
                     });
                 }

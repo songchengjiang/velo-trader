@@ -210,11 +210,12 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Connect.as_str(),
-        syntax: "connect [max-notional <amount>] [max-exposure <amount>] [clear-risk-limits] [ws-inflight <1..=100>]",
+        syntax: "connect [max-notional <amount>] [max-exposure <amount>] [max-account-exposure <amount>] [max-adverse-bps <bps>] [max-spread-bps <bps>] [clear-risk-limits] [ws-inflight <1..=100>]",
         description: "Enable live Hyperliquid execution on the active testnet or mainnet daemon, opening the intent database and reconciling account state. Inline options override startup presets.",
         examples: &[
             "connect",
-            "connect max-notional 1000 max-exposure 5000",
+            "connect max-notional 1000 max-exposure 5000 max-account-exposure 10000",
+            "connect max-adverse-bps 300 max-spread-bps 150",
             "connect ws-inflight 64",
             "connect clear-risk-limits",
         ],

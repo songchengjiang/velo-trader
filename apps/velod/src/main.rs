@@ -27,13 +27,13 @@ use tokio::{
 };
 use velo_command::{
     data_dir::{
-        current_ipc_namespace, ensure_private_dir, ensure_private_file,
-        ensure_private_file_if_exists, intent_db_path_in, legacy_cwd_intent_db_path, velo_data_dir,
+        current_ipc_namespace, ensure_private_dir, intent_db_path_in, legacy_cwd_intent_db_path,
+        velo_data_dir,
     },
     ipc::{Endpoint, LocalListener},
     protocol::{
-        CommandError, DEFAULT_ORDER_RATE_LIMIT, DaemonInfo, lossy_log_path, parse_risk_decimal,
-        validate_order_rate_limit,
+        CommandError, DEFAULT_ORDER_RATE_LIMIT, DaemonInfo, lossy_log_path,
+        parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
 use velo_venues::{
@@ -90,8 +90,20 @@ struct Args {
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_market_exposure: Option<Decimal>,
 
-    /// Clear the stored notional limits for the configured account when `velo start --connect` activates live trading.
-    #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure"])]
+    /// Preset gross opening exposure limit across the entire account, applied on `velo start --connect`.
+    #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
+    max_account_exposure: Option<Decimal>,
+
+    /// Override opening adverse-direction price protection in basis points (default 500, range 1..=9999).
+    #[arg(long, conflicts_with = "offline", value_parser = adverse_price_bps)]
+    max_adverse_price_bps: Option<u32>,
+
+    /// Override abnormal wide-spread guard in basis points (default 200, range 1..=10000).
+    #[arg(long, conflicts_with = "offline", value_parser = spread_bps)]
+    max_spread_bps: Option<u32>,
+
+    /// Clear the stored notional and exposure limits for the configured account when `velo start --connect` activates live trading.
+    #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     clear_risk_limits: bool,
 
     /// Stop when standard input closes, for use by a process supervisor.
@@ -145,6 +157,14 @@ fn removed_execute_message(environment: Option<Environment>) -> String {
 
 fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
     parse_risk_decimal(input).ok_or("Enter a positive decimal amount")
+}
+
+fn adverse_price_bps(input: &str) -> Result<u32, String> {
+    parse_adverse_price_bps(input)
+}
+
+fn spread_bps(input: &str) -> Result<u32, String> {
+    parse_spread_bps(input)
 }
 
 #[derive(Debug, Error)]
@@ -409,23 +429,10 @@ fn resolve_live_intent_db_path(
             ))
         })?;
     }
-    ensure_private_file(&target_path).map_err(|e| {
-        RunError::InvalidConfig(format!(
-            "failed to prepare private intent DB {}: {e}",
-            target_path.display()
-        ))
-    })?;
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = target_path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        let sidecar_path = PathBuf::from(sidecar);
-        ensure_private_file_if_exists(&sidecar_path).map_err(|e| {
-            RunError::InvalidConfig(format!(
-                "failed to secure intent DB sidecar {}: {e}",
-                sidecar_path.display()
-            ))
-        })?;
-    }
+    // Do NOT pre-create a 0-byte DB file or open `-wal`/`-shm` sidecars read-write before
+    // `VeloIntentDatabase::open` acquires `DbFileLock` and runs its locked read-only WAL-consistent
+    // precheck; private permissions are enforced inside `VeloIntentDatabase::open` strictly AFTER
+    // precheck succeeds.
     Ok(Some(target_path))
 }
 
@@ -477,7 +484,7 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             return Ok(None);
         };
         let account_id = AccountId::from(format!("{}-001", self.primary_venue).as_str());
-        let db = VeloIntentDatabase::open(&path, account_id)
+        let db = VeloIntentDatabase::open(&path, environment, account_id)
             .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
         let code = match environment {
             Environment::Mainnet => "mainnet_execution_init_failed",
@@ -485,14 +492,20 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             _ => "execution_init_failed",
         };
         db.load_risk_settings().map_err(|err| {
+            let err_code = err
+                .downcast_ref::<velod::IntentDbError>()
+                .map_or(code, |e| e.code());
             CommandError::new(
-                code,
+                err_code,
                 format!("failed to read persisted risk settings: {err}"),
             )
         })?;
         db.load_latest_nuke_task().map_err(|err| {
+            let err_code = err
+                .downcast_ref::<velod::IntentDbError>()
+                .map_or(code, |e| e.code());
             CommandError::new(
-                code,
+                err_code,
                 format!("failed to read persisted emergency stop state: {err}"),
             )
         })?;
@@ -531,6 +544,9 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             preopened_intent_db: req.preopened_intent_db,
             max_order_notional: req.max_order_notional,
             max_market_exposure: req.max_market_exposure,
+            max_account_exposure: req.max_account_exposure,
+            max_adverse_price_bps: req.max_adverse_price_bps,
+            max_spread_bps: req.max_spread_bps,
             clear_risk_limits: req.clear_risk_limits,
             defer_risk_limit_commit: req.defer_risk_limit_commit,
             max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -622,6 +638,9 @@ fn run(args: Args) -> Result<(), RunError> {
             .and_then(lossy_log_path),
         max_order_notional: args.max_order_notional,
         max_market_exposure: args.max_market_exposure,
+        max_account_exposure: args.max_account_exposure,
+        max_adverse_price_bps: args.max_adverse_price_bps,
+        max_spread_bps: args.max_spread_bps,
         max_order_submit_rate: uses_live_node.then(|| max_order_submit_rate.clone()),
         max_order_modify_rate: uses_live_node.then(|| max_order_modify_rate.clone()),
         ws_action_inflight: (live_env.is_some() && !args.offline).then_some(ws_action_limit),
@@ -712,6 +731,23 @@ fn run(args: Args) -> Result<(), RunError> {
                     Some(&max_order_modify_rate),
                 )
                 .map_err(|e| RunError::Execution(args.environment, e.into()))?;
+                if args.max_account_exposure.is_some()
+                    || args.max_adverse_price_bps.is_some()
+                    || args.max_spread_bps.is_some()
+                {
+                    host.ctx
+                        .risk_gate
+                        .update_risk_settings(
+                            |settings| {
+                                settings.max_account_exposure = args.max_account_exposure;
+                                settings.max_adverse_price_bps = args.max_adverse_price_bps;
+                                settings.max_spread_bps = args.max_spread_bps;
+                            },
+                            None,
+                            &[],
+                        )
+                        .map_err(|e| RunError::InvalidConfig(e.message))?;
+                }
 
                 run_hosted_paper_node(
                     host,
@@ -752,6 +788,9 @@ fn run(args: Args) -> Result<(), RunError> {
                     ws_action_inflight: ws_action_limit,
                     max_order_notional: args.max_order_notional,
                     max_market_exposure: args.max_market_exposure,
+                    max_account_exposure: args.max_account_exposure,
+                    max_adverse_price_bps: args.max_adverse_price_bps,
+                    max_spread_bps: args.max_spread_bps,
                     clear_risk_limits: args.clear_risk_limits,
                     max_order_submit_rate,
                     max_order_modify_rate,
@@ -870,6 +909,9 @@ async fn run_hot_swappable_live_node(
         ws_action_inflight: presets.ws_action_inflight,
         max_order_notional: None,
         max_market_exposure: None,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
         clear_risk_limits: false,
         defer_risk_limit_commit: false,
         max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -1219,7 +1261,7 @@ mod tests {
             intent_db_path_in(&data_dir, Environment::Testnet, Some("ci-test")).unwrap();
         assert!(!expected_ns_target.exists());
 
-        // With a clean cwd (no legacy DB), fresh namespaced DB is created privately.
+        // With a clean cwd (no legacy DB), path resolves cleanly WITHOUT pre-creating a 0-byte DB file.
         let namespaced = resolve_live_intent_db_path(
             Environment::Testnet,
             &data_dir,
@@ -1229,7 +1271,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(namespaced, expected_ns_target);
-        assert!(namespaced.is_file());
+        assert!(
+            !namespaced.exists(),
+            "resolve_live_intent_db_path must NOT pre-create a 0-byte DB file before locked precheck"
+        );
         assert!(data_dir.join("state").is_dir());
 
         // Empty (0-byte) placeholder target file MUST STILL trip the legacy cwd guard!
@@ -1241,6 +1286,7 @@ mod tests {
         assert_eq!(empty_err.code(), "legacy_intent_db_migration_required");
 
         // An empty namespaced target placeholder also trips the legacy cwd guard.
+        std::fs::write(&namespaced, b"").unwrap();
         let empty_ns_err = resolve_live_intent_db_path(
             Environment::Testnet,
             &data_dir,
@@ -1249,25 +1295,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(empty_ns_err.code(), "legacy_intent_db_migration_required");
+        std::fs::remove_file(&namespaced).unwrap();
 
-        // Migrated non-empty target DB + existing -wal/-shm sidecars pass and are normalized.
+        // Migrated non-empty target DB + existing -wal/-shm sidecars pass without being mutated RW.
         let target_wal = data_dir.join("state").join("velo-testnet.sqlite3-wal");
         let target_shm = data_dir.join("state").join("velo-testnet.sqlite3-shm");
         std::fs::write(&target, b"migrated").unwrap();
         std::fs::write(&target_wal, b"wal").unwrap();
         std::fs::write(&target_shm, b"shm").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for p in [&target, &target_wal, &target_shm] {
-                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            }
-        }
         let resolved =
             resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
                 .unwrap()
                 .unwrap();
         assert_eq!(resolved, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"migrated");
+        assert_eq!(std::fs::read(&target_wal).unwrap(), b"wal");
+        assert_eq!(std::fs::read(&target_shm).unwrap(), b"shm");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1283,12 +1326,18 @@ mod tests {
                     & 0o777,
                 0o700
             );
-            for p in [&namespaced, &target, &target_wal, &target_shm] {
-                assert_eq!(
-                    std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
-                    0o600
-                );
-            }
+            // Opening a fresh DB enforces 0o600 permissions strictly inside VeloIntentDatabase::open.
+            let opened = VeloIntentDatabase::open(
+                &namespaced,
+                Environment::Testnet,
+                AccountId::from("HYPERLIQUID-001"),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::metadata(&namespaced).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            drop(opened);
         }
     }
 

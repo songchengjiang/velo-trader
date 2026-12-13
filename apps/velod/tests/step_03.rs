@@ -34,7 +34,7 @@ use rust_decimal::Decimal;
 use tempfile::TempDir;
 use tokio::time::timeout;
 use velo_command::{
-    data_dir::{backups_dir_in, intent_db_path_in, pre_migration_backup_prefix},
+    data_dir::intent_db_path_in,
     ipc::{Endpoint, LocalListener, read_frame, write_frame},
     protocol::{
         ControlRequest, DaemonInfo, Environment, ExchangeResult, IpcRequest, RecoveryState,
@@ -43,8 +43,8 @@ use velo_command::{
 };
 use velo_engine_core::risk_gate::{ProposedRiskOrder, RiskAdmissionGate};
 use velo_storage::{
-    CURRENT_SCHEMA_VERSION, MIGRATIONS, MigrationStep, VeloIntentDatabase,
-    intent_db::deterministic_cloid_hex, migration_checksum,
+    CURRENT_FORMAT_VERSION, CURRENT_SCHEMA_VERSION, VeloIntentDatabase,
+    intent_db::deterministic_cloid_hex,
 };
 use velo_venues::{OrderDenial, OrderGate};
 
@@ -105,12 +105,46 @@ fn sample_limit_order(cid: &str) -> OrderAny {
     ))
 }
 
+const LEGACY_V1_DDL: &str = "
+CREATE TABLE order_intents (
+    account_id TEXT NOT NULL,
+    client_order_id TEXT NOT NULL,
+    cloid TEXT NOT NULL,
+    instrument_id TEXT NOT NULL,
+    side TEXT NOT NULL,
+    qty TEXT NOT NULL,
+    price TEXT,
+    order_type TEXT NOT NULL,
+    reduce_only INTEGER NOT NULL,
+    client_id TEXT,
+    order_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, client_order_id)
+);
+CREATE INDEX idx_order_intents_account_cloid
+    ON order_intents (account_id, cloid);
+CREATE TABLE account_risk_settings (
+    account_id TEXT PRIMARY KEY,
+    max_order_notional TEXT,
+    max_market_exposure TEXT,
+    paused INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE native_order_attempts (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    instrument_id TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    venue_order_id TEXT,
+    rejection TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+";
+
 fn create_legacy_v1_db(path: &Path, account_id: AccountId) -> OrderAny {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+    conn.execute_batch(LEGACY_V1_DDL).unwrap();
 
     let order = sample_limit_order("VELO-V1-LEGACY-ORDER-1");
     let cid = order.client_order_id();
@@ -207,124 +241,88 @@ fn assert_clean_non_wal_sqlite_file(path: &Path) {
 }
 
 #[test]
-fn scenario_1_legacy_v1_auto_migrates_to_v2_with_pre_migration_backup() {
+fn scenario_1_clean_single_ddl_init_and_zero_byte_or_legacy_v1_fail_closed() {
     let data_dir = TempDir::new().unwrap();
-    let ns = next_namespace("v1-upgrade");
+    let ns = next_namespace("clean-init");
     let account_id = AccountId::from("HYPERLIQUID-001");
 
-    // First verify fresh 0-byte DB creation does NOT create a spurious pre-migration backup.
+    // 1a. Brand-new absent DB initializes cleanly in one atomic transaction with
+    //     db_meta.format_version == CURRENT_FORMAT_VERSION and zero legacy schema_migrations table.
     let fresh_path = intent_db_path_in(data_dir.path(), Environment::Mainnet, Some(&ns)).unwrap();
     fs::create_dir_all(fresh_path.parent().unwrap()).unwrap();
-    fs::File::create(&fresh_path).unwrap();
-    assert_eq!(fs::metadata(&fresh_path).unwrap().len(), 0);
-    let fresh_db = VeloIntentDatabase::open(&fresh_path, account_id).unwrap();
+    assert!(!fresh_path.exists());
+    let fresh_db = VeloIntentDatabase::open(&fresh_path, Environment::Mainnet, account_id).unwrap();
     let fresh_health = fresh_db.health_snapshot();
-    assert_eq!(fresh_health.schema_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(fresh_health.expected_schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(fresh_health.schema_version, CURRENT_FORMAT_VERSION);
+    assert_eq!(fresh_health.expected_schema_version, CURRENT_FORMAT_VERSION);
     assert!(fresh_health.integrity_ok);
     assert!(fresh_health.writable);
     assert_eq!(fresh_health.owner_epoch, 1);
     assert!(!fresh_health.restored_requires_reconcile);
     assert_eq!(fresh_health.last_backup_ms, None);
-    assert!(
-        !backups_dir_in(data_dir.path()).exists(),
-        "fresh 0-byte DB creation must not create spurious pre-migration backups"
-    );
     drop(fresh_db);
 
-    // Now create a genuine legacy v1 DB (3 original tables, NO schema_migrations/db_meta/nuke_tasks).
-    let legacy_path = intent_db_path_in(data_dir.path(), Environment::Testnet, Some(&ns)).unwrap();
-    let legacy_order = create_legacy_v1_db(&legacy_path, account_id);
-
-    let upgraded = VeloIntentDatabase::open(&legacy_path, account_id).unwrap();
-    let health = upgraded.health_snapshot();
-    assert_eq!(health.schema_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(health.expected_schema_version, CURRENT_SCHEMA_VERSION);
-    assert!(health.integrity_ok);
-    assert!(health.writable);
-    assert_eq!(health.owner_epoch, 1);
-    assert!(!health.restored_requires_reconcile);
-    assert!(
-        health.last_backup_ms.is_some(),
-        "pre-migration backup timestamp must be recorded in health_snapshot"
-    );
-
-    // All v1 rows preserved verbatim.
-    let intents = upgraded.list_order_intents().unwrap();
-    assert_eq!(intents.len(), 1);
-    assert_eq!(intents[0].client_order_id, legacy_order.client_order_id());
-    assert_eq!(intents[0].qty, "0.2500");
-
-    let risk = upgraded.load_risk_settings().unwrap();
-    assert!(risk.paused);
-    assert_eq!(risk.max_order_notional, Some(Decimal::from(2500)));
-    assert_eq!(risk.max_market_exposure, Some(Decimal::from(10_000)));
-
-    let pending_native = upgraded.pending_native_attempts().unwrap();
-    assert_eq!(pending_native.len(), 1);
-    assert_eq!(pending_native[0].intent, "twap buy 0.5 10m");
-    let known_native = upgraded.known_native_venue_order_ids().unwrap();
-    assert!(known_native.contains("twap-9001"));
-    drop(upgraded);
-
-    // Verify v2 tables (`schema_migrations`, `db_meta`, `nuke_tasks`) and checksums on disk.
-    let raw = Connection::open(&legacy_path).unwrap();
-    let mig_rows: Vec<(u32, String)> = {
-        let mut stmt = raw
-            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
+    {
+        let raw = Connection::open(&fresh_path).unwrap();
+        let has_legacy: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-    assert_eq!(
-        mig_rows,
-        vec![
-            (1, migration_checksum(MIGRATIONS[0].sql)),
-            (2, migration_checksum(MIGRATIONS[1].sql)),
-            (3, migration_checksum(MIGRATIONS[2].sql)),
-        ]
-    );
-    let (epoch, restored, last_ms, last_path): (i64, i64, Option<i64>, Option<String>) = raw
-        .query_row(
-            "SELECT owner_epoch, restored_requires_reconcile, last_backup_ms, last_backup_path
-             FROM db_meta WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .unwrap();
-    assert_eq!(epoch, 1);
-    assert_eq!(restored, 0);
-    assert!(last_ms.is_some());
-    let backup_path = PathBuf::from(last_path.expect("last_backup_path must be recorded"));
+        assert_eq!(has_legacy, 0, "clean DDL must not create schema_migrations");
+        let (fmt, env, acc, epoch, restored): (u32, String, String, i64, i64) = raw
+            .query_row(
+                "SELECT format_version, environment, account_id, owner_epoch, restored_requires_reconcile
+                 FROM db_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(fmt, CURRENT_FORMAT_VERSION);
+        assert_eq!(env, "mainnet");
+        assert_eq!(acc, account_id.as_str());
+        assert_eq!(epoch, 1);
+        assert_eq!(restored, 0);
+    }
 
-    // Verify nuke_tasks schema exists cleanly for PR T2-2.
-    raw.execute(
-        "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json)
-         VALUES ('nuke-1', 'HYPERLIQUID-001', 'pending', 1, 100, 100, '{}')",
-        [],
-    )
-    .unwrap();
-    drop(raw);
-
-    // Verify pre-migration backup lives under <data_dir>/backups with expected prefix & valid SQLite.
-    let backups_dir = backups_dir_in(data_dir.path());
-    assert_eq!(backup_path.parent(), Some(backups_dir.as_path()));
-    let expected_prefix = pre_migration_backup_prefix(Environment::Testnet, Some(&ns)).unwrap();
-    let fname = backup_path.file_name().unwrap().to_string_lossy();
+    // 1b. Pre-existing 0-byte file MUST fail closed with `db_integrity_check_failed` +
+    //     `reason=unexpected_empty_file` without mutating it or creating `-wal`.
+    let empty_path = data_dir.path().join("state").join("empty-zero.sqlite3");
+    fs::write(&empty_path, b"").unwrap();
+    let empty_err = VeloIntentDatabase::open(&empty_path, Environment::Testnet, account_id)
+        .expect_err("existing 0-byte DB file must fail closed");
+    assert_eq!(empty_err.code(), "db_integrity_check_failed");
     assert!(
-        fname.starts_with(&expected_prefix) && fname.ends_with(".sqlite3"),
-        "unexpected pre-migration backup filename: {fname}"
+        empty_err
+            .to_string()
+            .contains("reason=unexpected_empty_file"),
+        "{empty_err}"
     );
-    assert_clean_non_wal_sqlite_file(&backup_path);
+    assert_eq!(fs::metadata(&empty_path).unwrap().len(), 0);
+    assert!(!PathBuf::from(format!("{}-wal", empty_path.display())).exists());
 
-    // Backup contains original v1 rows (before v2 upgrade).
-    let backup_conn = Connection::open(&backup_path).unwrap();
-    let backup_intent_count: i64 = backup_conn
-        .query_row("SELECT COUNT(*) FROM order_intents", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(backup_intent_count, 1);
+    // 1c. Legacy v1 DB (3 original tables, no db_meta) MUST fail closed with
+    //     `db_schema_version_unsupported` (`reason=legacy_schema`, `actual=1`) and ZERO writes!
+    let legacy_path = intent_db_path_in(data_dir.path(), Environment::Testnet, Some(&ns)).unwrap();
+    let _legacy_order = create_legacy_v1_db(&legacy_path, account_id);
+    let legacy_bytes_before = fs::read(&legacy_path).unwrap();
+    let legacy_err = VeloIntentDatabase::open(&legacy_path, Environment::Testnet, account_id)
+        .expect_err("legacy v1 database must fail closed without auto-migration");
+    assert_eq!(legacy_err.code(), "db_schema_version_unsupported");
+    let msg = legacy_err.to_string();
+    assert!(msg.contains("reason=legacy_schema"), "{msg}");
+    assert!(msg.contains("actual=1"), "{msg}");
+    assert!(
+        msg.contains(&format!("expected={CURRENT_FORMAT_VERSION}")),
+        "{msg}"
+    );
+    assert_eq!(
+        fs::read(&legacy_path).unwrap(),
+        legacy_bytes_before,
+        "rejected legacy v1 DB must remain 100% byte-identical"
+    );
 }
 
 #[test]
@@ -333,28 +331,27 @@ fn scenario_2_downgrade_refusal_fails_closed_with_zero_writes() {
     let db_path = dir.path().join("future-v99.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
 
-    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap());
 
-    // Stamp version 99 into schema_migrations and switch to DELETE mode so no sidecars exist.
+    // Stamp future format_version 99 into db_meta and switch to DELETE mode so no sidecars exist.
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
-             VALUES (99, 'future-checksum-v99', 1700000000999)",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE db_meta SET format_version = 99 WHERE id = 1", [])
+            .unwrap();
     }
 
     let bytes_before = fs::read(&db_path).unwrap();
-    let err = VeloIntentDatabase::open(&db_path, account_id)
-        .expect_err("opening a v99 DB on a v2 binary must fail closed");
+    let err = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id)
+        .expect_err("opening a future format_version DB must fail closed");
     assert_eq!(err.code(), "db_schema_version_too_new");
     let msg = err.to_string();
     assert!(msg.contains("db_schema_version_too_new"), "{msg}");
-    assert!(msg.contains("99"), "{msg}");
-    assert!(msg.contains(&format!("v{CURRENT_SCHEMA_VERSION}")), "{msg}");
+    assert!(msg.contains("actual=99"), "{msg}");
+    assert!(
+        msg.contains(&format!("expected={CURRENT_FORMAT_VERSION}")),
+        "{msg}"
+    );
 
     let bytes_after = fs::read(&db_path).unwrap();
     assert_eq!(
@@ -364,37 +361,72 @@ fn scenario_2_downgrade_refusal_fails_closed_with_zero_writes() {
 }
 
 #[test]
-fn scenario_3_checksum_tamper_refusal_fails_closed_with_zero_writes() {
+fn scenario_3_incomplete_schema_and_identity_mismatch_fail_closed_with_zero_writes() {
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("tampered.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
 
-    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    // 3a. Missing required table (`nuke_tasks`) fails closed with exact tags and zero writes.
+    let missing_tbl = dir.path().join("missing-table.sqlite3");
+    drop(VeloIntentDatabase::open(&missing_tbl, Environment::Testnet, account_id).unwrap());
     {
-        let conn = Connection::open(&db_path).unwrap();
+        let conn = Connection::open(&missing_tbl).unwrap();
         conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
-        conn.execute(
-            "UPDATE schema_migrations SET checksum = 'tampered-checksum-deadbeef' WHERE version = 2",
-            [],
-        )
-        .unwrap();
+        conn.execute_batch("DROP TABLE nuke_tasks;").unwrap();
     }
+    let bytes_before = fs::read(&missing_tbl).unwrap();
+    let err = VeloIntentDatabase::open(&missing_tbl, Environment::Testnet, account_id)
+        .expect_err("DB missing nuke_tasks must fail closed");
+    assert_eq!(err.code(), "db_schema_incomplete");
+    let msg = err.to_string();
+    assert!(msg.contains("reason=missing_table"), "{msg}");
+    assert!(msg.contains("table=nuke_tasks"), "{msg}");
+    assert_eq!(fs::read(&missing_tbl).unwrap(), bytes_before);
 
-    let bytes_before = fs::read(&db_path).unwrap();
-    let err = VeloIntentDatabase::open(&db_path, account_id)
-        .expect_err("opening a checksum-tampered DB must fail closed");
-    assert_eq!(err.code(), "db_migration_checksum_mismatch");
-    assert!(err.to_string().contains("db_migration_checksum_mismatch"));
+    // 3b. Missing required column (`account_risk_settings.paused`) fails closed with zero writes.
+    let missing_col = dir.path().join("missing-column.sqlite3");
+    drop(VeloIntentDatabase::open(&missing_col, Environment::Testnet, account_id).unwrap());
+    {
+        let conn = Connection::open(&missing_col).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.execute_batch("ALTER TABLE account_risk_settings RENAME COLUMN paused TO paused_old;")
+            .unwrap();
+    }
+    let bytes_before = fs::read(&missing_col).unwrap();
+    let err = VeloIntentDatabase::open(&missing_col, Environment::Testnet, account_id)
+        .expect_err("DB missing account_risk_settings.paused must fail closed");
+    assert_eq!(err.code(), "db_schema_incomplete");
+    let msg = err.to_string();
+    assert!(msg.contains("reason=missing_column"), "{msg}");
+    assert!(msg.contains("column=account_risk_settings.paused"), "{msg}");
+    assert_eq!(fs::read(&missing_col).unwrap(), bytes_before);
 
-    let bytes_after = fs::read(&db_path).unwrap();
-    assert_eq!(
-        bytes_before, bytes_after,
-        "checksum tamper refusal must perform ZERO writes to the database file"
-    );
+    // 3c. Identity mismatch (environment / account) fails closed ONLY after schema checks.
+    let id_path = dir.path().join("identity.sqlite3");
+    drop(VeloIntentDatabase::open(&id_path, Environment::Testnet, account_id).unwrap());
+    {
+        let conn = Connection::open(&id_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+    let bytes_before = fs::read(&id_path).unwrap();
+    let env_err = VeloIntentDatabase::open(&id_path, Environment::Mainnet, account_id)
+        .expect_err("environment mismatch must fail closed");
+    assert_eq!(env_err.code(), "db_identity_mismatch");
+    assert!(env_err.to_string().contains("reason=environment_mismatch"));
+    assert_eq!(fs::read(&id_path).unwrap(), bytes_before);
+
+    let acc_err = VeloIntentDatabase::open(
+        &id_path,
+        Environment::Testnet,
+        AccountId::from("HYPERLIQUID-999"),
+    )
+    .expect_err("account mismatch must fail closed");
+    assert_eq!(acc_err.code(), "db_identity_mismatch");
+    assert!(acc_err.to_string().contains("reason=account_mismatch"));
+    assert_eq!(fs::read(&id_path).unwrap(), bytes_before);
 }
 
 #[test]
-fn scenario_4_corrupt_db_refusal_and_failed_migration_atomic_rollback() {
+fn scenario_4_corrupt_db_and_legacy_v2_refusal_with_zero_writes() {
     let dir = TempDir::new().unwrap();
     let account_id = AccountId::from("HYPERLIQUID-001");
 
@@ -402,77 +434,36 @@ fn scenario_4_corrupt_db_refusal_and_failed_migration_atomic_rollback() {
     let corrupt_path = dir.path().join("corrupt.sqlite3");
     let garbage = b"SQLite format 3\0CORRUPTED-TRUNCATED-HEADER-BYTES-1234567890";
     fs::write(&corrupt_path, garbage).unwrap();
-    let err = VeloIntentDatabase::open(&corrupt_path, account_id)
+    let err = VeloIntentDatabase::open(&corrupt_path, Environment::Testnet, account_id)
         .expect_err("corrupt SQLite file must fail integrity check");
     assert_eq!(err.code(), "db_integrity_check_failed");
+    assert!(err.to_string().contains("reason=integrity_check_failed"));
     assert_eq!(fs::read(&corrupt_path).unwrap(), garbage);
 
-    // 4b. Fail-closed pre-migration backup: when backup dir is an unwritable non-directory file,
-    //     migration aborts BEFORE mutating the live v1 DB.
-    let v1_path = dir.path().join("v1-rollback.sqlite3");
-    create_legacy_v1_db(&v1_path, account_id);
-    let bad_backup_dir = dir.path().join("not-a-dir");
-    fs::write(&bad_backup_dir, b"blocking-file").unwrap();
-    let v1_bytes_before = fs::read(&v1_path).unwrap();
-    let backup_err =
-        VeloIntentDatabase::open_with_backup_dir(&v1_path, account_id, &bad_backup_dir)
-            .expect_err("failed pre-migration backup must abort migration");
-    assert_eq!(backup_err.code(), "db_pre_migration_backup_failed");
-    assert_eq!(
-        fs::read(&v1_path).unwrap(),
-        v1_bytes_before,
-        "aborted pre-migration backup must leave live DB untouched"
-    );
-
-    // 4c. Simulated failing v2 migration rolls back atomically leaving v1 DB intact.
-    let ok_backup_dir = dir.path().join("backups");
-    let failing_migrations = [
-        MIGRATIONS[0],
-        MigrationStep {
-            version: 2,
-            name: "v2_simulated_failure",
-            sql: "CREATE TABLE partial_should_rollback (id INTEGER PRIMARY KEY);
-                  INSERT INTO partial_should_rollback (id) VALUES (1);
-                  THIS IS INVALID SQL SYNTAX;",
-        },
-    ];
-    let mig_err = VeloIntentDatabase::open_with_migrations_for_test(
-        &v1_path,
-        account_id,
-        Some(&ok_backup_dir),
-        &failing_migrations,
-    )
-    .expect_err("failing migration step must fail closed");
-    assert_eq!(mig_err.code(), "db_migration_failed");
-
-    // Verify atomic rollback: neither partial table nor schema_migrations exists; v1 data intact.
+    // 4b. Legacy v2 DB fails closed with `db_schema_version_unsupported` and ZERO byte mutation.
+    let v2_path = dir.path().join("legacy-v2.sqlite3");
     {
-        let raw = Connection::open(&v1_path).unwrap();
-        let partial_exists: i64 = raw
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('partial_should_rollback', 'schema_migrations')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            partial_exists, 0,
-            "failed migration must roll back atomically"
-        );
-        let intent_count: i64 = raw
-            .query_row("SELECT COUNT(*) FROM order_intents", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(intent_count, 1);
+        let conn = Connection::open(&v2_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE db_meta (id INTEGER PRIMARY KEY CHECK (id = 1), owner_epoch INTEGER NOT NULL DEFAULT 1, restored_requires_reconcile INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO db_meta (id, owner_epoch, restored_requires_reconcile) VALUES (1, 1, 0);
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+             INSERT INTO schema_migrations (version, checksum, applied_at_ms) VALUES (1, 'v1', 1000), (2, 'v2', 2000);",
+        )
+        .unwrap();
     }
-
-    // Normal open after rollback upgrades cleanly to CURRENT_SCHEMA_VERSION.
-    let recovered = VeloIntentDatabase::open_with_backup_dir(&v1_path, account_id, &ok_backup_dir)
-        .expect("normal open after rolled-back migration must succeed");
-    assert_eq!(
-        recovered.health_snapshot().schema_version,
-        CURRENT_SCHEMA_VERSION
+    let v2_bytes_before = fs::read(&v2_path).unwrap();
+    let v2_err = VeloIntentDatabase::open(&v2_path, Environment::Testnet, account_id)
+        .expect_err("legacy v2 DB must fail closed");
+    assert_eq!(v2_err.code(), "db_schema_version_unsupported");
+    let msg = v2_err.to_string();
+    assert!(msg.contains("reason=legacy_schema"), "{msg}");
+    assert!(msg.contains("actual=2"), "{msg}");
+    assert!(
+        msg.contains(&format!("expected={CURRENT_FORMAT_VERSION}")),
+        "{msg}"
     );
-    assert_eq!(recovered.list_order_intents().unwrap().len(), 1);
+    assert_eq!(fs::read(&v2_path).unwrap(), v2_bytes_before);
 }
 
 #[test]
@@ -482,7 +473,7 @@ fn scenario_5_online_backup_under_active_writes_and_failed_backup_preserves_exis
     let backup_path = dir.path().join("backups").join("snapshot.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
 
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     // Commit sentinel orders before starting concurrent writes + online backup.
     for i in 0..25 {
@@ -528,7 +519,7 @@ fn scenario_5_online_backup_under_active_writes_and_failed_backup_preserves_exis
     );
 
     // Verify all 25 pre-backup sentinel rows are present in the backup snapshot.
-    let snap_db = VeloIntentDatabase::open(&backup_path, account_id).unwrap();
+    let snap_db = VeloIntentDatabase::open(&backup_path, Environment::Testnet, account_id).unwrap();
     let snap_intents = snap_db.list_order_intents().unwrap();
     assert!(
         snap_intents.len() >= 25,
@@ -580,7 +571,7 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
     let account_id = AccountId::from("HYPERLIQUID-001");
 
     // 1. Seed live DB at owner_epoch=1, take online backup, then write post-backup order.
-    let db = VeloIntentDatabase::open(&target_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&target_path, Environment::Testnet, account_id).unwrap();
     assert_eq!(db.owner_epoch(), 1);
     db.add_order(&sample_limit_order("VELO-BEFORE-BACKUP"), None)
         .unwrap();
@@ -624,7 +615,8 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
     );
 
     // 4. Reopen restored DB and verify Startup Reconcile Gating on RiskAdmissionGate.
-    let restored_db = VeloIntentDatabase::open(&target_path, account_id).unwrap();
+    let restored_db =
+        VeloIntentDatabase::open(&target_path, Environment::Testnet, account_id).unwrap();
     assert_eq!(restored_db.owner_epoch(), 2);
     assert!(restored_db.restored_requires_reconcile());
     let intents = restored_db.list_order_intents().unwrap();
@@ -671,8 +663,11 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
         .admit(&cache, &[reduce_proposal])
         .expect("reduce_only orders must stay permitted during post-restore reconciliation");
 
-    // Calling `resume` (`set_paused(false)`) must NOT bypass post-restore reconcile block.
-    risk_gate.set_paused(false, None).unwrap();
+    // Calling `resume` (`set_paused(false)`) must fail closed and NOT bypass post-restore reconcile block.
+    let resume_err = risk_gate
+        .set_paused(false, None)
+        .expect_err("resume must fail closed while restored_requires_reconcile is true");
+    assert_eq!(resume_err.code, "reconciliation_required");
     assert!(!opening_gate.state().ready);
     assert!(
         risk_gate
@@ -693,7 +688,8 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
     drop(restored_db);
 
     // Reopen confirms cleared latch persisted durably, and a second restore bumps epoch 2 -> 3.
-    let reopened = VeloIntentDatabase::open(&target_path, account_id).unwrap();
+    let reopened =
+        VeloIntentDatabase::open(&target_path, Environment::Testnet, account_id).unwrap();
     assert_eq!(reopened.owner_epoch(), 2);
     assert!(!reopened.restored_requires_reconcile());
     drop(reopened);
@@ -714,11 +710,11 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
 
     // Seed DB, take backup, restore to get owner_epoch=2 & restored_requires_reconcile=true,
     // then take a post-restore backup so `last_backup_ms` is populated too.
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     let _ = db.backup_to(&backup_path).unwrap();
     drop(db);
     let _ = VeloIntentDatabase::restore_from_backup(&backup_path, &db_path).unwrap();
-    let live_db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let live_db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     let backup_receipt = live_db.backup_to(&backup_path).unwrap();
     let live_health = live_db.health_snapshot();
     assert_eq!(live_health.schema_version, CURRENT_SCHEMA_VERSION);
@@ -759,6 +755,9 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                             log_path: None,
                             max_order_notional: None,
                             max_market_exposure: None,
+                            max_account_exposure: None,
+                            max_adverse_price_bps: None,
+                            max_spread_bps: None,
                             max_order_submit_rate: Some("100/00:00:01".into()),
                             max_order_modify_rate: Some("100/00:00:01".into()),
                             ws_action_inflight: Some(24),
@@ -779,6 +778,7 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
                         state: RecoveryState::WaitingForReconciliation,
                         pending_count: 0,
                         native_unconfirmed_count: 0,
+                        orphan_open_order_count: 0,
                         account_configured: true,
                         execution_connected: true,
                         last_error: None,
@@ -949,6 +949,9 @@ fn assert_velod_help_flags(velod_help_text: &str) {
         "--book-feed",
         "--max-order-notional",
         "--max-market-exposure",
+        "--max-account-exposure",
+        "--max-adverse-price-bps",
+        "--max-spread-bps",
         "--clear-risk-limits",
         "--shutdown-on-stdin-eof",
         "--help",
@@ -1021,7 +1024,7 @@ fn scenario_8_crashed_wal_v1_without_shm_recovers_migrates_and_backs_up_cleanly(
             .unwrap();
         assert!(mode.eq_ignore_ascii_case("wal"));
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+        conn.execute_batch(LEGACY_V1_DDL).unwrap();
         // Checkpoint only the empty v1 schema so subsequent inserts exist exclusively in `-wal`.
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 
@@ -1089,100 +1092,37 @@ fn scenario_8_crashed_wal_v1_without_shm_recovers_migrates_and_backs_up_cleanly(
     let crashed_v99 = scratch.path().join("crashed-v99.sqlite3");
     let crashed_v99_wal = PathBuf::from(format!("{}-wal", crashed_v99.display()));
     {
-        drop(VeloIntentDatabase::open(&v99_src, account_id).unwrap());
+        drop(VeloIntentDatabase::open(&v99_src, Environment::Testnet, account_id).unwrap());
         let conn = Connection::open(&v99_src).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
-             VALUES (99, 'future-v99-in-wal', 1700000000999)",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE db_meta SET format_version = 99 WHERE id = 1", [])
+            .unwrap();
         assert!(fs::metadata(&v99_wal).unwrap().len() > 0);
         fs::copy(&v99_src, &crashed_v99).unwrap();
         fs::copy(&v99_wal, &crashed_v99_wal).unwrap();
     }
     let v99_db_bytes = fs::read(&crashed_v99).unwrap();
     let v99_wal_bytes = fs::read(&crashed_v99_wal).unwrap();
-    let v99_err = VeloIntentDatabase::open(&crashed_v99, account_id)
+    let v99_err = VeloIntentDatabase::open(&crashed_v99, Environment::Testnet, account_id)
         .expect_err("crashed WAL v99 DB must fail closed");
     assert_eq!(v99_err.code(), "db_schema_version_too_new");
     assert_eq!(fs::read(&crashed_v99).unwrap(), v99_db_bytes);
     assert_eq!(fs::read(&crashed_v99_wal).unwrap(), v99_wal_bytes);
 
-    // 3. Open the crashed v1 WAL DB (no `-shm`) via VeloIntentDatabase::open and assert:
-    //    (a) All WAL rows recovered in upgraded v2 DB
-    //    (b) Pre-migration backup is clean single-file DELETE mode containing all WAL rows
-    //    (c) Schema upgraded cleanly to v2.
-    let upgraded = VeloIntentDatabase::open(&crashed_path, account_id).unwrap();
-    let health = upgraded.health_snapshot();
-    assert_eq!(health.schema_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(health.expected_schema_version, CURRENT_SCHEMA_VERSION);
-    assert!(health.integrity_ok);
-    assert!(health.writable);
-    assert!(health.last_backup_ms.is_some());
-
-    let intents = upgraded.list_order_intents().unwrap();
-    assert_eq!(intents.len(), 1);
-    assert_eq!(intents[0].client_order_id, wal_order.client_order_id());
-
-    let risk = upgraded.load_risk_settings().unwrap();
-    assert!(risk.paused);
-    assert_eq!(risk.max_order_notional, Some(Decimal::from(3333)));
-    assert_eq!(risk.max_market_exposure, Some(Decimal::from(9999)));
-
-    let pending_native = upgraded.pending_native_attempts().unwrap();
-    assert_eq!(pending_native.len(), 1);
-    assert_eq!(pending_native[0].intent, "twap buy 0.75 15m");
-    drop(upgraded);
-
-    let raw = Connection::open(&crashed_path).unwrap();
-    let backup_path_str: String = raw
-        .query_row(
-            "SELECT last_backup_path FROM db_meta WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let max_ver: u32 = raw
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(max_ver, CURRENT_SCHEMA_VERSION);
-    drop(raw);
-
-    let backup_path = PathBuf::from(backup_path_str);
-    assert_eq!(
-        backup_path.parent(),
-        Some(backups_dir_in(data_dir.path()).as_path())
-    );
-    assert_clean_non_wal_sqlite_file(&backup_path);
-
-    let backup_ro = Connection::open_with_flags(
-        &backup_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .unwrap();
-    let backup_cid: String = backup_ro
-        .query_row("SELECT client_order_id FROM order_intents", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(backup_cid, "VELO-CRASHED-WAL-ORDER-1");
-    let backup_notional: String = backup_ro
-        .query_row(
-            "SELECT max_order_notional FROM account_risk_settings",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(backup_notional, "3333");
-    let backup_native_intent: String = backup_ro
-        .query_row("SELECT intent FROM native_order_attempts", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(backup_native_intent, "twap buy 0.75 15m");
+    // 3. Crashed legacy v1 WAL DB (no `-shm`, non-empty `-wal`) MUST fail closed with
+    //    `db_schema_version_unsupported` (`reason=legacy_schema`, `actual=1`) while leaving
+    //    BOTH `crashed_path` and `crashed_wal` 100% byte-identical!
+    let v1_db_bytes = fs::read(&crashed_path).unwrap();
+    let v1_wal_bytes = fs::read(&crashed_wal).unwrap();
+    let v1_err = VeloIntentDatabase::open(&crashed_path, Environment::Testnet, account_id)
+        .expect_err("crashed WAL legacy v1 DB must fail closed");
+    assert_eq!(v1_err.code(), "db_schema_version_unsupported");
+    assert!(v1_err.to_string().contains("reason=legacy_schema"));
+    assert!(v1_err.to_string().contains("actual=1"));
+    assert_eq!(fs::read(&crashed_path).unwrap(), v1_db_bytes);
+    assert_eq!(fs::read(&crashed_wal).unwrap(), v1_wal_bytes);
+    assert!(!crashed_shm.exists());
 }
 
 /// Captures a genuine DELETE-mode SQLite database at committed `(owner_epoch = 10,
@@ -1194,7 +1134,7 @@ fn capture_real_hot_journal_db(scratch: &Path, account_id: AccountId, dest_db: &
     let dest_journal = PathBuf::from(format!("{}-journal", dest_db.display()));
 
     // Initialize clean v2 schema and set committed (owner_epoch = 10, restored_requires_reconcile = 0).
-    drop(VeloIntentDatabase::open(&live_src, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&live_src, Environment::Testnet, account_id).unwrap());
     {
         let conn = Connection::open(&live_src).unwrap();
         let mode: String = conn
@@ -1261,7 +1201,7 @@ fn scenario_9_real_hot_rollback_journal_restore_preserves_epoch_floor_and_crash_
     let backup_src = scratch.path().join("backup-src.sqlite3");
     let backup_path = scratch.path().join("epoch1-backup.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&backup_src, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&backup_src, Environment::Testnet, account_id).unwrap();
         assert_eq!(db.owner_epoch(), 1);
         db.backup_to(&backup_path).unwrap();
     }
@@ -1314,7 +1254,7 @@ fn scenario_9_real_hot_rollback_journal_restore_preserves_epoch_floor_and_crash_
     assert!(!PathBuf::from(format!("{}-wal", target_a.display())).exists());
     assert!(!PathBuf::from(format!("{}-shm", target_a.display())).exists());
 
-    let reopened = VeloIntentDatabase::open(&target_a, account_id).unwrap();
+    let reopened = VeloIntentDatabase::open(&target_a, Environment::Testnet, account_id).unwrap();
     assert_eq!(reopened.owner_epoch(), 11);
     assert!(reopened.restored_requires_reconcile());
     assert!(reopened.health_snapshot().integrity_ok);
@@ -1377,7 +1317,7 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     let src_db_path = scratch.path().join("src.sqlite3");
     let backup_path = scratch.path().join("backup-epoch1.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&src_db_path, Environment::Testnet, account_id).unwrap();
         db.backup_to(&backup_path).unwrap();
     }
 
@@ -1451,7 +1391,8 @@ fn scenario_10_blocked_sidecar_leaves_target_and_backup_destinations_byte_for_by
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        let live_db = VeloIntentDatabase::open(&src_db_path, account_id).unwrap();
+        let live_db =
+            VeloIntentDatabase::open(&src_db_path, Environment::Testnet, account_id).unwrap();
         let dest_backup = scratch.path().join("existing-backup.sqlite3");
         let dest_journal = PathBuf::from(format!("{}-journal", dest_backup.display()));
         live_db.backup_to(&dest_backup).unwrap();
@@ -1491,14 +1432,14 @@ fn scenario_11_restore_target_epoch_floor_and_i64_max_exhaustion_guards() {
     // Prepare a valid backup at owner_epoch = 3.
     let src_path = scratch.path().join("epoch3-src.sqlite3");
     let backup_epoch3 = scratch.path().join("backup-epoch3.sqlite3");
-    drop(VeloIntentDatabase::open(&src_path, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&src_path, Environment::Testnet, account_id).unwrap());
     {
         let conn = Connection::open(&src_path).unwrap();
         conn.execute("UPDATE db_meta SET owner_epoch = 3 WHERE id = 1", [])
             .unwrap();
     }
     {
-        let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&src_path, Environment::Testnet, account_id).unwrap();
         assert_eq!(db.owner_epoch(), 3);
         db.backup_to(&backup_epoch3).unwrap();
     }
@@ -1511,7 +1452,8 @@ fn scenario_11_restore_target_epoch_floor_and_i64_max_exhaustion_guards() {
     assert_eq!(missing_receipt.previous_owner_epoch, 3);
     assert_eq!(missing_receipt.new_owner_epoch, 4);
     assert!(missing_receipt.restored_requires_reconcile);
-    let opened_missing = VeloIntentDatabase::open(&missing_target, account_id).unwrap();
+    let opened_missing =
+        VeloIntentDatabase::open(&missing_target, Environment::Testnet, account_id).unwrap();
     assert_eq!(opened_missing.owner_epoch(), 4);
     assert!(opened_missing.restored_requires_reconcile());
     drop(opened_missing);
@@ -1529,7 +1471,7 @@ fn scenario_11_restore_target_epoch_floor_and_i64_max_exhaustion_guards() {
     // Sub-case C: Target at owner_epoch == i64::MAX -> FAILS CLOSED with db_owner_epoch_exhausted
     // BEFORE replacing target, leaving target bytes 100% untouched!
     let maxed_target = scratch.path().join("maxed-target.sqlite3");
-    drop(VeloIntentDatabase::open(&maxed_target, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&maxed_target, Environment::Testnet, account_id).unwrap());
     {
         let conn = Connection::open(&maxed_target).unwrap();
         conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
@@ -1550,7 +1492,7 @@ fn scenario_11_restore_target_epoch_floor_and_i64_max_exhaustion_guards() {
     let maxed_backup = scratch.path().join("maxed-backup.sqlite3");
     fs::copy(&maxed_target, &maxed_backup).unwrap();
     let normal_target = scratch.path().join("normal-target.sqlite3");
-    drop(VeloIntentDatabase::open(&normal_target, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&normal_target, Environment::Testnet, account_id).unwrap());
     {
         let conn = Connection::open(&normal_target).unwrap();
         conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
@@ -1584,7 +1526,7 @@ fn capture_uncheckpointed_wal_v2_db(
     let dest_wal = PathBuf::from(format!("{}-wal", dest_db.display()));
 
     // 1. Seed base file at (owner_epoch = 10, restored_requires_reconcile = 0) and checkpoint.
-    drop(VeloIntentDatabase::open(&live_src, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&live_src, Environment::Testnet, account_id).unwrap());
     {
         let conn = Connection::open(&live_src).unwrap();
         let mode: String = conn
@@ -1681,7 +1623,7 @@ fn scenario_12_pre_publish_interruption_preserves_committed_wal_writes_on_restor
     let src_path = scratch.path().join("src-epoch1.sqlite3");
     let backup_path = scratch.path().join("backup-epoch1.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&src_path, Environment::Testnet, account_id).unwrap();
         db.add_order(&sample_limit_order("VELO-BACKUP-OLD-ORDER"), None)
             .unwrap();
         db.backup_to(&backup_path).unwrap();
@@ -1753,7 +1695,8 @@ fn scenario_12_pre_publish_interruption_preserves_committed_wal_writes_on_restor
 
     // Reopening `restore_target` after pre-publish crash recovers 100% of committed WAL state.
     {
-        let reopened = VeloIntentDatabase::open(&restore_target, account_id).unwrap();
+        let reopened =
+            VeloIntentDatabase::open(&restore_target, Environment::Testnet, account_id).unwrap();
         assert_eq!(reopened.owner_epoch(), 11);
         assert!(reopened.restored_requires_reconcile());
         let intents = reopened.list_order_intents().unwrap();
@@ -1788,7 +1731,7 @@ fn scenario_12_pre_publish_interruption_preserves_committed_wal_writes_on_restor
     let backup_dest_shm = PathBuf::from(format!("{}-shm", backup_dest.display()));
     let backup_dest_journal = PathBuf::from(format!("{}-journal", backup_dest.display()));
 
-    let live_src = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+    let live_src = VeloIntentDatabase::open(&src_path, Environment::Testnet, account_id).unwrap();
     let mut backup_hook_ran = false;
     let backup_err = live_src
         .backup_to_with_before_publish_hook_for_test(&backup_dest, |dest| {
@@ -1825,7 +1768,8 @@ fn scenario_12_pre_publish_interruption_preserves_committed_wal_writes_on_restor
 
     // Reopening `backup_dest` after pre-publish crash preserves 100% of committed WAL rows.
     {
-        let reopened_dest = VeloIntentDatabase::open(&backup_dest, account_id).unwrap();
+        let reopened_dest =
+            VeloIntentDatabase::open(&backup_dest, Environment::Testnet, account_id).unwrap();
         assert_eq!(reopened_dest.owner_epoch(), 11);
         assert!(reopened_dest.restored_requires_reconcile());
         let intents = reopened_dest.list_order_intents().unwrap();
@@ -1864,7 +1808,7 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     // Prepare a valid source DB + backup snapshot.
     let src_path = scratch.path().join("src-live.sqlite3");
     let backup_path = scratch.path().join("valid-backup.sqlite3");
-    let live_src = VeloIntentDatabase::open(&src_path, account_id).unwrap();
+    let live_src = VeloIntentDatabase::open(&src_path, Environment::Testnet, account_id).unwrap();
     live_src
         .add_order(&sample_limit_order("VELO-LOCK-BACKUP-ORDER"), None)
         .unwrap();
@@ -1881,13 +1825,13 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     //    - `restore_from_backup(&backup_path, &dest_path)` MUST fail with `db_locked` (dest untouched).
     //    - `live_src.backup_to(&dest_path)` MUST fail with `db_locked` (dest untouched).
     let dest_path = scratch.path().join("live-dest.sqlite3");
-    let live_dest = VeloIntentDatabase::open(&dest_path, account_id).unwrap();
+    let live_dest = VeloIntentDatabase::open(&dest_path, Environment::Testnet, account_id).unwrap();
     live_dest
         .add_order(&sample_limit_order("VELO-LIVE-DEST-ORDER"), None)
         .unwrap();
     live_dest.flush_writes().unwrap();
 
-    let double_open_err = VeloIntentDatabase::open(&dest_path, account_id)
+    let double_open_err = VeloIntentDatabase::open(&dest_path, Environment::Testnet, account_id)
         .expect_err("second concurrent VeloIntentDatabase::open on same path must fail closed");
     assert_eq!(double_open_err.code(), "db_locked");
 
@@ -1939,8 +1883,10 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     // Wait until restore thread holds `DbFileLock` on `dest_path`.
     entered_rx.recv().unwrap();
 
-    let concurrent_open_err = VeloIntentDatabase::open(&dest_path, account_id)
-        .expect_err("concurrent VeloIntentDatabase::open during restore must fail with db_locked");
+    let concurrent_open_err =
+        VeloIntentDatabase::open(&dest_path, Environment::Testnet, account_id).expect_err(
+            "concurrent VeloIntentDatabase::open during restore must fail with db_locked",
+        );
     assert_eq!(concurrent_open_err.code(), "db_locked");
 
     let concurrent_backup_err = live_src
@@ -1954,7 +1900,7 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     assert_eq!(concurrent_receipt.previous_owner_epoch, 2);
     assert_eq!(concurrent_receipt.new_owner_epoch, 3);
 
-    let reopened = VeloIntentDatabase::open(&dest_path, account_id).unwrap();
+    let reopened = VeloIntentDatabase::open(&dest_path, Environment::Testnet, account_id).unwrap();
     assert_eq!(reopened.owner_epoch(), 3);
     assert!(reopened.restored_requires_reconcile());
     drop(reopened);
@@ -1963,7 +1909,7 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     //    `<path>.velo.lock` (bypassing the in-process registry) MUST also reject `open`,
     //    `restore_from_backup`, and `backup_to` with `db_locked` until released!
     let os_locked_target = scratch.path().join("os-locked.sqlite3");
-    drop(VeloIntentDatabase::open(&os_locked_target, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&os_locked_target, Environment::Testnet, account_id).unwrap());
     let os_lock_path = PathBuf::from(format!("{}.velo.lock", os_locked_target.display()));
     let os_lock_file = fs::OpenOptions::new()
         .create(true)
@@ -1975,7 +1921,7 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     os_lock_file.try_lock().unwrap();
 
     assert_eq!(
-        VeloIntentDatabase::open(&os_locked_target, account_id)
+        VeloIntentDatabase::open(&os_locked_target, Environment::Testnet, account_id)
             .expect_err("OS-locked DB open must fail with db_locked")
             .code(),
         "db_locked"
@@ -2000,7 +1946,8 @@ fn scenario_13_common_db_ownership_lock_blocks_live_handle_replace_and_concurren
     let os_unlocked_receipt =
         VeloIntentDatabase::restore_from_backup(&backup_path, &os_locked_target).unwrap();
     assert_eq!(os_unlocked_receipt.new_owner_epoch, 2);
-    let os_unlocked_db = VeloIntentDatabase::open(&os_locked_target, account_id).unwrap();
+    let os_unlocked_db =
+        VeloIntentDatabase::open(&os_locked_target, Environment::Testnet, account_id).unwrap();
     assert_eq!(os_unlocked_db.owner_epoch(), 2);
 }
 
@@ -2027,7 +1974,8 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
     let state_path = state_dir.join("state.sqlite3");
     assert!(!state_path.exists());
 
-    let live_state = VeloIntentDatabase::open(&state_path, account_id).unwrap();
+    let live_state =
+        VeloIntentDatabase::open(&state_path, Environment::Testnet, account_id).unwrap();
     live_state
         .add_order(&sample_limit_order("VELO-ALIAS-LIVE-ORDER"), None)
         .unwrap();
@@ -2037,7 +1985,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         vec!["state.sqlite3.velo.lock".to_owned()]
     );
 
-    let second_open = VeloIntentDatabase::open(&state_path, account_id)
+    let second_open = VeloIntentDatabase::open(&state_path, Environment::Testnet, account_id)
         .expect_err("second open after fresh creation must fail with db_locked");
     assert_eq!(second_open.code(), "db_locked");
 
@@ -2050,7 +1998,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         state_dir.join(".."),
         PathBuf::from(format!("{}/", state_path.display())),
     ] {
-        let err = VeloIntentDatabase::open(&invalid, account_id)
+        let err = VeloIntentDatabase::open(&invalid, Environment::Testnet, account_id)
             .expect_err("non-filename path must fail validation");
         assert_eq!(err.code(), "db_invalid_path", "path={}", invalid.display());
     }
@@ -2064,7 +2012,8 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
     fs::create_dir_all(&other_dir).unwrap();
     let other_path = other_dir.join("other.sqlite3");
     let valid_backup = other_dir.join("valid-backup.sqlite3");
-    let other_live = VeloIntentDatabase::open(&other_path, account_id).unwrap();
+    let other_live =
+        VeloIntentDatabase::open(&other_path, Environment::Testnet, account_id).unwrap();
     other_live
         .add_order(&sample_limit_order("VELO-OTHER-ORDER"), None)
         .unwrap();
@@ -2084,8 +2033,9 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         }
     };
     if symlink_created {
-        let sym_open_err = VeloIntentDatabase::open(&symlink_path, account_id)
-            .expect_err("opening a symlink must fail closed");
+        let sym_open_err =
+            VeloIntentDatabase::open(&symlink_path, Environment::Testnet, account_id)
+                .expect_err("opening a symlink must fail closed");
         assert_eq!(sym_open_err.code(), "db_integrity_check_failed");
         let sym_backup_err = other_live
             .backup_to(&symlink_path)
@@ -2127,7 +2077,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         //    aliases MUST fail with `db_invalid_path`, and case-variant / `\\?\` forms MUST fail
         //    with `db_locked`, without spawning a second handle or creating a second `.velo.lock`.
         for alias in [&trailing_dot, &trailing_space, &ads_default, &ads_named] {
-            let err = VeloIntentDatabase::open(alias, account_id)
+            let err = VeloIntentDatabase::open(alias, Environment::Testnet, account_id)
                 .expect_err("Windows path alias open must fail closed");
             assert_eq!(
                 err.code(),
@@ -2137,7 +2087,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
             );
         }
         for canonical_alias in [&upper_case, &verbatim_exact, &verbatim_upper] {
-            let err = VeloIntentDatabase::open(canonical_alias, account_id)
+            let err = VeloIntentDatabase::open(canonical_alias, Environment::Testnet, account_id)
                 .expect_err("case/verbatim variant of live DB must fail with db_locked");
             assert_eq!(
                 err.code(),
@@ -2245,7 +2195,7 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
         os_lock_file.try_lock().unwrap();
 
         assert_eq!(
-            VeloIntentDatabase::open(&upper_case, account_id)
+            VeloIntentDatabase::open(&upper_case, Environment::Testnet, account_id)
                 .expect_err("OS-locked open via case variant must fail with db_locked")
                 .code(),
             "db_locked"
@@ -2273,7 +2223,8 @@ fn scenario_14_canonical_db_path_blocks_windows_aliases_and_case_variants() {
 
         // After lock release, reopening via case variant succeeds cleanly and keeps the single
         // canonical lock file + original intent data intact.
-        let reopened = VeloIntentDatabase::open(&upper_case, account_id).unwrap();
+        let reopened =
+            VeloIntentDatabase::open(&upper_case, Environment::Testnet, account_id).unwrap();
         let reopened_intents = reopened.list_order_intents().unwrap();
         assert_eq!(reopened_intents.len(), 1);
         assert_eq!(
@@ -2298,7 +2249,8 @@ fn scenario_15_hard_links_and_windows_ambiguous_parent_dirs_fail_closed() {
     fs::create_dir_all(&other_dir).unwrap();
     let other_path = other_dir.join("other.sqlite3");
     let valid_backup = other_dir.join("valid-backup.sqlite3");
-    let other_live = VeloIntentDatabase::open(&other_path, account_id).unwrap();
+    let other_live =
+        VeloIntentDatabase::open(&other_path, Environment::Testnet, account_id).unwrap();
     other_live
         .add_order(&sample_limit_order("VELO-S15-OTHER-ORDER"), None)
         .unwrap();
@@ -2310,7 +2262,7 @@ fn scenario_15_hard_links_and_windows_ambiguous_parent_dirs_fail_closed() {
     fs::create_dir_all(&hl_dir).unwrap();
     let state_path = hl_dir.join("state.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&state_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&state_path, Environment::Testnet, account_id).unwrap();
         db.add_order(&sample_limit_order("VELO-S15-HARDLINK-ORDER"), None)
             .unwrap();
         db.flush_writes().unwrap();
@@ -2321,16 +2273,16 @@ fn scenario_15_hard_links_and_windows_ambiguous_parent_dirs_fail_closed() {
     if fs::hard_link(&state_path, &hardlink_path).is_ok() {
         // Opening either name of the hard-linked DB fails closed without creating a second lock/WAL.
         assert_eq!(
-            VeloIntentDatabase::open(&state_path, account_id)
-                .expect_err("open on hard-linked original DB must fail with db_invalid_path")
+            VeloIntentDatabase::open(&state_path, Environment::Testnet, account_id)
+                .expect_err("open on hard-linked original DB must fail closed")
                 .code(),
-            "db_invalid_path"
+            "db_integrity_check_failed"
         );
         assert_eq!(
-            VeloIntentDatabase::open(&hardlink_path, account_id)
-                .expect_err("open on hard-linked alias DB must fail with db_invalid_path")
+            VeloIntentDatabase::open(&hardlink_path, Environment::Testnet, account_id)
+                .expect_err("open on hard-linked alias DB must fail closed")
                 .code(),
-            "db_invalid_path"
+            "db_integrity_check_failed"
         );
         assert!(
             !PathBuf::from(format!("{}-wal", hardlink_path.display())).exists(),
@@ -2399,28 +2351,29 @@ fn scenario_15_hard_links_and_windows_ambiguous_parent_dirs_fail_closed() {
         let lock_hardlink = hl_dir.join("state-lock-alias.velo.lock");
         fs::hard_link(&lock_path, &lock_hardlink).unwrap();
         assert_eq!(
-            VeloIntentDatabase::open(&state_path, account_id)
-                .expect_err("open with hard-linked .velo.lock must fail with db_invalid_path")
+            VeloIntentDatabase::open(&state_path, Environment::Testnet, account_id)
+                .expect_err("open with hard-linked .velo.lock must fail closed")
                 .code(),
-            "db_invalid_path"
+            "db_integrity_check_failed"
         );
         assert_eq!(
             other_live
                 .backup_to(&state_path)
-                .expect_err("backup_to with hard-linked .velo.lock must fail with db_invalid_path")
+                .expect_err("backup_to with hard-linked .velo.lock must fail closed")
                 .code(),
-            "db_invalid_path"
+            "db_backup_failed"
         );
         assert_eq!(
             VeloIntentDatabase::restore_from_backup(&valid_backup, &state_path)
-                .expect_err("restore with hard-linked .velo.lock must fail with db_invalid_path")
+                .expect_err("restore with hard-linked .velo.lock must fail closed")
                 .code(),
-            "db_invalid_path"
+            "db_restore_failed"
         );
         fs::remove_file(&lock_hardlink).unwrap();
 
         // Once hard links are removed, live open recovers cleanly and preserves original intent.
-        let live_state = VeloIntentDatabase::open(&state_path, account_id).unwrap();
+        let live_state =
+            VeloIntentDatabase::open(&state_path, Environment::Testnet, account_id).unwrap();
         let intents = live_state.list_order_intents().unwrap();
         assert_eq!(intents.len(), 1);
         assert_eq!(
@@ -2488,7 +2441,7 @@ fn scenario_15_hard_links_and_windows_ambiguous_parent_dirs_fail_closed() {
             &reserved_space_file_db,
         ] {
             assert_eq!(
-                VeloIntentDatabase::open(bad_target, account_id)
+                VeloIntentDatabase::open(bad_target, Environment::Testnet, account_id)
                     .expect_err("open on ambiguous Windows parent/reserved path must fail closed")
                     .code(),
                 "db_invalid_path",

@@ -38,7 +38,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use parquet::arrow::ArrowWriter;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -49,12 +49,9 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
-use velo_command::{
-    data_dir::{backups_dir_in, intent_db_path_in, pre_migration_backup_prefix},
-    protocol::Environment,
-};
+use velo_command::{data_dir::intent_db_path_in, protocol::Environment};
 use velo_storage::{
-    MIGRATIONS, VeloIntentDatabase, intent_db::deterministic_cloid_hex, migration_checksum,
+    CURRENT_FORMAT_VERSION, VeloIntentDatabase, intent_db::deterministic_cloid_hex,
 };
 
 #[cfg(windows)]
@@ -1889,24 +1886,60 @@ fn seed_v2_intent_db(path: &Path, account_id: AccountId) -> (ClientOrderId, Stri
         fs::create_dir_all(parent).unwrap();
     }
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(MIGRATIONS[0].sql).unwrap();
-    conn.execute_batch(MIGRATIONS[1].sql).unwrap();
-    conn.execute(
-        "INSERT INTO schema_migrations (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
-        params![
-            1u32,
-            migration_checksum(MIGRATIONS[0].sql),
-            1_700_000_000_000i64
-        ],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO schema_migrations (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
-        params![
-            2u32,
-            migration_checksum(MIGRATIONS[1].sql),
-            1_700_000_000_001i64
-        ],
+    conn.execute_batch(
+        "CREATE TABLE db_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            owner_epoch INTEGER NOT NULL DEFAULT 1,
+            restored_requires_reconcile INTEGER NOT NULL DEFAULT 0,
+            last_backup_ms INTEGER,
+            last_backup_path TEXT
+         );
+         INSERT INTO db_meta (id, owner_epoch, restored_requires_reconcile) VALUES (1, 1, 0);
+         CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            checksum TEXT NOT NULL,
+            applied_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE order_intents (
+            account_id TEXT NOT NULL,
+            client_order_id TEXT NOT NULL,
+            cloid TEXT NOT NULL,
+            instrument_id TEXT NOT NULL,
+            side TEXT NOT NULL,
+            qty TEXT NOT NULL,
+            price TEXT,
+            order_type TEXT NOT NULL,
+            reduce_only INTEGER NOT NULL,
+            client_id TEXT,
+            order_json TEXT NOT NULL,
+            PRIMARY KEY (account_id, client_order_id)
+         );
+         CREATE TABLE account_risk_settings (
+            account_id TEXT PRIMARY KEY,
+            max_order_notional TEXT,
+            max_market_exposure TEXT,
+            paused INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE native_order_attempts (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL,
+            instrument_id TEXT NOT NULL,
+            intent TEXT NOT NULL,
+            venue_order_id TEXT,
+            rejection TEXT,
+            created_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE nuke_tasks (
+            task_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            force_close_all INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            report_json TEXT
+         );
+         INSERT INTO schema_migrations (version, checksum, applied_at_ms)
+         VALUES (1, 'legacy-v1', 1700000000000), (2, 'legacy-v2', 1700000000001);",
     )
     .unwrap();
 
@@ -3418,11 +3451,12 @@ fn startup_fixture(prefix: &str) -> (tokio::runtime::Runtime, Arc<MockVenueState
 fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
     let (_rt, mock_state, env) = startup_fixture("s4-v2v3");
 
-    // 1. Seed a pre-existing v2 SQLite intent DB at `<velo_data_dir>/state/velo-testnet.<ns_hash>.sqlite3`.
+    // 1. Seed a pre-existing legacy v2 SQLite intent DB at `<velo_data_dir>/state/velo-testnet.<ns_hash>.sqlite3`.
     let db_path = intent_db_path_in(&env.data_dir, Environment::Testnet, Some(&env.namespace))
         .expect("resolve intent db path");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let (seeded_cid, seeded_cloid) = seed_v2_intent_db(&db_path, account_id);
+    let (_seeded_cid, _seeded_cloid) = seed_v2_intent_db(&db_path, account_id);
+    let legacy_v2_bytes = fs::read(&db_path).expect("read seeded legacy v2 db bytes");
 
     // 2. Start detached testnet daemon via real `velo start --environment testnet -d` (read-only default).
     let start_out = env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
@@ -3479,75 +3513,49 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
         mock_state.actions()
     );
 
-    // 4. Run real `velo start --environment testnet --connect -d`:
-    //    transparent v2 -> v3 migration + verified pre-migration online backup + DB health visibility.
+    // 4. Legacy v2 DB MUST be refused fail-closed with `db_schema_version_unsupported`
+    //    and ZERO byte mutation; removing the legacy file allows `velo start --connect` to cleanly
+    //    initialize a fresh current-format database in a single atomic transaction.
+    let (_, _, legacy_err) =
+        env.run_velo_err(&["start", "--environment", "testnet", "--connect", "-d"]);
+    assert!(
+        legacy_err.contains("db_schema_version_unsupported")
+            && legacy_err.contains("reason=legacy_schema")
+            && legacy_err.contains("actual=2"),
+        "legacy v2 database must be refused with db_schema_version_unsupported:\n{legacy_err}"
+    );
+    assert_eq!(
+        fs::read(&db_path).expect("re-read legacy v2 db"),
+        legacy_v2_bytes,
+        "rejected legacy v2 database bytes must remain 100% untouched"
+    );
+    fs::remove_file(&db_path).expect("remove rejected legacy v2 fixture");
+
     let connect_out = env.run_velo_ok(&["start", "--environment", "testnet", "--connect", "-d"]);
     assert!(
         connect_out.contains("mode=LIVE"),
         "connect must activate LIVE mode:\n{connect_out}"
     );
 
-    // Verify pre-migration backup in `<velo_data_dir>/backups/` passes `PRAGMA integrity_check == ok`
-    // and preserves pre-migration v2 state.
-    let backups_dir = backups_dir_in(&env.data_dir);
-    let prefix = pre_migration_backup_prefix(Environment::Testnet, Some(&env.namespace)).unwrap();
-    let backup_files: Vec<PathBuf> = fs::read_dir(&backups_dir)
-        .unwrap_or_else(|e| panic!("expected backups dir {}: {e}", backups_dir.display()))
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with(&prefix) && n.contains(".pre-v3-") && n.ends_with(".sqlite3")
-            })
-        })
-        .collect();
-    assert_eq!(
-        backup_files.len(),
-        1,
-        "expected exactly one pre-v3 online backup in {}: {backup_files:?}",
-        backups_dir.display()
-    );
-    {
-        let conn = Connection::open_with_flags(&backup_files[0], OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .expect("open pre-v3 backup read-only");
-        let integrity: String = conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(integrity, "ok", "backup integrity_check must be ok");
-        let max_ver: u32 = conn
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(max_ver, 2, "pre-v3 backup must still be at schema v2");
-        let saved_cloid: String = conn
-            .query_row(
-                "SELECT cloid FROM order_intents WHERE client_order_id = ?1",
-                params![seeded_cid.as_str()],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(saved_cloid, seeded_cloid);
-    }
-
+    let expected_schema_label = format!("v{CURRENT_FORMAT_VERSION}/v{CURRENT_FORMAT_VERSION}");
     // Both `velo status --environment testnet` and `velo --environment testnet 'query status'`
-    // MUST display `v3/v3`, `DB Integrity: ok`, `DB Writable: true`, `DB Owner Epoch: 1`, and LIVE mode.
+    // MUST display `v<N>/v<N>`, `DB Integrity: ok`, `DB Writable: true`, `DB Owner Epoch: 1`, and LIVE mode.
     let live_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
     assert!(
         has_kv_row(&live_status, "Execution", "LIVE")
-            && has_kv_row(&live_status, "DB Schema", "v3/v3")
+            && has_kv_row(&live_status, "DB Schema", &expected_schema_label)
             && has_kv_row(&live_status, "DB Integrity", "ok")
             && has_kv_row(&live_status, "DB Writable", "true")
             && has_kv_row(&live_status, "DB Owner Epoch", "1"),
-        "velo status must show v3 DB health & LIVE mode:\n{live_status}"
+        "velo status must show clean DB health & LIVE mode:\n{live_status}"
     );
     let query_status = env.run_velo_ok(&["--environment", "testnet", "query status"]);
     assert!(
-        has_kv_row(&query_status, "DB Schema", "v3/v3")
+        has_kv_row(&query_status, "DB Schema", &expected_schema_label)
             && has_kv_row(&query_status, "DB Integrity", "ok")
             && has_kv_row(&query_status, "DB Writable", "true")
             && has_kv_row(&query_status, "DB Owner Epoch", "1"),
-        "query status must show v3 DB health:\n{query_status}"
+        "query status must show clean DB health:\n{query_status}"
     );
 
     // 5. Submit passive `chase` -> verify SQLite v3 persistence across daemon stop + restart + connect ->
@@ -3574,10 +3582,10 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
     let restarted_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
     assert!(
         has_kv_row(&restarted_status, "Execution", "LIVE")
-            && has_kv_row(&restarted_status, "DB Schema", "v3/v3")
+            && has_kv_row(&restarted_status, "DB Schema", &expected_schema_label)
             && has_kv_row(&restarted_status, "DB Integrity", "ok")
             && has_kv_row(&restarted_status, "DB Owner Epoch", "1"),
-        "restarted testnet daemon must show healthy SQLite v3 state:\n{restarted_status}"
+        "restarted testnet daemon must show healthy SQLite state:\n{restarted_status}"
     );
     let pid_before = extract_kv(&restarted_status, "PID").expect("restarted testnet PID");
     assert_ne!(
@@ -3858,7 +3866,23 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             "latched opening order rejection must dispatch ZERO orders to venue"
         );
 
-        // Explicit `resume` unlatches cleanly and restores opening orders.
+        // While the external orphan open order still rests on the venue, `resume` MUST fail closed
+        // with `reconciliation_required` (`reason=orphan_open_orders`) and preserve `paused=true`.
+        let (_, _, orphan_resume_err) = env.run_velo_err(&["--environment", "testnet", "resume"]);
+        assert!(
+            orphan_resume_err.contains("reconciliation_required")
+                && orphan_resume_err.contains("reason=orphan_open_orders"),
+            "resume must fail closed while external orphan open order remains on venue:\n{orphan_resume_err}"
+        );
+        let risk_still_paused = env.run_velo_ok(&["--environment", "testnet", "query risk"]);
+        assert!(
+            has_kv_row(&risk_still_paused, "Trading Pause", "On"),
+            "rejected resume must preserve Trading Pause = On:\n{risk_still_paused}"
+        );
+
+        // Operator resolves the external open order during manual review, then explicit `resume`
+        // reconciles zero orphans, unlatches cleanly, and restores opening orders.
+        mock_state.open_orders.lock().unwrap().clear();
         let resume_out = env.run_velo_ok(&["--environment", "testnet", "resume"]);
         assert!(
             has_kv_row(&resume_out, "Trading Pause", "Off"),
@@ -3912,7 +3936,8 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
 
         // 1. Seed active smart_order_parents row at owner_epoch = 1 and take online backup.
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).expect("open v3 db");
+            let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id)
+                .expect("open intent db");
             assert_eq!(db.owner_epoch(), 1);
             let parent = smart_orders::SmartOrderParent::new_local_twap(
                 smart_orders::SmartOrderParams {
@@ -3961,7 +3986,7 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
         let status_after_restore = env.run_velo_ok(&["status", "--environment", "testnet"]);
         assert!(
             has_kv_row(&status_after_restore, "DB Owner Epoch", "2")
-                && has_kv_row(&status_after_restore, "DB Schema", "v3/v3")
+                && has_kv_row(&status_after_restore, "DB Schema", "v4/v4")
                 && has_kv_row(&status_after_restore, "DB Integrity", "ok")
                 && has_kv_row(&status_after_restore, "DB Restored Reconcile", "required"),
             "status after restore with pending reconciliation must report epoch 2 + reconcile required:\n{status_after_restore}"

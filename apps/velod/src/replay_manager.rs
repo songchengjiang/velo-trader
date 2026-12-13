@@ -873,6 +873,7 @@ impl ReplayJobManager {
                             state: RecoveryState::Ready,
                             pending_count: 0,
                             native_unconfirmed_count: 0,
+                            orphan_open_order_count: 0,
                             account_configured: true,
                             execution_connected: true,
                             last_error: None,

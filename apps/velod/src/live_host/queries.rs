@@ -47,11 +47,24 @@ impl LiveNodeContext {
         ))
     }
 
-    /// Reads a cached quote when present, otherwise fetches and caches a venue snapshot
-    /// so `RiskEngine` and execution adapters have a reference price.
+    /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot
+    /// so `RiskEngine`, opening price protection, and execution adapters have a fresh two-sided
+    /// orderbook reference.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
-        if let Some(quote) = self.cache.borrow().quote(&instrument.id()).copied() {
-            return Ok(quote);
+        let cached = self.cache.borrow().quote(&instrument.id()).copied();
+        if let Some(quote) = cached {
+            let is_fresh = match self.risk_gate.price_freshness_budget() {
+                Some(budget) => {
+                    let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+                    let quote_ts_ns = quote.ts_init.as_u64().max(quote.ts_event.as_u64());
+                    let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+                    quote_ts_ns > 0 && now_ns.saturating_sub(quote_ts_ns) <= budget_ns
+                }
+                None => false,
+            };
+            if is_fresh || self.extension(Some(instrument.id().venue)).is_none() {
+                return Ok(quote);
+            }
         }
         let quote = self.query_venue_quote(instrument).await?;
         let _ = self.cache.borrow_mut().add_quote(quote);
