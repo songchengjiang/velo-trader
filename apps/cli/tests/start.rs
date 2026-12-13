@@ -116,6 +116,49 @@ fn removed_entries_and_incompatible_connect_flags_fail_before_touching_service()
                 "start",
                 "--environment",
                 "testnet",
+                "--connect",
+                "--instrument=",
+            ],
+            "--instrument requires a non-blank symbol",
+        ),
+        (
+            &[
+                "start",
+                "--environment",
+                "mainnet",
+                "--connect",
+                "--instrument",
+                " \t ",
+            ],
+            "--instrument requires a non-blank symbol",
+        ),
+        (
+            &[
+                "--environment",
+                "testnet",
+                "query",
+                "instrument",
+                "--connect",
+            ],
+            "velo start --environment testnet --connect",
+        ),
+        (
+            &["--environment", "testnet", "stop", "--connect"],
+            "velo start --environment testnet --connect",
+        ),
+        (
+            &["--environment", "testnet", "disconnect --connect=true"],
+            "velo start --environment testnet --connect",
+        ),
+        (
+            &["--", "--connect"],
+            "velo start --environment <testnet|mainnet> --connect",
+        ),
+        (
+            &[
+                "start",
+                "--environment",
+                "testnet",
                 "--offline",
                 "--connect",
             ],
@@ -141,6 +184,16 @@ fn removed_entries_and_incompatible_connect_flags_fail_before_touching_service()
         String::from_utf8_lossy(&alias.stderr)
             .contains("velo start --environment mainnet --connect")
     );
+    let quoted = cli.run(&[
+        "alias",
+        "echo_flag",
+        r#"strat cmd demo echo message="--connect""#,
+    ]);
+    assert!(quoted.status.success(), "{quoted:?}");
+    let listed = cli.run(&["alias", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(String::from_utf8_lossy(&listed.stdout).contains(r#"message="--connect""#));
+    assert!(!cli.root.path().join("data").exists());
 
     for args in [
         &["start", "--help"][..],
@@ -163,6 +216,23 @@ enum Activation {
     Success,
     Denied,
     ReadOnlyAfterReply,
+    ChangedRiskAfterReply,
+}
+
+fn account_connection(info: &DaemonInfo, already_in_state: bool) -> Reply {
+    command_result(
+        "connect",
+        ExchangeResult::AccountConnection(AccountConnectionStatus {
+            environment: info.environment,
+            connected: true,
+            already_in_state,
+            account_id: None,
+            max_order_notional: info.max_order_notional,
+            max_market_exposure: info.max_market_exposure,
+            ws_action_inflight: info.ws_action_inflight,
+            db: None,
+        }),
+    )
 }
 
 fn mock_daemon(
@@ -211,44 +281,51 @@ fn mock_daemon(
                                 "mock rejected activation",
                             ),
                         },
-                        Activation::Success | Activation::ReadOnlyAfterReply => {
-                            info.execute_enabled = matches!(activation, Activation::Success);
-                            command_result(
-                                "connect",
-                                ExchangeResult::AccountConnection(AccountConnectionStatus {
-                                    environment,
-                                    connected: true,
-                                    already_in_state: false,
-                                    account_id: None,
-                                    max_order_notional: info.max_order_notional,
-                                    max_market_exposure: None,
-                                    ws_action_inflight: info.ws_action_inflight,
-                                    db: None,
-                                }),
-                            )
+                        Activation::Success
+                        | Activation::ReadOnlyAfterReply
+                        | Activation::ChangedRiskAfterReply => {
+                            info.execute_enabled =
+                                !matches!(activation, Activation::ReadOnlyAfterReply);
+                            let reply = account_connection(&info, false);
+                            if matches!(activation, Activation::ChangedRiskAfterReply) {
+                                info.max_order_notional = None;
+                            }
+                            reply
                         }
                     }
                 }
-                #[cfg(unix)]
+                IpcRequest::GuardedCommand(request) => {
+                    assert_eq!(request.guarded_command.expression, "connect");
+                    assert!(request.expected_execute_mode && info.execute_enabled);
+                    account_connection(&info, true)
+                }
                 IpcRequest::Command(request) if request.expression == "query instrument" => {
                     use velo_command::protocol::{InstrumentInfo, MarketProduct};
-                    assert_eq!(request.instrument.as_deref(), Some("BTC"));
-                    assert!(
-                        request
-                            .workdir
-                            .as_deref()
-                            .is_some_and(|path| path.ends_with("workspace"))
-                    );
-                    command_result(
-                        "query instrument",
-                        ExchangeResult::Instrument(InstrumentInfo {
-                            symbol: "BTC-USD-PERP.HYPERLIQUID".into(),
-                            instrument: "BTC-USD-PERP.HYPERLIQUID".parse().unwrap(),
-                            product: MarketProduct::Perpetual,
-                            price_increment: "0.1".parse().unwrap(),
-                            size_increment: "0.01".parse().unwrap(),
-                        }),
-                    )
+                    if request.instrument.as_deref() == Some("BTC") {
+                        assert!(
+                            request
+                                .workdir
+                                .as_deref()
+                                .is_some_and(|path| path.ends_with("workspace"))
+                        );
+                        command_result(
+                            "query instrument",
+                            ExchangeResult::Instrument(InstrumentInfo {
+                                symbol: "BTC-USD-PERP.HYPERLIQUID".into(),
+                                instrument: "BTC-USD-PERP.HYPERLIQUID".parse().unwrap(),
+                                product: MarketProduct::Perpetual,
+                                price_increment: "0.1".parse().unwrap(),
+                                size_increment: "0.01".parse().unwrap(),
+                            }),
+                        )
+                    } else {
+                        Reply::CommandError {
+                            error: CommandError::new(
+                                "unknown_instrument",
+                                "mock has no such instrument",
+                            ),
+                        }
+                    }
                 }
                 other => panic!("unexpected request: {other:?}"),
             };
@@ -287,6 +364,17 @@ async fn start_only_activates_on_request_and_reuses_live_daemons() {
         assert!(String::from_utf8_lossy(&conflict.stderr).contains("--max-order-notional"));
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
 
+        for extra in [
+            &["--connect", "--instrument", "INVALID_123"][..],
+            &["--connect", "--instrument", "INVALID_123", "-d"],
+        ] {
+            let invalid = cli.start(environment, extra).await;
+            assert!(!invalid.status.success(), "{invalid:?}");
+            assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown_instrument"));
+            assert!(invalid.stdout.is_empty());
+            assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        }
+
         for flags in [
             &["--connect", "-d", "--max-order-notional", "500"][..],
             &["--connect"],
@@ -316,10 +404,20 @@ async fn start_connect_fails_when_denied_or_live_mode_is_unconfirmed() {
             Activation::ReadOnlyAfterReply,
             "could not verify live execution",
         ),
+        (
+            "limits-drift",
+            Activation::ChangedRiskAfterReply,
+            "--max-order-notional",
+        ),
     ] {
         let cli = Cli::new(test);
         let (server, attempts) = mock_daemon(&cli, Environment::Testnet, activation);
-        let out = cli.start(Environment::Testnet, &["--connect"]).await;
+        let out = cli
+            .start(
+                Environment::Testnet,
+                &["--connect", "--max-order-notional", "500"],
+            )
+            .await;
         assert!(!out.status.success(), "{out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
         assert!(
@@ -347,6 +445,15 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
     let workspace = cli.root.path().join("workspace");
     fs::create_dir_all(workspace.join("strategies")).unwrap();
     fs::write(workspace.join("strategies/fixture.ts"), "").unwrap();
+    let mut invalid_cmd = cli.command();
+    invalid_cmd.args([
+        "start",
+        "--environment",
+        "mainnet",
+        "--connect",
+        "--instrument",
+        "INVALID_123",
+    ]);
     let mut cmd = cli.command();
     cmd.args([
         "start",
@@ -360,26 +467,29 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
     .arg(&workspace);
 
     tokio::task::spawn_blocking(move || {
-        let (mut master, mut slave) = (-1, -1);
-        let opened = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
+        let open_terminal = |mut cmd: Command| {
+            let (mut master, mut slave) = (-1, -1);
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+            // openpty returned two owned descriptors. Keep the master outside the child.
+            let master = unsafe { File::from_raw_fd(master) };
+            let slave = unsafe { File::from_raw_fd(slave) };
+            let child = cmd
+                .stdin(slave.try_clone().unwrap())
+                .stdout(slave.try_clone().unwrap())
+                .stderr(slave)
+                .spawn()
+                .unwrap();
+            (master, child)
         };
-        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-        // openpty returned two owned descriptors. Keep the master outside the child.
-        let mut master = unsafe { File::from_raw_fd(master) };
-        let slave = unsafe { File::from_raw_fd(slave) };
-        let mut child = cmd
-            .stdin(slave.try_clone().unwrap())
-            .stdout(slave.try_clone().unwrap())
-            .stderr(slave)
-            .spawn()
-            .unwrap();
         let read_until = |master: &mut File, needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut seen = Vec::new();
@@ -407,6 +517,22 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
             eprintln!("missing {needle:?} in {}", String::from_utf8_lossy(&seen));
             false
         };
+        let wait_for_exit = |mut child: std::process::Child, expect_exit: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while expect_exit && Instant::now() < deadline {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("session did not complete");
+        };
+        let (mut invalid_master, invalid_child) = open_terminal(invalid_cmd);
+        let rejected = read_until(&mut invalid_master, "unknown_instrument");
+        assert!(!wait_for_exit(invalid_child, rejected).success());
+        let (mut master, child) = open_terminal(cmd);
         let live_prompt = read_until(&mut master, "velo[mainnet:LIVE BTC-USD-PERP.HYPERLIQUID]> ");
         let listed = live_prompt
             && master.write_all(b"strat list\n").is_ok()
@@ -420,17 +546,7 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
         if cleared {
             master.write_all(b"exit\n").unwrap();
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while cleared && Instant::now() < deadline {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{status}");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        child.wait().unwrap();
-        panic!("session did not complete");
+        assert!(wait_for_exit(child, cleared).success());
     })
     .await
     .unwrap();

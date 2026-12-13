@@ -45,6 +45,8 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::oneshot,
+    time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::{
@@ -1260,6 +1262,8 @@ struct MockVenueState {
     positions: Mutex<BTreeMap<String, Decimal>>,
     received_actions: Mutex<Vec<Value>>,
     fail_twap_history_times: AtomicU64,
+    ws_connections: AtomicUsize,
+    next_perp_meta_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl MockVenueState {
@@ -1271,7 +1275,16 @@ impl MockVenueState {
             positions: Mutex::new(BTreeMap::new()),
             received_actions: Mutex::new(Vec::new()),
             fail_twap_history_times: AtomicU64::new(0),
+            ws_connections: AtomicUsize::new(0),
+            next_perp_meta_gate: Mutex::new(None),
         })
+    }
+
+    fn hold_next_perp_meta(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, wait_for_request) = oneshot::channel();
+        let (release, wait_for_release) = oneshot::channel();
+        *self.next_perp_meta_gate.lock().unwrap() = Some((reached, wait_for_release));
+        (wait_for_request, release)
     }
 
     fn apply_fill(&self, coin: &str, side: &str, qty: Decimal) {
@@ -1343,6 +1356,13 @@ async fn spawn_mock_http_server(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                if req_type == "allPerpMetas" {
+                    let gate = state.next_perp_meta_gate.lock().unwrap().take();
+                    if let Some((reached, release)) = gate {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
                 let ts_now = now_ms();
 
                 let resp_json = match req_type {
@@ -1561,6 +1581,7 @@ async fn spawn_mock_ws_server(
                 let Ok(mut ws) = accept_async(stream).await else {
                     return;
                 };
+                state.ws_connections.fetch_add(1, Ordering::Relaxed);
                 while let Some(Ok(msg)) = ws.next().await {
                     let Message::Text(text) = msg else {
                         if let Message::Ping(p) = msg {
@@ -2318,6 +2339,9 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
             && dsl_help.contains("nuke"),
         "velo help must list DSL commands:\n{dsl_help}"
     );
+    let help_lower = dsl_help.to_ascii_lowercase();
+    assert!(!help_lower.contains("run connect") && !help_lower.contains("run `connect`"));
+    assert!(!help_lower.contains("  connect ["));
 
     let status_offline = env.run_velo_ok(&["status", "--environment", "paper"]);
     assert!(
@@ -3245,24 +3269,154 @@ export default VeloStrategy({
 // ============================================================================
 
 #[test]
-fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
+fn start_connect_rejects_same_daemon_during_disconnect() {
+    let (rt, mock, env) = startup_fixture("connect-race");
+    let args = ["start", "--environment", "testnet", "--connect", "-d"];
+    let first = env.run_velo_ok(&args);
+    assert!(first.contains("mode=LIVE"), "{first}");
+    let status = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    let pid = extract_kv(&status, "PID").unwrap();
+    let live_connections = mock.ws_connections.load(Ordering::Relaxed);
+
+    for _ in 0..2 {
+        let repeated = env.run_velo_ok(&args);
+        assert!(repeated.contains("mode=LIVE") && repeated.contains(&format!("pid={pid},")));
+    }
+    assert_eq!(
+        mock.ws_connections.load(Ordering::Relaxed),
+        live_connections
+    );
+
+    // Hold the replacement host inside its market metadata request, after the live host stopped.
+    let (reached, release) = mock.hold_next_perp_meta();
+    let disconnect = env
+        .velo_cmd()
+        .args(["--environment", "testnet", "disconnect"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let gate = rt.block_on(async { timeout(Duration::from_secs(10), reached).await });
+    let during_status = env.run_velo(&["status", "--environment", "testnet"]);
+    let attempts = [env.run_velo(&args), env.run_velo(&args)];
+    let _ = release.send(());
+    let disconnect = disconnect.wait_with_output().unwrap();
+    assert!(
+        matches!(gate, Ok(Ok(()))),
+        "replacement host did not reach mock"
+    );
+    assert!(disconnect.status.success(), "{disconnect:?}");
+    let readonly = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(
+        has_kv_row(&readonly, "Execution", "read-only"),
+        "{readonly}"
+    );
+    assert_eq!(extract_kv(&readonly, "PID").as_deref(), Some(pid.as_str()));
+    for out in attempts {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && !stdout.contains("mode=LIVE")
+                && stderr.contains("transition_in_progress"),
+            "same daemon entered read-only after disconnect but racing start reported {out:?}"
+        );
+    }
+    assert!(!during_status.status.success() && during_status.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&during_status.stderr).contains("transition_in_progress"));
+}
+
+#[test]
+fn start_connect_validates_instrument_when_stdio_is_redirected() {
+    let (_rt, mock, env) = startup_fixture("start-instrument");
+    let empty = env.run_velo(&[
+        "start",
+        "--environment",
+        "testnet",
+        "--connect",
+        "--instrument=",
+    ]);
+    assert!(
+        !empty.status.success()
+            && String::from_utf8_lossy(&empty.stderr).contains("--instrument")
+            && mock.ws_connections.load(Ordering::Relaxed) == 0,
+        "empty instrument must fail before cold start: {empty:?}"
+    );
+    let cold = env.run_velo(&[
+        "start",
+        "--environment",
+        "testnet",
+        "--connect",
+        "--instrument",
+        "INVALID_123",
+    ]);
+    let readonly = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(
+        !cold.status.success()
+            && String::from_utf8_lossy(&cold.stderr).contains("unknown_instrument")
+            && has_kv_row(&readonly, "Execution", "read-only"),
+        "cold invalid instrument: {cold:?}\n{readonly}"
+    );
+    let readonly_connections = mock.ws_connections.load(Ordering::Relaxed);
+    for detach in [false, true] {
+        let mut args = vec![
+            "start",
+            "--environment",
+            "testnet",
+            "--connect",
+            "--instrument",
+            "INVALID_123",
+        ];
+        if detach {
+            args.push("-d");
+        }
+        let out = env.run_velo(&args);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unknown_instrument"));
+    }
+    let after = env.run_velo_ok(&["status", "--environment", "testnet"]);
+    assert!(has_kv_row(&after, "Execution", "read-only"), "{after}");
+    assert_eq!(extract_kv(&after, "PID"), extract_kv(&readonly, "PID"));
+    assert_eq!(
+        mock.ws_connections.load(Ordering::Relaxed),
+        readonly_connections
+    );
+    let live = env.run_velo_ok(&[
+        "start",
+        "--environment",
+        "testnet",
+        "--connect",
+        "--instrument",
+        "BTC",
+        "-d",
+    ]);
+    assert!(live.contains("mode=LIVE"), "{live}");
+}
+
+fn startup_fixture(prefix: &str) -> (tokio::runtime::Runtime, Arc<MockVenueState>, TestEnv) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let mock_state = MockVenueState::new();
-    let (http_addr, ws_addr, _handles) = rt.block_on(async {
-        let (h_addr, h_handle) = spawn_mock_http_server(Arc::clone(&mock_state)).await;
-        let (w_addr, w_handle) = spawn_mock_ws_server(Arc::clone(&mock_state)).await;
-        (h_addr, w_addr, (h_handle, w_handle))
+    let mock = MockVenueState::new();
+    let (http_addr, ws_addr) = rt.block_on(async {
+        let (http, _) = spawn_mock_http_server(Arc::clone(&mock)).await;
+        let (ws, _) = spawn_mock_ws_server(Arc::clone(&mock)).await;
+        (http, ws)
     });
-
-    let env = TestEnv::new("s4-v2v3", &[Environment::Testnet])
+    let env = TestEnv::new(prefix, &[Environment::Testnet])
         .with_env("VELO_TESTNET_HTTP_URL", format!("http://{http_addr}"))
         .with_env("VELO_TESTNET_WS_URL", format!("ws://{ws_addr}/ws"))
         .with_env("HYPERLIQUID_TESTNET_PK", TEST_PRIVATE_KEY)
         .with_env("HYPERLIQUID_ACCOUNT_ADDRESS", TEST_ACCOUNT_ADDR);
+    (rt, mock, env)
+}
+
+#[test]
+fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
+    let (_rt, mock_state, env) = startup_fixture("s4-v2v3");
 
     // 1. Seed a pre-existing v2 SQLite intent DB at `<velo_data_dir>/state/velo-testnet.<ns_hash>.sqlite3`.
     let db_path = intent_db_path_in(&env.data_dir, Environment::Testnet, Some(&env.namespace))

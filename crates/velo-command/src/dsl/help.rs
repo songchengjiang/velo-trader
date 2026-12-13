@@ -343,9 +343,9 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
 ];
 
 pub const COMMAND_HELP_NOTES: &[&str] = &[
-    "Use velo start --environment testnet or --environment mainnet (read-only by default). Run connect (after configuring the matching Hyperliquid account) to enable live trading and account queries, and disconnect to return to read-only mode.",
+    "Use velo start --environment testnet or velo start --environment mainnet to open a read-only session on a new service. Add --connect to velo start after configuring the matching Hyperliquid account to enable trading and account queries. Use disconnect to return to read-only mode.",
     "Quote queries use public Hyperliquid data in the selected network. Sliced orders and advanced expressions are available in simulation.",
-    "Add for <symbol> to place or manage an order in a market without changing the session selection. Use use <symbol> or --instrument <symbol> to set the session market.",
+    "Add for <symbol> to place or manage an order in a market without changing the session selection. Use use <symbol> in the session or pass --instrument <symbol> to velo start.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",
     "Percentage order amounts must be above 0% and at most 100%. Opening perpetual orders use the available size on that side at current leverage. Spot buys use the free quote balance and spot sells use the free base balance. With reduce, the percentage uses the current position.",
     "Use absolute prices or positive leverage-adjusted percentages for sl and tp, such as sl 5% tp 10%. Percentages use the entry price. Either order is accepted. The protect command requires both legs.",

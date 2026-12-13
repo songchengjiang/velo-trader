@@ -91,6 +91,6 @@ replay status
 ./target/debug/velo start --environment testnet --connect
 ```
 
-`--connect` 复用同环境的服务，完成账户连接和对账后进入会话，提示符显示 `LIVE`。若服务已处于 `LIVE`，会沿用当前连接。原来的 `connect` 命令已迁移到这个启动选项。`paper`、`replay` 和 `--offline` 均不支持 `--connect`。用 `--connect -d` 可在连接成功后直接返回系统终端。
+`--connect` 复用同环境的服务，完成账户连接和对账后进入会话，提示符显示 `LIVE`。若服务已处于 `LIVE`，会沿用当前连接。服务正在切换时，启动会返回错误，可用 `velo status --environment <网络>` 查询状态。原来的 `connect` 命令已迁移到这个启动选项。`paper`、`replay` 和 `--offline` 均不支持 `--connect`。用 `--connect -d` 可在连接成功后直接返回系统终端。显式提供 `--instrument` 时，即使分离启动或重定向输入输出，Velo 也会在连接前核对品种。
 
 主网委托会动用真实资金。先停止运行的策略和撤销仍在运行的算法单，再用 `disconnect` 切回只读。退出会话或停掉本地服务后，交易所已有的委托和持仓需要另行处理。

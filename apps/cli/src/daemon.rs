@@ -221,6 +221,7 @@ pub enum ControlCommand {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum DaemonProbe {
     Ready(Box<DaemonInfo>),
+    Transitioning(CommandError),
     LegacyReady,
     NotRunning,
 }
@@ -429,6 +430,16 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
 /// or spawning, using the exact shared parsers from `velo_command::protocol` so malformed flags
 /// fail immediately on both cold start and attach.
 pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
+    if args
+        .instrument
+        .as_ref()
+        .is_some_and(|symbol| symbol.trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--instrument requires a non-blank symbol",
+        ));
+    }
     if args.connect
         && !matches!(
             args.environment,
@@ -479,6 +490,18 @@ pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
 /// on `offline` and any explicitly provided book feed, risk, rate, or in-flight flags.
 /// Reuses an existing `velod` whether it is currently read-only or already `LIVE`.
 pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -> io::Result<()> {
+    check_start_settings(existing, requested, false)
+}
+
+pub fn check_connected_settings(info: &DaemonInfo, requested: &StartArgs) -> io::Result<()> {
+    check_start_settings(info, requested, true)
+}
+
+fn check_start_settings(
+    existing: &DaemonInfo,
+    requested: &StartArgs,
+    activated: bool,
+) -> io::Result<()> {
     validate_start_args(requested)?;
 
     let mut conflicts: Vec<String> = Vec::new();
@@ -499,7 +522,12 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
         ));
     }
     if requested.clear_risk_limits {
-        conflicts.push("--clear-risk-limits (cannot be applied without restarting velod)".into());
+        if !activated {
+            conflicts
+                .push("--clear-risk-limits (cannot be applied without restarting velod)".into());
+        } else if existing.max_order_notional.is_some() || existing.max_market_exposure.is_some() {
+            conflicts.push("--clear-risk-limits (live limits are still set)".into());
+        }
     }
     if let Some(req_notional) = &requested.max_order_notional {
         let matched = parse_risk_decimal(req_notional)
@@ -659,6 +687,7 @@ pub async fn prepare_start(
                 ),
             ));
         }
+        DaemonProbe::Transitioning(error) => return Err(io::Error::other(error)),
         DaemonProbe::NotRunning => {}
     }
 
@@ -674,6 +703,7 @@ pub async fn prepare_start(
                 ),
             ));
         }
+        DaemonProbe::Transitioning(error) => return Err(io::Error::other(error)),
         DaemonProbe::NotRunning => {
             return Err(io::Error::other(format!(
                 "velod ({}) exited before becoming ready",
@@ -696,7 +726,7 @@ pub async fn probe_daemon_status(environment: Environment) -> Option<DaemonProbe
 pub async fn probe_daemon_info(environment: Environment) -> Option<DaemonInfo> {
     match probe_daemon_status(environment).await? {
         DaemonProbe::Ready(info) => Some(*info),
-        DaemonProbe::LegacyReady | DaemonProbe::NotRunning => None,
+        DaemonProbe::LegacyReady | DaemonProbe::NotRunning | DaemonProbe::Transitioning(_) => None,
     }
 }
 
@@ -729,7 +759,7 @@ async fn stop_daemon_on_endpoint(
                 ),
             ));
         }
-        DaemonProbe::Ready(_) => {}
+        DaemonProbe::Ready(_) | DaemonProbe::Transitioning(_) => {}
     }
 
     let stopped = send_shutdown(endpoint, CONTROL_TIMEOUT).await?;
@@ -755,6 +785,7 @@ pub async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
                 args.environment
             )?;
         }
+        DaemonProbe::Transitioning(error) => return Err(error.into()),
         DaemonProbe::NotRunning => {
             writeln!(stdout, "velo: velod ({}) is not running", args.environment)?;
         }
@@ -770,8 +801,8 @@ pub async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
 pub async fn ensure_ready_for_command(environment: Environment) -> Result<DaemonProbe, io::Error> {
     let endpoint = Endpoint::for_environment(environment)?;
     match probe_or_wait_for_existing(&endpoint, environment, PROBE_ATTEMPT_TIMEOUT).await? {
-        probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady) => return Ok(probe),
         DaemonProbe::NotRunning => {}
+        probe => return Ok(probe),
     }
     let spec = auto_start_spec(environment);
     let (probe, _) = spawn_or_converge(&endpoint, &spec).await?;
@@ -1299,7 +1330,6 @@ where
     InUseFut: Future<Output = io::Result<bool>>,
 {
     match probe_fn(initial_timeout).await {
-        Ok(probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady)) => Ok(probe),
         Ok(DaemonProbe::NotRunning) => {
             if in_use_fn().await.unwrap_or(false) {
                 wait_for_existing_ready_with(environment, max_wait, probe_fn, in_use_fn).await
@@ -1307,6 +1337,7 @@ where
                 Ok(DaemonProbe::NotRunning)
             }
         }
+        Ok(probe) => Ok(probe),
         Err(error) if is_not_running_error(&error) => {
             if in_use_fn().await.unwrap_or(false) {
                 wait_for_existing_ready_with(environment, max_wait, probe_fn, in_use_fn).await
@@ -1357,14 +1388,12 @@ where
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             match probe_fn(PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
-                Ok(probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady)) => {
-                    return Ok(probe);
-                }
                 Ok(DaemonProbe::NotRunning) => {
                     if !in_use_fn().await.unwrap_or(false) {
                         return Ok(DaemonProbe::NotRunning);
                     }
                 }
+                Ok(probe) => return Ok(probe),
                 Err(error) if is_not_running_error(&error) => {
                     if !in_use_fn().await.unwrap_or(false) {
                         return Ok(DaemonProbe::NotRunning);
@@ -1458,6 +1487,9 @@ pub async fn query_daemon_info(
             Ok(Some(Reply::DaemonInfo { info })) => Ok(DaemonProbe::Ready(Box::new(info))),
             Ok(Some(Reply::CommandError { error })) if is_legacy_daemon_protocol_error(&error) => {
                 Ok(DaemonProbe::LegacyReady)
+            }
+            Ok(Some(Reply::CommandError { error })) if error.code == "transition_in_progress" => {
+                Ok(DaemonProbe::Transitioning(error))
             }
             Ok(Some(Reply::CommandError { error })) => Err(io::Error::other(error.to_string())),
             Ok(Some(_)) => Err(io::Error::new(
@@ -1656,10 +1688,8 @@ async fn wait_for_daemon_ready_with_timeout(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             match query_daemon_info(endpoint, PROBE_ATTEMPT_TIMEOUT.min(remaining)).await {
-                Ok(probe @ (DaemonProbe::Ready(_) | DaemonProbe::LegacyReady)) => {
-                    return Ok(probe);
-                }
                 Ok(DaemonProbe::NotRunning) => {}
+                Ok(probe) => return Ok(probe),
                 Err(error)
                     if is_transient_startup_probe_error(&error) || is_not_running_error(&error) => {
                 }

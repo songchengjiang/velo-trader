@@ -641,7 +641,7 @@ async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> 
     let (mut info, freshly_started) = daemon::prepare_start(&endpoint, &args).await?;
 
     let mut instrument = None;
-    if interactive && let Some(requested) = args.instrument.as_deref() {
+    if let Some(requested) = args.instrument.as_deref() {
         let expression = "query instrument";
         let reply = send_command_on_endpoint(
             &endpoint,
@@ -672,6 +672,7 @@ async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> 
 
     if args.connect {
         info = connect_execution(&endpoint, &info, ACCOUNT_CONNECTION_TIMEOUT).await?;
+        daemon::check_connected_settings(&info, &args)?;
     }
     {
         let mut stdout = io::stdout().lock();
@@ -696,38 +697,44 @@ async fn connect_execution(
     command_timeout: Duration,
 ) -> Result<DaemonInfo, Box<dyn Error>> {
     let environment = ready.environment;
-    if !ready.is_live_execution_enabled() {
-        // velod applies its startup presets and reconciles before confirming the connection.
-        let reply = send_command_on_endpoint(
-            endpoint,
-            false,
-            environment,
-            "connect",
-            None,
-            None,
-            None,
-            command_timeout,
-        )
-        .await?;
-        match reply {
-            Reply::CommandResult {
-                simulated: false,
-                result,
-            } if matches!(
-                result.exchange.as_ref(),
-                Some(ExchangeResult::AccountConnection(status))
-                    if status.connected && status.environment == environment
-            ) => {}
-            Reply::CommandError { error } => {
-                return Err(terminal_command_error(environment, error).into());
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "velod did not confirm the live account connection",
-                )
-                .into());
-            }
+    let reuse_live = ready.is_live_execution_enabled();
+    // The daemon confirms reuse under its transition lock and applies startup presets only
+    // when bringing up a new live host.
+    let reply = send_command_on_endpoint(
+        endpoint,
+        false,
+        environment,
+        "connect",
+        None,
+        None,
+        reuse_live.then_some(true),
+        command_timeout,
+    )
+    .await
+    .map_err(|error| {
+        io::Error::other(format!(
+            "{error}. Run `velo status --environment {environment}` to verify the daemon's state."
+        ))
+    })?;
+    match reply {
+        Reply::CommandResult {
+            simulated: false,
+            result,
+        } if matches!(
+            result.exchange.as_ref(),
+            Some(ExchangeResult::AccountConnection(status))
+                if status.connected && status.environment == environment
+                    && (!reuse_live || status.already_in_state)
+        ) => {}
+        Reply::CommandError { error } => {
+            return Err(terminal_command_error(environment, error).into());
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "velod did not confirm the live account connection",
+            )
+            .into());
         }
     }
     match daemon::query_daemon_info(endpoint, Duration::from_secs(5)).await? {
@@ -736,6 +743,7 @@ async fn connect_execution(
                 && info.environment == environment
                 && !info.offline
                 && info.is_live_execution_enabled() => Ok(*info),
+        daemon::DaemonProbe::Transitioning(error) => Err(error.into()),
         _ => Err(io::Error::other(format!(
             "could not verify live execution on the ready {environment} velod; run `velo status --environment {environment}`"
         )).into()),
@@ -747,6 +755,20 @@ fn reject_legacy_connect(expression: &str, environment: Option<Environment>) -> 
         return Err(daemon::removed_connect_error(environment));
     }
     Ok(())
+}
+
+fn has_connect_option(expression: &str) -> bool {
+    let mut quote = None;
+    expression
+        .split(|ch: char| {
+            match quote {
+                Some(delimiter) if ch == delimiter => quote = None,
+                None if matches!(ch, '\'' | '"') => quote = Some(ch),
+                _ => {}
+            }
+            quote.is_none() && ch.is_ascii_whitespace()
+        })
+        .any(|word| word == "--connect" || word.starts_with("--connect="))
 }
 
 type LineRead = oneshot::Sender<io::Result<String>>;
@@ -823,7 +845,11 @@ async fn refresh_live_execution_mode_on_endpoint(
                 && !info.offline
                 && info.is_live_execution_enabled();
         }
-        Ok(daemon::DaemonProbe::NotRunning | daemon::DaemonProbe::LegacyReady) => {
+        Ok(
+            daemon::DaemonProbe::NotRunning
+            | daemon::DaemonProbe::LegacyReady
+            | daemon::DaemonProbe::Transitioning(_),
+        ) => {
             *live_connected = false;
         }
         Err(_) => {}
@@ -956,6 +982,16 @@ async fn execute_on_endpoint(
     let expression = expanded.as_deref().unwrap_or(expression);
     if expanded.is_some() {
         reject_legacy_connect(expression, Some(environment))?;
+    }
+    if has_connect_option(expression) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "`--connect` is a startup option. Run `{}` from your system terminal.",
+                daemon::connect_usage(Some(environment)),
+            ),
+        )
+        .into());
     }
     let mut words = expression.split_whitespace();
     let verb = words.next();
@@ -1631,6 +1667,28 @@ async fn send_command_on_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_option_detection_preserves_quoted_dsl_text() {
+        for input in [
+            "query instrument --connect",
+            "stop --connect",
+            "-- --connect",
+            "disconnect --connect=false",
+        ] {
+            assert!(has_connect_option(input), "{input}");
+        }
+        for input in [
+            "query instrument",
+            "strat cmd demo echo message=\"run --connect here\"",
+            "replay input 'data --connect directory/book.parquet'",
+            "strat cmd demo echo message=\"--connect\"",
+            "strat cmd demo echo message=local--connect",
+            "strat cmd demo echo message=\"--connect\" --watch",
+        ] {
+            assert!(!has_connect_option(input), "{input}");
+        }
+    }
 
     #[test]
     fn parses_default_and_explicit_routes_and_forwards_dsl() {

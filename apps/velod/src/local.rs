@@ -284,6 +284,7 @@ impl LiveHotSwapController {
     async fn connect(
         &self,
         overrides: ConnectOverrides,
+        require_live: bool,
         supervisor: &Rc<VeloStrategySupervisor>,
         smart_orders: &Rc<SmartOrderManager>,
         command_permits: &Semaphore,
@@ -293,10 +294,7 @@ impl LiveHotSwapController {
     ) -> Result<AccountConnectionStatus, CommandError> {
         // 1. Single-flight transition guard BEFORE draining command permits (deadlock prevention).
         let Ok(_transition_guard) = self.transition_lock.try_lock() else {
-            return Err(CommandError::new(
-                "transition_in_progress",
-                "A connect/disconnect transition is already in progress; retry shortly",
-            ));
+            return Err(transition_in_progress_error());
         };
 
         // 2. Idempotency check BEFORE touching the running host.
@@ -338,6 +336,18 @@ impl LiveHotSwapController {
                     db: slot.ctx.db_health(),
                 });
             }
+        }
+
+        // A client reusing a LIVE host must not initiate a new connection if a concurrent
+        // disconnect completed between its readiness probe and this locked confirmation.
+        if require_live {
+            return Err(CommandError::new(
+                "mode_changed_to_readonly",
+                format!(
+                    "The daemon is no longer LIVE. Run `velo start --environment {} --connect` again to enable live execution.",
+                    self.environment
+                ),
+            ));
         }
 
         // 3. Fail-closed active strategy check BEFORE stopping read-only host.
@@ -596,10 +606,7 @@ impl LiveHotSwapController {
     ) -> Result<AccountConnectionStatus, CommandError> {
         // 1. Single-flight transition guard BEFORE draining command permits.
         let Ok(_transition_guard) = self.transition_lock.try_lock() else {
-            return Err(CommandError::new(
-                "transition_in_progress",
-                "A connect/disconnect transition is already in progress; retry shortly",
-            ));
+            return Err(transition_in_progress_error());
         };
 
         // 2. Idempotency & emergency nuke in-progress check BEFORE touching the running host.
@@ -948,8 +955,14 @@ async fn serve(
 
     let (request, expected_execute_mode) = match request {
         Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
-            let reply = Reply::DaemonInfo {
-                info: effective_daemon_info(daemon_info, backend),
+            let reply = if backend.is_transitioning() {
+                Reply::CommandError {
+                    error: transition_in_progress_error(),
+                }
+            } else {
+                Reply::DaemonInfo {
+                    info: effective_daemon_info(daemon_info, backend),
+                }
             };
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
             return;
@@ -981,10 +994,7 @@ async fn serve(
     // remain guaranteed admission under full 32-command saturation or active hot-swap transitions.
     let Ok(_command_permit) = command_permits.try_acquire() else {
         let error = if backend.is_transitioning() {
-            CommandError::new(
-                "transition_in_progress",
-                "A connect/disconnect transition is already in progress; retry shortly",
-            )
+            transition_in_progress_error()
         } else {
             CommandError::new(
                 "too_many_requests",
@@ -1030,6 +1040,13 @@ async fn serve(
         };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
     }
+}
+
+fn transition_in_progress_error() -> CommandError {
+    CommandError::new(
+        "transition_in_progress",
+        "A connect/disconnect transition is in progress; retry after it completes",
+    )
 }
 
 fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> DaemonInfo {
@@ -1226,6 +1243,7 @@ async fn dispatch_request(
                                 clear_risk_limits: *clear_risk_limits,
                                 ws_action_inflight: *ws_action_inflight,
                             },
+                            expected_execute_mode == Some(true),
                             supervisor,
                             smart_orders,
                             command_permits,
