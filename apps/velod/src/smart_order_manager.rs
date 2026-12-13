@@ -2130,6 +2130,8 @@ impl SmartOrderManager {
             parents,
             pending_child_submits,
             attached,
+            last_deferred_recovery_error,
+            next_deferred_recovery_retry_at,
             ..
         } = &mut *st;
         for parent in parents.values_mut() {
@@ -2151,6 +2153,9 @@ impl SmartOrderManager {
                     self.persist_parent_best_effort(&ctx, parent);
                 }
             }
+        }
+        if last_deferred_recovery_error.is_none() && !ctx.risk_gate.has_in_flight_halt() {
+            *next_deferred_recovery_retry_at = None;
         }
         self.state_notify.notify_waiters();
     }
@@ -2380,6 +2385,7 @@ impl SmartOrderManager {
         let now_ms = self.now_ms();
         let current_owner_epoch = ctx.owner_epoch();
         let settings = ctx.risk_gate.settings();
+        let has_in_flight_halt = ctx.risk_gate.has_in_flight_halt();
         // Hard startup halt conditions (paused / nuke / post-restore reconcile) MUST halt & cancel
         // immediately. Transient startup reconciliation (`account_reconcile_blocking()` without a
         // hard halt) parks eligible active opening parents in-memory without halting them or
@@ -2389,6 +2395,7 @@ impl SmartOrderManager {
             || ctx.risk_gate.restored_reconcile_required();
         let transient_startup_reconcile =
             !hard_account_halt && ctx.risk_gate.account_reconcile_blocking();
+        let mut deferred_for_in_flight_halt = false;
 
         let mut active_to_subscribe = Vec::new();
         let mut active_to_step = Vec::new();
@@ -2697,10 +2704,19 @@ impl SmartOrderManager {
                 }
             }
 
-            let defer_opening_restore = transient_startup_reconcile
+            let defer_for_in_flight_halt = !hard_account_halt
+                && has_in_flight_halt
+                && !parent.reduce_only
+                && !parent.is_strategy_owned()
+                && parent.status == SmartOrderStatus::Active;
+            let defer_opening_restore = (transient_startup_reconcile
                 && ((parent.status == SmartOrderStatus::Active && !parent.reduce_only)
                     || (parent.is_strategy_owned() && parent.status.is_active())
-                    || (deferred_missing_child.is_some() && parent.status.is_active()));
+                    || (deferred_missing_child.is_some() && parent.status.is_active())))
+                || defer_for_in_flight_halt;
+            if defer_for_in_flight_halt && !transient_startup_reconcile {
+                deferred_for_in_flight_halt = true;
+            }
 
             // 3. Restart-safe LocalTwap rescheduling (ZERO burst catch-up + past-deadline expiry).
             //    When transient startup reconciliation is still in flight for an opening parent,
@@ -2942,6 +2958,15 @@ impl SmartOrderManager {
             }
         }
 
+        if deferred_for_in_flight_halt {
+            let mut st = self.state.borrow_mut();
+            if !st.awaiting_startup_reconcile.is_empty()
+                && st.next_deferred_recovery_retry_at.is_none()
+            {
+                st.next_deferred_recovery_retry_at =
+                    Some(Instant::now() + Duration::from_millis(10));
+            }
+        }
         for inst_id in active_to_subscribe {
             self.ensure_quote_subscription(inst_id);
         }
@@ -3037,6 +3062,7 @@ impl SmartOrderManager {
         let now_ms = self.now_ms();
         let current_owner_epoch = ctx.owner_epoch();
         let settings = ctx.risk_gate.settings();
+        let has_in_flight_halt = ctx.risk_gate.has_in_flight_halt();
         let active_nuke_latch = ctx
             .nuke_state
             .latest_report()
@@ -3044,7 +3070,9 @@ impl SmartOrderManager {
         let hard_account_halt = ctx.is_nuke_in_progress()
             || ctx.risk_gate.restored_reconcile_required()
             || active_nuke_latch;
-        let reversible_operator_pause = settings.paused && !hard_account_halt;
+        let reversible_operator_pause =
+            (settings.paused || has_in_flight_halt) && !hard_account_halt;
+        let mut deferred_for_in_flight_halt = false;
 
         let mut active_to_subscribe = Vec::new();
         let mut active_to_step = Vec::new();
@@ -3330,9 +3358,18 @@ impl SmartOrderManager {
             if (!parent.reduce_only && reversible_operator_pause)
                 || parent.status == SmartOrderStatus::Paused
             {
-                // Reversible operator `halt` without a hard nuke/restore/epoch halt: keep the
-                // parent parked (and its resting child untouched) until `Action::Resume` clears
-                // `paused = false` and re-invokes `complete_deferred_startup_recovery`.
+                // Reversible operator `halt` (committed OR still in flight) without a hard
+                // nuke/restore/epoch halt: keep the parent parked (and its resting child
+                // untouched) until `halt` commits/applies (pausing cleanly), or `halt`
+                // fails/supersedes/drops or `Action::Resume` clears pause state and re-invokes
+                // `complete_deferred_startup_recovery`.
+                if parent.status == SmartOrderStatus::Active
+                    && !parent.reduce_only
+                    && !settings.paused
+                    && has_in_flight_halt
+                {
+                    deferred_for_in_flight_halt = true;
+                }
                 let mut st = self.state.borrow_mut();
                 st.awaiting_startup_reconcile.insert(parent_id.clone());
                 st.parents.insert(parent_id, parent);
@@ -3537,6 +3574,20 @@ impl SmartOrderManager {
                             )
                         };
                         if let Err(err) = restore_res {
+                            if err.code == "risk_paused" && !hard_account_halt {
+                                // Defensively never convert a reversible pause or in-flight `halt`
+                                // rejection into terminal `Halted` or cancel resting venue orders;
+                                // keep the parent parked until pause/halt settles.
+                                if !ctx.risk_gate.settings().paused
+                                    && ctx.risk_gate.has_in_flight_halt()
+                                {
+                                    deferred_for_in_flight_halt = true;
+                                }
+                                let mut st = self.state.borrow_mut();
+                                st.awaiting_startup_reconcile.insert(parent_id.clone());
+                                st.parents.insert(parent_id, parent);
+                                continue;
+                            }
                             let _ = parent.halt(
                                 now_ms,
                                 format!(
@@ -3602,6 +3653,15 @@ impl SmartOrderManager {
             }
         }
 
+        if deferred_for_in_flight_halt {
+            let mut st = self.state.borrow_mut();
+            if !st.awaiting_startup_reconcile.is_empty()
+                && st.next_deferred_recovery_retry_at.is_none()
+            {
+                st.next_deferred_recovery_retry_at =
+                    Some(Instant::now() + Duration::from_millis(10));
+            }
+        }
         for inst_id in active_to_subscribe {
             self.ensure_quote_subscription(inst_id);
         }
@@ -4046,9 +4106,22 @@ impl SmartOrderManager {
         let Ok(ctx) = self.current_ctx() else {
             return;
         };
-        if !ctx.risk_gate.account_reconcile_blocking() {
-            let _ = self.complete_deferred_startup_recovery(&ctx);
+        if ctx.risk_gate.account_reconcile_blocking() {
+            return;
         }
+        let has_recovery_error = self.state.borrow().last_deferred_recovery_error.is_some();
+        if !has_recovery_error && ctx.risk_gate.has_in_flight_halt() {
+            let mut st = self.state.borrow_mut();
+            if !st.awaiting_startup_reconcile.is_empty() {
+                st.next_deferred_recovery_retry_at =
+                    Some(Instant::now() + Duration::from_millis(10));
+            }
+            return;
+        }
+        if !ctx.risk_gate.is_paused_or_halting() {
+            ctx.risk_gate.sync_to_risk_engine(&ctx.risk_engine, &[]);
+        }
+        let _ = self.complete_deferred_startup_recovery(&ctx);
     }
 
     async fn retry_pending_terminal_persists_if_due(&self) {

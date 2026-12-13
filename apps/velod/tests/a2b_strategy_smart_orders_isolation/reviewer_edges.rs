@@ -1959,3 +1959,261 @@ fn r6_deferred_resume_waits_for_twap_reconciliation_and_respects_newer_halt() {
         ws_task.abort();
     });
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R7ParkedHaltOutcome {
+    CommitThenResume,
+    WriteFails,
+    SupersededByNewerResume,
+    DroppedBeforeReply,
+}
+
+#[test]
+fn r7_in_flight_halt_commits_parks_and_pauses_reversibly_without_halting_or_canceling() {
+    run_r7_parked_halt_scenario(R7ParkedHaltOutcome::CommitThenResume);
+}
+
+#[test]
+fn r7_in_flight_halt_write_failure_completes_deferred_startup_recovery_cleanly() {
+    run_r7_parked_halt_scenario(R7ParkedHaltOutcome::WriteFails);
+}
+
+#[test]
+fn r7_in_flight_halt_superseded_by_newer_resume_completes_deferred_startup_recovery() {
+    run_r7_parked_halt_scenario(R7ParkedHaltOutcome::SupersededByNewerResume);
+}
+
+#[test]
+fn r7_dropped_in_flight_halt_completes_deferred_startup_recovery_via_driver() {
+    run_r7_parked_halt_scenario(R7ParkedHaltOutcome::DroppedBeforeReply);
+}
+
+fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
+    run_isolated_local_test(move || async move {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r7-parked-halt-race.sqlite");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let push_bbo = |bid: &str, ask: &str, time_ms: u64| {
+            *state.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
+            let _ = state.ws_push_tx.send(json!({
+                "channel": "bbo",
+                "data": {
+                    "coin": "BTC",
+                    "time": time_ms,
+                    "bbo": [
+                        { "px": bid, "sz": "5.0", "n": 1 },
+                        { "px": ask, "sz": "5.0", "n": 1 }
+                    ]
+                }
+            }));
+        };
+
+        // Session 1: Create an active manual opening Chase with a resting child order at 50000.0.
+        let parent_id = {
+            let host1 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+            let (ctx1, mut hosted1) = host1.spawn_hosted(None);
+            hosted1.wait_until_ready(&ctx1, WAIT).await.unwrap();
+
+            let mgr1 = Rc::new(SmartOrderManager::new());
+            mgr1.attach_context(&ctx1);
+            let cmd = parse_command("chase buy 0.010 to 50100 for BTC").unwrap();
+            let res = ctx1
+                .execute_manual_command(&cmd, Some("BTC"))
+                .await
+                .expect("submit opening chase in session 1");
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder summary");
+            };
+            assert_eq!(summary.status, "active");
+            wait_for(|| state.open_orders.lock().unwrap().len() == 1).await;
+
+            mgr1.shutdown().await;
+            hosted1.stop_and_dispose().await.unwrap();
+            summary.parent_id
+        };
+
+        assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+        let original_oid = state.open_orders.lock().unwrap()[0].oid;
+        let oid_after_session1 = state.next_oid.load(Ordering::SeqCst);
+
+        // Session 2: Restart with slow startup snapshot (`WaitingForReconciliation`).
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state.cancel_request_count.store(0, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+        let (ctx2, hosted2) = host2.spawn_hosted(None);
+        ctx2.wait_until_running(WAIT).await.unwrap();
+        wait_for(|| ctx2.recovery_gate.as_ref().is_some_and(|g| g.state().ready)).await;
+        assert_eq!(
+            ctx2.recovery_status().state,
+            velo_command::protocol::RecoveryState::WaitingForReconciliation
+        );
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        let retrieve_parent = || {
+            mgr2.query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .expect("recovered Chase parent must exist")
+        };
+
+        let halt_cmd = parse_command("halt").unwrap();
+        let resume_cmd = parse_command("resume").unwrap();
+
+        // Pause then resume the parked parent while startup reconciliation is STILL in flight so
+        // the parent is `active` in memory/DB yet still parked in `awaiting_startup_reconcile`.
+        ctx2.execute_manual_command(&halt_cmd, None).await.unwrap();
+        assert_eq!(retrieve_parent().status, "paused");
+        ctx2.execute_manual_command(&resume_cmd, None)
+            .await
+            .unwrap();
+        assert_eq!(retrieve_parent().status, "active");
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+        assert_eq!(
+            ctx2.recovery_status().state,
+            velo_command::protocol::RecoveryState::WaitingForReconciliation
+        );
+        assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+        assert_eq!(state.open_orders.lock().unwrap()[0].oid, original_oid);
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        if outcome == R7ParkedHaltOutcome::WriteFails {
+            raw.execute_batch(
+                "CREATE TRIGGER r7_fail_halt_write BEFORE UPDATE ON account_risk_settings
+                 WHEN NEW.paused = 1
+                 BEGIN SELECT RAISE(ABORT, 'injected_r7_halt_write_fail'); END;",
+            )
+            .unwrap();
+        }
+
+        // Enqueue a newer `halt` and hold it in flight (`in_flight_halts == 1`, `paused == false`)
+        // while startup reconciliation completes to `Ready`.
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut halt_in_flight = Box::pin(ctx2.execute_manual_command(&halt_cmd, None));
+        assert!(futures::poll!(&mut halt_in_flight).is_pending());
+        if outcome != R7ParkedHaltOutcome::WriteFails {
+            raw.execute_batch("ROLLBACK").unwrap();
+        }
+
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+        wait_for(|| ctx2.recovery_status().state == velo_command::protocol::RecoveryState::Ready)
+            .await;
+
+        assert!(ctx2.risk_gate.is_paused_or_halting());
+        assert!(ctx2.risk_gate.has_in_flight_halt());
+        assert!(!ctx2.risk_gate.settings().paused);
+
+        let before_settle = retrieve_parent();
+        assert_eq!(
+            before_settle.status, "active",
+            "in-flight halt must keep parked parent active (NOT halted) on Ready: {before_settle:?}"
+        );
+        assert_eq!(before_settle.last_error, None);
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+        assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+        assert_eq!(state.open_orders.lock().unwrap()[0].oid, original_oid);
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_after_session1);
+
+        let empty_cache = nautilus_common::cache::Cache::default();
+        match outcome {
+            R7ParkedHaltOutcome::CommitThenResume => {
+                halt_in_flight.await.unwrap();
+                assert!(ctx2.risk_gate.settings().paused);
+                assert!(!ctx2.risk_gate.has_in_flight_halt());
+                let after_halt = retrieve_parent();
+                assert_eq!(
+                    after_halt.status, "paused",
+                    "committed halt must pause parked parent reversibly (NOT halted): {after_halt:?}"
+                );
+                assert_eq!(after_halt.last_error, None);
+                assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+                assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+                assert_eq!(state.open_orders.lock().unwrap()[0].oid, original_oid);
+                assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+                assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_after_session1);
+
+                // Subsequent `resume` must recover cleanly back to `active`, rebuild risk
+                // reservation, preserve resting order until re-peg, and re-peg cleanly to 50020!
+                ctx2.execute_manual_command(&resume_cmd, None)
+                    .await
+                    .unwrap();
+            }
+            R7ParkedHaltOutcome::WriteFails => {
+                raw.execute_batch("ROLLBACK").unwrap();
+                let err = halt_in_flight
+                    .await
+                    .expect_err("injected halt write failure must return Err");
+                assert_eq!(err.code, "risk_unavailable");
+            }
+            R7ParkedHaltOutcome::SupersededByNewerResume => {
+                ctx2.execute_manual_command(&resume_cmd, None)
+                    .await
+                    .unwrap();
+                assert!(!ctx2.risk_gate.settings().paused);
+                assert!(ctx2.risk_gate.has_in_flight_halt());
+                assert!(ctx2.risk_gate.has_pending_resume());
+                assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+                assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+                assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+
+                halt_in_flight.await.unwrap();
+            }
+            R7ParkedHaltOutcome::DroppedBeforeReply => {
+                drop(halt_in_flight);
+                wait_for(|| mgr2.awaiting_startup_reconcile_count() == 0).await;
+            }
+        }
+
+        // Across ALL outcomes (after resume / failure / superseding resume / drop):
+        // opening is unblocked, parent is `active` with 0 errors, `awaiting_startup_reconcile` is
+        // drained, resting order `original_oid` was NEVER spuriously canceled, reservation is
+        // rebuilt, and a moved BBO triggers a clean re-peg to 50020!
+        assert!(!ctx2.risk_gate.settings().paused);
+        assert!(!ctx2.risk_gate.is_paused_or_halting());
+        assert!(!ctx2.risk_gate.has_pending_resume());
+        assert!(ctx2.opening_gate.as_ref().unwrap().state().ready);
+        let after_recover = retrieve_parent();
+        assert_eq!(
+            after_recover.status, "active",
+            "parent must recover cleanly to active: {after_recover:?}"
+        );
+        assert_eq!(after_recover.last_error, None);
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 0);
+        assert_eq!(state.open_orders.lock().unwrap().len(), 1);
+        assert_eq!(state.open_orders.lock().unwrap()[0].oid, original_oid);
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_after_session1);
+        let reserved = ctx2
+            .risk_gate
+            .parent_algo_reserved_exposure(&empty_cache, btc_id);
+        assert!(
+            reserved >= Decimal::from(500),
+            "RiskAdmissionGate reservation must be rebuilt (got {reserved})"
+        );
+
+        push_bbo("50020.0", "50022.0", 1_700_000_006_000);
+        wait_for(|| {
+            let orders = state.open_orders.lock().unwrap();
+            orders.len() == 1 && orders[0].limit_px == "50020"
+        })
+        .await;
+        assert_eq!(retrieve_parent().status, "active");
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}

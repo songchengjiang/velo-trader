@@ -599,6 +599,17 @@ impl RiskAdmissionGate {
         Self::is_paused_locked(&guard)
     }
 
+    /// Returns `true` while at least one `halt` (`paused = true`) persistence transition is
+    /// currently in flight (`in_flight_halts > 0`).
+    #[must_use]
+    pub fn has_in_flight_halt(&self) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .in_flight_halts
+            > 0
+    }
+
     fn opening_blocked_locked(guard: &RiskGateState) -> bool {
         Self::is_paused_locked(guard)
             || guard.restored_reconcile_required
@@ -3600,5 +3611,21 @@ mod tests {
             gate_no_cap.finish_set_paused(r, 2, None).1,
             PauseApplyOutcome::Applied
         );
+
+        // 5. `has_in_flight_halt()` tracks in-flight halt latches across finish, abort, and drop.
+        assert!(!gate_no_cap.has_in_flight_halt());
+        let h_abort = gate_no_cap.prepare_set_paused(true, None).unwrap();
+        assert!(gate_no_cap.has_in_flight_halt());
+        assert!(gate_no_cap.is_paused_or_halting());
+        assert!(!gate_no_cap.settings().paused);
+        gate_no_cap.abort_set_paused(h_abort, None);
+        assert!(!gate_no_cap.has_in_flight_halt());
+        assert!(!gate_no_cap.is_paused_or_halting());
+
+        let h_drop = gate_no_cap.prepare_set_paused(true, None).unwrap();
+        assert!(gate_no_cap.has_in_flight_halt());
+        drop(h_drop);
+        assert!(!gate_no_cap.has_in_flight_halt());
+        assert!(!gate_no_cap.is_paused_or_halting());
     }
 }

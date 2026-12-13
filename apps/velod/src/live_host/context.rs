@@ -78,7 +78,9 @@ impl LiveNodeContext {
                 Err(e) => {
                     self.risk_gate
                         .abort_set_paused(transition, Some(&self.risk_engine));
-                    let _ = self.complete_pending_resume_if_ready();
+                    if !self.complete_pending_resume_if_ready() {
+                        self.complete_deferred_smart_order_recovery_if_ready();
+                    }
                     return Err(CommandError::new("risk_unavailable", e.to_string()));
                 }
             };
@@ -102,7 +104,9 @@ impl LiveNodeContext {
                 Err(err) => {
                     self.risk_gate
                         .abort_set_paused(transition, Some(&self.risk_engine));
-                    let _ = self.complete_pending_resume_if_ready();
+                    if !self.complete_pending_resume_if_ready() {
+                        self.complete_deferred_smart_order_recovery_if_ready();
+                    }
                     return Err(err);
                 }
             }
@@ -112,10 +116,19 @@ impl LiveNodeContext {
         let (status, outcome) =
             self.risk_gate
                 .finish_set_paused(transition, commit_seq, Some(&self.risk_engine));
-        if outcome == PauseApplyOutcome::Superseded {
-            let _ = self.complete_pending_resume_if_ready();
+        if outcome == PauseApplyOutcome::Superseded && !self.complete_pending_resume_if_ready() {
+            self.complete_deferred_smart_order_recovery_if_ready();
         }
         Ok((status, outcome))
+    }
+
+    pub(crate) fn complete_deferred_smart_order_recovery_if_ready(&self) {
+        if !self.risk_gate.account_reconcile_blocking()
+            && !self.risk_gate.is_paused_or_halting()
+            && let Some(mgr) = self.smart_order_manager()
+        {
+            let _ = mgr.complete_deferred_startup_recovery(self);
+        }
     }
 
     pub(crate) fn apply_resume_side_effects(&self) {
