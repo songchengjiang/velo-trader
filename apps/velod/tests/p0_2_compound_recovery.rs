@@ -269,6 +269,39 @@ fn assert_sends(venue: &Venue, expected_attempts: usize, expected_cloids: usize)
     );
 }
 
+fn assert_cache_exposure(
+    error: &CommandError,
+    position_qty: &str,
+    entry_px: Decimal,
+    open: Decimal,
+) {
+    assert_eq!(error.code, "risk_market_limit");
+    // The risk gate reports gross local Cache exposure and its independent reservations.
+    // With these single-price, same-side fills, either the fixed quote midpoint or
+    // the entry price supplies the position mark, depending on quote subscription.
+    let observed = error
+        .message
+        .split_once("(venue ")
+        .and_then(|(_, tail)| tail.split_once(", reserved "))
+        .map(|(observed, rest)| (quantity(observed), rest))
+        .expect("risk refusal with a local exposure breakdown");
+    assert!(
+        [entry_px, quantity("50000")]
+            .iter()
+            .any(|px| quantity(position_qty) * px + open == observed.0),
+        "unexpected cached position exposure with open order notional {open}: {error:?}"
+    );
+    let (reserved, _) = observed
+        .1
+        .split_once(", new ")
+        .expect("reservation breakdown");
+    assert_eq!(quantity(reserved), Decimal::ZERO, "{error:?}");
+    eprintln!(
+        "local risk cache gross={}, reservations={reserved}",
+        observed.0
+    );
+}
+
 #[tokio::test]
 async fn s1_durable_unsent_and_lost_ack_then_two_restarts_and_ws_reconnect() {
     let case = Case::new();
@@ -424,7 +457,7 @@ async fn staged_handover(
     assert_eq!(parent.status, "active");
     assert_eq!(
         parent.owner_strategy_id.as_deref(),
-        Some(source.run_id.as_str())
+        Some(format!("VELO-STRAT-{}", source.run_id).as_str())
     );
     let child = venue.orders().remove(0);
     let active_child_id = parent
@@ -590,11 +623,11 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         .await;
     let new_order = venue.orders().pop().unwrap();
     let extra = daemon.command("limit buy 0.006 at 49000 for BTC").await;
-    assert_eq!(
-        extra
-            .expect_err("sibling exposure must still reserve headroom")
-            .code,
-        "risk_market_limit"
+    assert_cache_exposure(
+        &extra.expect_err("sibling exposure must still reserve headroom"),
+        "0.011",
+        child.price,
+        quantity("440.6"),
     );
     let fill = venue.book_fill(new_order.oid, 313, quantity("0.001"));
     venue.fills(vec![fill]);
@@ -637,8 +670,8 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         .expect("position event quantity and owner");
     assert!(position_id.ends_with(&target.run_id));
     assert_eq!(quantity(signed_qty), quantity("0.001"));
-    assert_eq!(owner, target.run_id);
-    let mut execution_book = cached_fills(&daemon).await;
+    assert_eq!(owner, format!("VELO-STRAT-{}", target.run_id));
+    let execution_book = cached_fills(&daemon).await;
     let target_report = cached_order(&daemon, &new_order.oid.to_string())
         .await
         .unwrap();
@@ -653,19 +686,21 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         ),
     ] {
         assert_eq!(deterministic_cloid_hex(cid.into()), order.cloid);
-        let mut count = 0;
-        let mut total = Decimal::ZERO;
-        execution_book.retain(|report| {
-            if report.venue_order_id.as_str() != order.oid.to_string() {
-                return true;
-            }
+        let oid = order.oid.to_string();
+        let owned_fills: Vec<_> = execution_book
+            .iter()
+            .filter(|report| report.venue_order_id.as_str() == oid)
+            .collect();
+        assert_eq!(owned_fills.len(), expected_count);
+        for report in &owned_fills {
             assert_eq!(report.client_order_id.unwrap().as_str(), cid);
             assert_eq!(report.order_side, OrderSide::Buy);
-            count += 1;
-            total += report.last_qty.as_decimal();
-            false
-        });
-        assert_eq!((count, total), (expected_count, quantity(expected_qty)));
+        }
+        let total: Decimal = owned_fills
+            .iter()
+            .map(|report| report.last_qty.as_decimal())
+            .sum();
+        assert_eq!(total, quantity(expected_qty));
     }
     let source_parent = format!("target-smart-order:{}:", parent.parent_id);
     assert!(
@@ -826,13 +861,14 @@ async fn s2_strategy_stop_fences_in_flight_cancel_and_late_fills() {
             |counts| counts.accepted_cloids == 2,
         )
         .await;
-    assert_eq!(
-        daemon
+    assert_cache_exposure(
+        &daemon
             .command(BUY)
             .await
-            .expect_err("prior fills and the live probe still consume exposure")
-            .code,
-        "risk_market_limit"
+            .expect_err("prior fills and the live probe still consume exposure"),
+        "0.011",
+        order.price,
+        quantity("343"),
     );
     assert_sends(&venue, 2, 2);
     daemon.crash();
@@ -1080,6 +1116,11 @@ async fn s4_waiting_snapshot_rejects_open_and_allows_safety_action_and_late_fill
             .iter()
             .any(|row| row["event"] == "position_snapshot_fault")
     );
+    let error = after
+        .command("limit buy 0.10000 at 49000 for BTC")
+        .await
+        .expect_err("probe must exceed the exposure limit even with no open position");
+    assert_cache_exposure(&error, "0.002", quantity("49000"), Decimal::ZERO);
     assert_sends(&venue, 1, 1);
     after.crash();
 }
