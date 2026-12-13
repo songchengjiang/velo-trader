@@ -142,27 +142,6 @@ struct ManagerState {
 }
 
 impl ManagerState {
-    fn visible_parent_summary(
-        &self,
-        parent: &SmartOrderParent,
-        persisted: Option<&SmartOrderSummary>,
-    ) -> SmartOrderSummary {
-        let mut summary = parent_to_summary(parent);
-        if parent.status.is_terminal() && self.last_persist_errors.contains_key(&parent.parent_id) {
-            if let Some(persisted) = persisted.filter(|p| {
-                p.owner_strategy_id == parent.owner_strategy_id
-                    && p.owner_epoch == parent.owner_epoch
-                    && p.run_epoch == parent.run_epoch
-                    && SmartOrderStatus::parse(&p.status).is_some_and(SmartOrderStatus::is_active)
-            }) {
-                return persisted.clone();
-            }
-            summary.status = "pending_persist".to_owned();
-            summary.last_error = Some("Smart order update is awaiting SQLite persistence".into());
-        }
-        summary
-    }
-
     fn clear_deferred_recovery_error_if_empty(&mut self) {
         if self.awaiting_startup_reconcile.is_empty() {
             self.last_deferred_recovery_error = None;
@@ -194,8 +173,7 @@ fn remove_awaiting_startup_reconcile_fields(
     removed
 }
 
-/// Loads recent SQLite history for the operator view and for masking pending terminal
-/// transitions with the last committed nonterminal snapshot.
+/// Loads recent SQLite history for the operator view.
 fn persisted_parent_summaries(ctx: &LiveNodeContext) -> BTreeMap<String, SmartOrderSummary> {
     let mut summaries = BTreeMap::new();
     if let Some(db) = &ctx.intent_db
@@ -246,6 +224,9 @@ fn pending_child_valuation(parent: &SmartOrderParent) -> Option<ParentChildValua
 /// Single-threaded `LocalSet` manager for `Chase`, `Swarm`, and `LocalTwap` parent orders.
 pub struct SmartOrderManager {
     state: RefCell<ManagerState>,
+    // A pending terminal write must keep using the last committed snapshot even if
+    // the parent has aged out of query history or SQLite reads are unavailable.
+    committed_parents: RefCell<HashMap<String, SmartOrderSummary>>,
     // A settled terminal event may have been sent or suppressed by an instance fence.
     settled_terminal_events: RefCell<HashSet<String>>,
     next_seq: Cell<u64>,
@@ -267,6 +248,7 @@ impl SmartOrderManager {
     pub fn new() -> Self {
         Self {
             state: RefCell::new(ManagerState::default()),
+            committed_parents: RefCell::new(HashMap::new()),
             settled_terminal_events: RefCell::new(HashSet::new()),
             next_seq: Cell::new(1),
             state_notify: Rc::new(Notify::new()),
@@ -353,6 +335,7 @@ impl SmartOrderManager {
     /// unsubscribing all `MessageBus` handlers, and dropping the held `LiveNodeContext` clone so
     /// hot-swap host disposal releases all resources cleanly.
     pub fn detach_context(&self) {
+        self.committed_parents.borrow_mut().clear();
         self.settled_terminal_events.borrow_mut().clear();
         let mut st = self.state.borrow_mut();
         if let Some(mut attached) = st.attached.take() {
@@ -611,6 +594,7 @@ impl SmartOrderManager {
                     format!("Failed to persist smart order before submission: {err}"),
                 ));
             }
+            self.remember_committed_parent(&parent);
         }
 
         // 3. Register parent, subscribe quote feed (upstream DataEngine + local MessageBus),
@@ -632,7 +616,7 @@ impl SmartOrderManager {
             .parents
             .get(&parent_id)
             .ok_or_else(|| CommandError::new("internal", "Smart order disappeared after insert"))?;
-        Ok(st.visible_parent_summary(parent, None))
+        self.visible_parent_summary(&st, parent)
     }
 
     /// Submits a typed strategy-owned local smart-order parent (`Chase`, `Swarm`, or `LocalTwap`)
@@ -745,6 +729,7 @@ impl SmartOrderManager {
                     format!("Failed to persist smart order before submission: {err}"),
                 ));
             }
+            self.remember_committed_parent(&parent);
         }
 
         // 3. Register parent, subscribe quote feed, emit initial snapshot, and step immediately.
@@ -768,7 +753,7 @@ impl SmartOrderManager {
         if !parent.status.is_terminal() {
             ctx.deliver_strategy_smart_order_event(parent);
         }
-        Ok(st.visible_parent_summary(parent, None))
+        self.visible_parent_summary(&st, parent)
     }
 
     /// Lists smart-order parents owned strictly by `(strategy_id, owner_epoch, run_epoch)`,
@@ -787,11 +772,6 @@ impl SmartOrderManager {
         let owner_sid = strategy_id.as_str();
 
         let st = self.state.borrow();
-        let persisted = if st.last_persist_errors.is_empty() {
-            BTreeMap::new()
-        } else {
-            persisted_parent_summaries(&ctx)
-        };
         let mut items: Vec<SmartOrderSummary> = st
             .parents
             .values()
@@ -803,8 +783,8 @@ impl SmartOrderManager {
                         .as_deref()
                         .is_none_or(|inst| p.instrument_id == inst)
             })
-            .map(|parent| st.visible_parent_summary(parent, persisted.get(&parent.parent_id)))
-            .collect();
+            .map(|parent| self.visible_parent_summary(&st, parent))
+            .collect::<Result<_, _>>()?;
         items.sort_by(|a, b| {
             b.updated_at_ms
                 .cmp(&a.updated_at_ms)
@@ -1258,8 +1238,12 @@ impl SmartOrderManager {
 
         let mut by_id = persisted_parent_summaries(&ctx);
         let st = self.state.borrow();
-        for parent in st.parents.values() {
-            let summary = st.visible_parent_summary(parent, by_id.get(&parent.parent_id));
+        for parent in st.parents.values().filter(|p| {
+            filter_inst_id
+                .as_deref()
+                .is_none_or(|inst| p.instrument_id == inst)
+        }) {
+            let summary = self.visible_parent_summary(&st, parent)?;
             by_id.insert(parent.parent_id.clone(), summary);
         }
 
@@ -1295,13 +1279,9 @@ impl SmartOrderManager {
                 )
             })?;
             if current.status.is_terminal() {
-                let retrying = st.last_persist_errors.contains_key(parent_id);
-                if retrying {
-                    let pending = current.clone();
-                    self.retry_terminal_parent_persist(&ctx, &pending, &mut st)?;
-                }
-                let current = st.parents.get(parent_id).expect("parent checked above");
                 if let Some(active_cid_str) = current.active_child_id.clone() {
+                    // A pending parent write must never block canceling a resting child.
+                    // The final write is retried after dispatch and before acknowledging.
                     let inst_id = current.instrument_id.parse::<InstrumentId>().ok();
                     let active_cid = ClientOrderId::from(active_cid_str.as_str());
                     let parent = st.parents.get_mut(parent_id).expect("parent checked above");
@@ -1319,8 +1299,13 @@ impl SmartOrderManager {
                         false,
                     )
                 } else {
+                    let retrying = st.last_persist_errors.contains_key(parent_id);
                     let summary = parent_to_summary(current);
                     let inst_id = current.instrument_id.parse::<InstrumentId>().ok();
+                    if retrying {
+                        let pending = current.clone();
+                        self.retry_terminal_parent_persist(&ctx, &pending, &mut st)?;
+                    }
                     drop(st);
                     if retrying && let Some(inst_id) = inst_id {
                         self.maybe_unpin_unused_quotes(inst_id);
@@ -1415,12 +1400,8 @@ impl SmartOrderManager {
         let now_ms = self.now_ms();
         let mut st = self.state.borrow_mut();
         for parent in st.parents.values_mut() {
-            if !parent.reduce_only
-                && parent.pause(now_ms)
-                && let Some(db) = &ctx.intent_db
-                && let Ok(row) = parent_to_persisted(parent)
-            {
-                let _ = db.upsert_smart_order_parent(&row);
+            if !parent.reduce_only && parent.pause(now_ms) {
+                self.persist_parent_best_effort(&ctx, parent);
             }
         }
         self.state_notify.notify_waiters();
@@ -1596,6 +1577,7 @@ impl SmartOrderManager {
                     continue;
                 }
             };
+            self.remember_committed_parent(&parent);
 
             // 1. Fail-closed epoch / pause / restore / nuke / strategy-owner check for non-halted
             //    parents. Do NOT `continue` early — any parent newly halted here MUST flow through
@@ -3153,7 +3135,7 @@ impl SmartOrderManager {
             }
             return Err(err);
         }
-        last_persist_errors.remove(&parent.parent_id);
+        let completed_retry = last_persist_errors.remove(&parent.parent_id).is_some();
         if last_persist_errors.is_empty() {
             *next_persist_retry_at = None;
         }
@@ -3167,6 +3149,9 @@ impl SmartOrderManager {
                 .insert(parent.parent_id.clone())
         {
             ctx.deliver_strategy_smart_order_event(parent);
+        }
+        if completed_retry {
+            self.state_notify.notify_waiters();
         }
         Ok(())
     }
@@ -3240,7 +3225,6 @@ impl SmartOrderManager {
             self.state.borrow_mut().next_persist_retry_at = None;
             return;
         }
-        let mut any_recovered = false;
         let mut unpin_insts = Vec::new();
         for parent_id in pending_ids {
             let candidate = {
@@ -3264,7 +3248,7 @@ impl SmartOrderManager {
                 next_persist_retry_at,
                 ..
             } = &mut *st;
-            if self
+            let committed = self
                 .persist_terminal_parent(
                     &ctx,
                     &parent,
@@ -3272,15 +3256,13 @@ impl SmartOrderManager {
                     next_persist_retry_at,
                     has_tracked_child,
                 )
-                .is_ok()
+                .is_ok();
+            if committed
+                && parent.active_child_id.is_none()
+                && !has_tracked_child
+                && let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>()
             {
-                if parent.active_child_id.is_none()
-                    && !has_tracked_child
-                    && let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>()
-                {
-                    unpin_insts.push(inst_id);
-                }
-                any_recovered = true;
+                unpin_insts.push(inst_id);
             }
         }
         {
@@ -3295,9 +3277,48 @@ impl SmartOrderManager {
         for inst_id in unpin_insts {
             self.maybe_unpin_unused_quotes(inst_id);
         }
-        if any_recovered {
-            self.state_notify.notify_waiters();
+    }
+
+    fn remember_committed_parent(&self, parent: &SmartOrderParent) {
+        let mut committed = self.committed_parents.borrow_mut();
+        if parent.status.is_terminal() && parent.active_child_id.is_none() {
+            committed.remove(&parent.parent_id);
+        } else {
+            committed.insert(parent.parent_id.clone(), parent_to_summary(parent));
         }
+    }
+
+    fn visible_parent_summary(
+        &self,
+        st: &ManagerState,
+        parent: &SmartOrderParent,
+    ) -> Result<SmartOrderSummary, CommandError> {
+        if !parent.status.is_terminal() || !st.last_persist_errors.contains_key(&parent.parent_id) {
+            return Ok(parent_to_summary(parent));
+        }
+        let awaiting = "Smart order update is awaiting SQLite persistence";
+        let mut committed = self
+            .committed_parents
+            .borrow()
+            .get(&parent.parent_id)
+            .filter(|p| {
+                p.owner_strategy_id == parent.owner_strategy_id
+                    && p.owner_epoch == parent.owner_epoch
+                    && p.run_epoch == parent.run_epoch
+            })
+            .cloned()
+            .ok_or_else(|| {
+                CommandError::new(
+                    "algo_persist_pending",
+                    format!("{awaiting} for {}", parent.parent_id),
+                )
+            })?;
+        if SmartOrderStatus::parse(&committed.status).is_some_and(SmartOrderStatus::is_terminal) {
+            // A previous terminal write may have committed while its child was still open.
+            committed.status = "pending_persist".to_owned();
+            committed.last_error = Some(awaiting.into());
+        }
+        Ok(committed)
     }
 
     fn persist_parent_strict(
@@ -3313,6 +3334,7 @@ impl SmartOrderManager {
                     format!("Failed to persist smart order {}: {err}", parent.parent_id),
                 )
             })?;
+            self.remember_committed_parent(parent);
         }
         Ok(())
     }
@@ -3322,11 +3344,7 @@ impl SmartOrderManager {
             !parent.status.is_terminal(),
             "terminal smart-order states must use finalize_parent_after_transition / persist_parent_strict"
         );
-        if let Some(db) = &ctx.intent_db
-            && let Ok(row) = parent_to_persisted(parent)
-        {
-            let _ = db.upsert_smart_order_parent(&row);
-        }
+        let _ = self.persist_parent_strict(ctx, parent);
     }
 
     fn handle_bus_event(&self, event: BusEvent) {

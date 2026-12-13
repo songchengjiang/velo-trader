@@ -1,6 +1,9 @@
 use super::*;
 use velo_command::protocol::SmartOrderSummary;
 
+#[path = "reviewer_edges.rs"]
+mod reviewer_edges;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Commit {
     FirstWrite,
