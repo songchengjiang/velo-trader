@@ -81,10 +81,7 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::Halt => {
-                let status = self.risk_gate.set_paused(true, Some(&self.risk_engine))?;
-                if let Some(mgr) = self.smart_order_manager() {
-                    mgr.on_halt();
-                }
+                let (status, _outcome) = self.set_risk_paused_async(true).await?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
@@ -95,6 +92,7 @@ impl LiveNodeContext {
                         "Cannot resume opening orders while an emergency nuke task is in progress.",
                     ));
                 }
+                let resume_started_halt_seq = self.risk_gate.latest_halt_issue_seq();
                 if self.live_execution_enabled
                     && self.is_running()
                     && self.risk_gate.account_reconcile_blocking()
@@ -108,14 +106,13 @@ impl LiveNodeContext {
                     ));
                 }
                 self.nuke_manager().record_explicit_resume().await?;
-                let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
-                self.nuke_state.sync_latched_flag(false);
-                if let Some(mgr) = self.smart_order_manager() {
-                    mgr.on_resume();
-                    if !self.risk_gate.account_reconcile_blocking() {
-                        let _ = mgr.complete_deferred_startup_recovery(self);
-                    }
+                if self.risk_gate.latest_halt_issue_seq() > resume_started_halt_seq
+                    || self.is_nuke_in_progress()
+                {
+                    result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
+                    return Ok(result);
                 }
+                let (status, _outcome) = self.set_risk_paused_async(false).await?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
@@ -187,15 +184,17 @@ impl LiveNodeContext {
                         }));
                     }
                     "status" | "recovery" => {
-                        result.exchange =
-                            Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
+                        result.exchange = Some(ExchangeResult::RecoveryStatus(
+                            self.recovery_status_async().await,
+                        ));
                     }
                     "risk" => {
                         result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
                     }
                     "pending" => {
-                        result.exchange =
-                            Some(ExchangeResult::PendingOrders(self.pending_orders()));
+                        result.exchange = Some(ExchangeResult::PendingOrders(
+                            self.pending_orders_async().await,
+                        ));
                     }
                     "fills" => {
                         let inst = effective_inst

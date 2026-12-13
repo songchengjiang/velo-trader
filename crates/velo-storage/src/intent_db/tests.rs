@@ -1746,3 +1746,272 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
         assert!(db.load_risk_settings().unwrap().paused);
     }
 }
+
+#[test]
+fn remove_order_intent_committed_direct_ack_cannot_be_stolen_by_concurrent_flush_writes() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("delete_committed_race.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+    // 1. Strict FIFO ordering + idempotency on happy path: add_order followed immediately by
+    //    remove_order_intent_committed deletes the row (Ok(true)) and second call returns Ok(false).
+    let happy_cid = ClientOrderId::from("VELO-FIFO-DEL-HAPPY-1");
+    let happy_order = sample_limit_order(happy_cid.as_str());
+    db.add_order(&happy_order, None).unwrap();
+    assert!(db.remove_order_intent_committed(&happy_cid).unwrap());
+    assert!(!db.remove_order_intent_committed(&happy_cid).unwrap());
+    assert!(db.list_order_intents().unwrap().is_empty());
+
+    // 2. Seed target row and install a BEFORE DELETE trigger that aborts DELETE deterministically.
+    let target_cid = ClientOrderId::from("VELO-FIFO-DEL-RACE-1");
+    let target_order = sample_limit_order(target_cid.as_str());
+    db.add_order(&target_order, None).unwrap();
+    db.flush_writes().unwrap();
+    assert_eq!(db.list_order_intents().unwrap().len(), 1);
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_committed_delete_race
+             BEFORE DELETE ON order_intents
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated_direct_delete_abort');
+             END;",
+        )
+        .unwrap();
+    }
+
+    // 3. Hold a brief BEGIN IMMEDIATE lock on a dedicated control thread so we can deterministically
+    //    enqueue DeleteOrderCommitted AND multiple racing SyncBarrier (flush_writes) calls right
+    //    behind it before releasing the lock.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_path = db_path.clone();
+    let lock_thread = std::thread::spawn(move || {
+        let conn = Connection::open(&lock_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        conn.execute_batch("ROLLBACK;").unwrap();
+    });
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let writes_before = db.write_count();
+    let db_del = db.clone();
+    let delete_thread =
+        std::thread::spawn(move || db_del.remove_order_intent_committed(&target_cid));
+
+    // Wait until DeleteOrderCommitted is enqueued and blocked on BEGIN IMMEDIATE in the writer.
+    let enqueue_deadline = Instant::now() + Duration::from_secs(5);
+    while db.write_count() <= writes_before {
+        assert!(Instant::now() < enqueue_deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Spawn concurrent racing flush_writes() callers right behind DeleteOrderCommitted.
+    let mut flush_threads = Vec::new();
+    for _ in 0..3 {
+        let db_flush = db.clone();
+        flush_threads.push(std::thread::spawn(move || db_flush.flush_writes()));
+    }
+    // Give racing SyncBarriers a moment to enter the writer channel while BEGIN IMMEDIATE is held,
+    // and verify non-blocking read-only snapshot still works immediately while writer is blocked.
+    std::thread::sleep(Duration::from_millis(50));
+    let ro_rows = db.list_order_intents_readonly().unwrap();
+    assert_eq!(ro_rows.len(), 1);
+    assert_eq!(ro_rows[0].client_order_id, target_cid);
+
+    // Release the SQLite write lock so DeleteOrderCommitted executes and fails via trigger,
+    // immediately followed by the racing SyncBarriers.
+    release_tx.send(()).unwrap();
+    lock_thread.join().unwrap();
+
+    let delete_res = delete_thread.join().unwrap();
+    let err = delete_res.expect_err(
+        "DeleteOrderCommitted caller MUST receive its own SQLite error even when flush_writes races behind it",
+    );
+    assert_eq!(err.code(), "db_sqlite_error");
+    assert!(
+        err.to_string().contains("simulated_direct_delete_abort"),
+        "unexpected error: {err}"
+    );
+
+    for handle in flush_threads {
+        handle.join().unwrap().expect(
+            "concurrent flush_writes SyncBarrier must not steal DeleteOrderCommitted error",
+        );
+    }
+
+    // Row MUST remain intact in SQLite.
+    let remaining = db.list_order_intents().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].client_order_id, target_cid);
+    let ro_conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let raw_count: i64 = ro_conn
+        .query_row(
+            "SELECT COUNT(*) FROM order_intents WHERE account_id = ?1 AND client_order_id = ?2",
+            params![account_id.as_str(), target_cid.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_count, 1);
+}
+
+#[test]
+fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    use rusqlite::{Connection, OpenFlags};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("atomic_risk_settings_race.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    {
+        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+        // 1. Sequential field-level preservation checks.
+        let initial = db
+            .configure_risk_limits(Some(Decimal::from(1000)), Some(Decimal::from(5000)))
+            .unwrap();
+        assert!(!initial.paused);
+        assert_eq!(initial.max_order_notional, Some(Decimal::from(1000)));
+        assert_eq!(initial.max_market_exposure, Some(Decimal::from(5000)));
+
+        let paused = db.set_risk_paused(true).unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.max_order_notional, Some(Decimal::from(1000)));
+        assert_eq!(paused.max_market_exposure, Some(Decimal::from(5000)));
+
+        // Partial limit update must preserve both `paused = true` and the untouched limit column.
+        let partial = db
+            .configure_risk_limits(Some(Decimal::from(2000)), None)
+            .unwrap();
+        assert!(partial.paused);
+        assert_eq!(partial.max_order_notional, Some(Decimal::from(2000)));
+        assert_eq!(partial.max_market_exposure, Some(Decimal::from(5000)));
+
+        // Clearing limits must preserve `paused = true`.
+        let cleared = db.clear_risk_limits().unwrap();
+        assert!(cleared.paused);
+        assert_eq!(cleared.max_order_notional, None);
+        assert_eq!(cleared.max_market_exposure, None);
+
+        // Reset `paused = false` before racing concurrent preset commit vs `halt`.
+        let unpaused = db.set_risk_paused(false).unwrap();
+        assert!(!unpaused.paused);
+
+        // 2. Race concurrent `configure_risk_limits` vs `set_risk_paused(true)` behind a held
+        //    SQLite write lock so both operations enter the FIFO queue while blocked.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let lock_path = db_path.clone();
+        let lock_thread = std::thread::spawn(move || {
+            let conn = Connection::open(&lock_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let writes_before = db.write_count();
+        let db_preset = db.clone();
+        let db_halt = db.clone();
+        let halt_thread = std::thread::spawn(move || db_halt.set_risk_paused(true));
+        let preset_thread = std::thread::spawn(move || {
+            db_preset.configure_risk_limits(Some(Decimal::from(1234)), Some(Decimal::from(5678)))
+        });
+
+        let enqueue_deadline = Instant::now() + Duration::from_secs(5);
+        while db.write_count() < writes_before + 2 {
+            assert!(Instant::now() < enqueue_deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        release_tx.send(()).unwrap();
+        lock_thread.join().unwrap();
+
+        halt_thread.join().unwrap().unwrap();
+        preset_thread.join().unwrap().unwrap();
+
+        let loaded = db.load_risk_settings().unwrap();
+        assert!(
+            loaded.paused,
+            "concurrent configure_risk_limits MUST NEVER clobber paused=true"
+        );
+        assert_eq!(loaded.max_order_notional, Some(Decimal::from(1234)));
+        assert_eq!(loaded.max_market_exposure, Some(Decimal::from(5678)));
+
+        // Direct read-only SQLite inspection confirms durability immediately.
+        let ro_conn =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (notional, exposure, paused_col): (Option<String>, Option<String>, i64) = ro_conn
+            .query_row(
+                "SELECT max_order_notional, max_market_exposure, paused
+                 FROM account_risk_settings
+                 WHERE account_id = ?1",
+                params![account_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(notional.as_deref(), Some("1234"));
+        assert_eq!(exposure.as_deref(), Some("5678"));
+        assert_eq!(paused_col, 1);
+
+        // 3. Also race `clear_risk_limits` vs `set_risk_paused(true)` from `paused = false`.
+        db.set_risk_paused(false).unwrap();
+        let (locked2_tx, locked2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        let lock_path2 = db_path.clone();
+        let lock_thread2 = std::thread::spawn(move || {
+            let conn = Connection::open(&lock_path2).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked2_tx.send(()).unwrap();
+            release2_rx.recv().unwrap();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let writes_before2 = db.write_count();
+        let db_clear = db.clone();
+        let db_halt2 = db.clone();
+        let clear_thread = std::thread::spawn(move || db_clear.clear_risk_limits());
+        let halt_thread2 = std::thread::spawn(move || db_halt2.set_risk_paused(true));
+
+        let enqueue_deadline2 = Instant::now() + Duration::from_secs(5);
+        while db.write_count() < writes_before2 + 2 {
+            assert!(Instant::now() < enqueue_deadline2);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        release2_tx.send(()).unwrap();
+        lock_thread2.join().unwrap();
+
+        clear_thread.join().unwrap().unwrap();
+        halt_thread2.join().unwrap().unwrap();
+
+        let loaded2 = db.load_risk_settings().unwrap();
+        assert!(
+            loaded2.paused,
+            "concurrent clear_risk_limits MUST NEVER clobber paused=true"
+        );
+        assert_eq!(loaded2.max_order_notional, None);
+        assert_eq!(loaded2.max_market_exposure, None);
+
+        // Re-apply limits while paused so reopen check verifies both fields persist across restart.
+        db.configure_risk_limits(Some(Decimal::from(777)), Some(Decimal::from(8888)))
+            .unwrap();
+    }
+
+    // 4. Full reopen verifies both `paused == true` and risk limits survive restart.
+    let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let after_restart = reopened.load_risk_settings().unwrap();
+    assert!(after_restart.paused);
+    assert_eq!(after_restart.max_order_notional, Some(Decimal::from(777)));
+    assert_eq!(after_restart.max_market_exposure, Some(Decimal::from(8888)));
+}

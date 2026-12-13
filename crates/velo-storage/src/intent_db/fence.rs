@@ -258,6 +258,9 @@ fn run_passive_checkpoint(conn: &Connection) -> anyhow::Result<()> {
 }
 
 pub(super) fn run_final_checkpoint(conn: &Connection) {
+    // Final WAL truncation on shutdown is best-effort hygiene; cap busy_timeout so an external
+    // SQLite lock never adds another multi-second stall onto host teardown / `disconnect`.
+    let _ = conn.busy_timeout(Duration::from_millis(200));
     let truncate_ok = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))
         .is_ok();

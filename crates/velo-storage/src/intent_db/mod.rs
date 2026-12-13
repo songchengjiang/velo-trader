@@ -21,7 +21,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
@@ -332,6 +332,7 @@ struct IntentDbInner {
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     checkpoint_thread: Mutex<Option<JoinHandle<()>>>,
     db_lock: Option<DbFileLock>,
+    liveness: Arc<()>,
 }
 
 impl Drop for IntentDbInner {
@@ -684,6 +685,7 @@ impl VeloIntentDatabase {
                 writer_thread: Mutex::new(Some(writer_handle)),
                 checkpoint_thread: Mutex::new(checkpoint_thread),
                 db_lock,
+                liveness: Arc::new(()),
             }),
         })
     }
@@ -736,6 +738,13 @@ impl VeloIntentDatabase {
         Ok(())
     }
 
+    /// Returns a weak liveness handle that expires strictly AFTER [`IntentDbInner::drop`]
+    /// has joined both background threads and released the exclusive `DbFileLock`.
+    #[must_use]
+    pub fn liveness_token(&self) -> Weak<()> {
+        Arc::downgrade(&self.inner.liveness)
+    }
+
     /// Returns the account identifier partitioning this database view.
     #[must_use]
     pub fn account_id(&self) -> AccountId {
@@ -749,6 +758,18 @@ impl VeloIntentDatabase {
         };
         tx.send(cmd)
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer channel closed"))
+    }
+
+    pub(super) fn open_readonly_snapshot_conn(&self) -> anyhow::Result<Option<Connection>> {
+        let Some(resolved) = self.inner.resolved_path.as_ref() else {
+            return Ok(None);
+        };
+        let conn = Connection::open_with_flags(
+            &resolved.canonical_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(200))?;
+        Ok(Some(conn))
     }
 }
 
@@ -810,6 +831,17 @@ impl velo_engine_core::RiskStateStore for VeloIntentDatabase {
 
     fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings> {
         Self::set_risk_paused(self, paused)
+    }
+
+    fn set_risk_paused_with_seq(&self, paused: bool) -> anyhow::Result<(AccountRiskSettings, u64)> {
+        Self::set_risk_paused_with_seq(self, paused)
+    }
+
+    fn enqueue_set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<std::sync::mpsc::Receiver<anyhow::Result<(AccountRiskSettings, u64)>>> {
+        Self::enqueue_set_risk_paused_with_seq(self, paused)
     }
 
     fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {

@@ -109,6 +109,7 @@ fn spawn_ready_watcher(
                         // `RiskEngine::TradingState::Reducing`) while `reduce_only` and `cancel`
                         // remain available as soon as `recovery_gate` opens.
                         if ready_ctx.live_execution_enabled {
+                            ready_ctx.freeze_startup_reconciliation_capture();
                             let needs_blocking_reconcile = ready_ctx
                                 .risk_gate
                                 .settings()
@@ -119,18 +120,28 @@ fn spawn_ready_watcher(
                                 ready_ctx.risk_gate.set_twap_reconcile_required(true);
                                 *ready_ctx.last_reconcile_error.borrow_mut() =
                                     Some("Initial account reconciliation in progress".to_owned());
+                            } else if ready_ctx.risk_gate.startup_intent_cleanup_blocked()
+                                && ready_ctx.last_reconcile_error.borrow().is_none()
+                            {
+                                *ready_ctx.last_reconcile_error.borrow_mut() = Some(
+                                    "Startup terminal order_intents cleanup in progress".to_owned(),
+                                );
                             }
                         }
                         ready_ctx
                             .risk_gate
                             .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
 
-                        // Drive initial account reconciliation with a bounded inline grace window
-                        // strictly bounded inside `connect`'s remaining `startup_deadline`. Fast
-                        // snapshots return `Ready` immediately; slow snapshots (or near-deadline
-                        // baseline startups where `effective_grace == 0`) immediately park the
-                        // reconciliation future in the background and publish degraded
-                        // `WaitingForReconciliation` readiness so `connect` never rolls back.
+                        // Drive startup terminal `order_intents` cleanup AND initial account
+                        // reconciliation together inside a bounded inline grace window strictly
+                        // bounded inside `connect`'s remaining `startup_deadline`. Fast runs
+                        // commit cleanup and return `Ready` immediately; slow SQLite lock waits or
+                        // slow venue snapshots (or near-deadline startups where `effective_grace == 0`)
+                        // park the single-flight future in the background and publish degraded
+                        // `WaitingForReconciliation` readiness (`recovery_gate` open for emergency
+                        // cancel / reduce-only, while `startup_intent_cleanup_blocked` keeps
+                        // `opening_gate` closed, `RiskEngine::Reducing`, and `Ready` withheld) so
+                        // `connect` never rolls back to read-only.
                         let mut pending_reconcile = if ready_ctx.live_execution_enabled {
                             let grace = compute_effective_reconcile_grace(
                                 ready_ctx.initial_reconcile_grace,
@@ -176,40 +187,32 @@ fn spawn_ready_watcher(
                         }
                         // Resume any crash-interrupted emergency nuke task (or preserve a
                         // HaltedForManualReview latch) once startup reconciliation has
-                        // populated Cache and `recovery_gate` allows reduce-only actions.
-                        // Signaling `initial_ready_tx` immediately beforehand ensures `connect`
-                        // does not spuriously time out on a slow venue recovery sweep while
-                        // `recover_nuke_task_on_startup()` still synchronously loads SQLite and
-                        // enters `InProgressGuard` on this same tick before any venue `.await`.
-                        if ready_ctx.live_execution_enabled {
-                            let nuke_cancelled = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                _ = ready_ctx.recover_nuke_task_on_startup() => false,
-                            };
-                            if nuke_cancelled {
-                                break;
-                            }
-                            if !ready_ctx.defer_smart_order_recovery {
-                                let algo_cancelled = tokio::select! {
-                                    biased;
-                                    () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                    _ = ready_ctx.recover_smart_orders_on_startup() => false,
-                                };
-                                if algo_cancelled {
-                                    break;
+                        // populated Cache and `recovery_gate` allows reduce-only actions,
+                        // running concurrently with any parked slow startup cleanup / reconcile
+                        // future so neither starves the other while `LocalSet` stays responsive.
+                        let post_ready_recovery = async {
+                            if ready_ctx.live_execution_enabled {
+                                ready_ctx.recover_nuke_task_on_startup().await;
+                                if !ready_ctx.defer_smart_order_recovery {
+                                    ready_ctx.recover_smart_orders_on_startup().await;
                                 }
                             }
-                        }
-                        if let Some(reconcile_fut) = pending_reconcile.take() {
-                            let pending_cancelled = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                _ = reconcile_fut => false,
-                            };
-                            if pending_cancelled {
-                                break;
+                        };
+                        let pending_reconcile_stage = async {
+                            if let Some(reconcile_fut) = pending_reconcile.take() {
+                                let _ = reconcile_fut.await;
                             }
+                        };
+                        let post_ready_cancelled = tokio::select! {
+                            biased;
+                            () = wait_watcher_cancel(&mut cancel_rx) => true,
+                            _ = futures_util::future::join(
+                                post_ready_recovery,
+                                pending_reconcile_stage,
+                            ) => false,
+                        };
+                        if post_ready_cancelled {
+                            break;
                         }
                         if ready_ctx.live_execution_enabled {
                             // If startup or restore reconciliation failed initially (e.g.,
@@ -260,6 +263,7 @@ fn spawn_ready_watcher(
                 }
             }
         }
+        ready_ctx.detach_startup_reconciliation_capture();
     }))
 }
 
@@ -464,6 +468,7 @@ impl LiveNodeHost {
         mut self,
         unexpected_exit: Option<tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>>,
     ) -> (LiveNodeContext, HostedLiveNode) {
+        self.ctx.prepare_startup_intent_cleanup();
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
         let nuke_state = Rc::clone(&self.ctx.nuke_state);
@@ -532,6 +537,7 @@ impl LiveNodeHost {
         F: FnOnce(LiveNodeContext) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
+        self.ctx.prepare_startup_intent_cleanup();
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
         let stop_handle = self.ctx.node_handle.clone();

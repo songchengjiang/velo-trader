@@ -91,15 +91,22 @@ impl LiveNodeContext {
         twap_id: Option<u64>,
         instrument_hint: Option<&str>,
     ) -> Result<RecoveryStatus, CommandError> {
-        let Some(db) = &self.intent_db else {
+        let Some(db) = self.intent_db.clone() else {
             return Err(CommandError::new(
                 "unsupported_command",
                 "Intent database is not configured in this mode",
             ));
         };
-        let pending = db
-            .pending_native_attempts()
-            .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+        let pending = {
+            let _guard = self.enter_blocking_db_op();
+            let db_for_read = db.clone();
+            tokio::task::spawn_blocking(move || db_for_read.pending_native_attempts())
+                .await
+                .map_err(|e| {
+                    CommandError::new("journal_error", format!("journal task failed: {e}"))
+                })?
+                .map_err(|e| CommandError::new("journal_error", e.to_string()))?
+        };
         let attempt = pending
             .into_iter()
             .find(|a| a.sequence == attempt_seq)
@@ -121,9 +128,16 @@ impl LiveNodeContext {
 
         match twap_id {
             Some(tid) => {
-                let known_ids = db
-                    .known_native_venue_order_ids()
-                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                let known_ids = {
+                    let _guard = self.enter_blocking_db_op();
+                    let db_for_read = db.clone();
+                    tokio::task::spawn_blocking(move || db_for_read.known_native_venue_order_ids())
+                        .await
+                        .map_err(|e| {
+                            CommandError::new("journal_error", format!("journal task failed: {e}"))
+                        })?
+                        .map_err(|e| CommandError::new("journal_error", e.to_string()))?
+                };
                 if known_ids.contains(&tid.to_string()) {
                     return Err(CommandError::new(
                         "invalid_input",
@@ -144,8 +158,19 @@ impl LiveNodeContext {
                 } else {
                     self.resolve_instrument(instrument_hint.unwrap_or("BTC"))?
                 };
-                db.resolve_native_accepted(attempt_seq, &tid.to_string())
+                {
+                    let _guard = self.enter_blocking_db_op();
+                    let db_for_write = db.clone();
+                    let tid_str = tid.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        db_for_write.resolve_native_accepted(attempt_seq, &tid_str)
+                    })
+                    .await
+                    .map_err(|e| {
+                        CommandError::new("journal_error", format!("journal task failed: {e}"))
+                    })?
                     .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                }
                 if let Some((owner_sid, _)) = self
                     .strategy_pending_native_twaps
                     .borrow_mut()
@@ -159,8 +184,19 @@ impl LiveNodeContext {
                 self.reconcile_active_native_twaps(&inst).await;
             }
             None => {
-                db.resolve_native_rejected(attempt_seq, "operator_confirmed_not_accepted")
+                {
+                    let _guard = self.enter_blocking_db_op();
+                    let db_for_write = db.clone();
+                    tokio::task::spawn_blocking(move || {
+                        db_for_write
+                            .resolve_native_rejected(attempt_seq, "operator_confirmed_not_accepted")
+                    })
+                    .await
+                    .map_err(|e| {
+                        CommandError::new("journal_error", format!("journal task failed: {e}"))
+                    })?
                     .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
+                }
                 self.strategy_pending_native_twaps
                     .borrow_mut()
                     .remove(&attempt_seq);
@@ -168,7 +204,7 @@ impl LiveNodeContext {
             }
         }
 
-        Ok(self.recovery_status())
+        Ok(self.recovery_status_async().await)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -205,23 +241,39 @@ impl LiveNodeContext {
         };
         self.admit_with_twap_reconcile(inst, &[proposed], 1).await?;
 
-        // Persist native attempt before dispatch for crash recovery!
+        // Persist native attempt before dispatch for crash recovery, offloaded onto
+        // `spawn_blocking` so the single-threaded `LocalSet` stays responsive while strictly
+        // preserving persist-before-send.
         let attempt_intent = if reduce_only {
             format!("twap {side} {qty} {minutes}m reduce")
         } else {
             format!("twap {side} {qty} {minutes}m")
         };
-        let attempt_seq = match self
-            .intent_db
-            .as_ref()
-            .map(|db| db.record_native_attempt(inst.id(), &attempt_intent))
-            .transpose()
-        {
-            Ok(seq) => seq,
-            Err(e) => {
-                self.risk_gate.release(&twap_cid);
-                return Err(CommandError::new("journal_error", e.to_string()));
+        let attempt_seq = match self.intent_db.clone() {
+            Some(db) => {
+                let _guard = self.enter_blocking_db_op();
+                let inst_id = inst.id();
+                let intent_owned = attempt_intent.clone();
+                match tokio::task::spawn_blocking(move || {
+                    db.record_native_attempt(inst_id, &intent_owned)
+                })
+                .await
+                {
+                    Ok(Ok(seq)) => Some(seq),
+                    Ok(Err(e)) => {
+                        self.risk_gate.release(&twap_cid);
+                        return Err(CommandError::new("journal_error", e.to_string()));
+                    }
+                    Err(join_err) => {
+                        self.risk_gate.release(&twap_cid);
+                        return Err(CommandError::new(
+                            "journal_error",
+                            format!("intent persistence task failed: {join_err}"),
+                        ));
+                    }
+                }
             }
+            None => None,
         };
         if let (Some(owner), Some(seq)) = (strategy_owner, attempt_seq) {
             self.strategy_pending_native_twaps
@@ -263,8 +315,13 @@ impl LiveNodeContext {
                         ref_px.as_decimal(),
                     );
                 }
-                if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
-                    let _ = db.resolve_native_accepted(seq, &twap_id.to_string());
+                if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
+                    let _guard = self.enter_blocking_db_op();
+                    let tid_str = twap_id.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        db.resolve_native_accepted(seq, &tid_str)
+                    })
+                    .await;
                 }
                 Ok(TwapPlacedResult {
                     twap_id,
@@ -303,8 +360,13 @@ impl LiveNodeContext {
                         self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
                     }
                     self.risk_gate.release(&twap_cid);
-                    if let (Some(db), Some(seq)) = (&self.intent_db, attempt_seq) {
-                        let _ = db.resolve_native_rejected(seq, &err.to_string());
+                    if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
+                        let _guard = self.enter_blocking_db_op();
+                        let reason = err.to_string();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db.resolve_native_rejected(seq, &reason)
+                        })
+                        .await;
                     }
                 }
                 Err(venue_err_to_cmd(err))
@@ -428,6 +490,7 @@ impl LiveNodeContext {
         let _guard = self.reconcile_lock.lock().await;
         if !self.risk_gate.restored_reconcile_required()
             && !self.risk_gate.needs_account_twap_reconcile()
+            && !self.risk_gate.startup_intent_cleanup_blocked()
         {
             return Ok(());
         }
@@ -440,6 +503,7 @@ impl LiveNodeContext {
         };
         if !self.risk_gate.restored_reconcile_required()
             && !self.risk_gate.needs_account_twap_reconcile()
+            && !self.risk_gate.startup_intent_cleanup_blocked()
         {
             return Ok(());
         }
@@ -458,6 +522,14 @@ impl LiveNodeContext {
                 .map(Instrument::id)
                 .collect()
         };
+        if self.risk_gate.startup_intent_cleanup_blocked()
+            && let Err(err) = self.cleanup_startup_terminal_order_intents().await
+        {
+            self.risk_gate
+                .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
+            *self.last_reconcile_error.borrow_mut() = Some(err.clone());
+            return Err(err);
+        }
         match self
             .reconcile_startup_native_twaps(&all_instrument_ids)
             .await
@@ -469,17 +541,35 @@ impl LiveNodeContext {
                         *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
                         return Err(msg);
                     }
-                    if let Err(err) = self.risk_gate.complete_restored_reconcile() {
-                        let msg = format!("failed to clear restored_requires_reconcile: {err}");
-                        eprintln!("velod live_host: {msg}");
-                        *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
-                        return Err(msg);
+                    let clear_res = {
+                        let _guard = self.enter_blocking_db_op();
+                        let risk_gate = self.risk_gate.clone();
+                        tokio::task::spawn_blocking(move || risk_gate.complete_restored_reconcile())
+                            .await
+                    };
+                    match clear_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            let msg = format!("failed to clear restored_requires_reconcile: {err}");
+                            eprintln!("velod live_host: {msg}");
+                            *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
+                            return Err(msg);
+                        }
+                        Err(join_err) => {
+                            let msg = format!(
+                                "failed to clear restored_requires_reconcile (task failed): {join_err}"
+                            );
+                            eprintln!("velod live_host: {msg}");
+                            *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
+                            return Err(msg);
+                        }
                     }
                 }
                 self.risk_gate
                     .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = None;
-                if !self.risk_gate.account_reconcile_blocking()
+                if !self.complete_pending_resume_if_ready()
+                    && !self.risk_gate.account_reconcile_blocking()
                     && let Some(mgr) = self.smart_order_manager()
                 {
                     let _ = mgr.complete_deferred_startup_recovery(self);
@@ -575,16 +665,29 @@ impl LiveNodeContext {
         }
         let has_exposure_limit = self.risk_gate.settings().max_market_exposure.is_some();
         let restored_required = self.risk_gate.restored_reconcile_required();
-        let pending_attempts = match &self.intent_db {
-            Some(db) => match db.pending_native_attempts() {
-                Ok(rows) => rows,
-                Err(err) => {
-                    if has_exposure_limit {
-                        self.risk_gate.set_twap_reconcile_required(true);
+        let pending_attempts = match self.intent_db.clone() {
+            Some(db) => {
+                let res = if self.is_blocking_db_op_in_flight() {
+                    let _guard = self.enter_blocking_db_op();
+                    match tokio::task::spawn_blocking(move || db.pending_native_attempts()).await {
+                        Ok(res) => res,
+                        Err(join_err) => Err(anyhow::anyhow!(
+                            "Failed to read pending native attempts (task failed): {join_err}"
+                        )),
                     }
-                    return Err(format!("Failed to read pending native attempts: {err}"));
+                } else {
+                    db.pending_native_attempts()
+                };
+                match res {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        if has_exposure_limit {
+                            self.risk_gate.set_twap_reconcile_required(true);
+                        }
+                        return Err(format!("Failed to read pending native attempts: {err}"));
+                    }
                 }
-            },
+            }
             None => Vec::new(),
         };
         if !has_exposure_limit && pending_attempts.is_empty() && !restored_required {

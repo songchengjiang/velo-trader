@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 use velo_venues::derive_cloid_hex;
 
-use super::{VeloIntentDatabase, writer::DbCommand};
+use super::{IntentDbError, VeloIntentDatabase, writer::DbCommand};
 
 pub use velo_engine_core::AccountRiskSettings;
 
@@ -69,6 +69,21 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
+    /// Reads the latest committed `order_intents` snapshot via a non-blocking SQLite WAL read-only
+    /// connection so status inspection never stalls behind a lock-blocked FIFO writer.
+    ///
+    /// Falls back to [`Self::list_order_intents`] for `:memory:` databases.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn list_order_intents_readonly(&self) -> anyhow::Result<Vec<PersistedOrderIntent>> {
+        match self.open_readonly_snapshot_conn()? {
+            Some(conn) => query_order_intents(&conn, self.inner.account_id),
+            None => self.list_order_intents(),
+        }
+    }
+
     /// Looks up a persisted pre-submission order intent by its 128-bit hex `cloid` (case-insensitive).
     ///
     /// Uses `idx_order_intents_account_cloid` for crash-recovery reconciliation.
@@ -101,7 +116,8 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Updates persisted `max_order_notional` and/or `max_market_exposure` for this account.
+    /// Atomically updates persisted `max_order_notional` and/or `max_market_exposure` for this
+    /// account inside the FIFO writer thread without touching `paused` on conflict.
     ///
     /// # Errors
     ///
@@ -111,53 +127,77 @@ impl VeloIntentDatabase {
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<AccountRiskSettings> {
-        let mut current = self.load_risk_settings()?;
-        if let Some(limit) = max_order_notional {
-            current.max_order_notional = Some(limit);
-        }
-        if let Some(limit) = max_market_exposure {
-            current.max_market_exposure = Some(limit);
-        }
-        self.save_risk_settings(&current)?;
-        Ok(current)
-    }
-
-    /// Clears stored notional limits while preserving the `paused` flag.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the SQLite write fails.
-    pub fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
-        let mut current = self.load_risk_settings()?;
-        current.max_order_notional = None;
-        current.max_market_exposure = None;
-        self.save_risk_settings(&current)?;
-        Ok(current)
-    }
-
-    /// Persists the `paused` flag (`halt` / `resume`) for this account.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the SQLite write fails.
-    pub fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings> {
-        let mut current = self.load_risk_settings()?;
-        current.paused = paused;
-        self.save_risk_settings(&current)?;
-        Ok(current)
-    }
-
-    fn save_risk_settings(&self, settings: &AccountRiskSettings) -> anyhow::Result<()> {
         let seq = self.inner.fence.allocate_seq();
         let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::SaveRiskSettings {
+        self.send_cmd(DbCommand::ConfigureRiskLimits {
             seq,
-            settings: settings.clone(),
+            max_order_notional,
+            max_market_exposure,
             reply,
         })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Atomically clears stored notional limits inside the FIFO writer thread without touching
+    /// `paused` on conflict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite write fails.
+    pub fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ClearRiskLimits { seq, reply })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Enqueues an atomic `paused` update (`halt` / `resume`) on the FIFO writer thread without
+    /// blocking the caller, returning a one-shot receiver that resolves to `(updated_settings,
+    /// commit_seq)` in strict FIFO commit order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer channel has shut down.
+    pub fn enqueue_set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<(AccountRiskSettings, u64)>>> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::SetRiskPaused { seq, paused, reply })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        Ok(rx)
+    }
+
+    /// Atomically persists the `paused` flag (`halt` / `resume`) inside the FIFO writer thread
+    /// without touching limit columns on conflict, returning both updated settings and the
+    /// strictly monotonic FIFO commit sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite write fails.
+    pub fn set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<(AccountRiskSettings, u64)> {
+        let rx = self.enqueue_set_risk_paused_with_seq(paused)?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Atomically persists the `paused` flag (`halt` / `resume`) inside the FIFO writer thread
+    /// without touching limit columns on conflict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite write fails.
+    pub fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings> {
+        self.set_risk_paused_with_seq(paused)
+            .map(|(settings, _)| settings)
     }
 
     /// Records a pre-submission native venue action (e.g. TWAP) for crash recovery.
@@ -237,6 +277,18 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
+    /// Non-blocking WAL read-only snapshot variant of [`Self::pending_native_attempts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn pending_native_attempts_readonly(&self) -> anyhow::Result<Vec<NativeOrderAttempt>> {
+        match self.open_readonly_snapshot_conn()? {
+            Some(conn) => query_pending_native_attempts(&conn, self.inner.account_id),
+            None => self.pending_native_attempts(),
+        }
+    }
+
     /// Returns all previously confirmed `venue_order_id`s from `native_order_attempts` so
     /// unknown-receipt TWAP correlation never falsely matches an already-claimed TWAP.
     ///
@@ -266,6 +318,42 @@ impl VeloIntentDatabase {
         })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Executes a single-row FIFO-ordered `DELETE FROM order_intents` transaction on the writer
+    /// thread and returns THAT transaction's direct SQLite commit acknowledgement (`Ok(true)` if a
+    /// row was deleted, `Ok(false)` if already absent).
+    ///
+    /// Unlike `remove_order_intent` + `flush_writes`, this never relies on the writer's shared
+    /// `pending_async_error` slot, so concurrent `flush_writes()` barriers can never steal or mask
+    /// this row's commit failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntentDbError::WriterStopped`] if the writer stopped or [`IntentDbError::Sqlite`]
+    /// if the SQLite delete transaction failed.
+    pub fn remove_order_intent_committed(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Result<bool, IntentDbError> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::DeleteOrderCommitted {
+            seq,
+            client_order_id: *client_order_id,
+            reply,
+        })
+        .map_err(|_| IntentDbError::WriterStopped {
+            context: "remove_order_intent_committed",
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        let res = rx.recv().map_err(|_| IntentDbError::WriterStopped {
+            context: "remove_order_intent_committed",
+        })?;
+        res.map_err(|source| IntentDbError::Sqlite {
+            context: format!("failed to delete order_intent {client_order_id}"),
+            source,
+        })
     }
 
     fn load_orders_sync(&self) -> anyhow::Result<AHashMap<ClientOrderId, OrderAny>> {

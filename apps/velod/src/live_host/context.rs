@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     rc::Rc,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -18,18 +19,262 @@ use nautilus_model::{
 use ustr::Ustr;
 use velo_command::protocol::{
     CommandError, DbHealthSummary, PendingOrder, PendingOrders, RecoveryState, RecoveryStatus,
+    RiskStatus,
 };
 use velo_venues::VenueExtension;
 
 use crate::{
     intent_db::VeloIntentDatabase,
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
-    risk_gate::RiskAdmissionGate,
+    risk_gate::{
+        PauseApplyOutcome, PendingResumeArmOutcome, PreparedPauseTransition, RiskAdmissionGate,
+    },
+    risk_store::AccountRiskSettings,
 };
 
 use super::{ActiveStrategyInstance, LiveNodeContext};
 
+/// RAII guard marking an in-flight blocking `VeloIntentDatabase` FIFO wait offloaded onto
+/// `tokio::task::spawn_blocking` so control-plane queries immediately choose non-blocking WAL
+/// read-only snapshots instead of stalling behind the FIFO writer.
+pub(crate) struct BlockingDbOpGuard {
+    counter: Rc<Cell<usize>>,
+}
+
+impl Drop for BlockingDbOpGuard {
+    fn drop(&mut self) {
+        self.counter.set(self.counter.get().saturating_sub(1));
+    }
+}
+
+struct InFlightPauseOp {
+    ctx: LiveNodeContext,
+    transition: PreparedPauseTransition,
+    paused: bool,
+    _blocking_guard: BlockingDbOpGuard,
+    db_wait: tokio::task::JoinHandle<anyhow::Result<(AccountRiskSettings, u64)>>,
+}
+
+impl InFlightPauseOp {
+    fn finish_with_join_result(
+        self,
+        join_res: Result<anyhow::Result<(AccountRiskSettings, u64)>, tokio::task::JoinError>,
+    ) -> Result<(RiskStatus, PauseApplyOutcome), CommandError> {
+        let Self {
+            ctx,
+            transition,
+            paused,
+            _blocking_guard,
+            db_wait: _,
+        } = self;
+        drop(_blocking_guard);
+        let res = join_res
+            .map_err(|e| {
+                CommandError::new(
+                    "risk_unavailable",
+                    format!("risk persistence task failed: {e}"),
+                )
+            })
+            .and_then(|inner| {
+                inner.map_err(|e| CommandError::new("risk_unavailable", e.to_string()))
+            });
+        match res {
+            Ok((_, commit_seq)) => {
+                let (status, outcome) =
+                    ctx.risk_gate
+                        .finish_set_paused(transition, commit_seq, Some(&ctx.risk_engine));
+                ctx.apply_pause_transition_outcome(paused, outcome);
+                Ok((status, outcome))
+            }
+            Err(err) => {
+                ctx.risk_gate
+                    .abort_set_paused(transition, Some(&ctx.risk_engine));
+                if !ctx.complete_pending_resume_if_ready() {
+                    ctx.complete_deferred_smart_order_recovery_if_ready();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn complete_detached(mut self) {
+        let join_res = (&mut self.db_wait).await;
+        let _ = self.finish_with_join_result(join_res);
+    }
+}
+
+/// Cancel-safety guard for [`LiveNodeContext::set_risk_paused_async`].
+///
+/// While the caller future is alive, it awaits the SQLite FIFO reply directly and disarms this
+/// guard before applying `finish_set_paused` and all winning side effects. If the caller future
+/// is dropped/cancelled after enqueueing onto SQLite's FIFO (including after SQLite has already
+/// durably committed), `Drop` hands off [`InFlightPauseOp`] — together with its
+/// [`PreparedPauseTransition`] and [`BlockingDbOpGuard`] — to a detached
+/// `tokio::task::spawn_local` owner task instead of dropping `PreparedPauseTransition`
+/// prematurely. That keeps the fail-closed `in_flight_halts` latch armed with zero gap and
+/// ensures both commit application (`finish_set_paused` + `on_halt` / `on_resume` / deferred
+/// resume) and write-failure rollback (`abort_set_paused` + recovery) complete independently of
+/// the caller future's lifetime.
+struct CancelSafePauseOp {
+    op: Option<InFlightPauseOp>,
+}
+
+impl Drop for CancelSafePauseOp {
+    fn drop(&mut self) {
+        if let Some(op) = self.op.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                tokio::task::spawn_local(async move {
+                    op.complete_detached().await;
+                });
+            }));
+        }
+    }
+}
+
 impl LiveNodeContext {
+    pub(crate) fn enter_blocking_db_op(&self) -> BlockingDbOpGuard {
+        let count = self.blocking_db_ops_in_flight.get();
+        self.blocking_db_ops_in_flight.set(count.saturating_add(1));
+        BlockingDbOpGuard {
+            counter: Rc::clone(&self.blocking_db_ops_in_flight),
+        }
+    }
+
+    /// Returns `true` when any startup cleanup or offloaded blocking FIFO wait is currently in
+    /// flight on this node context.
+    #[must_use]
+    pub fn is_blocking_db_op_in_flight(&self) -> bool {
+        self.is_startup_intent_cleanup_in_flight() || self.blocking_db_ops_in_flight.get() > 0
+    }
+
+    /// Halts or resumes opening orders without blocking the single-threaded `LocalSet` on
+    /// SQLite's FIFO writer. Enqueues the pause update immediately in strict `LocalSet` FIFO
+    /// order, keeps opening blocked fail-closed via the in-flight halt latch while `halt` is
+    /// pending, applies the committed `paused` flag guarded by its monotonic FIFO commit
+    /// sequence together with all winning side effects (`on_halt`, `on_resume`, deferred resume,
+    /// and recovery), and hands off to a detached `LocalSet` owner task if the caller future is
+    /// dropped/cancelled before completion so SQLite and in-memory state can never diverge.
+    pub async fn set_risk_paused_async(
+        &self,
+        paused: bool,
+    ) -> Result<(RiskStatus, PauseApplyOutcome), CommandError> {
+        let transition = self
+            .risk_gate
+            .prepare_set_paused(paused, Some(&self.risk_engine))?;
+        let Some(store) = transition.store() else {
+            let (status, outcome) =
+                self.risk_gate
+                    .finish_set_paused(transition, 0, Some(&self.risk_engine));
+            self.apply_pause_transition_outcome(paused, outcome);
+            return Ok((status, outcome));
+        };
+        let rx = match store.enqueue_set_risk_paused_with_seq(paused) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.risk_gate
+                    .abort_set_paused(transition, Some(&self.risk_engine));
+                if !self.complete_pending_resume_if_ready() {
+                    self.complete_deferred_smart_order_recovery_if_ready();
+                }
+                return Err(CommandError::new("risk_unavailable", e.to_string()));
+            }
+        };
+        let blocking_guard = self.enter_blocking_db_op();
+        let db_wait = tokio::task::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+        });
+        let mut cancel_safe = CancelSafePauseOp {
+            op: Some(InFlightPauseOp {
+                ctx: self.clone(),
+                transition,
+                paused,
+                _blocking_guard: blocking_guard,
+                db_wait,
+            }),
+        };
+        let join_res = (&mut cancel_safe
+            .op
+            .as_mut()
+            .expect("in-flight pause op present before await")
+            .db_wait)
+            .await;
+        let op = cancel_safe
+            .op
+            .take()
+            .expect("in-flight pause op present after await");
+        op.finish_with_join_result(join_res)
+    }
+
+    pub(crate) fn apply_pause_transition_outcome(&self, paused: bool, outcome: PauseApplyOutcome) {
+        match (paused, outcome) {
+            (true, PauseApplyOutcome::Applied) => {
+                if let Some(mgr) = self.smart_order_manager() {
+                    mgr.on_halt();
+                }
+            }
+            (false, PauseApplyOutcome::Applied) => {
+                self.apply_resume_side_effects();
+            }
+            (
+                false,
+                PauseApplyOutcome::AppliedDeferred {
+                    issue_seq,
+                    commit_seq,
+                },
+            ) => match self.risk_gate.arm_pending_resume(issue_seq, commit_seq) {
+                PendingResumeArmOutcome::ReadyNow => {
+                    self.apply_resume_side_effects();
+                }
+                PendingResumeArmOutcome::Armed => {
+                    if let Some(mgr) = self.smart_order_manager() {
+                        if !self.risk_gate.is_paused_or_halting() && !self.is_nuke_in_progress() {
+                            mgr.on_resume_parked_only();
+                        }
+                        mgr.wake_driver_for_pending_resume();
+                    }
+                }
+                PendingResumeArmOutcome::Superseded => {}
+            },
+            (_, PauseApplyOutcome::Superseded) => {
+                if !self.complete_pending_resume_if_ready() {
+                    self.complete_deferred_smart_order_recovery_if_ready();
+                }
+            }
+            (true, PauseApplyOutcome::AppliedDeferred { .. }) => {}
+        }
+    }
+
+    pub(crate) fn complete_deferred_smart_order_recovery_if_ready(&self) {
+        if !self.risk_gate.account_reconcile_blocking()
+            && !self.risk_gate.is_paused_or_halting()
+            && let Some(mgr) = self.smart_order_manager()
+        {
+            let _ = mgr.complete_deferred_startup_recovery(self);
+        }
+    }
+
+    pub(crate) fn apply_resume_side_effects(&self) {
+        self.risk_gate.sync_to_risk_engine(&self.risk_engine, &[]);
+        self.nuke_state.sync_latched_flag(false);
+        if let Some(mgr) = self.smart_order_manager() {
+            mgr.on_resume();
+            if !self.risk_gate.account_reconcile_blocking() {
+                let _ = mgr.complete_deferred_startup_recovery(self);
+            }
+        }
+    }
+
+    /// Completes any deferred winning `resume` once earlier in-flight `halt` latches (or
+    /// transient startup/restore blocks) have cleared and the `resume` is still the latest
+    /// pause control command.
+    pub(crate) fn complete_pending_resume_if_ready(&self) -> bool {
+        if !self.risk_gate.take_ready_pending_resume() {
+            return false;
+        }
+        self.apply_resume_side_effects();
+        true
+    }
     /// Returns `true` when `LiveNode` has completed startup connect + reconciliation.
     #[must_use]
     pub fn is_running(&self) -> bool {
@@ -406,16 +651,91 @@ impl LiveNodeContext {
             .connection_gate
             .as_ref()
             .is_some_and(|g| g.state().ready);
+        let use_readonly = self.is_blocking_db_op_in_flight();
         let pending_count = self
             .intent_db
             .as_ref()
-            .and_then(|db| db.list_order_intents().ok())
+            .and_then(|db| {
+                if use_readonly {
+                    db.list_order_intents_readonly().ok()
+                } else {
+                    db.list_order_intents().ok()
+                }
+            })
             .map_or(0, |rows| rows.len() as u32);
         let native_unconfirmed_count = self
             .intent_db
             .as_ref()
-            .and_then(|db| db.pending_native_attempts().ok())
+            .and_then(|db| {
+                if use_readonly {
+                    db.pending_native_attempts_readonly().ok()
+                } else {
+                    db.pending_native_attempts().ok()
+                }
+            })
             .map_or(0, |rows| rows.len() as u32);
+        let nuke_task = self
+            .nuke_state
+            .status_summary(self.risk_gate.settings().paused);
+        RecoveryStatus {
+            state,
+            pending_count,
+            native_unconfirmed_count,
+            account_configured: self.connection_gate.is_some(),
+            execution_connected,
+            last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
+                self.smart_order_manager()
+                    .and_then(|mgr| mgr.last_deferred_recovery_error())
+            }),
+            db: self.db_health(),
+            nuke_task,
+        }
+    }
+
+    /// Non-blocking async variant of [`Self::recovery_status`] for IPC handlers on `LocalSet`:
+    /// uses immediate WAL read-only snapshots whenever any blocking DB op is in flight, and
+    /// offloads FIFO reads onto `spawn_blocking` otherwise so `LocalSet` never stalls.
+    pub async fn recovery_status_async(&self) -> RecoveryStatus {
+        let state = match self.node_handle.state() {
+            NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
+            NodeState::Running => {
+                let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
+                if rec_ready && !self.risk_gate.account_reconcile_blocking() {
+                    RecoveryState::Ready
+                } else {
+                    RecoveryState::WaitingForReconciliation
+                }
+            }
+            _ => RecoveryState::Disabled,
+        };
+        let execution_connected = self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| g.state().ready);
+        let (pending_count, native_unconfirmed_count) = match self.intent_db.clone() {
+            Some(db) if self.is_blocking_db_op_in_flight() => (
+                db.list_order_intents_readonly()
+                    .ok()
+                    .map_or(0, |rows| rows.len() as u32),
+                db.pending_native_attempts_readonly()
+                    .ok()
+                    .map_or(0, |rows| rows.len() as u32),
+            ),
+            Some(db) => tokio::task::spawn_blocking(move || {
+                let pending = db
+                    .list_order_intents()
+                    .ok()
+                    .map_or(0, |rows| rows.len() as u32);
+                let native = db
+                    .pending_native_attempts()
+                    .ok()
+                    .map_or(0, |rows| rows.len() as u32);
+                (pending, native)
+            })
+            .await
+            .unwrap_or((0, 0)),
+            None => (0, 0),
+        };
         let nuke_task = self
             .nuke_state
             .status_summary(self.risk_gate.settings().paused);
@@ -444,14 +764,28 @@ impl LiveNodeContext {
         })
     }
 
+    /// Non-blocking async variant of [`Self::pending_orders`] for IPC handlers on `LocalSet`.
+    pub async fn pending_orders_async(&self) -> PendingOrders {
+        self.try_pending_orders_async()
+            .await
+            .unwrap_or(PendingOrders {
+                total: 0,
+                orders: Vec::new(),
+            })
+    }
+
     /// Fallible variant of [`Self::pending_orders`] that propagates SQLite intent-journal
     /// read errors instead of silently treating an unreadable journal as empty.
     pub fn try_pending_orders(&self) -> Result<PendingOrders, String> {
         let mut orders = Vec::new();
         if let Some(db) = &self.intent_db {
-            let intent_rows = db
-                .list_order_intents()
-                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+            let use_readonly = self.is_blocking_db_op_in_flight();
+            let intent_rows = if use_readonly {
+                db.list_order_intents_readonly()
+            } else {
+                db.list_order_intents()
+            }
+            .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
             for row in intent_rows {
                 orders.push(PendingOrder {
                     request_id: row.client_order_id.to_string(),
@@ -460,9 +794,12 @@ impl LiveNodeContext {
                     intent: format!("{} {} {}", row.order_type, row.side, row.qty),
                 });
             }
-            let native_rows = db
-                .pending_native_attempts()
-                .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
+            let native_rows = if use_readonly {
+                db.pending_native_attempts_readonly()
+            } else {
+                db.pending_native_attempts()
+            }
+            .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
             for row in native_rows {
                 orders.push(PendingOrder {
                     request_id: format!("TWAP-UNKNOWN-{}", row.sequence),
@@ -471,6 +808,60 @@ impl LiveNodeContext {
                     intent: row.intent,
                 });
             }
+        }
+        Ok(PendingOrders {
+            total: orders.len() as u32,
+            orders,
+        })
+    }
+
+    /// Non-blocking async variant of [`Self::try_pending_orders`] offloading FIFO reads onto
+    /// `spawn_blocking` (or using immediate WAL read-only snapshots when a blocking DB op is in
+    /// flight).
+    pub async fn try_pending_orders_async(&self) -> Result<PendingOrders, String> {
+        let Some(db) = self.intent_db.clone() else {
+            return Ok(PendingOrders {
+                total: 0,
+                orders: Vec::new(),
+            });
+        };
+        let (intent_rows, native_rows) = if self.is_blocking_db_op_in_flight() {
+            let intents = db
+                .list_order_intents_readonly()
+                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+            let native = db
+                .pending_native_attempts_readonly()
+                .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
+            (intents, native)
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let intents = db
+                    .list_order_intents()
+                    .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+                let native = db
+                    .pending_native_attempts()
+                    .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
+                Ok::<_, String>((intents, native))
+            })
+            .await
+            .map_err(|e| format!("Failed to read intent journal task: {e}"))??
+        };
+        let mut orders = Vec::with_capacity(intent_rows.len() + native_rows.len());
+        for row in intent_rows {
+            orders.push(PendingOrder {
+                request_id: row.client_order_id.to_string(),
+                cloid: Some(row.cloid),
+                instrument: Some(row.instrument_id.to_string()),
+                intent: format!("{} {} {}", row.order_type, row.side, row.qty),
+            });
+        }
+        for row in native_rows {
+            orders.push(PendingOrder {
+                request_id: format!("TWAP-UNKNOWN-{}", row.sequence),
+                cloid: None,
+                instrument: Some(row.instrument_id),
+                intent: row.intent,
+            });
         }
         Ok(PendingOrders {
             total: orders.len() as u32,

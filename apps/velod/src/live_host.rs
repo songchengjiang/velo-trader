@@ -18,6 +18,7 @@ mod lifecycle;
 mod manual;
 mod queries;
 mod reconciliation;
+mod startup_intent_cleanup;
 mod strategy;
 #[cfg(test)]
 mod tests;
@@ -69,6 +70,8 @@ pub(crate) use reconciliation::{
     compute_effective_reconcile_grace, count_clearinghouse_dexes,
     position_snapshot_timeout_for_dexes, position_snapshot_timeout_for_instruments,
 };
+#[doc(hidden)]
+pub use startup_intent_cleanup::StartupIntentCleanupDiagnostics;
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -165,6 +168,8 @@ pub struct LiveNodeContext {
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
     active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,
     order_instance_stamps: crate::bridge::SharedOrderInstanceStamps,
+    startup_intent_cleanup: Rc<RefCell<startup_intent_cleanup::StartupIntentCleanupState>>,
+    blocking_db_ops_in_flight: Rc<std::cell::Cell<usize>>,
 }
 
 /// Registered active TS strategy instance tracked on [`LiveNodeContext`] for strict

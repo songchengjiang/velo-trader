@@ -1253,6 +1253,17 @@ impl VenueExtension for HyperliquidExtension {
     fn instrument_market_gate(&self, instrument_id: InstrumentId) -> Option<OrderGate> {
         Some(self.data_gates.instrument_gate(instrument_id))
     }
+
+    fn reconciliation_clamped_order_raw_filled_qty(
+        &self,
+    ) -> std::collections::HashMap<(InstrumentId, nautilus_model::identifiers::VenueOrderId), Decimal>
+    {
+        self.exec_handle_slot
+            .clamped_order_reports_snapshot()
+            .into_iter()
+            .map(|(key, prov)| (key, prov.raw_venue_filled_qty))
+            .collect()
+    }
 }
 
 fn checked_leverage(instrument: &dyn Instrument, leverage: NonZeroU32) -> VenueResult<u32> {

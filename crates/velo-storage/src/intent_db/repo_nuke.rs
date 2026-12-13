@@ -86,6 +86,18 @@ impl VeloIntentDatabase {
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
+
+    /// Non-blocking WAL read-only snapshot variant of [`Self::load_latest_nuke_task`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails or the stored state string is invalid.
+    pub fn load_latest_nuke_task_readonly(&self) -> anyhow::Result<Option<PersistedNukeTask>> {
+        match self.open_readonly_snapshot_conn()? {
+            Some(conn) => query_load_latest_nuke_task(&conn, self.inner.account_id),
+            None => self.load_latest_nuke_task(),
+        }
+    }
 }
 
 pub(super) fn query_load_latest_nuke_task(

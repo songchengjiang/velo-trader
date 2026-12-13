@@ -66,6 +66,85 @@ pub struct RiskAdmissionGate {
     opening_gates: Arc<Mutex<Vec<Arc<dyn OpeningGate>>>>,
 }
 
+/// Outcome of applying a persisted `paused` transition in [`RiskAdmissionGate::finish_set_paused`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseApplyOutcome {
+    /// This transition's commit sequence won, was applied to the gate, and its side effects
+    /// (`on_halt` / `on_resume`) may run immediately.
+    Applied,
+    /// This `resume` (`paused == false`) transition won SQLite and is still the latest pause
+    /// control command, but opening is still blocked (`opening_blocked_locked()` is `true`, e.g.
+    /// due to an earlier in-flight `halt` latch, native TWAP reconciliation under
+    /// `max_market_exposure`, post-restore reconciliation, or startup intent cleanup). Callers
+    /// should arm deferred resume completion via [`RiskAdmissionGate::arm_pending_resume`] instead
+    /// of invoking `on_resume()` while opening is blocked.
+    AppliedDeferred { issue_seq: u64, commit_seq: u64 },
+    /// A newer commit sequence (or a newer `halt` / `nuke` issued while this `resume` was in
+    /// flight) superseded this transition; callers must skip stale side effects.
+    Superseded,
+}
+
+/// Result of arming a deferred `resume` via [`RiskAdmissionGate::arm_pending_resume`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingResumeArmOutcome {
+    /// Opening is already unblocked and this `resume` is still latest; run side effects now.
+    ReadyNow,
+    /// Deferred resume was armed and will become ready once the blocking latch clears.
+    Armed,
+    /// A newer `halt`, `nuke`, or newer pause commit already superseded this `resume`.
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingResume {
+    issue_seq: u64,
+    commit_seq: u64,
+}
+
+/// RAII transition handle returned by [`RiskAdmissionGate::prepare_set_paused`].
+///
+/// While an async `halt` (`paused == true`) persistence is in flight, this guard keeps
+/// `RiskGateState::in_flight_halts > 0` so `opening_blocked_locked()` stays `true` and opening
+/// orders remain blocked fail-closed even if a concurrent older `resume` finishes first.
+/// Dropping the guard without calling [`RiskAdmissionGate::finish_set_paused`] cleanly releases
+/// the in-flight latch and re-synchronizes venue `opening_gate`s.
+#[derive(Debug)]
+pub struct PreparedPauseTransition {
+    gate: RiskAdmissionGate,
+    store: Option<Arc<dyn RiskStateStore>>,
+    paused: bool,
+    halt_armed: bool,
+    issue_seq: u64,
+}
+
+impl PreparedPauseTransition {
+    /// Returns the backing [`RiskStateStore`], if any.
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<dyn RiskStateStore>> {
+        self.store.clone()
+    }
+
+    /// Returns the target `paused` value for this transition.
+    #[must_use]
+    pub const fn paused(&self) -> bool {
+        self.paused
+    }
+}
+
+impl Drop for PreparedPauseTransition {
+    fn drop(&mut self) {
+        if self.halt_armed {
+            self.halt_armed = false;
+            let opening_blocked = {
+                let mut guard = self.gate.state.lock().expect("risk gate state poisoned");
+                guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
+                RiskAdmissionGate::opening_blocked_locked(&guard)
+            };
+            self.gate.sync_opening_gates(opening_blocked);
+        }
+    }
+}
+
 /// Lifecycle of a confirmed opening native TWAP in [`RiskAdmissionGate`].
 ///
 /// Strictly conservative: NEVER infers TWAP execution from same-instrument net position growth,
@@ -217,6 +296,24 @@ struct ParentAlgoReservation {
 #[derive(Debug, Default)]
 struct RiskGateState {
     settings: AccountRiskSettings,
+    /// Monotonic FIFO commit sequence of the most recently applied `settings.paused` mutation so
+    /// an out-of-order async reply from an earlier `resume`/`halt` can NEVER overwrite a newer
+    /// SQLite-committed pause state.
+    paused_commit_seq: u64,
+    /// Monotonic local sequence assigned in `prepare_set_paused` for every `halt` and `resume`
+    /// transition so deferred `resume` side effects can verify no newer `halt` arrived while
+    /// waiting for an earlier in-flight `halt` latch to unwind.
+    next_pause_issue_seq: u64,
+    /// Latest `issue_seq` assigned to any `halt` (`paused = true`) transition.
+    latest_halt_issue_seq: u64,
+    /// Number of `halt` (`paused = true`) persistence transitions currently in flight; while
+    /// non-zero, `opening_blocked_locked()` stays `true` fail-closed.
+    in_flight_halts: usize,
+    /// Deferred winning `resume` awaiting `!opening_blocked_locked()` (release of earlier in-flight
+    /// `halt` latches, native TWAP reconciliation under `max_market_exposure`, post-restore
+    /// reconciliation, startup intent cleanup, or any other opening blocker) before invoking
+    /// `SmartOrderManager::on_resume()`.
+    pending_resume: Option<PendingResume>,
     /// Optional staged SQLite risk-limit mutation deferred until live host activation succeeds.
     pending_risk_limit_commit: Option<StagedRiskLimitMutation>,
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
@@ -241,6 +338,10 @@ struct RiskGateState {
     /// Set when the live intent DB was restored from backup (`db_meta.restored_requires_reconcile = 1`);
     /// blocks new opening orders fail-closed until startup reconciliation completes cleanly.
     restored_reconcile_required: bool,
+    /// Set while startup cleanup of authoritatively terminal persisted `order_intents` is pending
+    /// or failed; blocks new opening orders fail-closed (closing venue `opening_gate` and keeping
+    /// `RiskEngine` in `TradingState::Reducing`) while preserving safe cancel and reduce-only flow.
+    startup_intent_cleanup_blocked: bool,
     /// Set while a crash-recoverable `nuke` task is actively running (or loaded in an in-progress
     /// state on startup); prevents `resume` from unpausing mid-nuke.
     nuke_in_progress: bool,
@@ -322,12 +423,15 @@ impl RiskAdmissionGate {
         let owner_epoch = store.owner_epoch();
         let restored_reconcile_required = store.restored_requires_reconcile();
         let mut nuke_in_progress = false;
+        let mut paused_commit_seq = 0u64;
         if let Some(status) = store.load_latest_nuke_startup_status()? {
             if status.in_progress {
                 nuke_in_progress = true;
             }
             if status.requires_startup_latch && !settings.paused {
-                settings = store.set_risk_paused(true)?;
+                let (updated, commit_seq) = store.set_risk_paused_with_seq(true)?;
+                settings = updated;
+                paused_commit_seq = commit_seq;
             }
         }
         let pending_risk_limit_commit = match staged_override {
@@ -356,6 +460,7 @@ impl RiskAdmissionGate {
             store: Some(store),
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
+                paused_commit_seq,
                 pending_risk_limit_commit,
                 owner_epoch,
                 restored_reconcile_required,
@@ -483,11 +588,109 @@ impl RiskAdmissionGate {
         Ok(())
     }
 
+    fn is_paused_locked(guard: &RiskGateState) -> bool {
+        guard.settings.paused || guard.in_flight_halts > 0
+    }
+
+    /// Returns `true` when opening orders are paused OR a `halt` persistence is currently in flight.
+    #[must_use]
+    pub fn is_paused_or_halting(&self) -> bool {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        Self::is_paused_locked(&guard)
+    }
+
+    /// Returns `true` while at least one `halt` (`paused = true`) persistence transition is
+    /// currently in flight (`in_flight_halts > 0`).
+    #[must_use]
+    pub fn has_in_flight_halt(&self) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .in_flight_halts
+            > 0
+    }
+
     fn opening_blocked_locked(guard: &RiskGateState) -> bool {
-        guard.settings.paused
+        Self::is_paused_locked(guard)
             || guard.restored_reconcile_required
+            || guard.startup_intent_cleanup_blocked
             || guard.nuke_in_progress
             || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
+    }
+
+    fn pending_resume_still_latest_locked(guard: &RiskGateState, pending: PendingResume) -> bool {
+        !guard.settings.paused
+            && guard.paused_commit_seq == pending.commit_seq
+            && pending.issue_seq > guard.latest_halt_issue_seq
+            && !guard.nuke_in_progress
+    }
+
+    /// Returns the latest monotonic local issue sequence assigned to any `halt` transition.
+    #[must_use]
+    pub fn latest_halt_issue_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .latest_halt_issue_seq
+    }
+
+    /// Arms a deferred winning `resume` keyed to `(issue_seq, commit_seq)` so callers can run
+    /// `on_resume()` once `!opening_blocked_locked()` holds (every opening blocker—including
+    /// in-flight `halt` latches, native TWAP reconciliation under `max_market_exposure`,
+    /// post-restore reconciliation, and startup intent cleanup—has cleared), while re-verifying
+    /// that this `resume` is still the latest pause control command.
+    #[must_use]
+    pub fn arm_pending_resume(&self, issue_seq: u64, commit_seq: u64) -> PendingResumeArmOutcome {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let candidate = PendingResume {
+            issue_seq,
+            commit_seq,
+        };
+        if !Self::pending_resume_still_latest_locked(&guard, candidate) {
+            return PendingResumeArmOutcome::Superseded;
+        }
+        if !Self::opening_blocked_locked(&guard) {
+            guard.pending_resume = None;
+            return PendingResumeArmOutcome::ReadyNow;
+        }
+        guard.pending_resume = Some(candidate);
+        PendingResumeArmOutcome::Armed
+    }
+
+    /// Returns `true` while a deferred winning `resume` is still armed and has not been
+    /// superseded by a newer `halt`, `nuke`, or newer pause commit.
+    #[must_use]
+    pub fn has_pending_resume(&self) -> bool {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let Some(pending) = guard.pending_resume else {
+            return false;
+        };
+        if !Self::pending_resume_still_latest_locked(&guard, pending) {
+            guard.pending_resume = None;
+            return false;
+        }
+        true
+    }
+
+    /// Consumes a deferred winning `resume` strictly once `!opening_blocked_locked()` holds
+    /// (every opening blocker has cleared, including in-flight `halt` latches and native TWAP
+    /// reconciliation under `max_market_exposure`) and verifies it is still the latest pause
+    /// control command.
+    #[must_use]
+    pub fn take_ready_pending_resume(&self) -> bool {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let Some(pending) = guard.pending_resume else {
+            return false;
+        };
+        if !Self::pending_resume_still_latest_locked(&guard, pending) {
+            guard.pending_resume = None;
+            return false;
+        }
+        if Self::opening_blocked_locked(&guard) {
+            return false;
+        }
+        guard.pending_resume = None;
+        true
     }
 
     fn sync_opening_gates(&self, opening_blocked: bool) {
@@ -507,6 +710,9 @@ impl RiskAdmissionGate {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.nuke_in_progress = active;
+            if active {
+                guard.pending_resume = None;
+            }
             Self::opening_blocked_locked(&guard)
         };
         if opening_blocked {
@@ -537,6 +743,27 @@ impl RiskAdmissionGate {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.restored_reconcile_required = required;
+            Self::opening_blocked_locked(&guard)
+        };
+        self.sync_opening_gates(opening_blocked);
+    }
+
+    /// Returns `true` when startup cleanup of authoritatively terminal persisted `order_intents`
+    /// is still pending or failed fail-closed.
+    #[must_use]
+    pub fn startup_intent_cleanup_blocked(&self) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .startup_intent_cleanup_blocked
+    }
+
+    /// Arms or clears the fail-closed startup terminal `order_intents` cleanup latch,
+    /// immediately syncing all registered venue `opening_gate`s.
+    pub fn set_startup_intent_cleanup_blocked(&self, blocked: bool) {
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.startup_intent_cleanup_blocked = blocked;
             Self::opening_blocked_locked(&guard)
         };
         self.sync_opening_gates(opening_blocked);
@@ -643,17 +870,23 @@ impl RiskAdmissionGate {
         }
     }
 
-    /// Halts or resumes opening orders (`halt` / `resume`), persisting when DB-backed,
-    /// flipping all venue `opening_gate`s, and updating `RiskEngine::set_trading_state`.
+    /// Validates and prepares a `paused` state transition before persisting to SQLite.
+    ///
+    /// When `paused == true`, immediately arms the fail-closed `in_flight_halts` latch (kept armed
+    /// via the returned RAII [`PreparedPauseTransition`] until [`Self::finish_set_paused`] or drop),
+    /// switches `RiskEngine` to `TradingState::Reducing`, and closes all registered venue
+    /// `opening_gate`s before any blocking store write so concurrent opening orders are blocked at
+    /// once.
     ///
     /// # Errors
     ///
-    /// Returns a [`CommandError`] if persisting `paused` to SQLite fails.
-    pub fn set_paused(
+    /// Returns [`CommandError`] (`nuke_in_progress`) if attempting to unpause while an emergency
+    /// `nuke` task is actively executing.
+    pub fn prepare_set_paused(
         &self,
         paused: bool,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
-    ) -> Result<RiskStatus, CommandError> {
+    ) -> Result<PreparedPauseTransition, CommandError> {
         if !paused && self.is_nuke_in_progress() {
             return Err(CommandError::new(
                 "nuke_in_progress",
@@ -661,27 +894,53 @@ impl RiskAdmissionGate {
             ));
         }
 
-        // Close gates BEFORE persisting so concurrent openings are blocked immediately.
-        if paused {
-            for gate in self
-                .opening_gates
-                .lock()
-                .expect("opening gates poisoned")
-                .iter()
-            {
-                gate.close();
+        let issue_seq = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.next_pause_issue_seq = guard.next_pause_issue_seq.saturating_add(1);
+            let seq = guard.next_pause_issue_seq;
+            if paused {
+                guard.latest_halt_issue_seq = seq;
+                guard.in_flight_halts = guard.in_flight_halts.saturating_add(1);
+                // Any newer `halt` immediately invalidates any earlier deferred `resume`.
+                guard.pending_resume = None;
             }
+            seq
+        };
+
+        // Arm fail-closed in-flight halt latch and close gates BEFORE persisting so concurrent
+        // openings (and concurrent earlier resumes) cannot reopen gates while halt is in flight.
+        if paused {
+            if let Some(engine) = risk_engine {
+                engine
+                    .borrow_mut()
+                    .set_trading_state(TradingState::Reducing);
+            }
+            self.sync_opening_gates(true);
         }
 
-        if let Some(store) = &self.store {
-            store
-                .set_risk_paused(paused)
-                .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
-        }
+        Ok(PreparedPauseTransition {
+            gate: self.clone(),
+            store: self.store.clone(),
+            paused,
+            halt_armed: paused,
+            issue_seq,
+        })
+    }
 
+    /// Aborts a prepared `paused` transition after durable persistence failed, releasing any
+    /// in-flight halt latch and re-synchronizing `RiskEngine` and venue `opening_gate`s to the
+    /// latest committed state.
+    pub fn abort_set_paused(
+        &self,
+        mut transition: PreparedPauseTransition,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
-            guard.settings.paused = paused;
+            if transition.halt_armed {
+                transition.halt_armed = false;
+                guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
+            }
             Self::opening_blocked_locked(&guard)
         };
 
@@ -694,8 +953,104 @@ impl RiskAdmissionGate {
         }
 
         self.sync_opening_gates(opening_blocked);
+    }
 
-        Ok(self.status())
+    /// Completes a `paused` state transition in memory after any durable store write succeeded,
+    /// applying `paused` ONLY when `commit_seq` is strictly newer than the last applied FIFO
+    /// commit sequence (or `0` for in-memory gates), atomically releasing any in-flight halt
+    /// latch, and synchronizing `RiskEngine` and all venue `opening_gate`s.
+    ///
+    /// Returns the resulting [`RiskStatus`] together with [`PauseApplyOutcome::Applied`] when this
+    /// transition won and was applied, or [`PauseApplyOutcome::Superseded`] when a newer commit
+    /// sequence had already been applied so callers can skip stale side effects.
+    pub fn finish_set_paused(
+        &self,
+        mut transition: PreparedPauseTransition,
+        commit_seq: u64,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) -> (RiskStatus, PauseApplyOutcome) {
+        let (outcome, opening_blocked) = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            let commit_won = if commit_seq == 0 {
+                guard.paused_commit_seq = guard.paused_commit_seq.saturating_add(1);
+                guard.settings.paused = transition.paused;
+                true
+            } else if commit_seq > guard.paused_commit_seq {
+                guard.paused_commit_seq = commit_seq;
+                guard.settings.paused = transition.paused;
+                true
+            } else {
+                false
+            };
+            if transition.halt_armed {
+                transition.halt_armed = false;
+                guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
+            }
+            let outcome = if !commit_won {
+                PauseApplyOutcome::Superseded
+            } else if transition.paused {
+                guard.pending_resume = None;
+                PauseApplyOutcome::Applied
+            } else {
+                let candidate = PendingResume {
+                    issue_seq: transition.issue_seq,
+                    commit_seq: guard.paused_commit_seq,
+                };
+                if !Self::pending_resume_still_latest_locked(&guard, candidate) {
+                    guard.pending_resume = None;
+                    PauseApplyOutcome::Superseded
+                } else if Self::opening_blocked_locked(&guard) {
+                    PauseApplyOutcome::AppliedDeferred {
+                        issue_seq: candidate.issue_seq,
+                        commit_seq: candidate.commit_seq,
+                    }
+                } else {
+                    guard.pending_resume = None;
+                    PauseApplyOutcome::Applied
+                }
+            };
+            (outcome, Self::opening_blocked_locked(&guard))
+        };
+
+        if let Some(engine) = risk_engine {
+            engine.borrow_mut().set_trading_state(if opening_blocked {
+                TradingState::Reducing
+            } else {
+                TradingState::Active
+            });
+        }
+
+        self.sync_opening_gates(opening_blocked);
+
+        (self.status(), outcome)
+    }
+
+    /// Halts or resumes opening orders (`halt` / `resume`), persisting when DB-backed,
+    /// flipping all venue `opening_gate`s, and updating `RiskEngine::set_trading_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CommandError`] if persisting `paused` to SQLite fails.
+    pub fn set_paused(
+        &self,
+        paused: bool,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) -> Result<RiskStatus, CommandError> {
+        let transition = self.prepare_set_paused(paused, risk_engine)?;
+        let commit_seq = if let Some(store) = transition.store() {
+            match store.set_risk_paused_with_seq(paused) {
+                Ok((_, seq)) => seq,
+                Err(e) => {
+                    self.abort_set_paused(transition, risk_engine);
+                    return Err(CommandError::new("risk_unavailable", e.to_string()));
+                }
+            }
+        } else {
+            0
+        };
+        Ok(self
+            .finish_set_paused(transition, commit_seq, risk_engine)
+            .0)
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.
@@ -769,7 +1124,7 @@ impl RiskAdmissionGate {
         }
 
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.settings.paused {
+        if Self::is_paused_locked(&guard) {
             return Err(CommandError::new(
                 "risk_paused",
                 "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -785,6 +1140,12 @@ impl RiskAdmissionGate {
             return Err(CommandError::new(
                 "reconciliation_required",
                 "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+            ));
+        }
+        if guard.startup_intent_cleanup_blocked {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
             ));
         }
         if let Some(limit) = guard.settings.max_market_exposure {
@@ -881,7 +1242,7 @@ impl RiskAdmissionGate {
         }
 
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.settings.paused {
+        if Self::is_paused_locked(&guard) {
             return Err(CommandError::new(
                 "risk_paused",
                 "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -897,6 +1258,12 @@ impl RiskAdmissionGate {
             return Err(CommandError::new(
                 "reconciliation_required",
                 "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+            ));
+        }
+        if guard.startup_intent_cleanup_blocked {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
             ));
         }
         if let Some(limit) = guard.settings.max_market_exposure {
@@ -977,7 +1344,7 @@ impl RiskAdmissionGate {
             ));
         }
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.settings.paused {
+        if Self::is_paused_locked(&guard) {
             return Err(CommandError::new(
                 "risk_paused",
                 "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -993,6 +1360,12 @@ impl RiskAdmissionGate {
             return Err(CommandError::new(
                 "reconciliation_required",
                 "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+            ));
+        }
+        if guard.startup_intent_cleanup_blocked {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
             ));
         }
         if let Some(limit) = guard.settings.max_order_notional
@@ -1522,6 +1895,7 @@ impl RiskAdmissionGate {
     pub fn account_reconcile_blocking(&self) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
         guard.restored_reconcile_required
+            || guard.startup_intent_cleanup_blocked
             || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
     }
 
@@ -1698,7 +2072,7 @@ impl RiskAdmissionGate {
             orders.iter().filter(|o| !o.reduce_only).collect();
 
         if !opening_orders.is_empty() {
-            if settings.paused {
+            if Self::is_paused_locked(&guard) {
                 return Err(CommandError::new(
                     "risk_paused",
                     "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -1714,6 +2088,12 @@ impl RiskAdmissionGate {
                 return Err(CommandError::new(
                     "reconciliation_required",
                     "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+                ));
+            }
+            if guard.startup_intent_cleanup_blocked {
+                return Err(CommandError::new(
+                    "reconciliation_required",
+                    "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
                 ));
             }
 
@@ -3115,5 +3495,137 @@ mod tests {
             gate.parent_algo_reserved_exposure(&empty_cache, inst_id),
             Decimal::from(1_000)
         );
+    }
+
+    #[test]
+    fn deferred_pending_resume_gates_on_canonical_opening_blocked_including_twap_reconcile() {
+        // 1. With `max_market_exposure` configured, `twap_reconcile_required` keeps a winning
+        //    `resume` deferred both directly and after an unwinding `old_halt` finishes.
+        let gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(10_000)));
+        let init_halt = gate.prepare_set_paused(true, None).unwrap();
+        let (_, init_outcome) = gate.finish_set_paused(init_halt, 1, None);
+        assert_eq!(init_outcome, PauseApplyOutcome::Applied);
+
+        // Arm an older in-flight halt, then win with a newer resume.
+        let old_halt = gate.prepare_set_paused(true, None).unwrap();
+        let resume = gate.prepare_set_paused(false, None).unwrap();
+        let (_, resume_outcome) = gate.finish_set_paused(resume, 3, None);
+        let PauseApplyOutcome::AppliedDeferred {
+            issue_seq,
+            commit_seq,
+        } = resume_outcome
+        else {
+            panic!("expected AppliedDeferred while old_halt is in flight, got {resume_outcome:?}");
+        };
+        assert_eq!(
+            gate.arm_pending_resume(issue_seq, commit_seq),
+            PendingResumeArmOutcome::Armed
+        );
+        assert!(gate.has_pending_resume());
+
+        // Enable native TWAP reconciliation requirement before `old_halt` drains.
+        gate.set_twap_reconcile_required(true);
+        let (_, old_halt_outcome) = gate.finish_set_paused(old_halt, 2, None);
+        assert_eq!(old_halt_outcome, PauseApplyOutcome::Superseded);
+
+        // `in_flight_halts` is now 0, but `twap_reconcile_required` + `max_market_exposure`
+        // keeps opening blocked -> `take_ready_pending_resume` MUST NOT consume it prematurely!
+        assert!(gate.account_reconcile_blocking());
+        assert!(!gate.take_ready_pending_resume());
+        assert!(gate.has_pending_resume());
+
+        // Clearing `twap_reconcile_required` unblocks opening -> consumed strictly once!
+        gate.set_twap_reconcile_required(false);
+        assert!(!gate.account_reconcile_blocking());
+        assert!(gate.take_ready_pending_resume());
+        assert!(!gate.has_pending_resume());
+        assert!(!gate.take_ready_pending_resume());
+
+        // 2. Direct `resume` while `twap_reconcile_required` is already active (no `old_halt`)
+        //    must ALSO return `AppliedDeferred`, remain armed, and be invalidated by a newer `halt`.
+        let halt2 = gate.prepare_set_paused(true, None).unwrap();
+        let (_, halt2_outcome) = gate.finish_set_paused(halt2, 4, None);
+        assert_eq!(halt2_outcome, PauseApplyOutcome::Applied);
+
+        gate.set_twap_reconcile_required(true);
+        let resume2 = gate.prepare_set_paused(false, None).unwrap();
+        let (_, resume2_outcome) = gate.finish_set_paused(resume2, 5, None);
+        let PauseApplyOutcome::AppliedDeferred {
+            issue_seq: issue2,
+            commit_seq: commit2,
+        } = resume2_outcome
+        else {
+            panic!(
+                "expected AppliedDeferred while twap_reconcile_required is active, got {resume2_outcome:?}"
+            );
+        };
+        assert_eq!(
+            gate.arm_pending_resume(issue2, commit2),
+            PendingResumeArmOutcome::Armed
+        );
+        assert!(gate.has_pending_resume());
+        assert!(!gate.take_ready_pending_resume());
+
+        // A newer `halt` arriving before TWAP reconciliation clears invalidates `pending_resume`.
+        let newer_halt = gate.prepare_set_paused(true, None).unwrap();
+        assert!(!gate.has_pending_resume());
+        let (_, newer_halt_outcome) = gate.finish_set_paused(newer_halt, 6, None);
+        assert_eq!(newer_halt_outcome, PauseApplyOutcome::Applied);
+        gate.set_twap_reconcile_required(false);
+        assert!(!gate.take_ready_pending_resume());
+        assert!(!gate.has_pending_resume());
+
+        // 3. Emergency `nuke` arriving while deferred resume waits on TWAP reconciliation also
+        //    invalidates `pending_resume` even after both nuke and TWAP reconciliation clear.
+        gate.set_twap_reconcile_required(true);
+        let resume3 = gate.prepare_set_paused(false, None).unwrap();
+        let (_, resume3_outcome) = gate.finish_set_paused(resume3, 7, None);
+        let PauseApplyOutcome::AppliedDeferred {
+            issue_seq: issue3,
+            commit_seq: commit3,
+        } = resume3_outcome
+        else {
+            panic!("expected AppliedDeferred for resume3, got {resume3_outcome:?}");
+        };
+        assert_eq!(
+            gate.arm_pending_resume(issue3, commit3),
+            PendingResumeArmOutcome::Armed
+        );
+        gate.set_nuke_in_progress(true);
+        assert!(!gate.has_pending_resume());
+        gate.set_nuke_in_progress(false);
+        gate.set_twap_reconcile_required(false);
+        assert!(!gate.take_ready_pending_resume());
+
+        // 4. Without `max_market_exposure`, `twap_reconcile_required` does NOT block opening,
+        //    so `finish_set_paused(false)` applies immediately.
+        let gate_no_cap = RiskAdmissionGate::in_memory(None, None);
+        let h = gate_no_cap.prepare_set_paused(true, None).unwrap();
+        assert_eq!(
+            gate_no_cap.finish_set_paused(h, 1, None).1,
+            PauseApplyOutcome::Applied
+        );
+        gate_no_cap.set_twap_reconcile_required(true);
+        let r = gate_no_cap.prepare_set_paused(false, None).unwrap();
+        assert_eq!(
+            gate_no_cap.finish_set_paused(r, 2, None).1,
+            PauseApplyOutcome::Applied
+        );
+
+        // 5. `has_in_flight_halt()` tracks in-flight halt latches across finish, abort, and drop.
+        assert!(!gate_no_cap.has_in_flight_halt());
+        let h_abort = gate_no_cap.prepare_set_paused(true, None).unwrap();
+        assert!(gate_no_cap.has_in_flight_halt());
+        assert!(gate_no_cap.is_paused_or_halting());
+        assert!(!gate_no_cap.settings().paused);
+        gate_no_cap.abort_set_paused(h_abort, None);
+        assert!(!gate_no_cap.has_in_flight_halt());
+        assert!(!gate_no_cap.is_paused_or_halting());
+
+        let h_drop = gate_no_cap.prepare_set_paused(true, None).unwrap();
+        assert!(gate_no_cap.has_in_flight_halt());
+        drop(h_drop);
+        assert!(!gate_no_cap.has_in_flight_halt());
+        assert!(!gate_no_cap.is_paused_or_halting());
     }
 }
