@@ -6,7 +6,8 @@ members = [
     "crates/replay",
     "crates/smart-orders",
     "crates/velo-command",
-    "crates/velo-engine",
+    "crates/velo-engine-core",
+    "crates/velo-storage",
     "crates/velo-ts-runtime",
     "crates/velo-venues",
     "crates/velo-venues-core",
@@ -51,8 +52,9 @@ tokio = "1"
 smart-orders = { path = "crates/smart-orders" }
 ustr = "1"
 velo-command = { path = "crates/velo-command" }
-velo-engine = { path = "crates/velo-engine" }
+velo-engine-core = { path = "crates/velo-engine-core" }
 velo-replay = { path = "crates/replay" }
+velo-storage = { path = "crates/velo-storage" }
 velo-ts-runtime = { path = "crates/velo-ts-runtime" }
 velo-venues = { path = "crates/velo-venues" }
 velo-venues-core = { path = "crates/velo-venues-core" }

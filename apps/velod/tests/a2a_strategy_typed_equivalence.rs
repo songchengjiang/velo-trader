@@ -55,7 +55,7 @@ use velo_command::{
     protocol::{Environment, ExchangeResult},
     strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_strategy_core::plan_backtest_trade, bridge::BufferedStrategyCommand,
     risk_gate::RiskAdmissionGate,
 };
@@ -936,7 +936,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     exec_tx,
                     BridgeLiveWaiters::new(),
                     ctx.risk_gate(),
-                    ctx.intent_db(),
+                    velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();

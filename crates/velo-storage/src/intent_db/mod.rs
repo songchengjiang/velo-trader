@@ -61,7 +61,7 @@ pub use repo_intents::{
     AccountRiskSettings, NativeOrderAttempt, PersistedOrderIntent, deterministic_cloid_hex,
 };
 pub use repo_nuke::PersistedNukeTask;
-pub use repo_smart_orders::PersistedSmartOrderParent;
+pub use repo_smart_orders::{PersistedSmartOrderParent, parent_to_persisted};
 pub use velo_command::protocol::{DbHealthSummary, NukeTaskState};
 
 use self::{
@@ -781,5 +781,71 @@ impl CacheDatabaseFactory for VeloIntentDatabaseFactory {
         _config: CacheConfig,
     ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
         Ok(Box::new(self.db.clone()))
+    }
+}
+
+impl velo_engine_core::RiskStateStore for VeloIntentDatabase {
+    fn load_risk_settings(&self) -> anyhow::Result<AccountRiskSettings> {
+        Self::load_risk_settings(self)
+    }
+
+    fn owner_epoch(&self) -> u64 {
+        Self::owner_epoch(self)
+    }
+
+    fn restored_requires_reconcile(&self) -> bool {
+        Self::restored_requires_reconcile(self)
+    }
+
+    fn load_latest_nuke_startup_status(
+        &self,
+    ) -> anyhow::Result<Option<velo_engine_core::NukeStartupStatus>> {
+        Ok(
+            Self::load_latest_nuke_task(self)?.map(|task| velo_engine_core::NukeStartupStatus {
+                in_progress: task.state.is_in_progress(),
+                requires_startup_latch: task.requires_startup_latch(),
+            }),
+        )
+    }
+
+    fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings> {
+        Self::set_risk_paused(self, paused)
+    }
+
+    fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
+        Self::clear_risk_limits(self)
+    }
+
+    fn configure_risk_limits(
+        &self,
+        max_order_notional: Option<rust_decimal::Decimal>,
+        max_market_exposure: Option<rust_decimal::Decimal>,
+    ) -> anyhow::Result<AccountRiskSettings> {
+        Self::configure_risk_limits(self, max_order_notional, max_market_exposure)
+    }
+
+    fn clear_restored_reconcile_flag(&self) -> anyhow::Result<()> {
+        Self::clear_restored_reconcile_flag(self).map_err(anyhow::Error::from)
+    }
+}
+
+impl velo_engine_core::OrderIntentStore for VeloIntentDatabase {
+    fn stage_order_list(
+        &self,
+        order_list_id: nautilus_model::identifiers::OrderListId,
+        expected_len: usize,
+    ) -> velo_engine_core::OrderListStageToken {
+        velo_engine_core::OrderListStageToken::new(Self::stage_order_list(
+            self,
+            order_list_id,
+            expected_len,
+        ))
+    }
+
+    fn remove_order_intent(
+        &self,
+        client_order_id: &nautilus_model::identifiers::ClientOrderId,
+    ) -> anyhow::Result<()> {
+        Self::remove_order_intent(self, client_order_id)
     }
 }

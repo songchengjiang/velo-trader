@@ -34,7 +34,6 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use parquet::arrow::ArrowWriter;
-use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt as _, ReadHalf, WriteHalf},
@@ -55,7 +54,7 @@ use velo_command::{
         WireReply, WireRequest, build_bar_type_table, encode_token_hex,
     },
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_host::{
         BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
         MountedBacktestStrategy, MountedHandler,
@@ -70,9 +69,11 @@ use velo_engine::{
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-use velo_runner::in_process_ts::InProcessBacktestStepHandlerFactory;
+use velo_runner::{
+    in_process_ts::InProcessBacktestStepHandlerFactory,
+    replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
+};
 use velo_ts_runtime::RuntimeGuardConfig;
-use velo_venues::{SimulatedVenueOptions, VenueRegistry};
 
 fn runner_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
@@ -524,7 +525,9 @@ export default {
     .unwrap();
 
     let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
-    let registry = VenueRegistry::with_defaults();
+    let initial_balance = Money::new(10_000.0, Currency::USDC());
+    let sim_venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
+    let venue = sim_venue.venue;
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -568,16 +571,16 @@ export default {
     );
 
     let mut handle = BacktestHostHandle::spawn_with_stop_flag(
-        &registry,
-        decoder,
+        sim_venue,
+        ReplayBacktestSource::new(decoder),
         BacktestRunConfig {
             job_id: 1,
             trader_id: TraderId::from("TRADER-BT"),
-            venue: registry.default_venue(),
+            venue,
             parquet_path: parquet,
             from_ms: T0 as u64,
             to_ms: (T0 + 500) as u64,
-            initial_balance: Money::new(10_000.0, Currency::USDC()),
+            initial_balance,
             latency_ms: 0,
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
@@ -587,7 +590,7 @@ export default {
                 strategy_id: StrategyId::from("VELO-BT-CANCEL"),
                 handler: MountedHandler::Factory(Box::new(factory)),
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+                activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
             }],
         },
         Arc::clone(&stop_flag),
@@ -771,22 +774,14 @@ export default VeloStrategy({
     .unwrap();
 
     let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
-    let registry = VenueRegistry::with_defaults();
-    let venue = registry.default_venue();
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
     let bar_type: BarType = format!("{inst_id}-1-MINUTE-LAST-EXTERNAL").into();
 
-    let sim_cfg = registry
-        .get(&venue)
-        .unwrap()
-        .build_simulated_venue(&SimulatedVenueOptions {
-            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
-            default_leverage: Decimal::ONE,
-            book_type: BookType::L1_MBP,
-        })
-        .unwrap();
+    let mut sim_cfg =
+        hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
+    sim_cfg.book_type = BookType::L1_MBP;
 
     let engine_cfg = BacktestEngineConfig::builder()
         .trader_id(TraderId::from("TRADER-BT"))
@@ -1071,8 +1066,6 @@ export default VeloStrategy({
     .unwrap();
 
     let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
-    let registry = VenueRegistry::with_defaults();
-    let venue = registry.default_venue();
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
@@ -1204,15 +1197,9 @@ export default VeloStrategy({
     assert!(subscriptions.trades);
     assert_eq!(subscriptions.bar_types, vec![bar_type]);
 
-    let sim_cfg = registry
-        .get(&venue)
-        .unwrap()
-        .build_simulated_venue(&SimulatedVenueOptions {
-            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
-            default_leverage: Decimal::ONE,
-            book_type: BookType::L1_MBP,
-        })
-        .unwrap();
+    let mut sim_cfg =
+        hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
+    sim_cfg.book_type = BookType::L1_MBP;
     let engine_cfg = BacktestEngineConfig::builder()
         .trader_id(TraderId::from("TRADER-BT"))
         .load_state(false)
@@ -1335,21 +1322,11 @@ export default VeloStrategy({
     .unwrap();
 
     let (staged, hash) = stage_strategy_file(&settled_strat, None).unwrap();
-    let registry = VenueRegistry::with_defaults();
-    let venue = registry.default_venue();
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
 
-    let sim_cfg = registry
-        .get(&venue)
-        .unwrap()
-        .build_simulated_venue(&SimulatedVenueOptions {
-            starting_balances: vec![Money::new(10_000.0, Currency::USDC())],
-            default_leverage: Decimal::ONE,
-            book_type: BookType::L2_MBP,
-        })
-        .unwrap();
+    let sim_cfg = hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
     let engine_cfg = BacktestEngineConfig::builder()
         .trader_id(TraderId::from("TRADER-BT"))
         .load_state(false)
@@ -2042,14 +2019,20 @@ export default VeloStrategy({
         "expected on_stop to run on first-batch streaming error: {logs_first:?}"
     );
 
-    // Case 2: 2,048 valid L2 rows (complete chunk 1 where strategy processes all 2,048 quotes
-    // and fills its market buy) followed by a bad price row in chunk 2.
-    // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve actual partial frames & fills!
-    let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(BACKTEST_CHUNK_FRAMES + 1);
-    for i in 0..BACKTEST_CHUNK_FRAMES {
+    // Case 2: Hardcoded 2,048 valid L2 rows (complete default chunk 1 where strategy processes
+    // all 2,048 quotes and fills its market buy) followed by a malformed price at frame 2,049
+    // (index 2,048 -> first frame of chunk 2). Do NOT derive the input length from
+    // `BACKTEST_CHUNK_FRAMES` so any accidental drift away from the 2,048-frame default batch
+    // boundary fails this regression test immediately!
+    // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve all 2,048 processed frames & fills.
+    assert_eq!(BACKTEST_CHUNK_FRAMES, 2_048);
+    assert_eq!(velo_replay::DEFAULT_CHUNK_FRAMES, 2_048);
+    let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(2_049);
+    for i in 0..2_048usize {
         rows.push((T0 + i as i64, "100.0", "100.5"));
     }
-    rows.push((T0 + BACKTEST_CHUNK_FRAMES as i64, "invalid_price", "100.5"));
+    rows.push((T0 + 2_048, "invalid_price", "100.5"));
+    assert_eq!(rows.len(), 2_049);
     let parquet_second_batch = dir.path().join("bad_second_batch.parquet");
     write_l2_parquet(&parquet_second_batch, &rows);
 
@@ -2061,7 +2044,7 @@ export default VeloStrategy({
             "--from",
             &T0.to_string(),
             "--to",
-            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            &(T0 + 2_148).to_string(),
             "--strategy",
             strat.to_str().unwrap(),
             "--json",
@@ -2077,17 +2060,14 @@ export default VeloStrategy({
     );
     let json_second: Value = serde_json::from_slice(&out_second.stdout).unwrap();
     assert_eq!(json_second["status"], "failed", "{json_second}");
-    assert_eq!(
-        json_second["summary"]["frames"], BACKTEST_CHUNK_FRAMES as u64,
-        "{json_second}"
-    );
+    assert_eq!(json_second["summary"]["frames"], 2_048u64, "{json_second}");
     assert_eq!(json_second["summary"]["fill_count"], 1, "{json_second}");
     assert_eq!(
         json_second["strategies"][0]["state"], "stopped",
         "{json_second}"
     );
     assert_eq!(
-        json_second["strategies"][0]["quotes_processed"], BACKTEST_CHUNK_FRAMES as u64,
+        json_second["strategies"][0]["quotes_processed"], 2_048u64,
         "{json_second}"
     );
     let logs_second: Vec<&str> = json_second["strategies"][0]["recent_logs"]
@@ -2101,7 +2081,7 @@ export default VeloStrategy({
         "expected chunk-1 fill receipt in logs: {logs_second:?}"
     );
     assert!(
-        logs_second.contains(&format!("on_stop_seen={BACKTEST_CHUNK_FRAMES}").as_str()),
+        logs_second.contains(&"on_stop_seen=2048"),
         "expected on_stop to run after chunk-2 streaming error: {logs_second:?}"
     );
 
@@ -2114,7 +2094,7 @@ export default VeloStrategy({
             "--from",
             &T0.to_string(),
             "--to",
-            &(T0 + BACKTEST_CHUNK_FRAMES as i64 + 100).to_string(),
+            &(T0 + 2_148).to_string(),
             "--strategy",
             strat.to_str().unwrap(),
         ])
@@ -2127,7 +2107,7 @@ export default VeloStrategy({
         "human_stdout={human_stdout}"
     );
     assert!(
-        human_stdout.contains(&BACKTEST_CHUNK_FRAMES.to_string()),
+        human_stdout.contains("2048"),
         "expected partial frame count in human summary: {human_stdout}"
     );
     assert!(
@@ -2157,7 +2137,7 @@ mod windows_ctrl_c_passthrough {
     use arrow_schema::{DataType, Field};
     use parquet::arrow::ArrowWriter;
     use serde_json::Value;
-    use velo_engine::backtest_host::BACKTEST_CHUNK_FRAMES;
+    use velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES;
 
     use super::{cli_bin, runner_bin};
 

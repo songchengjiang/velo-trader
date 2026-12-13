@@ -45,15 +45,16 @@ use velo_command::{
     dsl::CompiledCommand,
     protocol::{CommandError, SmartOrderSummary},
 };
-use velo_engine::{
+use velo_engine_core::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
     order_planner::PlanContext,
     risk_gate::ParentChildValuation,
     smart_order_planner::{
-        PlannedSmartOrder, build_child_order, build_smart_order_parent, parent_to_persisted,
-        parent_to_summary, quote_tick_to_market_quote,
+        PlannedSmartOrder, build_child_order, build_smart_order_parent, parent_to_summary,
+        quote_tick_to_market_quote,
     },
 };
+use velo_storage::parent_to_persisted;
 
 use crate::{
     live_host::LiveNodeContext,

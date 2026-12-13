@@ -1,0 +1,125 @@
+//! Minimal persistence boundary traits keeping `velo-engine-core` decoupled from SQLite
+//! (`velo-storage` / `rusqlite`).
+
+use std::{any::Any, fmt};
+
+use nautilus_model::identifiers::{ClientOrderId, OrderListId};
+use rust_decimal::Decimal;
+
+/// Persisted account-level risk limits and pause flag (`account_risk_settings`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountRiskSettings {
+    pub paused: bool,
+    pub max_order_notional: Option<Decimal>,
+    pub max_market_exposure: Option<Decimal>,
+}
+
+/// Minimal startup latch status derived from the latest persisted emergency `nuke` task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NukeStartupStatus {
+    /// `true` when the latest persisted `nuke` task is actively in progress (`Latched`..=`Verifying`).
+    pub in_progress: bool,
+    /// `true` when startup must latch `paused = true` fail-closed.
+    pub requires_startup_latch: bool,
+}
+
+/// Minimal persistence contract required by [`crate::risk_gate::RiskAdmissionGate`].
+///
+/// Implemented by `velo_storage::VeloIntentDatabase` for live (`testnet` / `mainnet`) accounts.
+pub trait RiskStateStore: fmt::Debug + Send + Sync {
+    /// Loads persisted account risk settings (`paused`, `max_order_notional`, `max_market_exposure`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or parsing persisted settings fails.
+    fn load_risk_settings(&self) -> anyhow::Result<AccountRiskSettings>;
+
+    /// Returns the persisted monotonic `owner_epoch` from storage metadata (pure in-memory read).
+    fn owner_epoch(&self) -> u64;
+
+    /// Returns `true` when storage was restored from backup and startup reconciliation has not
+    /// yet cleared the latch (pure in-memory read).
+    fn restored_requires_reconcile(&self) -> bool;
+
+    /// Loads startup latch state from the latest persisted emergency `nuke` task, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored task row cannot be read or contains an invalid state.
+    fn load_latest_nuke_startup_status(&self) -> anyhow::Result<Option<NukeStartupStatus>>;
+
+    /// Durably updates `paused` in persisted risk settings and returns the updated settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persisting the pause flag fails.
+    fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings>;
+
+    /// Durably clears persisted `max_order_notional` and `max_market_exposure` (preserving `paused`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persisting the cleared limits fails.
+    fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings>;
+
+    /// Durably updates persisted `max_order_notional` and/or `max_market_exposure`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persisting the limits fails.
+    fn configure_risk_limits(
+        &self,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+    ) -> anyhow::Result<AccountRiskSettings>;
+
+    /// Durably clears the post-restore reconciliation latch once startup reconciliation succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if clearing the persisted latch fails.
+    fn clear_restored_reconcile_flag(&self) -> anyhow::Result<()>;
+}
+
+/// Opaque RAII guard returned by [`OrderIntentStore::stage_order_list`].
+///
+/// Dropping this token releases the underlying storage-layer staging guard so multi-leg order
+/// lists flush or roll back cleanly.
+pub struct OrderListStageToken {
+    _guard: Box<dyn Any + Send>,
+}
+
+impl fmt::Debug for OrderListStageToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrderListStageToken")
+            .finish_non_exhaustive()
+    }
+}
+
+impl OrderListStageToken {
+    /// Wraps any `Send + 'static` RAII staging guard into an erased [`OrderListStageToken`].
+    #[must_use]
+    pub fn new<T: Send + 'static>(guard: T) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+/// Minimal order-intent lifecycle hook used by [`crate::manual_desk::VeloManualDesk`] and
+/// [`crate::bridge::VeloStrategyBridge`] in live mode.
+pub trait OrderIntentStore: fmt::Debug + Send + Sync {
+    /// Stages an atomic multi-leg order list before submitting its legs through Nautilus.
+    fn stage_order_list(
+        &self,
+        order_list_id: OrderListId,
+        expected_len: usize,
+    ) -> OrderListStageToken;
+
+    /// Removes a terminal order intent after fill, cancel, expiry, denial, or rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if enqueuing intent removal fails.
+    fn remove_order_intent(&self, client_order_id: &ClientOrderId) -> anyhow::Result<()>;
+}

@@ -1,9 +1,16 @@
+pub mod engine_adapters;
 pub mod live_host;
 pub mod nuke_manager;
 pub mod paper_sim;
 pub mod smart_order_manager;
 
-pub use velo_engine::*;
+pub use velo_engine_core::*;
+pub use velo_storage::{
+    CURRENT_SCHEMA_VERSION, DbBackupReceipt, DbHealthSummary, DbRestoreReceipt, IntentDbError,
+    LATEST_SCHEMA_VERSION, MIGRATIONS, MigrationStep, PersistedNukeTask, PersistedSmartOrderParent,
+    VeloIntentDatabase, VeloIntentDatabaseFactory, intent_db, migration_checksum,
+    parent_to_persisted,
+};
 
 use nautilus_core::consts::NAUTILUS_VERSION;
 use nautilus_model::types::fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD};

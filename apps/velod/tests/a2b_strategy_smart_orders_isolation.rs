@@ -75,13 +75,11 @@ use velo_command::{
     },
     strategy_wire::{SyncWireWriter, WireReply, WireRequest},
 };
-use velo_engine::{
-    bridge::{
-        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, InstanceEventFilter,
-        StrategyInstanceIdentity, VeloStrategyBridge,
-    },
-    smart_order_planner::parent_to_persisted,
+use velo_engine_core::bridge::{
+    BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, InstanceEventFilter,
+    StrategyInstanceIdentity, VeloStrategyBridge,
 };
+use velo_storage::parent_to_persisted;
 use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
 use velod::{
     live_host::{
@@ -225,7 +223,7 @@ fn attach_live_strategy_instance(
         exec_tx.clone(),
         BridgeLiveWaiters::new(),
         ctx.risk_gate(),
-        ctx.intent_db(),
+        velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
         BridgeTelemetry::default(),
     )
     .with_instance_filter(InstanceEventFilter {
@@ -3334,12 +3332,12 @@ struct ScriptedFaultSmartOrderHandler {
     smart_events_seen: Arc<AtomicUsize>,
 }
 
-impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler {
+impl velo_engine_core::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler {
     fn on_step(
         &mut self,
-        _input: velo_engine::bridge::BacktestStepInput,
-    ) -> velo_engine::bridge::BacktestStepOutput {
-        velo_engine::bridge::BacktestStepOutput::default()
+        _input: velo_engine_core::bridge::BacktestStepInput,
+    ) -> velo_engine_core::bridge::BacktestStepOutput {
+        velo_engine_core::bridge::BacktestStepOutput::default()
     }
 
     fn smart_orders_negotiated(&self) -> bool {
@@ -3348,12 +3346,12 @@ impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler
 
     fn on_step_with_cache(
         &mut self,
-        input: velo_engine::bridge::BacktestStepInput,
+        input: velo_engine_core::bridge::BacktestStepInput,
         cache: &nautilus_common::cache::Cache,
-    ) -> velo_engine::bridge::BacktestStepOutput {
+    ) -> velo_engine_core::bridge::BacktestStepOutput {
         if self.faulted_already {
             self.callbacks_after_fault.fetch_add(1, Ordering::SeqCst);
-            return velo_engine::bridge::BacktestStepOutput::default();
+            return velo_engine_core::bridge::BacktestStepOutput::default();
         }
         for ev in &input.execution_events {
             match ev {
@@ -3381,7 +3379,7 @@ impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler
         self.step += 1;
         if self.fault_on_step == Some(self.step) {
             self.faulted_already = true;
-            return velo_engine::bridge::BacktestStepOutput {
+            return velo_engine_core::bridge::BacktestStepOutput {
                 commands: Vec::new(),
                 faulted: Some("simulated strategy callback fault".into()),
             };
@@ -3391,7 +3389,7 @@ impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler
         if let Some((target_step, ref trade)) = self.submit_on_step
             && self.step == target_step
         {
-            let cmd = velo_engine::backtest_strategy_core::plan_backtest_trade_with_id(
+            let cmd = velo_engine_core::backtest_strategy_core::plan_backtest_trade_with_id(
                 target_step as u32,
                 self.strategy_id,
                 &self.instrument,
@@ -3402,7 +3400,7 @@ impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler
             .expect("plan scripted trade");
             commands.push(cmd);
         }
-        velo_engine::bridge::BacktestStepOutput {
+        velo_engine_core::bridge::BacktestStepOutput {
             commands,
             faulted: None,
         }
@@ -3411,7 +3409,7 @@ impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler
     fn on_finish_with_context(
         &mut self,
         _trailing_exec_events: Vec<StrategyExecutionEvent>,
-        _trailing_rejections: Vec<velo_engine::bridge::BacktestCommandRejection>,
+        _trailing_rejections: Vec<velo_engine_core::bridge::BacktestCommandRejection>,
     ) {
         if self.faulted_already {
             self.callbacks_after_fault.fetch_add(1, Ordering::SeqCst);
@@ -3441,7 +3439,8 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
     // - Strategy A faults between slice 0 and slice 1!
     // - Peer Strategy B submits a 0.03 BTC ($1500) order BEFORE the job ends:
     //   $500 position + $1500 peer = $2000 <= $2200 -> succeeds ONLY if A's $1500 reservation freed!
-    let risk_gate = velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("2200")));
+    let risk_gate =
+        velo_engine_core::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("2200")));
 
     let a_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
     let a_filled = Arc::new(AtomicUsize::new(0));
@@ -3449,9 +3448,9 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
     let a_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
     let a_so_events = Arc::new(AtomicUsize::new(0));
     let strat_a_id = StrategyId::from("VELO-STRAT-fault-a");
-    let strat_a = velo_engine::backtest_host::MountedBacktestStrategy {
+    let strat_a = velo_engine_core::backtest_host::MountedBacktestStrategy {
         strategy_id: strat_a_id,
-        handler: velo_engine::backtest_host::MountedHandler::Ready {
+        handler: velo_engine_core::backtest_host::MountedHandler::Ready {
             subscriptions: BridgeSubscriptions {
                 instrument_id: inst_id,
                 quotes: true,
@@ -3487,7 +3486,7 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
             }),
         },
         telemetry: BridgeTelemetry::default(),
-        activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
     };
 
     let b_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
@@ -3496,9 +3495,9 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
     let b_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
     let b_so_events = Arc::new(AtomicUsize::new(0));
     let strat_b_id = StrategyId::from("VELO-STRAT-peer-b");
-    let strat_b = velo_engine::backtest_host::MountedBacktestStrategy {
+    let strat_b = velo_engine_core::backtest_host::MountedBacktestStrategy {
         strategy_id: strat_b_id,
-        handler: velo_engine::backtest_host::MountedHandler::Ready {
+        handler: velo_engine_core::backtest_host::MountedHandler::Ready {
             subscriptions: BridgeSubscriptions {
                 instrument_id: inst_id,
                 quotes: true,
@@ -3533,14 +3532,14 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
             }),
         },
         telemetry: BridgeTelemetry::default(),
-        activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
     };
 
     let registry = VenueRegistry::with_defaults();
-    let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+    let host = velod::engine_adapters::spawn_backtest_host(
         &registry,
         decoder,
-        velo_engine::backtest_host::BacktestRunConfig {
+        velo_engine_core::backtest_host::BacktestRunConfig {
             job_id: 101,
             trader_id: TraderId::from("TRADER-FAULT-SLICE"),
             venue,
@@ -3549,7 +3548,7 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
             to_ms: end_ms as u64,
             initial_balance: Money::new(100_000.0, Currency::USDC()),
             latency_ms: 0,
-            mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+            mode: velo_engine_core::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
             risk_gate: risk_gate.clone(),
             strategies: vec![strat_a, strat_b],
         },
@@ -3631,16 +3630,16 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
         // Tight $1500 budget: A rests Chase 0.02 BTC @ 49500 ($1000 reservation); A faults on step 4;
         // open child cancels cleanly -> B submits 0.02 BTC ($1000) order on step 10 -> succeeds!
         let risk_gate =
-            velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("1500")));
+            velo_engine_core::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("1500")));
         let a_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
         let a_filled = Arc::new(AtomicUsize::new(0));
         let a_rejected = Arc::new(AtomicUsize::new(0));
         let a_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
         let a_so_events = Arc::new(AtomicUsize::new(0));
         let strat_a_id = StrategyId::from("VELO-STRAT-fault-cancel-a");
-        let strat_a = velo_engine::backtest_host::MountedBacktestStrategy {
+        let strat_a = velo_engine_core::backtest_host::MountedBacktestStrategy {
             strategy_id: strat_a_id,
-            handler: velo_engine::backtest_host::MountedHandler::Ready {
+            handler: velo_engine_core::backtest_host::MountedHandler::Ready {
                 subscriptions: BridgeSubscriptions {
                     instrument_id: inst_id,
                     quotes: true,
@@ -3674,7 +3673,7 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 }),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+            activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
         };
 
         let b_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
@@ -3683,9 +3682,9 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
         let b_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
         let b_so_events = Arc::new(AtomicUsize::new(0));
         let strat_b_id = StrategyId::from("VELO-STRAT-peer-cancel-b");
-        let strat_b = velo_engine::backtest_host::MountedBacktestStrategy {
+        let strat_b = velo_engine_core::backtest_host::MountedBacktestStrategy {
             strategy_id: strat_b_id,
-            handler: velo_engine::backtest_host::MountedHandler::Ready {
+            handler: velo_engine_core::backtest_host::MountedHandler::Ready {
                 subscriptions: BridgeSubscriptions {
                     instrument_id: inst_id,
                     quotes: true,
@@ -3719,13 +3718,13 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 }),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+            activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
         };
 
-        let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+        let host = velod::engine_adapters::spawn_backtest_host(
             &registry,
             decoder,
-            velo_engine::backtest_host::BacktestRunConfig {
+            velo_engine_core::backtest_host::BacktestRunConfig {
                 job_id: 102,
                 trader_id: TraderId::from("TRADER-FAULT-CANCEL"),
                 venue,
@@ -3734,7 +3733,7 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 to_ms: end_ms as u64,
                 initial_balance: Money::new(100_000.0, Currency::USDC()),
                 latency_ms: 100,
-                mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+                mode: velo_engine_core::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
                 risk_gate: risk_gate.clone(),
                 strategies: vec![strat_a, strat_b],
             },
@@ -3807,16 +3806,16 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
         // If A's $1000 parent reservation leaked, total would be $2000 so Peer B's $1000 order ($3000 > $2200)
         // would be DENIED! With single release on late fill, $1000 + $1000 = $2000 <= $2200 SUCCEEDS!
         let risk_gate =
-            velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("2200")));
+            velo_engine_core::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("2200")));
         let a_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
         let a_filled = Arc::new(AtomicUsize::new(0));
         let a_rejected = Arc::new(AtomicUsize::new(0));
         let a_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
         let a_so_events = Arc::new(AtomicUsize::new(0));
         let strat_a_id = StrategyId::from("VELO-STRAT-fault-fill-a");
-        let strat_a = velo_engine::backtest_host::MountedBacktestStrategy {
+        let strat_a = velo_engine_core::backtest_host::MountedBacktestStrategy {
             strategy_id: strat_a_id,
-            handler: velo_engine::backtest_host::MountedHandler::Ready {
+            handler: velo_engine_core::backtest_host::MountedHandler::Ready {
                 subscriptions: BridgeSubscriptions {
                     instrument_id: inst_id,
                     quotes: true,
@@ -3850,7 +3849,7 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 }),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+            activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
         };
 
         let b_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
@@ -3859,9 +3858,9 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
         let b_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
         let b_so_events = Arc::new(AtomicUsize::new(0));
         let strat_b_id = StrategyId::from("VELO-STRAT-peer-fill-b");
-        let strat_b = velo_engine::backtest_host::MountedBacktestStrategy {
+        let strat_b = velo_engine_core::backtest_host::MountedBacktestStrategy {
             strategy_id: strat_b_id,
-            handler: velo_engine::backtest_host::MountedHandler::Ready {
+            handler: velo_engine_core::backtest_host::MountedHandler::Ready {
                 subscriptions: BridgeSubscriptions {
                     instrument_id: inst_id,
                     quotes: true,
@@ -3895,13 +3894,13 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 }),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+            activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
         };
 
-        let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+        let host = velod::engine_adapters::spawn_backtest_host(
             &registry,
             decoder,
-            velo_engine::backtest_host::BacktestRunConfig {
+            velo_engine_core::backtest_host::BacktestRunConfig {
                 job_id: 103,
                 trader_id: TraderId::from("TRADER-FAULT-LATE-FILL"),
                 venue,
@@ -3910,7 +3909,7 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 to_ms: end_ms as u64,
                 initial_balance: Money::new(100_000.0, Currency::USDC()),
                 latency_ms: 600,
-                mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+                mode: velo_engine_core::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
                 risk_gate: risk_gate.clone(),
                 strategies: vec![strat_a, strat_b],
             },
@@ -3983,14 +3982,14 @@ fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
     let decoder = velo_replay::default_decoder_for_venue(venue).unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
-    let risk_gate = velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, None);
+    let risk_gate = velo_engine_core::risk_gate::RiskAdmissionGate::in_memory(None, None);
 
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let so_events = Arc::new(AtomicUsize::new(0));
     let strat_id = StrategyId::from("VELO-STRAT-bridge-nocap");
-    let strat = velo_engine::backtest_host::MountedBacktestStrategy {
+    let strat = velo_engine_core::backtest_host::MountedBacktestStrategy {
         strategy_id: strat_id,
-        handler: velo_engine::backtest_host::MountedHandler::Ready {
+        handler: velo_engine_core::backtest_host::MountedHandler::Ready {
             subscriptions: BridgeSubscriptions {
                 instrument_id: inst_id,
                 quotes: true,
@@ -4024,14 +4023,14 @@ fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
             }),
         },
         telemetry: BridgeTelemetry::default(),
-        activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
     };
 
     let registry = VenueRegistry::with_defaults();
-    let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+    let host = velod::engine_adapters::spawn_backtest_host(
         &registry,
         decoder,
-        velo_engine::backtest_host::BacktestRunConfig {
+        velo_engine_core::backtest_host::BacktestRunConfig {
             job_id: 104,
             trader_id: TraderId::from("TRADER-BRIDGE-NOCAP"),
             venue,
@@ -4040,7 +4039,7 @@ fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
             to_ms: end_ms as u64,
             initial_balance: Money::new(100_000.0, Currency::USDC()),
             latency_ms: 0,
-            mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+            mode: velo_engine_core::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
             risk_gate,
             strategies: vec![strat],
         },
@@ -7137,7 +7136,7 @@ fn unpriced_market_child_recovered_without_quote_blocks_and_upgrades_on_quote_fa
                 orders::OrderAny,
                 types::{Price, Quantity},
             };
-            use velo_engine::risk_gate::ProposedRiskOrder;
+            use velo_engine_core::risk_gate::ProposedRiskOrder;
 
             let tmp = TempDir::new().unwrap();
             let db_path = tmp.path().join(format!(
@@ -7587,7 +7586,7 @@ fn unpriced_market_child_recovered_without_quote_blocks_and_upgrades_on_quote_fa
 fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fault_window() {
     run_isolated_local_test(|| async {
         use nautilus_model::identifiers::ClientOrderId;
-        use velo_engine::risk_gate::ProposedRiskOrder;
+        use velo_engine_core::risk_gate::ProposedRiskOrder;
 
         let tmp = TempDir::new().unwrap();
         let db_path = tmp
@@ -7982,7 +7981,7 @@ fn slow_snapshot_submitted_priced_child_in_cache_preserves_risk_reservation_acro
                 identifiers::ClientOrderId,
                 orders::{Order, OrderAny},
             };
-            use velo_engine::risk_gate::ProposedRiskOrder;
+            use velo_engine_core::risk_gate::ProposedRiskOrder;
 
             let tmp = TempDir::new().unwrap();
             let db_path = tmp.path().join(format!(

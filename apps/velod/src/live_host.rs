@@ -252,7 +252,7 @@ fn venue_err_to_cmd(err: velo_venues::VenueError) -> CommandError {
     CommandError::new(err.code(), err.to_string())
 }
 
-pub use velo_engine::backtest_strategy_core::{instrument_to_info, order_to_status_report};
+pub use velo_engine_core::backtest_strategy_core::{instrument_to_info, order_to_status_report};
 
 /// Helper loading credentials for a `(venue, environment)` via [`CredentialsStore`].
 pub fn load_venue_credentials(

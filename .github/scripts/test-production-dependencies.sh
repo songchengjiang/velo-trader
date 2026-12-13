@@ -60,3 +60,16 @@ for package in velo-cli velod; do
     "$(printf '0 %s v0.1.0\n1 offline-model v0.1.0\n2 v8 v142.2.0' "$package")" 1 \
     "$package -> offline-model -> v8"
 done
+check_case 'velo-runner allows offline replay and venues-core' velo-runner 0 \
+  $'0 velo-runner v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-replay v0.1.0\n2 velo-venues-core v0.1.0' 0 \
+  'velo-runner passed normal dependency checks (4 tree entries)'
+for dep in rusqlite velo-storage velo-venues velo-replay nautilus-live nautilus-network nautilus-hyperliquid; do
+  check_case "transitive $dep in velo-engine-core" velo-engine-core 0 \
+    "$(printf '0 velo-engine-core v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-engine-core -> intermediate -> $dep"
+done
+for dep in rusqlite velo-storage velo-venues nautilus-live nautilus-network nautilus-hyperliquid; do
+  check_case "transitive $dep in velo-runner" velo-runner 0 \
+    "$(printf '0 velo-runner v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-runner -> intermediate -> $dep"
+done

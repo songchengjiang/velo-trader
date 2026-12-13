@@ -1,5 +1,5 @@
 [package]
-name = "velo-engine"
+name = "velo-storage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,13 +9,9 @@ ahash.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-nautilus-backtest.workspace = true
 nautilus-common.workspace = true
 nautilus-core.workspace = true
-nautilus-execution = { workspace = true, features = ["simulation"] }
 nautilus-model.workspace = true
-nautilus-risk.workspace = true
-nautilus-trading.workspace = true
 rusqlite = { version = "=0.44.0", features = ["bundled", "backup"] }
 rust_decimal.workspace = true
 serde.workspace = true
@@ -26,7 +22,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 ustr.workspace = true
 velo-command.workspace = true
-velo-replay.workspace = true
+velo-engine-core.workspace = true
 velo-venues.workspace = true
 
 [target.'cfg(windows)'.dependencies]

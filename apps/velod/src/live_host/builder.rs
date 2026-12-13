@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_common::{enums::Environment as NautilusEnvironment, msgbus};
 use nautilus_live::node::{
@@ -48,21 +48,19 @@ impl LiveNodeHost {
         };
 
         let risk_gate = match &intent_db {
-            Some(db) if cfg.defer_risk_limit_commit => {
-                RiskAdmissionGate::with_database_staged_limits(
-                    db.clone(),
-                    cfg.clear_risk_limits,
-                    cfg.max_order_notional,
-                    cfg.max_market_exposure,
-                )?
-            }
+            Some(db) if cfg.defer_risk_limit_commit => RiskAdmissionGate::with_store_staged_limits(
+                Arc::new(db.clone()),
+                cfg.clear_risk_limits,
+                cfg.max_order_notional,
+                cfg.max_market_exposure,
+            )?,
             Some(db) => {
                 if cfg.clear_risk_limits {
                     db.clear_risk_limits()?;
                 } else if cfg.max_order_notional.is_some() || cfg.max_market_exposure.is_some() {
                     db.configure_risk_limits(cfg.max_order_notional, cfg.max_market_exposure)?;
                 }
-                RiskAdmissionGate::with_database(db.clone())?
+                RiskAdmissionGate::with_store(Arc::new(db.clone()))?
             }
             None => RiskAdmissionGate::in_memory(cfg.max_order_notional, cfg.max_market_exposure),
         };
@@ -129,15 +127,22 @@ impl LiveNodeHost {
         };
 
         let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk =
-            VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), intent_db.clone());
+        let manual_desk = VeloManualDesk::new(
+            manual_waiters.clone(),
+            risk_gate.clone(),
+            intent_db
+                .clone()
+                .map(|db| Arc::new(db) as Arc<dyn velo_engine_core::OrderIntentStore>),
+        );
         if let Err(err) = node.add_strategy(manual_desk) {
             node.dispose();
             return Err(err);
         }
 
         if let Some(gate) = &registration.opening_gate {
-            risk_gate.register_opening_gate(gate.clone());
+            risk_gate.register_opening_gate(crate::engine_adapters::VenueOpeningGate::into_arc(
+                gate.clone(),
+            ));
         }
 
         let node_handle = node.handle();
@@ -519,8 +524,8 @@ impl LiveNodeHost {
         };
 
         let risk_gate = match &intent_db {
-            Some(db) if defer_risk_limit_commit => RiskAdmissionGate::with_database_staged_limits(
-                db.clone(),
+            Some(db) if defer_risk_limit_commit => RiskAdmissionGate::with_store_staged_limits(
+                Arc::new(db.clone()),
                 clear_risk_limits,
                 max_order_notional,
                 max_market_exposure,
@@ -531,7 +536,7 @@ impl LiveNodeHost {
                 } else if max_order_notional.is_some() || max_market_exposure.is_some() {
                     db.configure_risk_limits(max_order_notional, max_market_exposure)?;
                 }
-                RiskAdmissionGate::with_database(db.clone())?
+                RiskAdmissionGate::with_store(Arc::new(db.clone()))?
             }
             None => RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure),
         };
@@ -612,8 +617,13 @@ impl LiveNodeHost {
         };
 
         let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk =
-            VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), intent_db.clone());
+        let manual_desk = VeloManualDesk::new(
+            manual_waiters.clone(),
+            risk_gate.clone(),
+            intent_db
+                .clone()
+                .map(|db| Arc::new(db) as Arc<dyn velo_engine_core::OrderIntentStore>),
+        );
         if let Err(err) = node.add_strategy(manual_desk) {
             node.dispose();
             return Err(err);

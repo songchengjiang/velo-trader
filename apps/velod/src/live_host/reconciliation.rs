@@ -508,7 +508,8 @@ impl LiveNodeContext {
         )
         .await
         {
-            self.risk_gate.apply_native_twap_history_statuses(&rows);
+            let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
+            self.risk_gate.apply_native_twap_history_statuses(&statuses);
             self.prune_terminal_strategy_native_twaps(&rows);
             if self.risk_gate.has_position_sync_targets(inst.id()) {
                 self.sync_terminal_twap_positions(inst).await;
@@ -700,15 +701,17 @@ impl LiveNodeContext {
             }
         }
 
+        let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
         if !has_exposure_limit && !restored_required {
             self.risk_gate
-                .complete_account_twap_reconciliation_without_limit(&restored, &rows);
+                .complete_account_twap_reconciliation_without_limit(&restored, &statuses);
             return Ok(());
         }
 
         // Stage active TWAPs & terminal transitions BEFORE capturing position-sync targets so
         // the post-`twapHistory` authoritative position snapshot causally covers them.
-        self.risk_gate.stage_account_twap_history(&restored, &rows);
+        self.risk_gate
+            .stage_account_twap_history(&restored, &statuses);
 
         // 3. Post-`twapHistory` authoritative position snapshot across ALL supported clearinghouses
         //    (default perpetuals + every HIP-3 dex) STRICTLY AFTER `twapHistory`!

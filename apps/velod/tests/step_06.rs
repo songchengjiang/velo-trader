@@ -40,7 +40,7 @@ use velo_command::{
     dsl::compile as parse_command,
     protocol::{Environment, ExchangeResult, NukeReport, NukeScope, NukeTaskState},
 };
-use velo_engine::{PersistedNukeTask, VeloIntentDatabase};
+use velo_storage::{PersistedNukeTask, VeloIntentDatabase};
 use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
 use velod::{
     live_host::{LiveNodeContext, LiveNodeHost, LiveNodeHostConfig},

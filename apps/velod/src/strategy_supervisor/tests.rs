@@ -50,7 +50,7 @@ use velo_command::{
         WireReply, WireRequest, encode_token_hex,
     },
 };
-use velo_engine::strategy_staging::StagedStrategy;
+use velo_engine_core::strategy_staging::StagedStrategy;
 use velod::{
     backtest_host::{MountedBacktestStrategy, MountedHandler},
     bridge::{

@@ -23,7 +23,7 @@ use velo_command::{
     strategy::{STRATEGY_STOP_TIMEOUT, StrategyState, StrategyStatus},
     strategy_workspace::valid_strategy_name,
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_strategy_core::bounded_message,
     strategy_staging::{StagedStrategy, resolve_start_workdir, stage_source},
 };
