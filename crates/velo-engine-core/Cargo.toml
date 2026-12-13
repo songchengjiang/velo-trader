@@ -1,0 +1,27 @@
+[package]
+name = "velo-engine-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+nautilus-backtest.workspace = true
+nautilus-common.workspace = true
+nautilus-core.workspace = true
+nautilus-execution = { workspace = true, features = ["simulation"] }
+nautilus-model.workspace = true
+nautilus-risk.workspace = true
+nautilus-trading.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+smart-orders.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+ustr.workspace = true
+velo-command.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time", "net"] }

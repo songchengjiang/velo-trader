@@ -43,11 +43,11 @@ use velo_command::{
     dsl::compile as parse_command,
     protocol::{ExchangeResult, NukeTaskState, ReplayState},
 };
-use velo_engine::{
-    VeloIntentDatabase,
-    backtest_host::{BacktestHostHandle, BacktestRunConfig, BacktestRunMode},
+use velo_engine_core::{
+    backtest_host::{BacktestRunConfig, BacktestRunMode},
     risk_gate::RiskAdmissionGate,
 };
+use velo_storage::VeloIntentDatabase;
 use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
 use velod::{
     live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost, LiveNodeHostConfig},
@@ -1009,7 +1009,7 @@ fn replay_e2e_chase_swarm_and_local_twap_run_on_deterministic_replay_clock() {
         let registry = VenueRegistry::with_defaults();
         let venue = registry.default_venue();
         let decoder = velo_replay::default_decoder_for_venue(venue).unwrap();
-        let handle = BacktestHostHandle::spawn(
+        let handle = velod::engine_adapters::spawn_backtest_host(
             &registry,
             decoder,
             BacktestRunConfig {
@@ -1600,7 +1600,7 @@ fn live_owner_epoch_bump_on_restore_halts_recovered_smart_orders_fail_closed() {
                 60_000,
             )
             .unwrap();
-            let row = velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap();
+            let row = velo_storage::parent_to_persisted(&parent).unwrap();
             db.upsert_smart_order_parent(&row).unwrap();
             db.backup_to(&backup_path).unwrap();
             parent.parent_id
@@ -1852,7 +1852,7 @@ fn live_recovery_reconciles_open_chase_partial_fill_at_tight_exposure_and_halts_
             assert_eq!(actions.len(), 1);
             assert_eq!(chase.active_child_id.as_deref(), Some(chase_cid_str.as_str()));
             db.upsert_smart_order_parent(
-                &velo_engine::smart_order_planner::parent_to_persisted(&chase).unwrap(),
+                &velo_storage::parent_to_persisted(&chase).unwrap(),
             )
             .unwrap();
 
@@ -1880,7 +1880,7 @@ fn live_recovery_reconciles_open_chase_partial_fill_at_tight_exposure_and_halts_
             )
             .unwrap();
             db.upsert_smart_order_parent(
-                &velo_engine::smart_order_planner::parent_to_persisted(&twap_no_px).unwrap(),
+                &velo_storage::parent_to_persisted(&twap_no_px).unwrap(),
             )
             .unwrap();
         }
@@ -2313,7 +2313,7 @@ fn mock_live_market_buy_smart_order_respects_admitted_budget_price_cap_after_quo
             );
             ctx.cache.borrow_mut().add_quote(initial_quote).unwrap();
 
-            let (_, cap_params, _) = velo_engine::smart_order_planner::build_child_order(
+            let (_, cap_params, _) = velo_engine_core::smart_order_planner::build_child_order(
                 ctx.trader_id,
                 nautilus_model::identifiers::StrategyId::from("VELO-MANUAL-001"),
                 &btc_inst,
@@ -2664,10 +2664,8 @@ fn live_recovery_reconciles_closed_twap_slice_0_and_submits_rescheduled_slice_1(
             let a0 = twap.on_tick(100_000, None);
             assert_eq!(a0.len(), 1);
             let cid0 = twap.active_child_id.clone().unwrap();
-            db.upsert_smart_order_parent(
-                &velo_engine::smart_order_planner::parent_to_persisted(&twap).unwrap(),
-            )
-            .unwrap();
+            db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&twap).unwrap())
+                .unwrap();
             cid0
         };
 
@@ -2904,10 +2902,8 @@ fn mock_live_recovery_redrives_persisted_canceling_and_clears_stale_active_cance
                 parent.status = smart_orders::SmartOrderStatus::Canceling;
                 parent.cancel_target_status = Some(smart_orders::SmartOrderStatus::Canceled);
                 parent.awaiting_cancel_confirm = true;
-                db.upsert_smart_order_parent(
-                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
-                )
-                .unwrap();
+                db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&parent).unwrap())
+                    .unwrap();
             }
 
             let mgr2 = Rc::new(SmartOrderManager::new());
@@ -2959,10 +2955,8 @@ fn mock_live_recovery_redrives_persisted_canceling_and_clears_stale_active_cance
                     serde_json::from_str(&row.state_json).unwrap();
                 assert_eq!(parent.status, smart_orders::SmartOrderStatus::Active);
                 parent.awaiting_cancel_confirm = true;
-                db.upsert_smart_order_parent(
-                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
-                )
-                .unwrap();
+                db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&parent).unwrap())
+                    .unwrap();
             }
 
             let mgr3 = Rc::new(SmartOrderManager::new());
@@ -3480,10 +3474,8 @@ fn mock_live_recovery_cancels_open_child_of_persisted_halted_parent_and_clears_a
                     serde_json::from_str(&row.state_json).unwrap();
                 assert!(parent.active_child_id.is_some());
                 let _ = parent.halt(1_700_000_000_500, "Simulated pre-crash halt");
-                db.upsert_smart_order_parent(
-                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
-                )
-                .unwrap();
+                db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&parent).unwrap())
+                    .unwrap();
             }
 
             // Confirm `load_active_smart_order_parents` picks up the `halted` row with in-flight child!
@@ -3910,10 +3902,8 @@ fn mock_live_recovery_cancels_open_child_on_same_startup_when_halted_by_pause_or
                 assert_eq!(parent.status, smart_orders::SmartOrderStatus::Active);
                 assert!(parent.active_child_id.is_some());
                 parent.owner_epoch = ctx.owner_epoch().saturating_sub(1);
-                db.upsert_smart_order_parent(
-                    &velo_engine::smart_order_planner::parent_to_persisted(&parent).unwrap(),
-                )
-                .unwrap();
+                db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&parent).unwrap())
+                    .unwrap();
             }
 
             let mgr3 = Rc::new(SmartOrderManager::new());
@@ -4409,7 +4399,7 @@ fn live_recovery_halt_arms_retry_on_sqlite_failure_and_blocks_later_restart_resu
             assert!(twap.active_child_id.is_none());
             assert_eq!(twap.remaining_qty, dec("0.0075"));
             db.upsert_smart_order_parent(
-                &velo_engine::smart_order_planner::parent_to_persisted(&twap).unwrap(),
+                &velo_storage::parent_to_persisted(&twap).unwrap(),
             )
             .unwrap();
         }

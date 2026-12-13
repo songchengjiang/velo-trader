@@ -19,7 +19,7 @@ use velo_command::{
     strategy::{HANDOVER_DAEMON_TIMEOUT, StrategyState, StrategyStatus},
     strategy_workspace::valid_strategy_name,
 };
-use velo_engine::strategy_staging::{resolve_start_workdir, stage_source};
+use velo_engine_core::strategy_staging::{resolve_start_workdir, stage_source};
 use velod::paper_sim::parse_candle_bar_type;
 
 use super::{

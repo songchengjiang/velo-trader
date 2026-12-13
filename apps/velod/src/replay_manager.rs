@@ -572,7 +572,7 @@ impl ReplayJobManager {
         };
 
         let handle = Arc::new(
-            BacktestHostHandle::spawn(&self.registry, decoder, run_cfg)
+            velod::engine_adapters::spawn_backtest_host(&self.registry, decoder, run_cfg)
                 .map_err(|e| CommandError::new("replay_start_failed", e.to_string()))?,
         );
         let initial_status = handle.backtest_status();

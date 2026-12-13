@@ -66,9 +66,9 @@ use velo_command::{
 
 use crate::{
     backtest_host::SharedReplaySmartOrders,
-    intent_db::VeloIntentDatabase,
     manual_desk::{ManualActionAck, ManualOrderAck},
     risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    risk_store::OrderIntentStore,
     smart_order_planner::{PlannedSmartOrder, build_child_order},
 };
 
@@ -520,7 +520,7 @@ pub struct VeloStrategyBridge {
     subscriptions: BridgeSubscriptions,
     mode: BridgeMode,
     risk_gate: RiskAdmissionGate,
-    intent_db: Option<VeloIntentDatabase>,
+    intent_store: Option<Arc<dyn OrderIntentStore>>,
     telemetry: BridgeTelemetry,
     instance_filter: Option<InstanceEventFilter>,
     last_fill_stamp: Option<(u64, InstrumentId, Option<StrategyInstanceIdentity>)>,
@@ -550,7 +550,7 @@ impl VeloStrategyBridge {
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
         risk_gate: RiskAdmissionGate,
-        intent_db: Option<VeloIntentDatabase>,
+        intent_store: Option<Arc<dyn OrderIntentStore>>,
         telemetry: BridgeTelemetry,
     ) -> Self {
         let config = StrategyConfig {
@@ -569,7 +569,7 @@ impl VeloStrategyBridge {
                 waiters,
             },
             risk_gate,
-            intent_db,
+            intent_store,
             telemetry,
             instance_filter: None,
             last_fill_stamp: None,
@@ -701,7 +701,7 @@ impl VeloStrategyBridge {
                 activation_gate,
             },
             risk_gate,
-            intent_db: None,
+            intent_store: None,
             telemetry,
             instance_filter: None,
             last_fill_stamp: None,
@@ -905,11 +905,11 @@ impl VeloStrategyBridge {
             self.stamp_submitted_order(cid);
             receivers.push((cid, waiters.register_order(cid)));
         }
-        let _intent_list_guard = self.intent_db.as_ref().and_then(|db| {
+        let _intent_list_guard = self.intent_store.as_ref().and_then(|store| {
             orders
                 .first()
                 .and_then(Order::order_list_id)
-                .map(|list_id| db.stage_order_list(list_id, orders.len()))
+                .map(|list_id| store.stage_order_list(list_id, orders.len()))
         });
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
@@ -1035,8 +1035,8 @@ impl VeloStrategyBridge {
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
         self.risk_gate.release(client_order_id);
-        if let Some(db) = &self.intent_db {
-            let _ = db.remove_order_intent(client_order_id);
+        if let Some(store) = &self.intent_store {
+            let _ = store.remove_order_intent(client_order_id);
         }
     }
 

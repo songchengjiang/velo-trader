@@ -3,6 +3,15 @@
 //! Produces standard `OrderAny` / `Vec<OrderAny>` + `Option<Params>` + `Vec<ProposedRiskOrder>`
 //! without any exchange-specific dependencies.
 
+use crate::{
+    params::{
+        DEFAULT_MARKET_ORDER_SLIPPAGE_BPS, PARAMS_CLOSE_POSITION, PARAMS_GROUPING,
+        PARAMS_ORDER_LIMIT_PRICE_CAP, PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT,
+        PARAMS_TRAILING_RETRACEMENT_PX, derive_market_order_limit_price,
+    },
+    risk_gate::ProposedRiskOrder,
+    smart_order_planner::{PlannedSmartOrder, plan_strategy_smart_order},
+};
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::QuoteTick,
@@ -24,15 +33,6 @@ use velo_command::{
     },
     protocol::CommandError,
     strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
-};
-use velo_venues::{
-    PARAMS_CLOSE_POSITION, PARAMS_GROUPING, PARAMS_ORDER_LIMIT_PRICE_CAP,
-    PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT, PARAMS_TRAILING_RETRACEMENT_PX,
-};
-
-use crate::{
-    risk_gate::ProposedRiskOrder,
-    smart_order_planner::{PlannedSmartOrder, plan_strategy_smart_order},
 };
 
 fn invalid(error: impl std::fmt::Display) -> CommandError {
@@ -2106,9 +2106,8 @@ fn market_budget_notional_and_cap(
     let ref_dec = ref_price.as_decimal();
     let (budget_px, buy_cap) = match side {
         OrderSide::Buy => {
-            let effective_bps =
-                slippage_bps.unwrap_or(velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
-            let ioc_limit = velo_venues::derive_market_order_limit_price(
+            let effective_bps = slippage_bps.unwrap_or(DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
+            let ioc_limit = derive_market_order_limit_price(
                 ref_dec,
                 true,
                 instrument.price_precision(),
@@ -2529,25 +2528,25 @@ mod tests {
 
         let qty = Decimal::from_str_exact("0.1").unwrap();
         let expected_buy_0 = qty
-            * velo_venues::derive_market_order_limit_price(
+            * derive_market_order_limit_price(
                 Decimal::from(50_000),
                 true,
                 inst.price_precision(),
                 0,
             );
         let expected_buy_10000 = qty
-            * velo_venues::derive_market_order_limit_price(
+            * derive_market_order_limit_price(
                 Decimal::from(50_000),
                 true,
                 inst.price_precision(),
                 10_000,
             );
         let expected_buy_default = qty
-            * velo_venues::derive_market_order_limit_price(
+            * derive_market_order_limit_price(
                 Decimal::from(50_000),
                 true,
                 inst.price_precision(),
-                velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
+                DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
             );
         assert_eq!(risk[0].notional, Some(expected_buy_0.normalize()));
         assert_eq!(risk[1].notional, Some(expected_buy_10000.normalize()));
@@ -2675,19 +2674,19 @@ mod tests {
             panic!("expected PlannedSubmission::List");
         };
 
-        let expected_stop_px = velo_venues::derive_market_order_limit_price(
+        let expected_stop_px = derive_market_order_limit_price(
             Decimal::from(52_000),
             true,
             inst.price_precision(),
-            velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
+            DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
         );
-        let expected_take_px = velo_venues::derive_market_order_limit_price(
+        let expected_take_px = derive_market_order_limit_price(
             Decimal::from(48_000),
             true,
             inst.price_precision(),
-            velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
+            DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
         );
-        let expected_mkt_px = velo_venues::derive_market_order_limit_price(
+        let expected_mkt_px = derive_market_order_limit_price(
             Decimal::from(50_000),
             true,
             inst.price_precision(),

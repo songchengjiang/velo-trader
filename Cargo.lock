@@ -7083,13 +7083,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "velo-engine"
+name = "velo-engine-core"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "anyhow",
- "async-trait",
- "bytes",
  "nautilus-backtest",
  "nautilus-common",
  "nautilus-core",
@@ -7097,7 +7094,6 @@ dependencies = [
  "nautilus-model",
  "nautilus-risk",
  "nautilus-trading",
- "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -7107,9 +7103,6 @@ dependencies = [
  "tokio",
  "ustr",
  "velo-command",
- "velo-replay",
- "velo-venues",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7129,6 +7122,7 @@ dependencies = [
 name = "velo-runner"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arrow-array",
  "arrow-schema",
  "clap",
@@ -7143,11 +7137,36 @@ dependencies = [
  "tempfile",
  "tokio",
  "velo-command",
- "velo-engine",
+ "velo-engine-core",
  "velo-replay",
  "velo-ts-runtime",
- "velo-venues",
  "velo-venues-core",
+]
+
+[[package]]
+name = "velo-storage"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "rusqlite",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smart-orders",
+ "tempfile",
+ "tokio",
+ "ustr",
+ "velo-command",
+ "velo-engine-core",
+ "velo-venues",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7240,8 +7259,9 @@ dependencies = [
  "tokio-tungstenite",
  "ustr",
  "velo-command",
- "velo-engine",
+ "velo-engine-core",
  "velo-replay",
+ "velo-storage",
  "velo-venues",
  "velo-venues-core",
 ]

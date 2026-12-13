@@ -27,7 +27,7 @@ use velo_command::{
     },
     strategy_wire::{WireRequest, build_bar_type_table},
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_strategy_core::{bounded_message, publish_strategy_status},
     strategy_staging::StagedStrategy,
 };
@@ -204,7 +204,7 @@ pub(super) async fn supervise_async(
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate(),
-                        ctx.intent_db(),
+                        velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                         telemetry.clone(),
                     )
                     .with_instance_filter(InstanceEventFilter {

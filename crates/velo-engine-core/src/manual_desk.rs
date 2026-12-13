@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     rc::Rc,
+    sync::Arc,
 };
 
 use nautilus_common::actor::{DataActor, DataActorNative};
@@ -30,7 +31,7 @@ use nautilus_trading::{
 };
 use tokio::sync::oneshot;
 
-use crate::{intent_db::VeloIntentDatabase, risk_gate::RiskAdmissionGate};
+use crate::{risk_gate::RiskAdmissionGate, risk_store::OrderIntentStore};
 
 /// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
 pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";
@@ -160,7 +161,7 @@ pub struct VeloManualDesk {
     core: StrategyCore,
     waiters: ManualDeskWaiters,
     risk_gate: RiskAdmissionGate,
-    intent_db: Option<VeloIntentDatabase>,
+    intent_store: Option<Arc<dyn OrderIntentStore>>,
     paper_quote_instruments: HashSet<InstrumentId>,
     algo_quote_instruments: HashSet<InstrumentId>,
 }
@@ -180,7 +181,7 @@ impl VeloManualDesk {
     pub fn new(
         waiters: ManualDeskWaiters,
         risk_gate: RiskAdmissionGate,
-        intent_db: Option<VeloIntentDatabase>,
+        intent_store: Option<Arc<dyn OrderIntentStore>>,
     ) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(StrategyId::from(MANUAL_DESK_STRATEGY_ID)),
@@ -191,7 +192,7 @@ impl VeloManualDesk {
             core: StrategyCore::new(config),
             waiters,
             risk_gate,
-            intent_db,
+            intent_store,
             paper_quote_instruments: HashSet::new(),
             algo_quote_instruments: HashSet::new(),
         }
@@ -270,11 +271,11 @@ impl VeloManualDesk {
         for &cid in &cids {
             receivers.push((cid, self.waiters.register_order(cid)));
         }
-        let _intent_list_guard = self.intent_db.as_ref().and_then(|db| {
+        let _intent_list_guard = self.intent_store.as_ref().and_then(|store| {
             orders
                 .first()
                 .and_then(Order::order_list_id)
-                .map(|list_id| db.stage_order_list(list_id, orders.len()))
+                .map(|list_id| store.stage_order_list(list_id, orders.len()))
         });
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
@@ -382,8 +383,8 @@ impl VeloManualDesk {
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
         self.risk_gate.release(client_order_id);
-        if let Some(db) = &self.intent_db {
-            let _ = db.remove_order_intent(client_order_id);
+        if let Some(store) = &self.intent_store {
+            let _ = store.remove_order_intent(client_order_id);
         }
     }
 }

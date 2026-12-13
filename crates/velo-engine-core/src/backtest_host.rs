@@ -14,7 +14,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -34,8 +34,8 @@ use nautilus_common::{
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::Account,
-    data::QuoteTick,
-    enums::{BookType, OrderSide, OrderStatus, PositionSide},
+    data::{Data, QuoteTick},
+    enums::{AccountType, BookType, OmsType, OrderSide, OrderStatus, PositionSide},
     events::{AccountState, OrderEventAny, PositionEvent},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
@@ -55,13 +55,97 @@ use velo_command::{
         CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus, SmartOrderSummary,
     },
 };
-use velo_replay::{
-    DEFAULT_CHUNK_FRAMES, HistoricalDataDecoder, ReplayReader, StreamingDataBatcher,
-    frame_to_nautilus_data,
-};
-use velo_venues::{
-    SimulatedVenueConfig as VeloSimulatedVenueConfig, SimulatedVenueOptions, VenueRegistry,
-};
+
+/// Default simulated Hyperliquid maker fee (1.5 bps = `0.00015`).
+pub const DEFAULT_HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5);
+
+/// Default simulated Hyperliquid taker fee (5.0 bps = `0.00050`).
+pub const DEFAULT_HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4);
+
+/// Venue-agnostic simulated exchange specification for `BacktestEngine` runs.
+#[derive(Clone, Debug)]
+pub struct SimulatedVenueSpec {
+    pub venue: Venue,
+    pub oms_type: OmsType,
+    pub account_type: AccountType,
+    pub book_type: BookType,
+    pub starting_balances: Vec<Money>,
+    pub base_currency: Option<Currency>,
+    pub default_leverage: Decimal,
+    pub maker_fee: Decimal,
+    pub taker_fee: Decimal,
+}
+
+impl SimulatedVenueSpec {
+    /// Builds the default Hyperliquid-compatible simulated venue specification for offline
+    /// backtests (`Netting` / `Margin` / `L2_MBP` / `USDC` / 1.5 bps maker / 5.0 bps taker).
+    #[must_use]
+    pub fn hyperliquid_default(initial_balance: Money) -> Self {
+        Self {
+            venue: Venue::new("HYPERLIQUID"),
+            oms_type: OmsType::Netting,
+            account_type: AccountType::Margin,
+            book_type: BookType::L2_MBP,
+            starting_balances: vec![initial_balance],
+            base_currency: Some(Currency::USDC()),
+            default_leverage: Decimal::ONE,
+            maker_fee: DEFAULT_HYPERLIQUID_MAKER_FEE,
+            taker_fee: DEFAULT_HYPERLIQUID_TAKER_FEE,
+        }
+    }
+}
+
+/// Chunked batch of historical Nautilus market-data items yielded by [`BacktestDataStream`].
+#[derive(Clone, Debug)]
+pub struct BacktestDataBatch {
+    pub data: Vec<Data>,
+    pub first_time_ms: u64,
+    pub last_time_ms: u64,
+    pub frames: u64,
+}
+
+/// Single decoded historical frame yielded for wall-clock paced replay execution.
+#[derive(Clone, Debug)]
+pub struct BacktestDecodedFrame {
+    pub time_ms: u64,
+    pub data: Vec<Data>,
+}
+
+/// Streaming historical market-data reader consumed on `BacktestEngine`'s dedicated OS thread.
+pub trait BacktestDataStream {
+    /// Reads the next chunked batch for full-speed batch backtesting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decoding historical data fails.
+    fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>>;
+
+    /// Reads the next single decoded frame for paced interactive replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decoding historical data fails.
+    fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>>;
+}
+
+/// Factory opening a [`BacktestDataStream`] on `BacktestEngine`'s dedicated OS thread.
+pub trait BacktestDataSource: Send + 'static {
+    /// Returns the Nautilus instrument definition associated with this historical dataset.
+    fn instrument(&self) -> &InstrumentAny;
+
+    /// Opens a streaming reader over `parquet_path` in `[from_ms, to_ms)` with `chunk_frames`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the historical file cannot be opened or validated.
+    fn open_stream(
+        self: Box<Self>,
+        parquet_path: &Path,
+        from_ms: u64,
+        to_ms: u64,
+        chunk_frames: usize,
+    ) -> anyhow::Result<Box<dyn BacktestDataStream>>;
+}
 
 use crate::{
     bridge::{
@@ -439,31 +523,32 @@ impl Drop for BacktestHostHandle {
 }
 
 impl BacktestHostHandle {
-    /// Spawns a new `BacktestEngine` job on a dedicated OS thread with the given decoder.
-    pub fn spawn<D: HistoricalDataDecoder + 'static>(
-        registry: &VenueRegistry,
-        decoder: D,
+    /// Spawns a new `BacktestEngine` job on a dedicated OS thread with the given venue spec and
+    /// historical data source.
+    pub fn spawn<S: BacktestDataSource>(
+        venue_cfg: SimulatedVenueSpec,
+        source: S,
         cfg: BacktestRunConfig,
     ) -> anyhow::Result<Self> {
-        Self::spawn_with_stop_flag(registry, decoder, cfg, Arc::new(AtomicBool::new(false)))
+        Self::spawn_with_stop_flag(venue_cfg, source, cfg, Arc::new(AtomicBool::new(false)))
     }
 
     /// Spawns a new `BacktestEngine` job sharing a caller-supplied external cancellation flag
     /// (observed by both the engine loop and in-process V8 strategy watchdogs).
-    pub fn spawn_with_stop_flag<D: HistoricalDataDecoder + 'static>(
-        registry: &VenueRegistry,
-        decoder: D,
+    pub fn spawn_with_stop_flag<S: BacktestDataSource>(
+        venue_cfg: SimulatedVenueSpec,
+        source: S,
         cfg: BacktestRunConfig,
         stop_flag: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
-        Self::spawn_with_options(registry, decoder, cfg, stop_flag, None)
+        Self::spawn_with_options(venue_cfg, source, cfg, stop_flag, None)
     }
 
     /// Spawns a new `BacktestEngine` job sharing an external cancellation flag and optional
     /// periodic return bucket size in milliseconds for O(1)-memory Sharpe statistics.
-    pub fn spawn_with_options<D: HistoricalDataDecoder + 'static>(
-        registry: &VenueRegistry,
-        decoder: D,
+    pub fn spawn_with_options<S: BacktestDataSource>(
+        venue_cfg: SimulatedVenueSpec,
+        source: S,
         cfg: BacktestRunConfig,
         stop_flag: Arc<AtomicBool>,
         return_bucket_ms: Option<u64>,
@@ -473,14 +558,6 @@ impl BacktestHostHandle {
         {
             anyhow::bail!("return_bucket_ms must be greater than zero");
         }
-        let venue_cfg =
-            registry
-                .get(&cfg.venue)?
-                .build_simulated_venue(&SimulatedVenueOptions {
-                    starting_balances: vec![cfg.initial_balance],
-                    default_leverage: Decimal::ONE,
-                    book_type: BookType::L2_MBP,
-                })?;
 
         let initial_status = BacktestRunStatus {
             state: ReplayState::Running,
@@ -494,7 +571,7 @@ impl BacktestHostHandle {
         };
         let (status_tx, status_rx) = watch::channel(initial_status);
         let snapshot = Arc::new(Mutex::new(BacktestSnapshot {
-            instrument: Some(decoder.instrument().clone()),
+            instrument: Some(source.instrument().clone()),
             summary: BacktestSummary {
                 initial_balance: Some(cfg.initial_balance),
                 ..BacktestSummary::default()
@@ -506,13 +583,14 @@ impl BacktestHostHandle {
         let snap_clone = Arc::clone(&snapshot);
         let stop_clone = Arc::clone(&stop_flag);
         let job_id = cfg.job_id;
+        let boxed_source: Box<dyn BacktestDataSource> = Box::new(source);
 
         let join = std::thread::Builder::new()
             .name(format!("velo-backtest-{job_id}"))
             .spawn(move || {
                 let run_res = run_engine_thread(
                     venue_cfg,
-                    decoder,
+                    boxed_source,
                     cfg,
                     &status_tx,
                     &snap_clone,
@@ -739,9 +817,9 @@ impl BacktestHostHandle {
 }
 
 #[expect(clippy::too_many_arguments)]
-fn run_engine_thread<D: HistoricalDataDecoder>(
-    sim_cfg: VeloSimulatedVenueConfig,
-    decoder: D,
+fn run_engine_thread(
+    sim_cfg: SimulatedVenueSpec,
+    source: Box<dyn BacktestDataSource>,
     cfg: BacktestRunConfig,
     status_tx: &watch::Sender<BacktestRunStatus>,
     snapshot: &Arc<Mutex<BacktestSnapshot>>,
@@ -773,7 +851,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         .build();
     engine.add_venue(nautilus_venue_cfg?)?;
 
-    let instrument = decoder.instrument().clone();
+    let instrument = source.instrument().clone();
     engine.add_instrument(&instrument)?;
 
     // Pre-mount permanent VeloManualDesk so interactive manual orders work inside replay.
@@ -870,25 +948,25 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
         }
     }
 
-    let reader = match ReplayReader::open(&cfg.parquet_path, cfg.from_ms, cfg.to_ms) {
-        Ok(reader) => reader,
-        Err(err) => {
-            for strategy_id in &mounted_strategy_ids {
-                if let Some(mut bridge) =
-                    try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
-                {
-                    bridge.finish_unstarted_backtest();
-                }
-            }
-            engine.dispose();
-            return Err(err.into());
-        }
-    };
     let chunk_size = match &cfg.mode {
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
         BacktestRunMode::Replay { .. } => 1,
     };
-    let mut batcher = StreamingDataBatcher::new(reader, decoder, chunk_size);
+    let mut batcher =
+        match source.open_stream(&cfg.parquet_path, cfg.from_ms, cfg.to_ms, chunk_size) {
+            Ok(stream) => stream,
+            Err(err) => {
+                for strategy_id in &mounted_strategy_ids {
+                    if let Some(mut bridge) =
+                        try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                    {
+                        bridge.finish_unstarted_backtest();
+                    }
+                }
+                engine.dispose();
+                return Err(err);
+            }
+        };
 
     let mut total_frames = 0u64;
     let mut first_time_ms: Option<u64> = None;
@@ -922,7 +1000,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 Ok(Some(batch)) => batch,
                 Ok(None) => break,
                 Err(err) => {
-                    run_error = Some(err.into());
+                    run_error = Some(err);
                     break;
                 }
             };
@@ -1013,7 +1091,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
             let mut pending_frame = match batcher.next_decoded_frame() {
                 Ok(frame) => frame,
                 Err(err) => {
-                    run_error = Some(err.into());
+                    run_error = Some(err);
                     None
                 }
             };
@@ -1469,7 +1547,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 }
 
                 let frame_time_ms = frame.time_ms;
-                let data = frame_to_nautilus_data(frame);
+                let data = frame.data;
                 if let Err(err) = engine.add_data(data, None, false, true) {
                     run_error = Some(err);
                     break;
@@ -1518,7 +1596,7 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                 pending_frame = match batcher.next_decoded_frame() {
                     Ok(next) => next,
                     Err(err) => {
-                        run_error = Some(err.into());
+                        run_error = Some(err);
                         break;
                     }
                 };
@@ -3643,8 +3721,8 @@ fn execute_backtest_manual_command(
     Ok(result)
 }
 
-/// Default streaming chunk size exported for `backtest` jobs.
-pub const BACKTEST_CHUNK_FRAMES: usize = DEFAULT_CHUNK_FRAMES;
+/// Default streaming chunk size exported for `backtest` jobs (matches `velo_replay::DEFAULT_CHUNK_FRAMES`).
+pub const BACKTEST_CHUNK_FRAMES: usize = 4_096;
 
 #[cfg(test)]
 mod return_stats_tests {

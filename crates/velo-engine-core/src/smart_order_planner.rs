@@ -1,8 +1,15 @@
 //! Shared smart-order DSL planning, child-order construction, and persistence/protocol mapping.
 //!
 //! Used identically by both `apps/velod/src/smart_order_manager.rs` (Live/Paper) and
-//! `crates/velo-engine/src/backtest_host.rs` (deterministic Replay).
+//! `crates/velo-engine-core/src/backtest_host.rs` (deterministic Replay).
 
+use crate::{
+    order_planner::{PlanContext, parse_strategy_amount, parse_strategy_price},
+    params::{
+        DEFAULT_MARKET_ORDER_SLIPPAGE_BPS, PARAMS_ORDER_LIMIT_PRICE_CAP,
+        derive_market_order_limit_price,
+    },
+};
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::QuoteTick,
@@ -23,12 +30,6 @@ use velo_command::{
     dsl::{Action, CompiledCommand, Expr, Expression, UnaryOp, Unit},
     protocol::{CommandError, SmartOrderSummary},
     strategy::StrategyTrade,
-};
-use velo_venues::PARAMS_ORDER_LIMIT_PRICE_CAP;
-
-use crate::{
-    intent_db::PersistedSmartOrderParent,
-    order_planner::{PlanContext, parse_strategy_amount, parse_strategy_price},
 };
 
 /// Default local TWAP duration in seconds when omitted in `twap <side> <amount> into <slices>`.
@@ -79,38 +80,6 @@ pub fn parent_to_summary(parent: &SmartOrderParent) -> SmartOrderSummary {
         updated_at_ms: parent.updated_at_ms,
         last_error: parent.last_error.clone(),
     }
-}
-
-/// Maps a [`SmartOrderParent`] to its SQLite [`PersistedSmartOrderParent`] row.
-///
-/// # Errors
-///
-/// Returns an error if serializing `parent` into JSON fails.
-pub fn parent_to_persisted(
-    parent: &SmartOrderParent,
-) -> Result<PersistedSmartOrderParent, CommandError> {
-    let state_json = serde_json::to_string(parent)
-        .map_err(|e| CommandError::new("algo_persist_failed", e.to_string()))?;
-    Ok(PersistedSmartOrderParent {
-        parent_id: parent.parent_id.clone(),
-        account_id: parent.account_id.clone(),
-        instrument_id: parent.instrument_id.clone(),
-        kind: parent.kind.as_str().to_owned(),
-        side: parent.side.to_string(),
-        reduce_only: parent.reduce_only,
-        status: parent.status.as_str().to_owned(),
-        total_qty: parent.total_qty.to_string(),
-        filled_qty: parent.filled_qty.to_string(),
-        remaining_qty: parent.remaining_qty.to_string(),
-        price_bound: parent.price_bound.map(|p| p.to_string()),
-        deadline_ms: parent.deadline_ms,
-        owner_epoch: parent.owner_epoch,
-        run_epoch: parent.run_epoch,
-        seed: parent.seed,
-        state_json,
-        created_at_ms: parent.created_at_ms,
-        updated_at_ms: parent.updated_at_ms,
-    })
 }
 
 /// Validated, quantized local smart-order parent plan derived directly from a typed
@@ -762,11 +731,11 @@ fn budget_price_for_market_or_limit(
     }
     let ref_dec = ref_px.as_decimal();
     match side {
-        OrderSide::Buy => velo_venues::derive_market_order_limit_price(
+        OrderSide::Buy => derive_market_order_limit_price(
             ref_dec,
             true,
             instrument.price_precision(),
-            velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
+            DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
         )
         .max(ref_dec),
         OrderSide::Sell => ref_dec,

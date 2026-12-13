@@ -210,7 +210,7 @@ impl LiveNodeContext {
                 Box::new(velo_command::strategy::SmartOrderEvent {
                     strategy_id: sid,
                     instrument_id,
-                    parent: velo_engine::smart_order_planner::parent_to_summary(parent),
+                    parent: velo_engine_core::smart_order_planner::parent_to_summary(parent),
                 }),
             );
             let _ = tx.send(event);

@@ -13,6 +13,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -27,9 +28,26 @@ use nautilus_model::{
 use nautilus_risk::engine::RiskEngine;
 use rust_decimal::Decimal;
 use velo_command::protocol::{CommandError, RiskStatus};
-use velo_venues::OrderGate;
 
-use crate::intent_db::{AccountRiskSettings, VeloIntentDatabase};
+use crate::risk_store::{AccountRiskSettings, RiskStateStore};
+
+/// Minimal opening-order venue gate hook controlled by [`RiskAdmissionGate`] on halt/resume and
+/// reconciliation transitions.
+pub trait OpeningGate: fmt::Debug + Send + Sync {
+    /// Closes the gate, blocking new opening orders immediately.
+    fn close(&self);
+
+    /// Opens the gate on its current generation.
+    fn open(&self);
+}
+
+/// Venue-agnostic TWAP history status row consumed by [`RiskAdmissionGate`] reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeTwapHistoryStatus {
+    pub twap_id: Option<u64>,
+    pub executed_qty: Decimal,
+    pub is_terminal: bool,
+}
 
 /// Proposed order checked against Velo risk limits prior to submission.
 #[derive(Clone, Debug)]
@@ -43,9 +61,9 @@ pub struct ProposedRiskOrder {
 /// Shared risk gate usable across `LiveNodeHost`, `BacktestHost`, and `paper`.
 #[derive(Clone, Debug)]
 pub struct RiskAdmissionGate {
-    db: Option<VeloIntentDatabase>,
+    store: Option<Arc<dyn RiskStateStore>>,
     state: Arc<Mutex<RiskGateState>>,
-    opening_gates: Arc<Mutex<Vec<OrderGate>>>,
+    opening_gates: Arc<Mutex<Vec<Arc<dyn OpeningGate>>>>,
 }
 
 /// Lifecycle of a confirmed opening native TWAP in [`RiskAdmissionGate`].
@@ -296,20 +314,20 @@ pub fn parse_order_rate_limit(input: &str) -> Result<(usize, Duration), String> 
 }
 
 impl RiskAdmissionGate {
-    fn from_database(
-        db: VeloIntentDatabase,
+    fn from_store(
+        store: Arc<dyn RiskStateStore>,
         staged_override: Option<(bool, Option<Decimal>, Option<Decimal>)>,
     ) -> anyhow::Result<Self> {
-        let mut settings = db.load_risk_settings()?;
-        let owner_epoch = db.owner_epoch();
-        let restored_reconcile_required = db.restored_requires_reconcile();
+        let mut settings = store.load_risk_settings()?;
+        let owner_epoch = store.owner_epoch();
+        let restored_reconcile_required = store.restored_requires_reconcile();
         let mut nuke_in_progress = false;
-        if let Some(task) = db.load_latest_nuke_task()? {
-            if task.state.is_in_progress() {
+        if let Some(status) = store.load_latest_nuke_startup_status()? {
+            if status.in_progress {
                 nuke_in_progress = true;
             }
-            if task.requires_startup_latch() && !settings.paused {
-                settings = db.set_risk_paused(true)?;
+            if status.requires_startup_latch && !settings.paused {
+                settings = store.set_risk_paused(true)?;
             }
         }
         let pending_risk_limit_commit = match staged_override {
@@ -335,7 +353,7 @@ impl RiskAdmissionGate {
             _ => None,
         };
         Ok(Self {
-            db: Some(db),
+            store: Some(store),
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
                 pending_risk_limit_commit,
@@ -348,43 +366,43 @@ impl RiskAdmissionGate {
         })
     }
 
-    /// Creates a DB-backed risk gate (for `mainnet` / `testnet`), loading persisted settings,
+    /// Creates a store-backed risk gate (for `mainnet` / `testnet`), loading persisted settings,
     /// `owner_epoch`, emergency nuke startup latches, and `restored_requires_reconcile`.
     ///
     /// # Errors
     ///
     /// Returns an error if loading persisted risk settings or emergency nuke state fails.
-    pub fn with_database(db: VeloIntentDatabase) -> anyhow::Result<Self> {
-        Self::from_database(db, None)
+    pub fn with_store(store: Arc<dyn RiskStateStore>) -> anyhow::Result<Self> {
+        Self::from_store(store, None)
     }
 
-    /// Creates a DB-backed risk gate with in-memory staged risk-limit overrides WITHOUT mutating
-    /// SQLite risk limits yet. Performs the exact same fatal emergency nuke state validation and
-    /// startup latch initialization as [`Self::with_database`]. Call
+    /// Creates a store-backed risk gate with in-memory staged risk-limit overrides WITHOUT mutating
+    /// persistent risk limits yet. Performs the exact same fatal emergency nuke state validation
+    /// and startup latch initialization as [`Self::with_store`]. Call
     /// [`Self::commit_staged_risk_limits`] ONLY after live host startup, auth, and readiness
-    /// succeed so failed activations leave pre-existing SQLite caps untouched.
+    /// succeed so failed activations leave pre-existing persisted caps untouched.
     ///
     /// # Errors
     ///
     /// Returns an error if loading existing persisted risk settings or emergency nuke state fails.
-    pub fn with_database_staged_limits(
-        db: VeloIntentDatabase,
+    pub fn with_store_staged_limits(
+        store: Arc<dyn RiskStateStore>,
         clear_risk_limits: bool,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<Self> {
-        Self::from_database(
-            db,
+        Self::from_store(
+            store,
             Some((clear_risk_limits, max_order_notional, max_market_exposure)),
         )
     }
 
-    /// Persists any staged risk-limit overrides to SQLite once live activation succeeds.
+    /// Persists any staged risk-limit overrides to the backing store once live activation succeeds.
     /// No-op when no staged mutation is pending or when the risk gate is in-memory.
     ///
     /// # Errors
     ///
-    /// Returns an error if persisting the staged mutation to SQLite fails.
+    /// Returns an error if persisting the staged mutation fails.
     pub fn commit_staged_risk_limits(&self) -> anyhow::Result<()> {
         let pending = {
             self.state
@@ -395,16 +413,16 @@ impl RiskAdmissionGate {
         let Some(mutation) = pending else {
             return Ok(());
         };
-        if let Some(db) = &self.db {
+        if let Some(store) = &self.store {
             match mutation {
                 StagedRiskLimitMutation::Clear => {
-                    db.clear_risk_limits()?;
+                    store.clear_risk_limits()?;
                 }
                 StagedRiskLimitMutation::Configure {
                     max_order_notional,
                     max_market_exposure,
                 } => {
-                    db.configure_risk_limits(max_order_notional, max_market_exposure)?;
+                    store.configure_risk_limits(max_order_notional, max_market_exposure)?;
                 }
             }
         }
@@ -422,7 +440,7 @@ impl RiskAdmissionGate {
         max_market_exposure: Option<Decimal>,
     ) -> Self {
         Self {
-            db: None,
+            store: None,
             state: Arc::new(Mutex::new(RiskGateState {
                 settings: AccountRiskSettings {
                     paused: false,
@@ -478,7 +496,7 @@ impl RiskAdmissionGate {
             if opening_blocked {
                 gate.close();
             } else {
-                gate.open(gate.state().generation);
+                gate.open();
             }
         }
     }
@@ -531,8 +549,9 @@ impl RiskAdmissionGate {
     ///
     /// Returns [`CommandError`] if persisting the cleared flag to SQLite fails.
     pub fn complete_restored_reconcile(&self) -> Result<(), CommandError> {
-        if let Some(db) = &self.db {
-            db.clear_restored_reconcile_flag()
+        if let Some(store) = &self.store {
+            store
+                .clear_restored_reconcile_flag()
                 .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
         }
         let opening_blocked = {
@@ -562,7 +581,7 @@ impl RiskAdmissionGate {
     }
 
     /// Registers a venue `opening_gate` that will mirror `halt` / `resume` and reconcile gating.
-    pub fn register_opening_gate(&self, gate: OrderGate) {
+    pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
         let blocked = {
             let guard = self.state.lock().expect("risk gate state poisoned");
             Self::opening_blocked_locked(&guard)
@@ -570,7 +589,7 @@ impl RiskAdmissionGate {
         if blocked {
             gate.close();
         } else {
-            gate.open(gate.state().generation);
+            gate.open();
         }
         self.opening_gates
             .lock()
@@ -654,8 +673,9 @@ impl RiskAdmissionGate {
             }
         }
 
-        if let Some(db) = &self.db {
-            db.set_risk_paused(paused)
+        if let Some(store) = &self.store {
+            store
+                .set_risk_paused(paused)
                 .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
         }
 
@@ -1293,7 +1313,7 @@ impl RiskAdmissionGate {
     pub fn stage_account_twap_history(
         &self,
         restored: &[RestoredNativeTwap],
-        all_entries: &[velo_venues::VenueTwapHistoryEntry],
+        all_entries: &[NativeTwapHistoryStatus],
     ) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         for twap in restored {
@@ -1322,7 +1342,7 @@ impl RiskAdmissionGate {
     pub fn complete_account_twap_reconciliation_without_limit(
         &self,
         restored: &[RestoredNativeTwap],
-        all_entries: &[velo_venues::VenueTwapHistoryEntry],
+        all_entries: &[NativeTwapHistoryStatus],
     ) {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
@@ -1598,10 +1618,7 @@ impl RiskAdmissionGate {
     ///   `executed_qty > 0`, transitions it to `TerminalAwaitingPositionSync` (bumping
     ///   `state_version`) until a subsequent post-terminal authoritative venue position snapshot
     ///   proves local `Cache` is synced.
-    pub fn apply_native_twap_history_statuses(
-        &self,
-        entries: &[velo_venues::VenueTwapHistoryEntry],
-    ) {
+    pub fn apply_native_twap_history_statuses(&self, entries: &[NativeTwapHistoryStatus]) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         apply_terminal_history_locked(&mut guard, entries);
     }
@@ -1835,23 +1852,14 @@ fn release_captured_targets_locked(
     }
 }
 
-fn apply_terminal_history_locked(
-    guard: &mut RiskGateState,
-    entries: &[velo_venues::VenueTwapHistoryEntry],
-) {
+fn apply_terminal_history_locked(guard: &mut RiskGateState, entries: &[NativeTwapHistoryStatus]) {
     let mut terminal_exec_qty: HashMap<u64, Decimal> = HashMap::new();
     for row in entries {
         let Some(twap_id) = row.twap_id else {
             continue;
         };
-        if matches!(
-            row.status,
-            velo_venues::VenueTwapStatus::Finished
-                | velo_venues::VenueTwapStatus::Terminated
-                | velo_venues::VenueTwapStatus::Stopped
-                | velo_venues::VenueTwapStatus::Error
-        ) {
-            let exec_qty = row.executed_qty.as_decimal();
+        if row.is_terminal {
+            let exec_qty = row.executed_qty;
             let entry = terminal_exec_qty.entry(twap_id).or_insert(Decimal::ZERO);
             if exec_qty > *entry {
                 *entry = exec_qty;
@@ -2266,7 +2274,6 @@ mod tests {
             position::Position,
             types::{Currency, Money, Price, Quantity},
         };
-        use velo_venues::{VenueTwapHistoryEntry, VenueTwapStatus};
 
         let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let inst = InstrumentAny::CryptoPerpetual(
@@ -2348,19 +2355,10 @@ mod tests {
                 UnixNanos::from(20u64),
             ))
             .unwrap();
-        gate.apply_native_twap_history_statuses(&[VenueTwapHistoryEntry {
+        gate.apply_native_twap_history_statuses(&[NativeTwapHistoryStatus {
             twap_id: Some(90001),
-            instrument_id: inst_id,
-            side: OrderSide::Buy,
-            quantity: Quantity::from("0.4000"),
-            executed_qty: Quantity::from("0.1000"),
-            executed_notional: Decimal::from(8_000),
-            minutes: 5,
-            reduce_only: false,
-            randomize: false,
-            status: VenueTwapStatus::Activated,
-            ts_created: UnixNanos::from(10u64),
-            ts_event: UnixNanos::from(20u64),
+            executed_qty: Decimal::from_str_exact("0.1").unwrap(),
+            is_terminal: false,
         }]);
 
         let err_ahead = gate
@@ -2382,19 +2380,10 @@ mod tests {
         // 2. When `twapHistory` reports `Finished` with `executed_qty = 0.2`, TWAP transitions to
         //    `TerminalAwaitingPositionSync`: while local Cache (0.0) lags behind authoritative
         //    venue position (0.2), the 0.2 × $80,000 = $16,000 exposure MUST remain reserved!
-        gate.apply_native_twap_history_statuses(&[VenueTwapHistoryEntry {
+        gate.apply_native_twap_history_statuses(&[NativeTwapHistoryStatus {
             twap_id: Some(90001),
-            instrument_id: inst_id,
-            side: OrderSide::Buy,
-            quantity: Quantity::from("0.4000"),
-            executed_qty: Quantity::from("0.2000"),
-            executed_notional: Decimal::from(16_000),
-            minutes: 5,
-            reduce_only: false,
-            randomize: false,
-            status: VenueTwapStatus::Finished,
-            ts_created: UnixNanos::from(10u64),
-            ts_event: UnixNanos::from(30u64),
+            executed_qty: Decimal::from_str_exact("0.2").unwrap(),
+            is_terminal: true,
         }]);
         assert!(gate.has_position_sync_targets(inst_id));
         let captured = gate.capture_position_sync_targets(inst_id);
@@ -2497,175 +2486,6 @@ mod tests {
         )
         .expect("once Cache reflects terminal TWAP fills, reservation must release cleanly");
         assert!(!gate.has_active_native_twaps(inst_id));
-    }
-
-    #[test]
-    fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_latch() {
-        use crate::intent_db::PersistedNukeTask;
-        use nautilus_model::identifiers::AccountId;
-        use velo_command::protocol::{NukeReport, NukeScope, NukeTaskState};
-
-        let dir = tempfile::tempdir().unwrap();
-        let account_id = AccountId::from("HYPERLIQUID-001");
-        let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-        let cache = Cache::default();
-
-        // 1. Structurally valid SQLite DB with paused=false and an invalid `nuke_tasks.state`
-        //    MUST fail closed in BOTH `with_database` and `with_database_staged_limits`.
-        let corrupt_path = dir.path().join("corrupt-nuke-state.sqlite3");
-        {
-            let db = VeloIntentDatabase::open(&corrupt_path, account_id).unwrap();
-            db.set_risk_paused(false).unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(&corrupt_path).unwrap();
-            conn.execute(
-                "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json) \
-                 VALUES ('nuke-corrupt-1', 'HYPERLIQUID-001', 'corrupt_state', 0, 1000, 2000, NULL)",
-                [],
-            )
-            .unwrap();
-        }
-        {
-            let db = VeloIntentDatabase::open(&corrupt_path, account_id).unwrap();
-            assert!(
-                RiskAdmissionGate::with_database_staged_limits(db.clone(), false, None, None)
-                    .is_err(),
-                "with_database_staged_limits must fail closed on unreadable nuke_tasks.state"
-            );
-            assert!(
-                RiskAdmissionGate::with_database(db).is_err(),
-                "with_database must fail closed on unreadable nuke_tasks.state"
-            );
-        }
-
-        // 2. Valid `HaltedForManualReview` latch with `paused = false` and `clear_risk_limits = true`:
-        //    must initialize `paused = true`, block opening orders, allow reduce-only, NOT clear
-        //    SQLite risk limits before `commit_staged_risk_limits()`, and keep `paused = true`
-        //    even after `commit_staged_risk_limits()` clears the operator caps.
-        let halted_path = dir.path().join("halted-latch.sqlite3");
-        {
-            let db = VeloIntentDatabase::open(&halted_path, account_id).unwrap();
-            db.configure_risk_limits(Some(Decimal::from(5_000)), Some(Decimal::from(20_000)))
-                .unwrap();
-            db.set_risk_paused(false).unwrap();
-            let report = NukeReport {
-                task_id: "nuke-halted-1".into(),
-                account_id: account_id.to_string(),
-                state: NukeTaskState::HaltedForManualReview,
-                force_close_all: false,
-                latched: true,
-                owner_epoch: db.owner_epoch(),
-                created_at_ms: 1_700_000_000_000,
-                updated_at_ms: 1_700_000_000_100,
-                verified_at_ms: None,
-                scope: NukeScope::All,
-                instrument_scope: None,
-                attributed_instruments: vec![],
-                attributed_positions: std::collections::BTreeMap::new(),
-                frozen_participants: vec![],
-                canceled_orders: vec![],
-                reconciled_fills: vec![],
-                close_attempts: vec![],
-                external_orders_untouched: vec![],
-                residual_positions: vec![],
-                pending_intents: vec![],
-                failure_reasons: vec!["Manual review required".into()],
-            };
-            db.upsert_nuke_task(&PersistedNukeTask {
-                task_id: report.task_id.clone(),
-                account_id: account_id.to_string(),
-                state: NukeTaskState::HaltedForManualReview,
-                force_close_all: false,
-                created_at_ms: report.created_at_ms,
-                updated_at_ms: report.updated_at_ms,
-                report_json: Some(serde_json::to_string(&report).unwrap()),
-            })
-            .unwrap();
-        }
-        {
-            let db = VeloIntentDatabase::open(&halted_path, account_id).unwrap();
-            let gate = RiskAdmissionGate::with_database_staged_limits(db.clone(), true, None, None)
-                .unwrap();
-            assert!(gate.status().paused, "startup latch must pause account");
-            assert!(!gate.is_nuke_in_progress());
-            // Staged clear-risk-limits must NOT have mutated SQLite caps yet!
-            let persisted_before = db.load_risk_settings().unwrap();
-            assert!(persisted_before.paused);
-            assert_eq!(
-                persisted_before.max_order_notional,
-                Some(Decimal::from(5_000))
-            );
-            assert_eq!(
-                persisted_before.max_market_exposure,
-                Some(Decimal::from(20_000))
-            );
-
-            // Opening order rejected; reduce-only allowed.
-            let open_err = gate
-                .admit_with_leg_count(
-                    &cache,
-                    &[ProposedRiskOrder {
-                        client_order_id: ClientOrderId::from("OPEN-BLOCKED"),
-                        instrument_id: inst_id,
-                        reduce_only: false,
-                        notional: Some(Decimal::from(100)),
-                    }],
-                    1,
-                )
-                .unwrap_err();
-            assert_eq!(open_err.code, "risk_paused");
-            gate.admit_with_leg_count(
-                &cache,
-                &[ProposedRiskOrder {
-                    client_order_id: ClientOrderId::from("REDUCE-OK"),
-                    instrument_id: inst_id,
-                    reduce_only: true,
-                    notional: Some(Decimal::from(100)),
-                }],
-                1,
-            )
-            .expect("reduce-only order must remain allowed while latched");
-
-            // Committing staged `clear_risk_limits` clears caps while preserving `paused = true`.
-            gate.commit_staged_risk_limits().unwrap();
-            let persisted_after = db.load_risk_settings().unwrap();
-            assert!(
-                persisted_after.paused,
-                "clear_risk_limits commit must preserve emergency pause latch"
-            );
-            assert_eq!(persisted_after.max_order_notional, None);
-            assert_eq!(persisted_after.max_market_exposure, None);
-        }
-
-        // 3. In-progress `Canceling` nuke task with `paused = false`:
-        //    must initialize BOTH `paused = true` AND `is_nuke_in_progress() == true`.
-        let canceling_path = dir.path().join("canceling-latch.sqlite3");
-        {
-            let db = VeloIntentDatabase::open(&canceling_path, account_id).unwrap();
-            db.set_risk_paused(false).unwrap();
-            db.upsert_nuke_task(&PersistedNukeTask {
-                task_id: "nuke-canceling-1".into(),
-                account_id: account_id.to_string(),
-                state: NukeTaskState::Canceling,
-                force_close_all: false,
-                created_at_ms: 1_700_000_000_000,
-                updated_at_ms: 1_700_000_000_200,
-                report_json: None,
-            })
-            .unwrap();
-        }
-        {
-            let db = VeloIntentDatabase::open(&canceling_path, account_id).unwrap();
-            let gate = RiskAdmissionGate::with_database_staged_limits(db.clone(), true, None, None)
-                .unwrap();
-            assert!(gate.status().paused);
-            assert!(
-                gate.is_nuke_in_progress(),
-                "in-progress Canceling task must set nuke_in_progress from birth"
-            );
-            assert!(db.load_risk_settings().unwrap().paused);
-        }
     }
 
     #[test]

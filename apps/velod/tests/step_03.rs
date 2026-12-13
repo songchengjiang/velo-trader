@@ -41,11 +41,10 @@ use velo_command::{
         RecoveryStatus, Reply,
     },
 };
-use velo_engine::{
+use velo_engine_core::risk_gate::{ProposedRiskOrder, RiskAdmissionGate};
+use velo_storage::{
     CURRENT_SCHEMA_VERSION, MIGRATIONS, MigrationStep, VeloIntentDatabase,
-    intent_db::deterministic_cloid_hex,
-    migration_checksum,
-    risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    intent_db::deterministic_cloid_hex, migration_checksum,
 };
 use velo_venues::{OrderDenial, OrderGate};
 
@@ -635,12 +634,15 @@ fn scenario_6_restore_increments_epoch_cleans_wal_and_gates_opening_orders() {
         ClientOrderId::from("VELO-BEFORE-BACKUP")
     );
 
-    let risk_gate = RiskAdmissionGate::with_database(restored_db.clone()).unwrap();
+    let risk_gate =
+        RiskAdmissionGate::with_store(std::sync::Arc::new(restored_db.clone())).unwrap();
     assert_eq!(risk_gate.owner_epoch(), 2);
     assert!(risk_gate.restored_reconcile_required());
 
     let opening_gate = OrderGate::new(OrderDenial::RiskPaused);
-    risk_gate.register_opening_gate(opening_gate.clone());
+    risk_gate.register_opening_gate(velod::engine_adapters::VenueOpeningGate::into_arc(
+        opening_gate.clone(),
+    ));
     assert!(
         !opening_gate.state().ready,
         "opening gate must remain closed while restored_requires_reconcile is true"

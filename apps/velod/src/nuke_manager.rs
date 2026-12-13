@@ -52,11 +52,11 @@ use velo_command::{
         NukeResidualPosition, NukeScope, NukeStatusSummary, NukeTaskState, PendingOrder,
     },
 };
-use velo_engine::{
-    intent_db::{PersistedNukeTask, VeloIntentDatabase},
+use velo_engine_core::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualOrderAck},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
 };
+use velo_storage::intent_db::{PersistedNukeTask, VeloIntentDatabase};
 use velo_venues::{
     VenueOpenOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapStatus, derive_cloid_hex,
 };

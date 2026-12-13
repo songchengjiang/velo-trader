@@ -28,18 +28,19 @@ use velo_command::{
     protocol::{BacktestSummary, ReplayState},
     strategy::{StrategyState, StrategyStatus},
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_host::{
         BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestReturnStats, BacktestRunConfig,
-        BacktestRunMode, MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
+        BacktestRunMode, MountedBacktestStrategy, MountedHandler, SimulatedVenueSpec,
+        validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
     risk_gate::RiskAdmissionGate,
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::ReplayReader;
+use velo_runner::replay_source::ReplayBacktestSource;
 use velo_ts_runtime::RuntimeGuardConfig;
-use velo_venues::VenueRegistry;
 use velo_venues_core::default_decoder_for_venue;
 
 use crate::in_process_ts::InProcessBacktestStepHandlerFactory;
@@ -198,8 +199,8 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
     let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
         .map_err(|err| format!("Invalid --balance: {err}"))?;
 
-    let registry = VenueRegistry::with_defaults();
-    let venue = registry.default_venue();
+    let sim_venue = SimulatedVenueSpec::hyperliquid_default(initial_balance);
+    let venue = sim_venue.venue;
     let decoder = default_decoder_for_venue(venue)
         .map_err(|err| format!("Failed to initialize historical decoder: {err}"))?;
     let instrument = decoder.instrument().clone();
@@ -267,7 +268,7 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             strategy_id,
             handler: MountedHandler::Factory(Box::new(factory)),
             telemetry: BridgeTelemetry::default(),
-            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+            activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
         });
     }
 
@@ -288,8 +289,8 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
     };
 
     let mut handle = BacktestHostHandle::spawn_with_options(
-        &registry,
-        decoder,
+        sim_venue,
+        ReplayBacktestSource::new(decoder),
         run_cfg,
         Arc::clone(&stop_flag),
         args.return_bucket_ms,

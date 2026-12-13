@@ -1573,3 +1573,176 @@ fn add_order_skips_closed_and_reconciliation_orders_leaving_zero_unconfirmed_int
         ClientOrderId::from("VELO-LMT-LIVE-1")
     );
 }
+
+#[test]
+fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_latch() {
+    use std::sync::Arc;
+
+    use nautilus_common::cache::Cache;
+    use velo_command::protocol::{NukeReport, NukeScope, NukeTaskState};
+    use velo_engine_core::risk_gate::{ProposedRiskOrder, RiskAdmissionGate};
+
+    let dir = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let cache = Cache::default();
+
+    // 1. Structurally valid SQLite DB with paused=false and an invalid `nuke_tasks.state`
+    //    MUST fail closed in BOTH `with_store` and `with_store_staged_limits`.
+    let corrupt_path = dir.path().join("corrupt-nuke-state.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&corrupt_path, account_id).unwrap();
+        db.set_risk_paused(false).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&corrupt_path).unwrap();
+        conn.execute(
+            "INSERT INTO nuke_tasks (task_id, account_id, state, force_close_all, created_at_ms, updated_at_ms, report_json) \
+             VALUES ('nuke-corrupt-1', 'HYPERLIQUID-001', 'corrupt_state', 0, 1000, 2000, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let db = VeloIntentDatabase::open(&corrupt_path, account_id).unwrap();
+        assert!(
+            RiskAdmissionGate::with_store_staged_limits(Arc::new(db.clone()), false, None, None)
+                .is_err(),
+            "with_store_staged_limits must fail closed on unreadable nuke_tasks.state"
+        );
+        assert!(
+            RiskAdmissionGate::with_store(Arc::new(db)).is_err(),
+            "with_store must fail closed on unreadable nuke_tasks.state"
+        );
+    }
+
+    // 2. Valid `HaltedForManualReview` latch with `paused = false` and `clear_risk_limits = true`:
+    //    must initialize `paused = true`, block opening orders, allow reduce-only, NOT clear
+    //    SQLite risk limits before `commit_staged_risk_limits()`, and keep `paused = true`
+    //    even after `commit_staged_risk_limits()` clears the operator caps.
+    let halted_path = dir.path().join("halted-latch.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&halted_path, account_id).unwrap();
+        db.configure_risk_limits(Some(Decimal::from(5_000)), Some(Decimal::from(20_000)))
+            .unwrap();
+        db.set_risk_paused(false).unwrap();
+        let report = NukeReport {
+            task_id: "nuke-halted-1".into(),
+            account_id: account_id.to_string(),
+            state: NukeTaskState::HaltedForManualReview,
+            force_close_all: false,
+            latched: true,
+            owner_epoch: db.owner_epoch(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_100,
+            verified_at_ms: None,
+            scope: NukeScope::All,
+            instrument_scope: None,
+            attributed_instruments: vec![],
+            attributed_positions: std::collections::BTreeMap::new(),
+            frozen_participants: vec![],
+            canceled_orders: vec![],
+            reconciled_fills: vec![],
+            close_attempts: vec![],
+            external_orders_untouched: vec![],
+            residual_positions: vec![],
+            pending_intents: vec![],
+            failure_reasons: vec!["Manual review required".into()],
+        };
+        db.upsert_nuke_task(&PersistedNukeTask {
+            task_id: report.task_id.clone(),
+            account_id: account_id.to_string(),
+            state: NukeTaskState::HaltedForManualReview,
+            force_close_all: false,
+            created_at_ms: report.created_at_ms,
+            updated_at_ms: report.updated_at_ms,
+            report_json: Some(serde_json::to_string(&report).unwrap()),
+        })
+        .unwrap();
+    }
+    {
+        let db = VeloIntentDatabase::open(&halted_path, account_id).unwrap();
+        let gate =
+            RiskAdmissionGate::with_store_staged_limits(Arc::new(db.clone()), true, None, None)
+                .unwrap();
+        assert!(gate.status().paused, "startup latch must pause account");
+        assert!(!gate.is_nuke_in_progress());
+        // Staged clear-risk-limits must NOT have mutated SQLite caps yet!
+        let persisted_before = db.load_risk_settings().unwrap();
+        assert!(persisted_before.paused);
+        assert_eq!(
+            persisted_before.max_order_notional,
+            Some(Decimal::from(5_000))
+        );
+        assert_eq!(
+            persisted_before.max_market_exposure,
+            Some(Decimal::from(20_000))
+        );
+
+        // Opening order rejected; reduce-only allowed.
+        let open_err = gate
+            .admit_with_leg_count(
+                &cache,
+                &[ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("OPEN-BLOCKED"),
+                    instrument_id: inst_id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(100)),
+                }],
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(open_err.code, "risk_paused");
+        gate.admit_with_leg_count(
+            &cache,
+            &[ProposedRiskOrder {
+                client_order_id: ClientOrderId::from("REDUCE-OK"),
+                instrument_id: inst_id,
+                reduce_only: true,
+                notional: Some(Decimal::from(100)),
+            }],
+            1,
+        )
+        .expect("reduce-only order must remain allowed while latched");
+
+        // Committing staged `clear_risk_limits` clears caps while preserving `paused = true`.
+        gate.commit_staged_risk_limits().unwrap();
+        let persisted_after = db.load_risk_settings().unwrap();
+        assert!(
+            persisted_after.paused,
+            "clear_risk_limits commit must preserve emergency pause latch"
+        );
+        assert_eq!(persisted_after.max_order_notional, None);
+        assert_eq!(persisted_after.max_market_exposure, None);
+    }
+
+    // 3. In-progress `Canceling` nuke task with `paused = false`:
+    //    must initialize BOTH `paused = true` AND `is_nuke_in_progress() == true`.
+    let canceling_path = dir.path().join("canceling-latch.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&canceling_path, account_id).unwrap();
+        db.set_risk_paused(false).unwrap();
+        db.upsert_nuke_task(&PersistedNukeTask {
+            task_id: "nuke-canceling-1".into(),
+            account_id: account_id.to_string(),
+            state: NukeTaskState::Canceling,
+            force_close_all: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_200,
+            report_json: None,
+        })
+        .unwrap();
+    }
+    {
+        let db = VeloIntentDatabase::open(&canceling_path, account_id).unwrap();
+        let gate =
+            RiskAdmissionGate::with_store_staged_limits(Arc::new(db.clone()), true, None, None)
+                .unwrap();
+        assert!(gate.status().paused);
+        assert!(
+            gate.is_nuke_in_progress(),
+            "in-progress Canceling task must set nuke_in_progress from birth"
+        );
+        assert!(db.load_risk_settings().unwrap().paused);
+    }
+}

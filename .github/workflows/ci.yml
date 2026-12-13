@@ -82,7 +82,7 @@ jobs:
           test_status=0
           cargo test --locked --offline --no-fail-fast \
             -p smart-orders -p velo-command -p velo-replay -p velo-venues -p velo-venues-core \
-            -p velo-engine -p velo-ts-runtime -p velo-cli || test_status=$?
+            -p velo-engine-core -p velo-storage -p velo-ts-runtime -p velo-cli || test_status=$?
           cargo test --locked --offline --no-fail-fast -p velo-runner \
             --test headless_backtest --test strategy_wire_host || test_status=$?
           cargo test --locked --offline --no-fail-fast -p velod \
