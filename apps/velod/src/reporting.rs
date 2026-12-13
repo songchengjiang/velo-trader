@@ -21,6 +21,7 @@ const LOG_CAPACITY: usize = 128;
 #[cfg(test)]
 pub const TEST_LOG_CAPACITY: usize = LOG_CAPACITY;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_CLOSE_BATCH_PERSIST_MAX_WAIT: Duration = Duration::from_secs(3);
 
 pub enum Report {
     Command(Box<Reply>),
@@ -39,6 +40,7 @@ pub struct Reports {
     queue: SyncSender<Report>,
     state: Arc<State>,
     close_batch_journal_override: Option<PathBuf>,
+    close_batch_persist_timeout_override: Option<Duration>,
 }
 
 impl Reports {
@@ -55,9 +57,20 @@ impl Reports {
         close_batch_journal_path(environment)
     }
 
+    pub fn close_batch_persist_timeout(&self) -> Duration {
+        self.close_batch_persist_timeout_override
+            .unwrap_or(DEFAULT_CLOSE_BATCH_PERSIST_MAX_WAIT)
+    }
+
     #[cfg(test)]
     pub fn with_close_batch_journal(mut self, path: PathBuf) -> Self {
         self.close_batch_journal_override = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_close_batch_persist_timeout(mut self, timeout: Duration) -> Self {
+        self.close_batch_persist_timeout_override = Some(timeout);
         self
     }
 
@@ -70,6 +83,7 @@ impl Reports {
                 queue,
                 state,
                 close_batch_journal_override: Some(path),
+                close_batch_persist_timeout_override: None,
             },
             rx,
         )
@@ -102,6 +116,7 @@ impl Reporter {
                 queue,
                 state,
                 close_batch_journal_override: None,
+                close_batch_persist_timeout_override: None,
             },
             finished,
         })

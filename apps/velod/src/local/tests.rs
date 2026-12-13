@@ -5936,6 +5936,7 @@ mod hot_swap_tests {
         ClientDisconnect,
         LargeBatch321Positions,
         ResponseFrameBudget250Positions,
+        ContendedJournalLockNonBlocking,
     }
 
     fn run_close_all_ipc_scenario(ns_prefix: &str, scenario: CloseAllIpcScenario) {
@@ -6002,7 +6003,11 @@ mod hot_swap_tests {
                 ws_tx,
             });
 
-            let large_batch_mode = scenario == CloseAllIpcScenario::LargeBatch321Positions;
+            let large_batch_mode = matches!(
+                scenario,
+                CloseAllIpcScenario::LargeBatch321Positions
+                    | CloseAllIpcScenario::ContendedJournalLockNonBlocking
+            );
             let response_budget_mode =
                 scenario == CloseAllIpcScenario::ResponseFrameBudget250Positions;
             let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6472,6 +6477,7 @@ mod hot_swap_tests {
                 CloseAllIpcScenario::ClientDisconnect => Duration::from_secs(10),
                 CloseAllIpcScenario::LargeBatch321Positions => Duration::from_millis(400),
                 CloseAllIpcScenario::ResponseFrameBudget250Positions => Duration::from_secs(30),
+                CloseAllIpcScenario::ContendedJournalLockNonBlocking => Duration::from_millis(250),
             };
             let registry = Arc::new(VenueRegistry::with_defaults());
             let mut presets = default_presets();
@@ -6533,9 +6539,12 @@ mod hot_swap_tests {
                 (reports, Some(rx), None)
             } else {
                 let reporter = Reporter::start().unwrap();
-                let reports = reporter
+                let mut reports = reporter
                     .sender()
                     .with_close_batch_journal(close_journal_path.clone());
+                if scenario == CloseAllIpcScenario::ContendedJournalLockNonBlocking {
+                    reports = reports.with_close_batch_persist_timeout(Duration::from_millis(650));
+                }
                 (reports, None, Some(reporter))
             };
             let reports_handle = reports.clone();
@@ -6844,13 +6853,21 @@ mod hot_swap_tests {
                                 && r.filled_qty == Quantity::from("0.0100")
                     ));
                     assert!(
-                        legacy_batch.items[1..].iter().all(|item| matches!(
-                            &item.outcome,
-                            Legacy8e9a681fCloseBatchOutcome::Failed(err)
-                                if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
-                        )),
+                        legacy_batch.items[1..legacy_batch.items.len() - 1]
+                            .iter()
+                            .all(|item| matches!(
+                                &item.outcome,
+                                Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                                    if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+                            )),
                         "remaining legacy items must deserialize cleanly as v7.0 Failed(close_deadline_exceeded)"
                     );
+                    assert!(matches!(
+                        &legacy_batch.items[legacy_batch.items.len() - 1].outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                                && err.message.contains("durably persisted at")
+                    ));
                     assert!(legacy_batch.omitted > 0);
 
                     let Reply::CommandResult { simulated, result } = reply else {
@@ -6862,7 +6879,18 @@ mod hot_swap_tests {
                     };
                     assert!(batch.is_incomplete());
                     assert!(batch.omitted > 0, "expected lower-priority unsubmitted items omitted");
-                    assert_eq!(batch.items.len() + batch.omitted, 321);
+                    let real_items: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter(|item| !is_truncation_indicator(item))
+                        .collect();
+                    let truncation_indicators: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter(|item| is_truncation_indicator(item))
+                        .collect();
+                    assert_eq!(truncation_indicators.len(), 1);
+                    assert_eq!(real_items.len() + batch.omitted, 321);
                     let summary = batch
                         .summary
                         .expect("bounded large batch must carry truthful summary counts");
@@ -6876,21 +6904,21 @@ mod hot_swap_tests {
 
                     // Filled BTC receipt MUST be preserved first with full order IDs & filled qty.
                     assert_eq!(
-                        batch.items[0].instrument,
+                        real_items[0].instrument,
                         InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
                     );
-                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
-                        panic!("expected preserved BTC Submitted receipt, got: {:?}", batch.items[0].outcome);
+                    let CloseBatchOutcome::Submitted(ref btc_report) = real_items[0].outcome else {
+                        panic!("expected preserved BTC Submitted receipt, got: {:?}", real_items[0].outcome);
                     };
                     assert_eq!(btc_report.order_status, OrderStatus::Filled);
                     assert_eq!(btc_report.venue_order_id.as_str(), "95000");
                     assert!(btc_report.client_order_id.is_some());
                     assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
                     assert!(
-                        batch.items[1..]
+                        real_items[1..]
                             .iter()
                             .all(|item| item.outcome.is_unsubmitted()),
-                        "all remaining kept items must be unsubmitted"
+                        "all remaining real kept items must be unsubmitted"
                     );
 
                     // Zero subsequent orders or retries after budget exhaustion.
@@ -7052,7 +7080,20 @@ mod hot_swap_tests {
                     assert_eq!(summary.unknown, 0);
                     assert_eq!(summary.failed, 0);
                     assert_eq!(summary.unsubmitted, 250 - summary.submitted);
-                    assert_eq!(batch.items.len() + batch.omitted, 250);
+                    let real_items_count = batch
+                        .items
+                        .iter()
+                        .filter(|item| !is_truncation_indicator(item))
+                        .count();
+                    assert_eq!(real_items_count + batch.omitted, 250);
+                    if batch.omitted > 0 {
+                        assert!(batch.items.iter().any(|item| matches!(
+                            &item.outcome,
+                            CloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                                    && err.message.contains("durably persisted at")
+                        )));
+                    }
 
                     // ZERO submitted/unknown receipts may be omitted from the IPC reply!
                     let kept_submitted: Vec<_> = batch
@@ -7141,6 +7182,139 @@ mod hot_swap_tests {
                         assert_eq!(report.filled_qty, Quantity::from("1.00"));
                     }
                 }
+                CloseAllIpcScenario::ContendedJournalLockNonBlocking => {
+                    // Pre-create the close-batch journal and hold an exclusive OS file lock on it
+                    // BEFORE issuing `close all`. `velod` MUST offload persistence onto
+                    // `spawn_blocking` so concurrent IPC commands on the same `LocalSet` stay
+                    // responsive without stalling, AND `close all` must return cleanly within its
+                    // bounded persistence budget honestly reporting persistence timeout.
+                    let lock_holder = open_private_read_write(&close_journal_path).unwrap();
+                    lock_holder.lock().unwrap();
+
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+                    let close_started = tokio::time::Instant::now();
+                    let mut close_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut close_client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                    // Wait until BTC fills and POS000 hits `hold_eth_l2`, then wait slightly past
+                    // the 250ms close-batch deadline so `serve()` is actively waiting on the
+                    // contended journal lock inside `spawn_blocking` (650ms persistence budget).
+                    timeout(Duration::from_secs(5), venue_state.eth_l2_entered.notified())
+                        .await
+                        .expect("close all should reach POS000 quote fetch after closing BTC");
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+
+                    // Issue concurrent IPC requests on the SAME single-threaded `LocalSet` while
+                    // `close all` is waiting on the contended journal lock!
+                    let concurrent_started = tokio::time::Instant::now();
+                    let mut info_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut info_client,
+                        &IpcRequest::Control(ControlRequest::DaemonInfo),
+                    )
+                    .await
+                    .unwrap();
+                    let info_reply: Reply =
+                        timeout(Duration::from_millis(300), read_frame(&mut info_client))
+                            .await
+                            .expect("concurrent DaemonInfo must NOT stall behind contended journal lock")
+                            .unwrap()
+                            .unwrap();
+                    assert!(matches!(info_reply, Reply::DaemonInfo { .. }));
+
+                    let status_reply = timeout(
+                        Duration::from_millis(300),
+                        send_ipc_cmd(&endpoint, "query status"),
+                    )
+                    .await
+                    .expect("concurrent `query status` must NOT stall behind contended journal lock");
+                    assert!(matches!(status_reply, Reply::CommandResult { .. }));
+                    let concurrent_elapsed = concurrent_started.elapsed();
+                    let concurrent_finished_at = tokio::time::Instant::now();
+                    assert!(
+                        concurrent_elapsed < Duration::from_millis(300),
+                        "concurrent IPC requests should complete promptly without LocalSet stall, elapsed={concurrent_elapsed:?}"
+                    );
+
+                    // Now await the `close all` reply; it must finish promptly after its bounded
+                    // 650ms persistence timeout expires (well before any client timeout).
+                    let close_reply: Reply =
+                        timeout(Duration::from_secs(3), read_frame(&mut close_client))
+                            .await
+                            .expect("close all must return on time when journal lock is contended")
+                            .expect("bounded frame must decode")
+                            .expect("non-empty reply");
+                    let close_finished_at = tokio::time::Instant::now();
+                    let close_elapsed = close_started.elapsed();
+                    assert!(
+                        concurrent_finished_at < close_finished_at,
+                        "concurrent LocalSet IPC requests must finish BEFORE contended close-all persistence times out"
+                    );
+                    assert!(
+                        close_elapsed < Duration::from_secs(3),
+                        "close all must stay strictly bounded, elapsed={close_elapsed:?}"
+                    );
+
+                    // Release mock quote hold and OS file lock before assertions/teardown.
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+                    let _ = lock_holder.unlock();
+                    drop(lock_holder);
+
+                    let wire_bytes = serde_json::to_vec(&close_reply).unwrap();
+                    assert!(wire_bytes.len() <= MAX_FRAME_BYTES);
+                    let Reply::CommandResult { simulated, result } = close_reply else {
+                        panic!("expected CloseBatch CommandResult, got: {close_reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete());
+                    assert!(batch.omitted > 0);
+                    let summary = batch.summary.expect("summary must be populated");
+                    assert_eq!(summary.total, 321);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.unsubmitted, 320);
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected BTC Submitted receipt preserved at index 0");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+
+                    // Truncation indicator MUST honestly report persistence timeout/failure!
+                    let indicator = batch
+                        .items
+                        .iter()
+                        .find_map(|item| match &item.outcome {
+                            CloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE =>
+                            {
+                                Some(err)
+                            }
+                            _ => None,
+                        })
+                        .expect("truncated batch must emit Failed(close_response_truncated)");
+                    assert!(
+                        indicator
+                            .message
+                            .contains("durable receipt persistence failed")
+                            && indicator.message.contains("timed out")
+                            && !indicator.message.contains("durably persisted at"),
+                        "contended lock timeout must honestly report failure, got: {:?}",
+                        indicator.message
+                    );
+                }
             }
 
             send_shutdown(&endpoint).await;
@@ -7164,7 +7338,8 @@ mod hot_swap_tests {
                 }
                 CloseAllIpcScenario::ClientDisconnect
                 | CloseAllIpcScenario::LargeBatch321Positions
-                | CloseAllIpcScenario::ResponseFrameBudget250Positions => {
+                | CloseAllIpcScenario::ResponseFrameBudget250Positions
+                | CloseAllIpcScenario::ContendedJournalLockNonBlocking => {
                     hot_swap.shutdown_active_host().await.unwrap();
                 }
             }
@@ -7201,6 +7376,14 @@ mod hot_swap_tests {
         run_close_all_ipc_scenario(
             "close-all-resp-budget",
             CloseAllIpcScenario::ResponseFrameBudget250Positions,
+        );
+    }
+
+    #[test]
+    fn close_all_contended_journal_lock_does_not_stall_localset_and_returns_bounded_receipt() {
+        run_close_all_ipc_scenario(
+            "close-all-contended-lock",
+            CloseAllIpcScenario::ContendedJournalLockNonBlocking,
         );
     }
 }
