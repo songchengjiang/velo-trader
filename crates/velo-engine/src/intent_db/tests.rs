@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -939,7 +939,7 @@ fn resolve_canonical_db_path_unifies_missing_existing_and_platform_aliases() {
 
         // Extended-length `\\?\` prefix resolves identically to normal path.
         let verbatim_path =
-            PathBuf::from(format!(r"\\?\{}", after_create.canonical_path.display()));
+            std::path::PathBuf::from(format!(r"\\?\{}", after_create.canonical_path.display()));
         let verbatim_resolved = resolve_canonical_db_path(&verbatim_path, false).unwrap();
         assert_eq!(verbatim_resolved, after_create);
 
