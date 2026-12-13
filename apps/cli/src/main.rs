@@ -29,6 +29,7 @@ use velo_command::{
     protocol::{
         AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, Environment,
         ExchangeResult, GuardedCommandRequest, IpcRequest, Reply, Request, ScaleOrderOutcome,
+        is_incomplete_close_order,
     },
     strategy::{HANDOVER_CLI_TIMEOUT, STRATEGY_STOP_TIMEOUT},
     strategy_workspace::{resolve_workdir, strategy_names, workspace_subdirectory},
@@ -984,14 +985,7 @@ async fn execute_on_endpoint(
     } else {
         None
     };
-    let incomplete = if environment == Environment::Replay
-        && result.command.action.creates_order()
-        && matches!(result.exchange.as_ref(), Some(ExchangeResult::Order(report)) if report.order_status == OrderStatus::Rejected)
-    {
-        Some("The simulated order was rejected")
-    } else {
-        incomplete_exchange(result.exchange.as_ref())
-    };
+    let incomplete = incomplete_command_result(environment, simulated, &result);
     let status = command_status(environment, simulated, incomplete.is_some());
     let command = expression.replace(['\r', '\n'], " ");
     writeln!(stdout, "velo: {status} | {command}")?;
@@ -1215,6 +1209,9 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
                 command: StrategyCommand::Set { .. } | StrategyCommand::InvokeCommand { .. },
             } => return EXCHANGE_COMMAND_TIMEOUT,
             Action::Handover { .. } => return HANDOVER_CLI_TIMEOUT,
+            Action::Close { .. } | Action::CloseAll if environment != Environment::Paper => {
+                return EXCHANGE_CLOSE_TIMEOUT;
+            }
             _ => {}
         }
     }
@@ -1235,6 +1232,34 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
         }
         _ => EXCHANGE_COMMAND_TIMEOUT,
     }
+}
+
+fn incomplete_command_result(
+    environment: Environment,
+    simulated: bool,
+    result: &velo_command::protocol::CommandResult,
+) -> Option<&'static str> {
+    if environment == Environment::Replay
+        && result.command.action.creates_order()
+        && matches!(
+            result.exchange.as_ref(),
+            Some(ExchangeResult::Order(report)) if report.order_status == OrderStatus::Rejected
+        )
+    {
+        return Some("The simulated order was rejected");
+    }
+    if !simulated
+        && matches!(result.command.action, Action::Close { .. })
+        && matches!(
+            result.exchange.as_ref(),
+            Some(ExchangeResult::Order(report)) if is_incomplete_close_order(report)
+        )
+    {
+        return Some(
+            "The close order is incomplete. Run 'query order <ID>' and 'query positions for <symbol>' before retrying.",
+        );
+    }
+    incomplete_exchange(result.exchange.as_ref())
 }
 
 fn incomplete_exchange(exchange: Option<&ExchangeResult>) -> Option<&'static str> {
@@ -1263,7 +1288,7 @@ fn incomplete_exchange(exchange: Option<&ExchangeResult>) -> Option<&'static str
             Some("Some cancellations did not complete")
         }
         Some(ExchangeResult::CloseBatch(batch))
-            if batch.items.iter().any(|item| item.outcome.is_incomplete()) =>
+            if batch.omitted > 0 || batch.items.iter().any(|item| item.outcome.is_incomplete()) =>
         {
             Some(
                 "Some close orders are incomplete. Run 'query positions for <symbol>' and verify any unknown order before retrying.",
@@ -2669,5 +2694,440 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn close_batch_deadline_budget_stays_strictly_below_cli_close_timeout() {
+        assert!(
+            velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET + Duration::from_secs(5)
+                < EXCHANGE_CLOSE_TIMEOUT,
+            "CLOSE_BATCH_DEADLINE_BUDGET ({:?}) must leave IPC framing headroom under EXCHANGE_CLOSE_TIMEOUT ({:?})",
+            velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+            EXCHANGE_CLOSE_TIMEOUT
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_live_close_receipt_incomplete_status_and_exit_semantics_over_ipc() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use std::sync::{Arc, Mutex};
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{CommandResult, IpcRequest},
+        };
+
+        let ns = format!("cli-live-close-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let next_report: Arc<Mutex<Option<OrderStatusReport>>> = Arc::new(Mutex::new(None));
+        let server_report = Arc::clone(&next_report);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let expr = match req {
+                    IpcRequest::Command(cmd) => cmd.expression,
+                    IpcRequest::GuardedCommand(g) => g.guarded_command.expression,
+                    IpcRequest::Control(_) => continue,
+                };
+                let report = server_report
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("test report configured");
+                let reply = Reply::CommandResult {
+                    simulated: false,
+                    result: CommandResult {
+                        command: compile(&expr).unwrap(),
+                        limit: None,
+                        quote: None,
+                        market_estimate: None,
+                        exchange: Some(ExchangeResult::Order(report)),
+                    },
+                };
+                let _ = write_frame(&mut stream, &reply).await;
+            }
+        });
+
+        let make_report = |vid: &str, cid: &str, status: OrderStatus, qty: &str, filled: &str| {
+            OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                Some(ClientOrderId::from(cid)),
+                VenueOrderId::new(vid),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                status,
+                Quantity::from(qty),
+                Quantity::from(filled),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            )
+        };
+
+        // 1. Single live `close` with missing terminal state (`Accepted` only) ->
+        //    prints `incomplete` (not `ok`), preserves venue & client order IDs and filled qty,
+        //    and returns Err (non-zero non-interactive exit code).
+        *next_report.lock().unwrap() = Some(make_report(
+            "91001",
+            "VELO-CLS-ACCEPTED",
+            OrderStatus::Accepted,
+            "0.01330",
+            "0.00000",
+        ));
+        let mut inst = Some("BTC".to_owned());
+        let mut live = true;
+        let mut out = Vec::new();
+        let err = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Testnet,
+            &mut inst,
+            &mut live,
+            None,
+            None,
+            None,
+            "close",
+            &mut out,
+        )
+        .await
+        .expect_err("Accepted-only single live close must fail non-interactive exit");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with("velo: incomplete (testnet) | close\n"),
+            "expected incomplete header, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("91001"),
+            "missing venue order ID:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("VELO-CLS-ACCEPTED"),
+            "missing client order ID:\n{rendered}"
+        );
+        assert!(rendered.contains("ACCEPTED"), "missing status:\n{rendered}");
+        assert!(
+            rendered.contains("0.00000"),
+            "missing filled qty:\n{rendered}"
+        );
+        assert!(
+            err.to_string().contains("incomplete"),
+            "unexpected err: {err}"
+        );
+
+        // 2. Single live `close` with partial fill followed by `Canceled` ->
+        //    prints `incomplete`, preserves order IDs & actual filled qty, returns Err.
+        *next_report.lock().unwrap() = Some(make_report(
+            "91002",
+            "VELO-CLS-PARTIAL-CANCEL",
+            OrderStatus::Canceled,
+            "0.01330",
+            "0.00048",
+        ));
+        let mut out = Vec::new();
+        let err = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut inst,
+            &mut live,
+            None,
+            None,
+            None,
+            "close",
+            &mut out,
+        )
+        .await
+        .expect_err("partially-filled Canceled live close must fail non-interactive exit");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with("velo: incomplete | close\n"),
+            "expected incomplete header, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("91002"),
+            "missing venue order ID:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("VELO-CLS-PARTIAL-CANCEL"),
+            "missing client order ID:\n{rendered}"
+        );
+        assert!(rendered.contains("CANCELED"), "missing status:\n{rendered}");
+        assert!(
+            rendered.contains("0.00048"),
+            "missing actual filled qty:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("0.01282"),
+            "missing remaining qty:\n{rendered}"
+        );
+        assert!(
+            err.to_string().contains("incomplete"),
+            "unexpected err: {err}"
+        );
+
+        // 2b. Single live `close` with `PartiallyFilled` -> also `incomplete` & non-zero.
+        *next_report.lock().unwrap() = Some(make_report(
+            "91003",
+            "VELO-CLS-PARTIAL",
+            OrderStatus::PartiallyFilled,
+            "0.01000",
+            "0.00400",
+        ));
+        let mut out = Vec::new();
+        execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut inst,
+            &mut live,
+            None,
+            None,
+            None,
+            "close",
+            &mut out,
+        )
+        .await
+        .expect_err("PartiallyFilled live close must fail non-interactive exit");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.starts_with("velo: incomplete | close\n"));
+        assert!(rendered.contains("91003"));
+        assert!(rendered.contains("0.00400"));
+
+        // 3. Single live `close` fully filled -> prints `ok` and succeeds (exit code 0).
+        *next_report.lock().unwrap() = Some(make_report(
+            "91004",
+            "VELO-CLS-FILLED",
+            OrderStatus::Filled,
+            "0.01330",
+            "0.01330",
+        ));
+        let mut out = Vec::new();
+        execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut inst,
+            &mut live,
+            None,
+            None,
+            None,
+            "close",
+            &mut out,
+        )
+        .await
+        .expect("fully filled live close must succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with("velo: ok | close\n"),
+            "expected ok header for full fill, got:\n{rendered}"
+        );
+        assert!(rendered.contains("91004"));
+        assert!(rendered.contains("0.01330"));
+
+        // 4. Regular non-close live orders (`limit buy` / `buy`) keep existing `ok` semantics
+        //    unchanged for Accepted, PartiallyFilled, and Canceled receipts.
+        for (expr, status, filled) in [
+            (
+                "limit buy 0.01 at 50000 for BTC",
+                OrderStatus::Accepted,
+                "0.00000",
+            ),
+            ("buy 0.01 for BTC", OrderStatus::PartiallyFilled, "0.00400"),
+            ("buy 0.01 for BTC", OrderStatus::Canceled, "0.00400"),
+        ] {
+            *next_report.lock().unwrap() = Some(make_report(
+                "91005",
+                "VELO-ORD-REG",
+                status,
+                "0.01000",
+                filled,
+            ));
+            let mut out = Vec::new();
+            execute_on_endpoint(
+                &endpoint,
+                false,
+                Environment::Mainnet,
+                &mut inst,
+                &mut live,
+                None,
+                None,
+                None,
+                expr,
+                &mut out,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("regular order {expr} ({status}) must stay ok: {e}"));
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(
+                rendered.starts_with(&format!("velo: ok | {expr}\n")),
+                "expected ok header for regular order {expr} ({status}), got:\n{rendered}"
+            );
+        }
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_all_incomplete_batch_prints_per_order_outcomes_and_exits_nonzero() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{
+                CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandResult, IpcRequest,
+            },
+        };
+
+        let ns = format!("cli-close-all-batch-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Mainnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let expr = match req {
+                    IpcRequest::Command(cmd) => cmd.expression,
+                    IpcRequest::GuardedCommand(g) => g.guarded_command.expression,
+                    IpcRequest::Control(_) => continue,
+                };
+                let btc_report = OrderStatusReport::new(
+                    AccountId::new("HYPERLIQUID-001"),
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    Some(ClientOrderId::from("VELO-CLS-BTC")),
+                    VenueOrderId::new("92001"),
+                    Some(OrderSide::Sell),
+                    OrderType::Market,
+                    TimeInForce::Ioc,
+                    OrderStatus::Filled,
+                    Quantity::from("0.010"),
+                    Quantity::from("0.010"),
+                    1.into(),
+                    2.into(),
+                    3.into(),
+                    None,
+                );
+                let reply = Reply::CommandResult {
+                    simulated: false,
+                    result: CommandResult {
+                        command: compile(&expr).unwrap(),
+                        limit: None,
+                        quote: None,
+                        market_estimate: None,
+                        exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult {
+                            items: vec![
+                                CloseBatchItem {
+                                    instrument: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                                    outcome: CloseBatchOutcome::Submitted(btc_report),
+                                },
+                                CloseBatchItem {
+                                    instrument: InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+                                    outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                                        "order_outcome_unknown",
+                                        "Close order VELO-CLS-ETH timed out awaiting confirmation",
+                                    )),
+                                },
+                                CloseBatchItem {
+                                    instrument: InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"),
+                                    outcome: CloseBatchOutcome::Unsubmitted(CommandError::new(
+                                        "close_deadline_exceeded",
+                                        "Close batch deadline reached before submission; order was not submitted",
+                                    )),
+                                },
+                            ],
+                            omitted: 0,
+                        })),
+                    },
+                };
+                let _ = write_frame(&mut stream, &reply).await;
+            }
+        });
+
+        let mut inst = None;
+        let mut live = true;
+        let mut out = Vec::new();
+        let err = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut inst,
+            &mut live,
+            None,
+            None,
+            None,
+            "close all",
+            &mut out,
+        )
+        .await
+        .expect_err("incomplete close all batch must exit non-zero");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with("velo: incomplete | close all\n"),
+            "expected incomplete header, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("SUBMITTED"),
+            "missing SUBMITTED:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("92001"),
+            "missing BTC order ID:\n{rendered}"
+        );
+        assert!(rendered.contains("UNKNOWN"), "missing UNKNOWN:\n{rendered}");
+        assert!(
+            rendered.contains("VELO-CLS-ETH"),
+            "missing ETH client order ID:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("UNSUBMITTED"),
+            "missing UNSUBMITTED:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("SOL-USD-PERP.HYPERLIQUID"),
+            "missing SOL row:\n{rendered}"
+        );
+        assert!(
+            err.to_string().contains("incomplete"),
+            "unexpected err: {err}"
+        );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
     }
 }

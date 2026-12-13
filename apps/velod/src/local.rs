@@ -16,6 +16,7 @@ use std::{
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use rust_decimal::Decimal;
 use tokio::{
+    io::AsyncReadExt,
     sync::{Semaphore, mpsc, watch},
     time::timeout,
 };
@@ -991,6 +992,21 @@ async fn serve(
         return;
     };
 
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let (client_disconnected_tx, client_disconnected_rx) = watch::channel(false);
+    let disconnect_watcher = tokio::task::spawn_local(async move {
+        let mut byte = [0u8; 1];
+        loop {
+            match read_half.read(&mut byte).await {
+                Ok(0) | Err(_) => {
+                    let _ = client_disconnected_tx.send(true);
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
     let mut reply = match dispatch_request(
         request,
         expected_execute_mode,
@@ -1002,6 +1018,7 @@ async fn serve(
         daemon_info,
         reports,
         &mut stop_accepting,
+        Some(client_disconnected_rx),
     )
     .await
     {
@@ -1009,11 +1026,14 @@ async fn serve(
         Err(error) => Reply::CommandError { error },
     };
 
+    disconnect_watcher.abort();
+    let _ = disconnect_watcher.await;
+
     if matches!(backend, LocalBackend::Live { .. }) {
         limit_cancel_batch_reply(&mut reply);
     }
 
-    let sent = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+    let sent = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
     reports.send(Report::Command(Box::new(reply)));
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
         let reply = Reply::CommandError {
@@ -1022,7 +1042,7 @@ async fn serve(
                 "The result exceeds the CLI response size limit. Check the velod output.",
             ),
         };
-        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
     }
 }
 
@@ -1182,6 +1202,7 @@ async fn dispatch_request(
     daemon_info: &RefCell<DaemonInfo>,
     reports: &Reports,
     stop_accepting: &mut watch::Receiver<()>,
+    client_disconnected: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, CommandResult), CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
 
@@ -1436,7 +1457,11 @@ async fn dispatch_request(
             }
             let res = slot
                 .ctx
-                .execute_manual_command(&result.command, explicit_or_session)
+                .execute_manual_command_with_cancel(
+                    &result.command,
+                    explicit_or_session,
+                    client_disconnected,
+                )
                 .await?;
             let simulated = environment == Environment::Paper;
             Ok((simulated, res))

@@ -195,6 +195,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                         info_ref,
                         reports_ref,
                         &mut stop_rx,
+                        None,
                     )
                     .await
                 }
@@ -1213,6 +1214,7 @@ mod hot_swap_tests {
                             &info,
                             &reports,
                             &mut stop_rx,
+                            None,
                         )
                         .await
                         .unwrap_err();
@@ -1570,6 +1572,7 @@ mod hot_swap_tests {
                     &info,
                     &reports,
                     &mut stop_rx,
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -5910,6 +5913,756 @@ mod hot_swap_tests {
         run_slow_nuke_ipc_scenario(
             "nuke-corrupt-read-pause",
             SlowNukeFailureMode::CorruptNukeTasksRead,
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum CloseAllIpcScenario {
+        DeadlineBudget,
+        ClientDisconnect,
+    }
+
+    fn run_close_all_ipc_scenario(ns_prefix: &str, scenario: CloseAllIpcScenario) {
+        use futures_util::{SinkExt, StreamExt};
+        use nautilus_model::{
+            enums::OrderStatus,
+            identifiers::{AccountId, InstrumentId, TraderId},
+            types::Quantity,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, broadcast},
+        };
+        use tokio_tungstenite::tungstenite::Message;
+        use velo_command::protocol::CloseBatchOutcome;
+        use velo_venues::{VenueEnvironment, VenueLiveOptions};
+        use velod::live_host::LiveNodeHostConfig;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
+
+            struct CloseAllMockVenue {
+                ch_delay_ms: AtomicU64,
+                l2_delay_ms: AtomicU64,
+                hold_eth_l2: AtomicBool,
+                eth_l2_entered: Notify,
+                eth_l2_release: Notify,
+                omit_eth_ack: AtomicBool,
+                next_oid: AtomicU64,
+                next_tid: AtomicU64,
+                submitted_orders: Mutex<Vec<Value>>,
+                ws_tx: broadcast::Sender<Value>,
+            }
+
+            let (ws_tx, _) = broadcast::channel(64);
+            let venue_state = Arc::new(CloseAllMockVenue {
+                ch_delay_ms: AtomicU64::new(0),
+                l2_delay_ms: AtomicU64::new(0),
+                hold_eth_l2: AtomicBool::new(false),
+                eth_l2_entered: Notify::new(),
+                eth_l2_release: Notify::new(),
+                omit_eth_ack: AtomicBool::new(false),
+                next_oid: AtomicU64::new(95_000),
+                next_tid: AtomicU64::new(75_000),
+                submitted_orders: Mutex::new(Vec::new()),
+                ws_tx,
+            });
+
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_state = Arc::clone(&venue_state);
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let state = Arc::clone(&http_state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
+                        let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let resp = match req_type {
+                            "allPerpMetas" => json!([{
+                                "universe": [
+                                    { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                    { "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                    { "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }
+                                ]
+                            }]),
+                            "perpDexs" => json!([null]),
+                            "meta" => json!({
+                                "universe": [
+                                    { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                    { "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                    { "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }
+                                ]
+                            }),
+                            "spotMeta" => json!({
+                                "tokens": [{
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }],
+                                "universe": []
+                            }),
+                            "metaAndAssetCtxs" => json!([
+                                {
+                                    "universe": [
+                                        { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                        { "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                        { "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }
+                                    ]
+                                },
+                                [
+                                    { "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] },
+                                    { "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "3000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "3000.0", "markPx": "3000.0", "midPx": "3000.0", "impactPxs": ["2999.0", "3001.0"] },
+                                    { "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }
+                                ]
+                            ]),
+                            "l2Book" => {
+                                let coin = req.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                                if coin == "ETH" {
+                                    while state.hold_eth_l2.load(Ordering::SeqCst) {
+                                        state.eth_l2_entered.notify_waiters();
+                                        state.eth_l2_release.notified().await;
+                                    }
+                                }
+                                let delay_ms = state.l2_delay_ms.load(Ordering::SeqCst);
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                let (bid, ask) = match coin {
+                                    "ETH" => ("2999.0", "3001.0"),
+                                    "SOL" => ("99.9", "100.1"),
+                                    _ => ("49999.0", "50001.0"),
+                                };
+                                json!({
+                                    "coin": coin,
+                                    "time": 1_700_000_000_000u64,
+                                    "levels": [
+                                        [{"px": bid, "sz": "2.0", "n": 1}],
+                                        [{"px": ask, "sz": "2.0", "n": 1}]
+                                    ]
+                                })
+                            }
+                            "clearinghouseState" => {
+                                let delay_ms = state.ch_delay_ms.load(Ordering::SeqCst);
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                let make_pos = |coin: &str, entry: &str, szi: &str, val: &str| {
+                                    json!({
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": coin,
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": entry,
+                                            "leverage": { "type": "cross", "value": 5 },
+                                            "liquidationPx": "1.0",
+                                            "marginUsed": "100.0",
+                                            "maxLeverage": 20,
+                                            "positionValue": val,
+                                            "returnOnEquity": "0.0",
+                                            "szi": szi,
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    })
+                                };
+                                json!({
+                                    "assetPositions": [
+                                        make_pos("BTC", "50000.0", "0.01", "500.0"),
+                                        make_pos("ETH", "3000.0", "0.25", "750.0"),
+                                        make_pos("SOL", "100.0", "2.0", "200.0")
+                                    ],
+                                    "crossMaintenanceMarginUsed": "0.0",
+                                    "crossMarginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "300.0",
+                                        "totalNtlPos": "1450.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "marginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "300.0",
+                                        "totalNtlPos": "1450.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "time": 1_700_000_000_000u64,
+                                    "withdrawable": "99700.0"
+                                })
+                            }
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "userAbstraction" => json!("disabled"),
+                            _ => json!([]),
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_state = Arc::clone(&venue_state);
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let state = Arc::clone(&ws_state);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let mut bcast = state.ws_tx.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(ev) = bcast.recv() => {
+                                    if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = ws.next() => {
+                                    let Some(Ok(msg)) = msg else { break; };
+                                    let Message::Text(text) = msg else { continue; };
+                                    let Ok(val) = serde_json::from_str::<Value>(&text) else { continue; };
+                                    match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                        "ping" => {
+                                            let _ = ws.send(Message::Text(json!({"channel":"pong"}).to_string().into())).await;
+                                        }
+                                        "subscribe" => {
+                                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                            let ack = json!({
+                                                "channel": "subscriptionResponse",
+                                                "data": { "method": "subscribe", "subscription": sub }
+                                            });
+                                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                        }
+                                        "post" => {
+                                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                                            let action = val.pointer("/request/payload/action").cloned().unwrap_or(Value::Null);
+                                            if action.get("type").and_then(Value::as_str) != Some("order") {
+                                                continue;
+                                            }
+                                            let orders = action.get("orders").and_then(Value::as_array).cloned().unwrap_or_default();
+                                            let mut omit_reply = false;
+                                            let mut statuses = Vec::new();
+                                            let mut updates = Vec::new();
+                                            let mut pushes = Vec::new();
+                                            for o in orders {
+                                                state.submitted_orders.lock().unwrap().push(o.clone());
+                                                let asset = o.get("a").and_then(Value::as_u64).unwrap_or(0);
+                                                if asset == 1 && state.omit_eth_ack.load(Ordering::SeqCst) {
+                                                    omit_reply = true;
+                                                    continue;
+                                                }
+                                                let coin = match asset {
+                                                    1 => "ETH",
+                                                    2 => "SOL",
+                                                    _ => "BTC",
+                                                };
+                                                let oid = state.next_oid.fetch_add(1, Ordering::SeqCst);
+                                                let tid = state.next_tid.fetch_add(1, Ordering::SeqCst);
+                                                let cloid = o.get("c").and_then(Value::as_str).map(ToOwned::to_owned);
+                                                let is_buy = o.get("b").and_then(Value::as_bool).unwrap_or(true);
+                                                let side = if is_buy { "B" } else { "A" };
+                                                let px = o.get("p").and_then(Value::as_str).unwrap_or("50000.0").to_owned();
+                                                let sz = o.get("s").and_then(Value::as_str).unwrap_or("0.01").to_owned();
+                                                let mut filled = json!({
+                                                    "totalSz": sz,
+                                                    "avgPx": px,
+                                                    "oid": oid
+                                                });
+                                                if let Some(ref c) = cloid {
+                                                    filled["cloid"] = json!(c);
+                                                }
+                                                statuses.push(json!({"filled": filled}));
+                                                let mut order_obj = json!({
+                                                    "coin": coin,
+                                                    "side": side,
+                                                    "limitPx": px,
+                                                    "sz": "0.0",
+                                                    "oid": oid,
+                                                    "timestamp": 1_700_000_000_020u64,
+                                                    "origSz": sz
+                                                });
+                                                if let Some(ref c) = cloid {
+                                                    order_obj["cloid"] = json!(c);
+                                                }
+                                                updates.push(json!({
+                                                    "order": order_obj,
+                                                    "status": "filled",
+                                                    "statusTimestamp": 1_700_000_000_020u64
+                                                }));
+                                                let mut fill_obj = json!({
+                                                    "coin": coin,
+                                                    "px": px,
+                                                    "sz": sz,
+                                                    "side": side,
+                                                    "time": 1_700_000_000_020u64,
+                                                    "startPosition": sz,
+                                                    "dir": "Close Long",
+                                                    "closedPnl": "0.0",
+                                                    "hash": format!("0x{tid:016x}"),
+                                                    "oid": oid,
+                                                    "crossed": true,
+                                                    "fee": "0.0",
+                                                    "tid": tid,
+                                                    "feeToken": "USDC"
+                                                });
+                                                if let Some(ref c) = cloid {
+                                                    fill_obj["cloid"] = json!(c);
+                                                }
+                                                pushes.push(json!({
+                                                    "channel": "userEvents",
+                                                    "data": { "fills": [fill_obj] }
+                                                }));
+                                            }
+                                            if omit_reply {
+                                                continue;
+                                            }
+                                            if !updates.is_empty() {
+                                                pushes.insert(0, json!({
+                                                    "channel": "orderUpdates",
+                                                    "data": updates
+                                                }));
+                                            }
+                                            let reply = json!({
+                                                "channel": "post",
+                                                "data": {
+                                                    "id": req_id,
+                                                    "response": {
+                                                        "type": "action",
+                                                        "payload": {
+                                                            "status": "ok",
+                                                            "response": {
+                                                                "type": "order",
+                                                                "data": { "statuses": statuses }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                            for push in pushes {
+                                                let _ = state.ws_tx.send(push);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            struct CloseAllMockFactory {
+                registry: Arc<VenueRegistry>,
+                db_path: PathBuf,
+                http_url: String,
+                ws_url: String,
+                close_batch_budget: Duration,
+            }
+
+            impl LiveHostFactory for CloseAllMockFactory {
+                fn load_credentials(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<VenueCredentials, CommandError> {
+                    Ok(test_credentials())
+                }
+
+                fn open_intent_db(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                        .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+                    Ok(Some(db))
+                }
+
+                fn build_host(
+                    &self,
+                    req: LiveHostBuildRequest,
+                ) -> Result<LiveNodeHost, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let trader_id = TraderId::from("TRADER-CLOSE-ALL-IPC");
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    if !req.connect_execution {
+                        return LiveNodeHost::build_offline_live_for_test(
+                            &self.registry,
+                            trader_id,
+                            venue,
+                            account_id,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            Some(&req.max_order_submit_rate),
+                            Some(&req.max_order_modify_rate),
+                        )
+                        .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+                    }
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env: VenueEnvironment::Testnet,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: VenueEnvironment::Testnet,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some(self.http_url.clone()),
+                            base_url_ws: Some(self.ws_url.clone()),
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    })?;
+                    host.set_startup_deadline(req.startup_deadline);
+                    host.set_close_batch_budget(self.close_batch_budget);
+                    host.set_close_receipt_wait(Duration::from_millis(80));
+                    Ok(host)
+                }
+
+                fn startup_timeout(&self) -> Duration {
+                    Duration::from_secs(10)
+                }
+            }
+
+            let close_batch_budget = match scenario {
+                CloseAllIpcScenario::DeadlineBudget => Duration::from_millis(450),
+                CloseAllIpcScenario::ClientDisconnect => Duration::from_secs(10),
+            };
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+            let factory: Box<dyn LiveHostFactory> = Box::new(CloseAllMockFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: format!("http://{http_addr}/info"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                close_batch_budget,
+            });
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns(ns_prefix);
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Connect cleanly before enabling close-all delays.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected connect to succeed");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            match scenario {
+                CloseAllIpcScenario::DeadlineBudget => {
+                    // Snapshot wait (60ms) + per-order quote fetches (60ms each) + ETH ACK hang
+                    // crosses the 450ms daemon budget well before the 3s client IPC timeout.
+                    venue_state.ch_delay_ms.store(60, Ordering::SeqCst);
+                    venue_state.l2_delay_ms.store(60, Ordering::SeqCst);
+                    venue_state.omit_eth_ack.store(true, Ordering::SeqCst);
+
+                    let started = tokio::time::Instant::now();
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let reply: Reply = timeout(Duration::from_secs(3), read_frame(&mut client))
+                        .await
+                        .expect("velod must reply strictly before the client IPC timeout")
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "close all must stop promptly at the daemon deadline budget, elapsed={:?}",
+                        started.elapsed()
+                    );
+
+                    let Reply::CommandResult { simulated, result } = reply else {
+                        panic!("expected CloseBatch CommandResult, got: {reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert_eq!(batch.omitted, 0);
+                    assert_eq!(batch.items.len(), 3, "every target must be accounted for: {batch:?}");
+
+                    assert_eq!(
+                        batch.items[0].instrument,
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected BTC Submitted, got: {:?}", batch.items[0].outcome);
+                    };
+                    assert!(!batch.items[0].outcome.is_incomplete());
+                    assert_eq!(btc_report.order_status, OrderStatus::Filled);
+                    assert_eq!(btc_report.quantity, Quantity::from("0.0100"));
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    assert!(btc_report.client_order_id.is_some());
+
+                    assert_eq!(
+                        batch.items[1].instrument,
+                        InstrumentId::from("ETH-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Unknown(ref eth_err) = batch.items[1].outcome else {
+                        panic!("expected ETH Unknown, got: {:?}", batch.items[1].outcome);
+                    };
+                    assert!(batch.items[1].outcome.is_incomplete());
+                    assert_eq!(eth_err.code, "order_outcome_unknown");
+                    assert!(
+                        eth_err.message.contains("CLS"),
+                        "unknown outcome must preserve client_order_id: {eth_err:?}"
+                    );
+
+                    assert_eq!(
+                        batch.items[2].instrument,
+                        InstrumentId::from("SOL-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Unsubmitted(ref sol_err) = batch.items[2].outcome else {
+                        panic!("expected SOL Unsubmitted, got: {:?}", batch.items[2].outcome);
+                    };
+                    assert!(batch.items[2].outcome.is_incomplete());
+                    assert_eq!(sol_err.code, "close_deadline_exceeded");
+
+                    // Wait past another budget window to guarantee zero subsequent orders or retries.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        2,
+                        "SOL must never be submitted after deadline and no retries may occur: {submitted:?}"
+                    );
+                    assert_eq!(submitted[0]["a"], 0);
+                    assert_eq!(submitted[0]["s"], "0.01");
+                    assert_eq!(submitted[0]["b"], false);
+                    assert_eq!(submitted[0]["r"], true);
+                    assert_eq!(submitted[1]["a"], 1);
+                    assert_eq!(submitted[1]["s"], "0.25");
+                    assert_eq!(submitted[1]["b"], false);
+                    assert_eq!(submitted[1]["r"], true);
+                }
+                CloseAllIpcScenario::ClientDisconnect => {
+                    // Hold ETH's l2Book fetch so BTC finishes, then drop the client IPC connection
+                    // while ETH is waiting for its quote (before ETH or SOL are submitted).
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                    timeout(Duration::from_secs(5), venue_state.eth_l2_entered.notified())
+                        .await
+                        .expect("close all should reach ETH quote fetch after closing BTC");
+                    assert_eq!(
+                        venue_state.submitted_orders.lock().unwrap().len(),
+                        1,
+                        "only BTC should be submitted before disconnect"
+                    );
+
+                    // Simulate client IPC timeout & disconnect.
+                    drop(client);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+
+                    // Release ETH's held quote; daemon must have cancelled and submit ZERO further orders!
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        1,
+                        "no subsequent close orders may be submitted after client disconnect: {submitted:?}"
+                    );
+                    assert_eq!(submitted[0]["a"], 0);
+                    assert_eq!(submitted[0]["s"], "0.01");
+                    assert_eq!(submitted[0]["r"], true);
+                }
+            }
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match scenario {
+                CloseAllIpcScenario::DeadlineBudget => {
+                    // The deliberately unanswered ETH submission remains unresolved at shutdown
+                    // (proving it was genuinely in-flight/unknown while SOL was never submitted).
+                    let err = hot_swap
+                        .shutdown_active_host()
+                        .await
+                        .expect_err("deliberately unanswered ETH close must be flagged at shutdown");
+                    assert!(
+                        err.to_string().contains("VELO-CLS-"),
+                        "expected unresolved ETH client order ID at shutdown, got: {err}"
+                    );
+                }
+                CloseAllIpcScenario::ClientDisconnect => {
+                    hot_swap.shutdown_active_host().await.unwrap();
+                }
+            }
+            http_task.abort();
+            ws_task.abort();
+        }));
+    }
+
+    #[test]
+    fn close_all_deadline_budget_returns_verifiable_submitted_unknown_and_unsubmitted_before_client_timeout()
+     {
+        run_close_all_ipc_scenario("close-all-budget", CloseAllIpcScenario::DeadlineBudget);
+    }
+
+    #[test]
+    fn close_all_client_disconnect_prevents_post_disconnect_order_submissions() {
+        run_close_all_ipc_scenario(
+            "close-all-disconnect",
+            CloseAllIpcScenario::ClientDisconnect,
         );
     }
 }

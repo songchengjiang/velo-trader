@@ -1057,6 +1057,7 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
                     ("INCOMPLETE", Some(order), None)
                 }
                 CloseBatchOutcome::Submitted(order) => ("SUBMITTED", Some(order), None),
+                CloseBatchOutcome::Unsubmitted(error) => ("UNSUBMITTED", None, Some(error)),
                 CloseBatchOutcome::Failed(error) => ("FAILED", None, Some(error)),
                 CloseBatchOutcome::Unknown(error) => ("UNKNOWN", None, Some(error)),
             };
@@ -1079,11 +1080,14 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
             batch.omitted
         )?;
     }
-    if batch
-        .items
-        .iter()
-        .any(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
-    {
+    if batch.items.iter().any(|item| {
+        matches!(
+            item.outcome,
+            CloseBatchOutcome::Submitted(_)
+                | CloseBatchOutcome::Unknown(_)
+                | CloseBatchOutcome::Unsubmitted(_)
+        )
+    }) {
         writeln!(
             output,
             "  Check remaining positions with 'query positions for <symbol>'."
@@ -2843,6 +2847,92 @@ mod tests {
                 "Continuing in background; track task nuke-1700000009000-bg55aa11 with `query status`",
             ],
         ));
+    }
+
+    #[test]
+    fn close_batch_distinguishes_submitted_incomplete_unknown_and_unsubmitted() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let sol = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
+        let filled = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            btc,
+            None,
+            VenueOrderId::new("90001"),
+            Some(OrderSide::Sell),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            Quantity::from("0.010"),
+            Quantity::from("0.010"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let batch = ExchangeResult::CloseBatch(CloseBatchResult {
+            items: vec![
+                CloseBatchItem {
+                    instrument: btc,
+                    outcome: CloseBatchOutcome::Submitted(filled),
+                },
+                CloseBatchItem {
+                    instrument: eth,
+                    outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                        "order_outcome_unknown",
+                        "Close order CLS-ETH timed out awaiting confirmation",
+                    )),
+                },
+                CloseBatchItem {
+                    instrument: sol,
+                    outcome: CloseBatchOutcome::Unsubmitted(CommandError::new(
+                        "close_deadline_exceeded",
+                        "Close batch deadline reached before submission; order was not submitted",
+                    )),
+                },
+            ],
+            omitted: 0,
+        });
+        let mut out = Vec::new();
+        write_exchange(&mut out, &batch).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "BTC-USD-PERP.HYPERLIQUID",
+                "SUBMITTED",
+                "90001",
+                "FILLED",
+                "0.010",
+                "0.010",
+                "-",
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "ETH-USD-PERP.HYPERLIQUID",
+                "UNKNOWN",
+                "-",
+                "-",
+                "-",
+                "-",
+                "order_outcome_unknown: Close order CLS-ETH timed out awaiting confirmation",
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "SOL-USD-PERP.HYPERLIQUID",
+                "UNSUBMITTED",
+                "-",
+                "-",
+                "-",
+                "-",
+                "close_deadline_exceeded: Close batch deadline reached before submission; order was not submitted",
+            ]
+        ));
+        assert!(crate::incomplete_exchange(Some(&batch)).is_some());
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

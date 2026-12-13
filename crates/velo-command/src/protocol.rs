@@ -938,6 +938,11 @@ pub const CANCEL_BATCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 /// in the background. Strictly below `NUKE_CLI_TIMEOUT` (70s) to leave IPC framing headroom.
 pub const NUKE_INLINE_WAIT: Duration = Duration::from_secs(55);
 
+/// Maximum wall-clock budget `velod` spends executing a `close all` batch before stopping
+/// further submissions and returning verifiable per-position results.
+/// Strictly below CLI `EXCHANGE_CLOSE_TIMEOUT` (40s) to leave IPC framing headroom.
+pub const CLOSE_BATCH_DEADLINE_BUDGET: Duration = Duration::from_secs(34);
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CancelBatchResult {
     pub canceled: usize,
@@ -979,6 +984,13 @@ pub struct CloseBatchItem {
     pub outcome: CloseBatchOutcome,
 }
 
+/// Returns `true` when a live close order receipt has not confirmed a complete fill for the
+/// requested close quantity.
+#[must_use]
+pub fn is_incomplete_close_order(order: &OrderStatusReport) -> bool {
+    order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 #[expect(
@@ -988,6 +1000,7 @@ pub struct CloseBatchItem {
 pub enum CloseBatchOutcome {
     Flat,
     Submitted(OrderStatusReport),
+    Unsubmitted(CommandError),
     Failed(CommandError),
     Unknown(CommandError),
 }
@@ -996,10 +1009,8 @@ impl CloseBatchOutcome {
     pub fn is_incomplete(&self) -> bool {
         match self {
             Self::Flat => false,
-            Self::Submitted(order) => {
-                order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
-            }
-            Self::Failed(_) | Self::Unknown(_) => true,
+            Self::Submitted(order) => is_incomplete_close_order(order),
+            Self::Unsubmitted(_) | Self::Failed(_) | Self::Unknown(_) => true,
         }
     }
 }
@@ -1732,5 +1743,66 @@ mod tests {
             serde_json::from_str::<Legacy70IpcRequest>(&wire_str).is_err(),
             "legacy 7.0 IpcRequest must reject GuardedCommand before dispatch: {wire_str}"
         );
+    }
+
+    #[test]
+    fn close_order_incompleteness_and_unsubmitted_batch_outcome_round_trip() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, VenueOrderId},
+        };
+
+        let make_report = |status: OrderStatus, filled: &str| {
+            OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                Some(ClientOrderId::from("CLS-001")),
+                VenueOrderId::new("90001"),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                status,
+                Quantity::from("0.010"),
+                Quantity::from(filled),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            )
+        };
+
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::Accepted,
+            "0.000"
+        )));
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::PartiallyFilled,
+            "0.004"
+        )));
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::Canceled,
+            "0.004"
+        )));
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::Filled,
+            "0.004"
+        )));
+        assert!(!is_incomplete_close_order(&make_report(
+            OrderStatus::Filled,
+            "0.010"
+        )));
+
+        let unsubmitted = CloseBatchOutcome::Unsubmitted(CommandError::new(
+            "close_deadline_exceeded",
+            "Close batch deadline reached before submission; order was not submitted",
+        ));
+        assert!(unsubmitted.is_incomplete());
+        let encoded = serde_json::to_value(&unsubmitted).unwrap();
+        assert_eq!(encoded["status"], "unsubmitted");
+        let decoded: CloseBatchOutcome = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            CloseBatchOutcome::Unsubmitted(ref err) if err.code == "close_deadline_exceeded"
+        ));
     }
 }

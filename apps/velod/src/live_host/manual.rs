@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use futures_util::future::join_all;
 use nautilus_common::{
@@ -18,7 +18,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::{Instant, timeout, timeout_at},
 };
 use ustr::Ustr;
@@ -50,6 +50,18 @@ impl LiveNodeContext {
         &self,
         command: &CompiledCommand,
         instrument_query: Option<&str>,
+    ) -> Result<CommandResult, CommandError> {
+        self.execute_manual_command_with_cancel(command, instrument_query, None)
+            .await
+    }
+
+    /// Executes a manual CLI command with an optional cancellation signal triggered when the
+    /// requesting IPC client disconnects before the command finishes.
+    pub async fn execute_manual_command_with_cancel(
+        &self,
+        command: &CompiledCommand,
+        instrument_query: Option<&str>,
+        mut cancel: Option<watch::Receiver<bool>>,
     ) -> Result<CommandResult, CommandError> {
         let mut result = CommandResult {
             command: command.clone(),
@@ -523,7 +535,7 @@ impl LiveNodeContext {
                 let inst = instrument_query
                     .map(|q| self.resolve_instrument(q))
                     .transpose()?;
-                let batch = self.close_all_positions(inst.as_ref()).await?;
+                let batch = self.close_all_positions(inst.as_ref(), cancel).await?;
                 result.exchange = Some(ExchangeResult::CloseBatch(batch));
                 return Ok(result);
             }
@@ -541,9 +553,19 @@ impl LiveNodeContext {
             })?;
             desk.pin_paper_quotes(inst.id());
         }
+        let live_close =
+            self.live_execution_enabled && matches!(command.action, Action::Close { .. });
+        if live_close && is_cancelled(&cancel) {
+            return Err(close_disconnected_error());
+        }
         let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
         let quote = match cached_quote {
             Some(q) => Some(q),
+            None if live_close => tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+                quote = self.query_quote(&inst) => quote.ok(),
+            },
             None => self.query_quote(&inst).await.ok(),
         };
 
@@ -553,14 +575,15 @@ impl LiveNodeContext {
             .account(&self.account_id)
             .and_then(|acc| acc.balance_free(Some(inst.quote_currency())))
             .map(|m| m.as_decimal());
-        let live_close =
-            self.live_execution_enabled && matches!(command.action, Action::Close { .. });
         let open_pos = if live_close {
-            self.close_targets(Some(&inst))
-                .await?
-                .into_iter()
-                .next()
-                .map(|(_, side, qty)| (side, qty))
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+                targets = self.close_targets(Some(&inst)) => targets?
+                    .into_iter()
+                    .next()
+                    .map(|(_, side, qty)| (side, qty)),
+            }
         } else {
             self.cache
                 .borrow()
@@ -603,23 +626,29 @@ impl LiveNodeContext {
                     ));
                 }
                 self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
+                if live_close && is_cancelled(&cancel) {
+                    return Err(close_disconnected_error());
+                }
+                let cid = order.client_order_id();
                 let rx = self.submit_via_manual_desk(order, params)?;
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
                     .await
                     .map_err(|_| {
                         CommandError::new(
                             "order_outcome_unknown",
-                            "Order submission timed out waiting for acknowledgment",
+                            format!(
+                                "Order submission timed out waiting for acknowledgment (client_order_id={cid})"
+                            ),
                         )
                     })?
                     .map_err(|_| {
                         CommandError::new(
                             "order_outcome_unknown",
-                            "Order acknowledgment channel closed",
+                            format!("Order acknowledgment channel closed (client_order_id={cid})"),
                         )
                     })?;
                 result.exchange = Some(if live_close {
-                    ExchangeResult::Order(self.close_receipt(ack).await?)
+                    ExchangeResult::Order(self.close_receipt_until(ack, None, &mut cancel).await?)
                 } else {
                     ack_to_exchange_result(ack)?
                 });
@@ -1039,7 +1068,12 @@ impl LiveNodeContext {
 
     // The manual desk acknowledges an order once, often at Accepted. An IOC may already
     // have filled by the time this task resumes, or the fills may follow in another frame.
-    async fn close_receipt(&self, ack: ManualOrderAck) -> Result<OrderStatusReport, CommandError> {
+    async fn close_receipt_until(
+        &self,
+        ack: ManualOrderAck,
+        deadline: Option<Instant>,
+        cancel: &mut Option<watch::Receiver<bool>>,
+    ) -> Result<OrderStatusReport, CommandError> {
         let (cid, report) = match ack {
             ManualOrderAck::Accepted {
                 client_order_id,
@@ -1076,24 +1110,36 @@ impl LiveNodeContext {
             if let Some(done) = current().filter(|r| r.order_status.is_closed()) {
                 return Ok(done);
             }
-            let (tx, rx) = oneshot::channel();
-            let tx = RefCell::new(Some(tx));
-            let cache = Rc::clone(&self.cache);
-            let handler = TypedHandler::from(move |event: &OrderEventAny| {
-                if event.client_order_id() == cid
-                    && cache
-                        .borrow()
-                        .order(&cid)
-                        .is_some_and(|order| order.is_closed())
-                    && let Some(tx) = tx.borrow_mut().take()
-                {
-                    let _ = tx.send(());
+            let wait_until = match deadline {
+                Some(batch_deadline) => {
+                    batch_deadline.min(Instant::now() + self.close_receipt_wait)
                 }
-            });
-            msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
-            let _subscription = OrderEventSubscription(handler);
-            // Bounded wait only. A missing terminal event must never imply a fill or trigger a retry.
-            let _ = timeout(Duration::from_secs(1), rx).await;
+                None => Instant::now() + self.close_receipt_wait,
+            };
+            if !is_cancelled(cancel) && wait_until > Instant::now() {
+                let (tx, rx) = oneshot::channel();
+                let tx = RefCell::new(Some(tx));
+                let cache = Rc::clone(&self.cache);
+                let handler = TypedHandler::from(move |event: &OrderEventAny| {
+                    if event.client_order_id() == cid
+                        && cache
+                            .borrow()
+                            .order(&cid)
+                            .is_some_and(|order| order.is_closed())
+                        && let Some(tx) = tx.borrow_mut().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                });
+                msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+                let _subscription = OrderEventSubscription(handler);
+                // Bounded wait only. A missing terminal event must never imply a fill or trigger a retry.
+                tokio::select! {
+                    biased;
+                    () = wait_cancelled(cancel) => {}
+                    _ = timeout_at(wait_until, rx) => {}
+                }
+            }
         }
         current().or(report).ok_or_else(|| {
             CommandError::new(
@@ -1106,12 +1152,87 @@ impl LiveNodeContext {
     async fn close_all_positions(
         &self,
         instrument: Option<&InstrumentAny>,
+        mut cancel: Option<watch::Receiver<bool>>,
     ) -> Result<CloseBatchResult, CommandError> {
-        let open_positions = self.close_targets(instrument).await?;
+        let deadline = Instant::now() + self.close_batch_budget;
+        if is_cancelled(&cancel) {
+            return Err(close_disconnected_error());
+        }
+        if Instant::now() >= deadline {
+            return Err(CommandError::new(
+                "close_deadline_exceeded",
+                "Close batch deadline expired before querying venue positions; no close orders were submitted",
+            ));
+        }
 
-        let mut items = Vec::new();
-        for (inst, pos_side, size) in open_positions {
-            let quote = self.query_quote(&inst).await.ok();
+        let open_positions = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+            targets = timeout_at(deadline, self.close_targets(instrument)) => match targets {
+                Ok(Ok(positions)) => positions,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(CommandError::new(
+                        "close_deadline_exceeded",
+                        "Close batch deadline expired while querying venue positions; no close orders were submitted",
+                    ));
+                }
+            },
+        };
+
+        let mut items = Vec::with_capacity(open_positions.len());
+        let mut targets = open_positions.into_iter();
+        while let Some((inst, pos_side, size)) = targets.next() {
+            if is_cancelled(&cancel) {
+                mark_unsubmitted(
+                    &mut items,
+                    Some(inst.id()),
+                    targets,
+                    close_disconnected_error(),
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                mark_unsubmitted(&mut items, Some(inst.id()), targets, close_deadline_error());
+                break;
+            }
+
+            let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
+            let quote = match cached_quote {
+                Some(q) => Some(q),
+                None => {
+                    let quote_outcome = tokio::select! {
+                        biased;
+                        () = wait_cancelled(&mut cancel) => Err(close_disconnected_error()),
+                        res = timeout_at(deadline, self.query_quote(&inst)) => match res {
+                            Ok(Ok(q)) => Ok(Some(q)),
+                            Ok(Err(_)) => Ok(None),
+                            Err(_) => Err(close_deadline_error()),
+                        },
+                    };
+                    match quote_outcome {
+                        Ok(q) => q,
+                        Err(stop_err) => {
+                            mark_unsubmitted(&mut items, Some(inst.id()), targets, stop_err);
+                            break;
+                        }
+                    }
+                }
+            };
+            if is_cancelled(&cancel) {
+                mark_unsubmitted(
+                    &mut items,
+                    Some(inst.id()),
+                    targets,
+                    close_disconnected_error(),
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                mark_unsubmitted(&mut items, Some(inst.id()), targets, close_deadline_error());
+                break;
+            }
+
             let close_cmd = CompiledCommand {
                 action: Action::Close { amount: None },
                 instrument: Some(inst.id().to_string()),
@@ -1150,26 +1271,98 @@ impl LiveNodeContext {
                         });
                         continue;
                     }
+                    if is_cancelled(&cancel) {
+                        mark_unsubmitted(
+                            &mut items,
+                            Some(inst.id()),
+                            targets,
+                            close_disconnected_error(),
+                        );
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        mark_unsubmitted(
+                            &mut items,
+                            Some(inst.id()),
+                            targets,
+                            close_deadline_error(),
+                        );
+                        break;
+                    }
+
+                    let cid = order.client_order_id();
+                    let mut stop_reason: Option<CommandError> = None;
                     let outcome = match self.submit_via_manual_desk(order, params) {
-                        Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
-                            Ok(Ok(ack)) => match self.close_receipt(ack).await {
-                                Ok(report) => CloseBatchOutcome::Submitted(report),
-                                Err(e) if e.code == "order_outcome_unknown" => {
-                                    CloseBatchOutcome::Unknown(e)
+                        Ok(rx) => {
+                            let ack_deadline = deadline.min(Instant::now() + ORDER_ACK_TIMEOUT);
+                            tokio::select! {
+                                biased;
+                                () = wait_cancelled(&mut cancel) => {
+                                    stop_reason = Some(close_disconnected_error());
+                                    CloseBatchOutcome::Unknown(CommandError::new(
+                                        "order_outcome_unknown",
+                                        format!(
+                                            "Close order {cid} was submitted before client disconnected; verify with 'query order {cid}'"
+                                        ),
+                                    ))
                                 }
-                                Err(e) => CloseBatchOutcome::Failed(e),
-                            },
-                            _ => CloseBatchOutcome::Unknown(CommandError::new(
-                                "order_outcome_unknown",
-                                "Close order timed out awaiting confirmation",
-                            )),
-                        },
+                                ack_res = timeout_at(ack_deadline, rx) => match ack_res {
+                                    Ok(Ok(ack)) => {
+                                        let receipt = self
+                                            .close_receipt_until(ack, Some(deadline), &mut cancel)
+                                            .await;
+                                        if is_cancelled(&cancel) {
+                                            stop_reason = Some(close_disconnected_error());
+                                        } else if Instant::now() >= deadline {
+                                            stop_reason = Some(close_deadline_error());
+                                        }
+                                        match receipt {
+                                            Ok(report) => CloseBatchOutcome::Submitted(report),
+                                            Err(e) if e.code == "order_outcome_unknown" => {
+                                                CloseBatchOutcome::Unknown(e)
+                                            }
+                                            Err(e) => CloseBatchOutcome::Failed(e),
+                                        }
+                                    }
+                                    Ok(Err(_)) => {
+                                        if is_cancelled(&cancel) {
+                                            stop_reason = Some(close_disconnected_error());
+                                        } else if Instant::now() >= deadline {
+                                            stop_reason = Some(close_deadline_error());
+                                        }
+                                        CloseBatchOutcome::Unknown(CommandError::new(
+                                            "order_outcome_unknown",
+                                            format!(
+                                                "Close order {cid} acknowledgment channel closed; verify with 'query order {cid}'"
+                                            ),
+                                        ))
+                                    }
+                                    Err(_) => {
+                                        if is_cancelled(&cancel) {
+                                            stop_reason = Some(close_disconnected_error());
+                                        } else if Instant::now() >= deadline {
+                                            stop_reason = Some(close_deadline_error());
+                                        }
+                                        CloseBatchOutcome::Unknown(CommandError::new(
+                                            "order_outcome_unknown",
+                                            format!(
+                                                "Close order {cid} timed out awaiting confirmation; verify with 'query order {cid}'"
+                                            ),
+                                        ))
+                                    }
+                                }
+                            }
+                        }
                         Err(e) => CloseBatchOutcome::Failed(e),
                     };
                     items.push(CloseBatchItem {
                         instrument: inst.id(),
                         outcome,
                     });
+                    if let Some(reason) = stop_reason {
+                        mark_unsubmitted(&mut items, None, targets, reason);
+                        break;
+                    }
                 }
                 Ok(_) => {
                     items.push(CloseBatchItem {
@@ -1190,5 +1383,58 @@ impl LiveNodeContext {
         }
 
         Ok(CloseBatchResult { items, omitted: 0 })
+    }
+}
+
+fn is_cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
+    cancel.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = cancel.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn close_deadline_error() -> CommandError {
+    CommandError::new(
+        "close_deadline_exceeded",
+        "Close batch deadline reached before submission; order was not submitted",
+    )
+}
+
+fn close_disconnected_error() -> CommandError {
+    CommandError::new(
+        "client_disconnected",
+        "Client disconnected before submission; order was not submitted",
+    )
+}
+
+fn mark_unsubmitted(
+    items: &mut Vec<CloseBatchItem>,
+    first: Option<InstrumentId>,
+    rest: impl Iterator<Item = (InstrumentAny, OrderSide, Decimal)>,
+    reason: CommandError,
+) {
+    if let Some(inst_id) = first {
+        items.push(CloseBatchItem {
+            instrument: inst_id,
+            outcome: CloseBatchOutcome::Unsubmitted(reason.clone()),
+        });
+    }
+    for (inst, _, _) in rest {
+        items.push(CloseBatchItem {
+            instrument: inst.id(),
+            outcome: CloseBatchOutcome::Unsubmitted(reason.clone()),
+        });
     }
 }

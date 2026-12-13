@@ -116,6 +116,7 @@ struct MockVenueState {
     on_first_twap_history_advance: Mutex<Option<(String, Vec<Value>)>>,
     fail_next_twap_order_ambiguous: AtomicBool,
     partial_fill_ioc_qty: Mutex<Option<String>>,
+    accept_ioc_without_terminal: AtomicBool,
     enable_hip3_dex: AtomicBool,
     hip3_position_szi: Mutex<String>,
     fail_hip3_clearinghouse_times: AtomicU64,
@@ -167,6 +168,7 @@ impl MockVenueState {
             on_first_twap_history_advance: Mutex::new(None),
             fail_next_twap_order_ambiguous: AtomicBool::new(false),
             partial_fill_ioc_qty: Mutex::new(None),
+            accept_ioc_without_terminal: AtomicBool::new(false),
             enable_hip3_dex: AtomicBool::new(false),
             hip3_position_szi: Mutex::new("0.0".to_owned()),
             fail_hip3_clearinghouse_times: AtomicU64::new(0),
@@ -1135,7 +1137,11 @@ async fn spawn_mock_ws_server(
                                             }));
                                             continue;
                                         }
-                                        let fill_now = is_ioc
+                                        let suppress_ioc_terminal = is_ioc
+                                            && state
+                                                .accept_ioc_without_terminal
+                                                .swap(false, Ordering::SeqCst);
+                                        let fill_now = (is_ioc && !suppress_ioc_terminal)
                                             || (!is_trigger
                                                 && state
                                                     .fill_first_non_trigger_order
@@ -7411,5 +7417,103 @@ fn startup_reconcile_keeps_truly_open_partially_filled_order_open_and_mixed_ioc_
             http_task.abort();
             ws_task.abort();
         }
+    });
+}
+
+#[test]
+fn live_single_close_preserves_ids_and_filled_qty_for_missing_terminal_and_partial_cancel() {
+    use velo_command::protocol::is_incomplete_close_order;
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        state.btc_sz_decimals.store(5, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.01330".to_owned();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let db_path = dir.path().join("single_live_close_incomplete.sqlite3");
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let mut host = LiveNodeHost::build(&registry, cfg).unwrap();
+        host.set_close_receipt_wait(Duration::from_millis(120));
+
+        let state_check = Arc::clone(&state);
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let close_cmd = parse_command("close").unwrap();
+
+            // 1. Missing terminal event (`Accepted` only) -> incomplete receipt preserving IDs and 0 filled qty.
+            state_check
+                .accept_ioc_without_terminal
+                .store(true, Ordering::SeqCst);
+            let res_accepted = ctx
+                .execute_manual_command(&close_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Order(accepted_report)) = res_accepted.exchange else {
+                panic!("expected Order receipt, got: {res_accepted:?}");
+            };
+            assert!(is_incomplete_close_order(&accepted_report));
+            assert_eq!(accepted_report.order_status, OrderStatus::Accepted);
+            assert_eq!(accepted_report.quantity, Quantity::from("0.01330"));
+            assert_eq!(accepted_report.filled_qty, Quantity::from("0.00000"));
+            assert!(accepted_report.client_order_id.is_some());
+            assert_eq!(accepted_report.venue_order_id.as_str(), "90000");
+
+            // 2. Partial fill followed by `Canceled` -> incomplete receipt preserving IDs & actual filled qty.
+            *state_check.partial_fill_ioc_qty.lock().unwrap() = Some("0.00048".to_owned());
+            let res_partial = ctx
+                .execute_manual_command(&close_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Order(partial_report)) = res_partial.exchange else {
+                panic!("expected Order receipt, got: {res_partial:?}");
+            };
+            assert!(is_incomplete_close_order(&partial_report));
+            assert_eq!(partial_report.order_status, OrderStatus::Canceled);
+            assert_eq!(partial_report.quantity, Quantity::from("0.01330"));
+            assert_eq!(partial_report.filled_qty, Quantity::from("0.00048"));
+            assert!(partial_report.client_order_id.is_some());
+            assert_eq!(partial_report.venue_order_id.as_str(), "90001");
+
+            // 3. Fully filled single live close -> complete (`!is_incomplete_close_order`).
+            let res_filled = ctx
+                .execute_manual_command(&close_cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::Order(filled_report)) = res_filled.exchange else {
+                panic!("expected Order receipt, got: {res_filled:?}");
+            };
+            assert!(!is_incomplete_close_order(&filled_report));
+            assert_eq!(filled_report.order_status, OrderStatus::Filled);
+            assert_eq!(filled_report.quantity, Quantity::from("0.01330"));
+            assert_eq!(filled_report.filled_qty, Quantity::from("0.01330"));
+            assert!(filled_report.client_order_id.is_some());
+            assert_eq!(filled_report.venue_order_id.as_str(), "90002");
+
+            // Verify zero automatic retries: exactly 3 order actions total (1 per command), all reduce-only IOC.
+            let order_actions: Vec<_> = state_check
+                .actions()
+                .into_iter()
+                .filter(|action| action["type"] == "order")
+                .collect();
+            assert_eq!(
+                order_actions.len(),
+                3,
+                "must never auto-retry incomplete live closes: {order_actions:?}"
+            );
+            for action in &order_actions {
+                let order = &action["orders"][0];
+                assert_eq!(order["r"], true, "close must remain reduce-only");
+                assert_eq!(order["t"]["limit"]["tif"], "Ioc");
+                assert_eq!(order["s"], "0.0133");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
     });
 }
