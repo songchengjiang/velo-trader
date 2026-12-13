@@ -1,0 +1,1161 @@
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use futures_util::future::join_all;
+use nautilus_common::{
+    actor::registry::try_get_actor_unchecked,
+    messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand},
+    msgbus::{self, switchboard::MessagingSwitchboard, typed_handler::TypedHandler},
+};
+use nautilus_core::{Params, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    accounts::Account,
+    enums::{OrderSide, OrderStatus, PositionSide},
+    events::OrderEventAny,
+    identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+    instruments::{Instrument, InstrumentAny},
+    orders::{Order, OrderAny},
+};
+use rust_decimal::Decimal;
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout, timeout_at},
+};
+use ustr::Ustr;
+use velo_command::{
+    dsl::{Action, CompiledCommand, MarginMode},
+    protocol::{
+        CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
+        CancelResult, CloseBatchResult, CommandError, CommandResult, ExchangeResult,
+        FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment, MarginSettings,
+        MarginSettingsChange, PositionDetails, TwapHistoryRow,
+    },
+};
+
+use crate::{
+    manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualOrderAck, VeloManualDesk},
+    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
+};
+
+use super::{
+    CancelBatchSubscription, LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_ACK_TIMEOUT,
+    ORDER_EVENT_PATTERN, VENUE_QUERY_TIMEOUT, ack_to_exchange_result, amendment_total_quantity,
+    denial_reason_to_cmd, instrument_to_info, venue_err_to_cmd,
+};
+
+impl LiveNodeContext {
+    /// Executes a manual CLI command against `LiveNode` (`VeloManualDesk`, `Cache`, `Portfolio`,
+    /// `RiskAdmissionGate`, and `VenueExtension`), never holding any `RefCell` across `.await`.
+    pub async fn execute_manual_command(
+        &self,
+        command: &CompiledCommand,
+        instrument_query: Option<&str>,
+    ) -> Result<CommandResult, CommandError> {
+        let mut result = CommandResult {
+            command: command.clone(),
+            limit: None,
+            quote: None,
+            market_estimate: None,
+            exchange: None,
+        };
+
+        match &command.action {
+            Action::Use { symbol } => {
+                let inst = self.resolve_instrument(symbol)?;
+                result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
+                return Ok(result);
+            }
+            Action::Halt => {
+                let status = self.risk_gate.set_paused(true, Some(&self.risk_engine))?;
+                if let Some(mgr) = self.smart_order_manager() {
+                    mgr.on_halt();
+                }
+                result.exchange = Some(ExchangeResult::RiskStatus(status));
+                return Ok(result);
+            }
+            Action::Resume => {
+                if self.is_nuke_in_progress() {
+                    return Err(CommandError::new(
+                        "nuke_in_progress",
+                        "Cannot resume opening orders while an emergency nuke task is in progress.",
+                    ));
+                }
+                if self.live_execution_enabled
+                    && self.is_running()
+                    && self.risk_gate.account_reconcile_blocking()
+                {
+                    let _ = self.try_reconcile_account_recovery_if_needed().await;
+                }
+                if self.risk_gate.restored_reconcile_required() {
+                    return Err(CommandError::new(
+                        "reconciliation_required",
+                        "Post-restore reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
+                    ));
+                }
+                self.nuke_manager().record_explicit_resume().await?;
+                let status = self.risk_gate.set_paused(false, Some(&self.risk_engine))?;
+                self.nuke_state.sync_latched_flag(false);
+                if let Some(mgr) = self.smart_order_manager() {
+                    mgr.on_resume();
+                    if !self.risk_gate.account_reconcile_blocking() {
+                        let _ = mgr.complete_deferred_startup_recovery(self);
+                    }
+                }
+                result.exchange = Some(ExchangeResult::RiskStatus(status));
+                return Ok(result);
+            }
+            Action::Nuke {
+                all,
+                force_close_all,
+            } => {
+                let scope = if *all {
+                    None
+                } else if let Some(q) = instrument_query {
+                    Some(self.resolve_instrument(q)?.id())
+                } else {
+                    None
+                };
+                let report = self
+                    .nuke_manager()
+                    .execute_nuke_bounded(*all, *force_close_all, scope, self.nuke_inline_wait)
+                    .await?;
+                result.exchange = Some(ExchangeResult::Nuke(report));
+                return Ok(result);
+            }
+            Action::Query {
+                target,
+                instrument,
+                order_id,
+                start_ms,
+                end_ms,
+                page,
+            } => {
+                let effective_inst = instrument.as_deref().or(instrument_query);
+                match target.as_str() {
+                    "instrument" => {
+                        let q = effective_inst.ok_or_else(|| {
+                            CommandError::new(
+                                "instrument_required",
+                                "Select an instrument first with `use <symbol>` or run `query instruments`.",
+                            )
+                        })?;
+                        let inst = self.resolve_instrument(q)?;
+                        result.exchange =
+                            Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
+                    }
+                    "instruments" => {
+                        let all: Vec<InstrumentInfo> = {
+                            let cache = self.cache.borrow();
+                            let mut items: Vec<InstrumentInfo> = cache
+                                .instruments(&self.primary_venue, None)
+                                .into_iter()
+                                .map(instrument_to_info)
+                                .collect();
+                            items.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                            items
+                        };
+                        let per_page = 50_u32;
+                        let total = all.len();
+                        let pages = (total.div_ceil(per_page as usize)).max(1) as u32;
+                        let requested = page.unwrap_or(1).clamp(1, pages);
+                        let start = ((requested - 1) * per_page) as usize;
+                        let slice = all
+                            .into_iter()
+                            .skip(start)
+                            .take(per_page as usize)
+                            .collect();
+                        result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
+                            page: requested,
+                            page_size: per_page,
+                            total: total as u32,
+                            instruments: slice,
+                        }));
+                    }
+                    "status" | "recovery" => {
+                        result.exchange =
+                            Some(ExchangeResult::RecoveryStatus(self.recovery_status()));
+                    }
+                    "risk" => {
+                        result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
+                    }
+                    "pending" => {
+                        result.exchange =
+                            Some(ExchangeResult::PendingOrders(self.pending_orders()));
+                    }
+                    "fills" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        let fills = self.query_fills_from_cache(
+                            inst.as_ref().map(Instrument::id),
+                            *start_ms,
+                            *end_ms,
+                        );
+                        result.exchange = Some(ExchangeResult::Fills(fills));
+                    }
+                    "history" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        let history =
+                            self.query_order_history_from_cache(inst.as_ref().map(Instrument::id));
+                        result.exchange = Some(ExchangeResult::OrderHistory(history));
+                    }
+                    "quote" => {
+                        let inst = self.resolve_instrument(effective_inst.unwrap_or("BTC"))?;
+                        let quote = self.query_quote(&inst).await?;
+                        result.quote = Some(quote);
+                    }
+                    "balance" | "balances" => {
+                        let account = self.query_account_from_cache()?;
+                        result.exchange = Some(ExchangeResult::Account(account));
+                    }
+                    "positions" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        if let Some(ext) = self.extension(inst.as_ref().map(|i| i.id().venue)) {
+                            let all_insts: Vec<InstrumentAny> = {
+                                let cache = self.cache.borrow();
+                                cache
+                                    .instruments(&self.primary_venue, None)
+                                    .into_iter()
+                                    .cloned()
+                                    .collect()
+                            };
+                            if let Ok(Ok(details)) = timeout(
+                                VENUE_QUERY_TIMEOUT,
+                                ext.query_position_details(inst.as_ref(), &all_insts),
+                            )
+                            .await
+                            {
+                                result.exchange = Some(ExchangeResult::PositionDetails(
+                                    details
+                                        .into_iter()
+                                        .map(|d| PositionDetails {
+                                            position: d.position,
+                                            mark_price: d.mark_price,
+                                            unrealized_pnl: d.unrealized_pnl,
+                                            margin_used: d.margin_used,
+                                            leverage: d.leverage,
+                                            mode: d.mode.map(|m| match m {
+                                                velo_venues::VenueMarginMode::Cross => {
+                                                    MarginMode::Cross
+                                                }
+                                                velo_venues::VenueMarginMode::Isolated => {
+                                                    MarginMode::Isolated
+                                                }
+                                            }),
+                                        })
+                                        .collect(),
+                                ));
+                                return Ok(result);
+                            }
+                        }
+                        let positions =
+                            self.query_positions_from_cache(inst.as_ref().map(Instrument::id));
+                        result.exchange = Some(ExchangeResult::Positions(positions));
+                    }
+                    "orders" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        let orders =
+                            self.query_open_orders_from_cache(inst.as_ref().map(Instrument::id));
+                        result.exchange = Some(ExchangeResult::Orders(orders));
+                    }
+                    "algos" => {
+                        let algos = if let Some(mgr) = self.smart_order_manager() {
+                            mgr.query_parents(effective_inst)?
+                        } else {
+                            Vec::new()
+                        };
+                        result.exchange = Some(ExchangeResult::SmartOrders(algos));
+                    }
+                    "order" => {
+                        let id_str = order_id.as_deref().ok_or_else(|| {
+                            CommandError::new("invalid_argument", "Order ID required")
+                        })?;
+                        let report = self.query_order_from_cache(id_str);
+                        result.exchange = Some(ExchangeResult::OrderStatus(report));
+                    }
+                    "leverage" => {
+                        let inst = self.resolve_instrument(effective_inst.unwrap_or("BTC"))?;
+                        let ext = self.require_extension(inst.id().venue)?;
+                        let data = timeout(VENUE_QUERY_TIMEOUT, ext.query_active_asset_data(&inst))
+                            .await
+                            .map_err(|_| {
+                                CommandError::new(
+                                    "exchange_query_timeout",
+                                    "Leverage query timed out",
+                                )
+                            })?
+                            .map_err(venue_err_to_cmd)?;
+                        result.exchange = Some(ExchangeResult::MarginSettings(MarginSettings {
+                            leverage: data.leverage,
+                            mode: match data.mode {
+                                velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
+                                velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
+                            },
+                        }));
+                    }
+                    "funding" => {
+                        let inst = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?;
+                        let ext = self.require_extension(
+                            inst.as_ref().map_or(self.primary_venue, |i| i.id().venue),
+                        )?;
+                        let rows = timeout(
+                            VENUE_QUERY_TIMEOUT,
+                            ext.query_funding_history(inst.as_ref(), *start_ms, *end_ms),
+                        )
+                        .await
+                        .map_err(|_| {
+                            CommandError::new("exchange_query_timeout", "Funding query timed out")
+                        })?
+                        .map_err(venue_err_to_cmd)?;
+                        result.exchange = Some(ExchangeResult::Funding(
+                            rows.into_iter()
+                                .map(|r| FundingPayment {
+                                    ts_ms: r.ts_ms,
+                                    amount: r.amount,
+                                    position_size: r.position_size,
+                                    funding_rate: r.funding_rate,
+                                })
+                                .collect(),
+                        ));
+                    }
+                    "twap" => {
+                        let inst = self.resolve_instrument(effective_inst.unwrap_or("BTC"))?;
+                        let ext = self.require_extension(inst.id().venue)?;
+                        let rows =
+                            timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(&inst, None))
+                                .await
+                                .map_err(|_| {
+                                    CommandError::new(
+                                        "exchange_query_timeout",
+                                        "TWAP query timed out",
+                                    )
+                                })?
+                                .map_err(venue_err_to_cmd)?;
+                        self.risk_gate.apply_native_twap_history_statuses(&rows);
+                        self.prune_terminal_strategy_native_twaps(&rows);
+                        if self.risk_gate.has_position_sync_targets(inst.id()) {
+                            self.sync_terminal_twap_positions(&inst).await;
+                        }
+                        if self.live_execution_enabled
+                            && self.risk_gate.restored_reconcile_required()
+                        {
+                            let _ = self.try_complete_restored_reconciliation().await;
+                        }
+                        result.exchange = Some(ExchangeResult::TwapHistory(
+                            rows.into_iter()
+                                .map(|r| TwapHistoryRow {
+                                    twap_id: r.twap_id,
+                                    instrument: r.instrument_id,
+                                    side: r.side,
+                                    size: r.quantity.as_decimal(),
+                                    executed_size: r.executed_qty.as_decimal(),
+                                    executed_notional: r.executed_notional,
+                                    minutes: r.minutes,
+                                    reduce_only: r.reduce_only,
+                                    randomize: r.randomize,
+                                    status: format!("{:?}", r.status).to_lowercase(),
+                                    status_description: String::new(),
+                                    ts_ms: r.ts_event.as_millis(),
+                                })
+                                .collect(),
+                        ));
+                    }
+                    other => {
+                        return Err(CommandError::new(
+                            "unsupported_query",
+                            format!("Unsupported live query target {other:?}"),
+                        ));
+                    }
+                }
+                return Ok(result);
+            }
+            _ => {}
+        }
+
+        // All mutating trading commands require LiveNode::Running!
+        self.require_running()?;
+
+        match &command.action {
+            Action::Cancel { order_id } => {
+                let ack = self.cancel_order_by_id(order_id.as_str()).await?;
+                match ack {
+                    ManualActionAck::Confirmed => {
+                        result.exchange = Some(ExchangeResult::Cancel(CancelResult {
+                            order_id: order_id.to_string(),
+                        }));
+                    }
+                    ManualActionAck::Rejected(reason) => {
+                        return Err(CommandError::new("cancel_rejected", reason));
+                    }
+                }
+                return Ok(result);
+            }
+            Action::CancelAll => {
+                let inst_id = instrument_query
+                    .map(|q| self.resolve_instrument(q).map(|i| i.id()))
+                    .transpose()?;
+                let summary = self.cancel_all(inst_id).await;
+                result.exchange = Some(ExchangeResult::CancelBatch(summary));
+                return Ok(result);
+            }
+            Action::Amend {
+                order_id,
+                price,
+                amount,
+            } => {
+                self.amend_order_by_id(order_id.as_str(), price.as_ref(), amount.as_ref())
+                    .await?;
+                return Ok(result);
+            }
+            Action::Leverage { leverage, mode } => {
+                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+                let ext = self.require_extension(inst.id().venue)?;
+                let lev = std::num::NonZeroU32::new(*leverage).ok_or_else(|| {
+                    CommandError::new("invalid_leverage", "Leverage must be positive")
+                })?;
+                let cross = !matches!(mode, Some(MarginMode::Isolated));
+                ext.set_leverage(&inst, lev, cross)
+                    .await
+                    .map_err(venue_err_to_cmd)?;
+                result.exchange =
+                    Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
+                        requested: MarginSettings {
+                            leverage: *leverage,
+                            mode: mode.unwrap_or(MarginMode::Cross),
+                        },
+                        observed: None,
+                    }));
+                return Ok(result);
+            }
+            Action::Margin { mode } => {
+                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+                let ext = self.require_extension(inst.id().venue)?;
+                let current = ext
+                    .query_active_asset_data(&inst)
+                    .await
+                    .map_err(venue_err_to_cmd)?;
+                let lev = std::num::NonZeroU32::new(current.leverage)
+                    .unwrap_or(std::num::NonZeroU32::MIN);
+                let cross = matches!(mode, MarginMode::Cross);
+                ext.set_margin_mode(&inst, lev, cross)
+                    .await
+                    .map_err(venue_err_to_cmd)?;
+                result.exchange =
+                    Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
+                        requested: MarginSettings {
+                            leverage: current.leverage,
+                            mode: *mode,
+                        },
+                        observed: None,
+                    }));
+                return Ok(result);
+            }
+            Action::IsolatedMargin { add, amount } => {
+                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+                let ext = self.require_extension(inst.id().venue)?;
+                let lit = amount
+                    .literal()
+                    .ok_or_else(|| CommandError::new("invalid_input", "Margin amount required"))?;
+                let mut dec = Decimal::from_str_exact(lit)
+                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                if !*add {
+                    dec = -dec.abs();
+                }
+                let money = nautilus_model::types::Money::from_decimal(
+                    dec,
+                    nautilus_model::types::Currency::USDC(),
+                )
+                .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                ext.adjust_isolated_margin(&inst, money)
+                    .await
+                    .map_err(venue_err_to_cmd)?;
+                result.exchange = Some(ExchangeResult::MarginAdjustment(MarginAdjustment {
+                    change: money,
+                    margin_used: None,
+                }));
+                return Ok(result);
+            }
+            Action::NativeTwap {
+                side,
+                amount,
+                minutes,
+                randomize,
+            } => {
+                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+                let lit = amount
+                    .literal()
+                    .ok_or_else(|| CommandError::new("invalid_input", "TWAP amount required"))?;
+                let qty_dec = Decimal::from_str_exact(lit)
+                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                let qty = inst
+                    .try_make_qty_from_decimal(qty_dec, Some(true))
+                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                let placed = self
+                    .execute_native_twap(
+                        &inst,
+                        *side,
+                        qty,
+                        *minutes,
+                        *randomize,
+                        command.reduce_only,
+                        None,
+                    )
+                    .await?;
+                result.exchange = Some(ExchangeResult::TwapPlaced(placed));
+                return Ok(result);
+            }
+            Action::CancelAlgo { parent_id } => {
+                let mgr = self.smart_order_manager().ok_or_else(|| {
+                    CommandError::new(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not active on this node",
+                    )
+                })?;
+                let summary = mgr.cancel_parent(parent_id).await?;
+                result.exchange = Some(ExchangeResult::SmartOrder(summary));
+                return Ok(result);
+            }
+            Action::Chase { .. } | Action::Swarm { .. } | Action::Twap { .. } => {
+                let mgr = self.smart_order_manager().ok_or_else(|| {
+                    CommandError::new(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not active on this node",
+                    )
+                })?;
+                let summary = mgr.submit_command(command, instrument_query).await?;
+                result.exchange = Some(ExchangeResult::SmartOrder(summary));
+                return Ok(result);
+            }
+            Action::CancelTwap { twap_id } => {
+                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+                let cancel = self.execute_cancel_native_twap(&inst, *twap_id).await?;
+                result.exchange = Some(ExchangeResult::TwapCancel(cancel));
+                return Ok(result);
+            }
+            Action::ResolveTwap {
+                attempt_seq,
+                twap_id,
+            } => {
+                let status = self
+                    .resolve_unknown_native_twap(*attempt_seq, *twap_id, instrument_query)
+                    .await?;
+                result.exchange = Some(ExchangeResult::RecoveryStatus(status));
+                return Ok(result);
+            }
+            Action::CloseAll => {
+                let instrument_id = instrument_query
+                    .map(|symbol| {
+                        self.resolve_instrument(symbol)
+                            .map(|instrument| instrument.id())
+                    })
+                    .transpose()?;
+                let batch = self.close_all_positions(instrument_id).await?;
+                result.exchange = Some(ExchangeResult::CloseBatch(batch));
+                return Ok(result);
+            }
+            _ => {}
+        }
+
+        // Standard order submission via OrderPlanner -> RiskAdmissionGate -> VeloManualDesk!
+        let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
+        if self.paper_manual_quotes {
+            // The permanent desk keeps its own acquisition after the IPC command
+            // returns, while Nautilus shares the underlying venue subscription.
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+                CommandError::new("internal", "VeloManualDesk strategy is not registered")
+            })?;
+            desk.pin_paper_quotes(inst.id());
+        }
+        let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
+        let quote = match cached_quote {
+            Some(q) => Some(q),
+            None => self.query_quote(&inst).await.ok(),
+        };
+
+        let (avail_balance, open_pos) = {
+            let cache = self.cache.borrow();
+            let balance = cache
+                .account(&self.account_id)
+                .and_then(|acc| acc.balance_free(Some(inst.quote_currency())))
+                .map(|m| m.as_decimal());
+            let pos = cache
+                .positions_open(None, Some(&inst.id()), None, None, None)
+                .into_iter()
+                .find(|p| !p.quantity.is_zero())
+                .map(|p| {
+                    let side = match p.side {
+                        PositionSide::Short => OrderSide::Sell,
+                        _ => OrderSide::Buy,
+                    };
+                    (side, p.quantity.as_decimal().abs())
+                });
+            (balance, pos)
+        };
+
+        let plan_ctx = PlanContext {
+            trader_id: self.trader_id,
+            strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+            instrument: &inst,
+            quote,
+            mark_price: None,
+            available_quote_balance: avail_balance,
+            open_position_qty: open_pos,
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
+        };
+
+        let planned = OrderPlanner::plan(command, &plan_ctx)?;
+        match planned {
+            PlannedSubmission::Single {
+                order,
+                params,
+                risk,
+            } => {
+                self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
+                let rx = self.submit_via_manual_desk(order, params)?;
+                let ack = timeout(ORDER_ACK_TIMEOUT, rx)
+                    .await
+                    .map_err(|_| {
+                        CommandError::new(
+                            "order_outcome_unknown",
+                            "Order submission timed out waiting for acknowledgment",
+                        )
+                    })?
+                    .map_err(|_| {
+                        CommandError::new(
+                            "order_outcome_unknown",
+                            "Order acknowledgment channel closed",
+                        )
+                    })?;
+                result.exchange = Some(ack_to_exchange_result(ack)?);
+            }
+            PlannedSubmission::List {
+                orders,
+                params,
+                risk,
+            } => {
+                self.admit_with_twap_reconcile(&inst, &risk, orders.len())
+                    .await?;
+                let receivers = self.submit_list_via_manual_desk(orders, params)?;
+                let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
+                let acks = join_all(
+                    receivers
+                        .into_iter()
+                        .map(|(_, rx)| async move { timeout_at(deadline, rx).await }),
+                )
+                .await;
+                let mut reports = Vec::with_capacity(acks.len());
+                for ack_res in acks {
+                    let ack = ack_res
+                        .map_err(|_| {
+                            CommandError::new(
+                                "order_outcome_unknown",
+                                "Order list timed out waiting for acknowledgment",
+                            )
+                        })?
+                        .map_err(|_| {
+                            CommandError::new(
+                                "order_outcome_unknown",
+                                "Order list acknowledgment channel closed",
+                            )
+                        })?;
+                    match ack {
+                        ManualOrderAck::Accepted {
+                            report: Some(r), ..
+                        }
+                        | ManualOrderAck::Filled {
+                            report: Some(r), ..
+                        }
+                        | ManualOrderAck::Canceled {
+                            report: Some(r), ..
+                        } => reports.push(r),
+                        ManualOrderAck::Denied { reason, .. } => {
+                            return Err(denial_reason_to_cmd(&reason));
+                        }
+                        ManualOrderAck::Rejected { reason, .. } => {
+                            return Err(CommandError::new("order_rejected", reason));
+                        }
+                        _ => {}
+                    }
+                }
+                result.exchange = Some(ExchangeResult::Orders(reports));
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Resolves the manual-desk-owned open position ID when `order` is `reduce_only`.
+    fn resolve_reduce_only_position_id(
+        &self,
+        order: &OrderAny,
+    ) -> Option<nautilus_model::identifiers::PositionId> {
+        if !order.is_reduce_only() {
+            return None;
+        }
+        let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+        let cache = self.cache.borrow();
+        cache
+            .positions_open(None, Some(&order.instrument_id()), None, None, None)
+            .into_iter()
+            .find(|p| {
+                p.strategy_id == manual_sid
+                    && !p.quantity.is_zero()
+                    && order.would_reduce_only(p.side, p.quantity)
+            })
+            .map(|p| p.id)
+    }
+
+    pub(crate) fn submit_via_manual_desk(
+        &self,
+        order: OrderAny,
+        params: Option<Params>,
+    ) -> Result<oneshot::Receiver<ManualOrderAck>, CommandError> {
+        let position_id = self.resolve_reduce_only_position_id(&order);
+        let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+        let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+            CommandError::new("internal", "VeloManualDesk strategy is not registered")
+        })?;
+        let rx = desk
+            .submit_manual_order(order, position_id, None, params)
+            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
+        Ok(rx)
+    }
+
+    fn submit_list_via_manual_desk(
+        &self,
+        orders: Vec<OrderAny>,
+        params: Option<Params>,
+    ) -> Result<Vec<(ClientOrderId, oneshot::Receiver<ManualOrderAck>)>, CommandError> {
+        let position_id = orders
+            .first()
+            .and_then(|o| self.resolve_reduce_only_position_id(o));
+        let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+        let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+            CommandError::new("internal", "VeloManualDesk strategy is not registered")
+        })?;
+        let rxs = desk
+            .submit_manual_order_list(orders, position_id, None, params)
+            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
+        Ok(rxs)
+    }
+
+    async fn cancel_order_by_id(&self, id: &str) -> Result<ManualActionAck, CommandError> {
+        let order = {
+            let cache = self.cache.borrow();
+            let cid = ClientOrderId::from(id);
+            cache
+                .order(&cid)
+                .map(|o| (*o).clone())
+                .or_else(|| {
+                    let vid = VenueOrderId::from(id);
+                    cache
+                        .orders_open(None, None, None, None, None)
+                        .into_iter()
+                        .find(|o| o.venue_order_id() == Some(vid))
+                        .map(|o| (*o).clone())
+                })
+                .ok_or_else(|| {
+                    CommandError::new("order_not_found", format!("Order {id} not found"))
+                })?
+        };
+
+        let rx = {
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+                CommandError::new("internal", "VeloManualDesk strategy is not registered")
+            })?;
+            desk.cancel_manual_order(&order, None)
+                .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?
+        };
+
+        timeout(ORDER_ACK_TIMEOUT, rx)
+            .await
+            .map_err(|_| CommandError::new("cancel_timeout", "Cancel request timed out"))?
+            .map_err(|_| CommandError::new("cancel_timeout", "Cancel channel closed"))
+    }
+
+    async fn cancel_all(&self, instrument_id: Option<InstrumentId>) -> CancelBatchResult {
+        // Snapshot the exact orders and keep their command IDs for denial/rejection correlation.
+        let mut pending = HashMap::new();
+        let mut receivers = Vec::new();
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let cancels_by_instrument = {
+            let cache = self.cache.borrow();
+            let mut by_inst: HashMap<InstrumentId, Vec<CancelOrder>> = HashMap::new();
+            for order in cache.orders_open(
+                None,
+                instrument_id.as_ref(),
+                None,
+                Some(&self.account_id),
+                None,
+            ) {
+                let cid = order.client_order_id();
+                let command_id = nautilus_core::UUID4::new();
+                let (tx, rx) = oneshot::channel();
+                pending.insert(cid, (command_id, tx));
+                receivers.push((cid, rx));
+                by_inst
+                    .entry(order.instrument_id())
+                    .or_default()
+                    .push(CancelOrder::new(
+                        self.trader_id,
+                        None,
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        cid,
+                        order.venue_order_id(),
+                        command_id,
+                        now,
+                        None,
+                        None,
+                    ));
+            }
+            by_inst
+        };
+        let pending = RefCell::new(pending);
+        let cache = Rc::clone(&self.cache);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            let cid = event.client_order_id();
+            let mut pending = pending.borrow_mut();
+            let Some((command_id, _)) = pending.get(&cid) else {
+                return;
+            };
+            let outcome = match event {
+                OrderEventAny::CancelRejected(event) if event.causation_id == Some(*command_id) => {
+                    (CancelBatchStatus::Rejected, Some(event.reason.to_string()))
+                }
+                OrderEventAny::CancelDenied(event) if event.causation_id == Some(*command_id) => {
+                    (CancelBatchStatus::NotSent, Some(event.reason.to_string()))
+                }
+                OrderEventAny::Canceled(_)
+                | OrderEventAny::Expired(_)
+                | OrderEventAny::Filled(_)
+                | OrderEventAny::Rejected(_)
+                | OrderEventAny::Denied(_)
+                | OrderEventAny::FillVoided(_) => {
+                    // The engine applies lifecycle events before publishing them. A later
+                    // cancel rejection may be discarded once the order has become terminal.
+                    let cache = cache.borrow();
+                    let Some(order) = cache
+                        .order(&cid)
+                        .filter(|order| order.last_event() == event && order.is_closed())
+                    else {
+                        return;
+                    };
+                    match event {
+                        OrderEventAny::Canceled(canceled)
+                            if order.status() == OrderStatus::Canceled
+                                && canceled.causation_id.is_none_or(|id| id == *command_id) =>
+                        {
+                            (CancelBatchStatus::Canceled, None)
+                        }
+                        _ if order.status() == OrderStatus::Canceled => return,
+                        _ => {
+                            let reason = event.message().map_or_else(
+                                || {
+                                    format!(
+                                        "Order {} before cancellation was confirmed",
+                                        order.status().as_ref().to_ascii_lowercase()
+                                    )
+                                },
+                                |reason| reason.to_string(),
+                            );
+                            (CancelBatchStatus::Rejected, Some(reason))
+                        }
+                    }
+                }
+                _ => return,
+            };
+            if let Some((_, sender)) = pending.remove(&cid) {
+                let _ = sender.send(outcome);
+            }
+        });
+        msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+        let _subscription = CancelBatchSubscription(handler);
+        let deadline = tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT;
+        for (inst_id, cancels) in cancels_by_instrument {
+            for chunk in cancels.chunks(MAX_NATIVE_CANCEL_ORDERS) {
+                let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
+                    self.trader_id,
+                    None,
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    inst_id,
+                    chunk.to_vec(),
+                    nautilus_core::UUID4::new(),
+                    now,
+                    None,
+                    None,
+                ));
+                msgbus::send_trading_command(
+                    MessagingSwitchboard::exec_engine_queue_execute(),
+                    command,
+                );
+            }
+        }
+
+        let mut result = CancelBatchResult {
+            canceled: 0,
+            rejected: 0,
+            unknown: 0,
+            not_sent: 0,
+            omitted: 0,
+            items: Vec::with_capacity(receivers.len()),
+        };
+        for (cid, receiver) in receivers {
+            let (status, message) = match tokio::time::timeout_at(deadline, receiver).await {
+                Ok(Ok(outcome)) => outcome,
+                _ => (
+                    CancelBatchStatus::Unknown,
+                    Some("Cancel confirmation timed out".to_owned()),
+                ),
+            };
+            match status {
+                CancelBatchStatus::Canceled => result.canceled += 1,
+                CancelBatchStatus::Rejected => result.rejected += 1,
+                CancelBatchStatus::Unknown => result.unknown += 1,
+                CancelBatchStatus::NotSent => result.not_sent += 1,
+            }
+            result.items.push(CancelBatchItem {
+                order_id: cid.to_string(),
+                status,
+                message,
+            });
+        }
+        result
+    }
+
+    async fn amend_order_by_id(
+        &self,
+        id: &str,
+        price_expr: Option<&velo_command::dsl::Expr>,
+        amount_expr: Option<&velo_command::dsl::Expr>,
+    ) -> Result<(), CommandError> {
+        let (order, instrument) = {
+            let cache = self.cache.borrow();
+            let cid = ClientOrderId::from(id);
+            let order = cache
+                .order(&cid)
+                .map(|o| (*o).clone())
+                .or_else(|| {
+                    let vid = VenueOrderId::from(id);
+                    cache
+                        .orders_open(None, None, None, None, None)
+                        .into_iter()
+                        .find(|o| o.venue_order_id() == Some(vid))
+                        .map(|o| (*o).clone())
+                })
+                .ok_or_else(|| {
+                    CommandError::new("order_not_found", format!("Order {id} not found"))
+                })?;
+            let inst = cache
+                .instrument(&order.instrument_id())
+                .cloned()
+                .ok_or_else(|| {
+                    CommandError::new("unknown_instrument", "Instrument not in cache")
+                })?;
+            (order, inst)
+        };
+
+        let new_price = price_expr
+            .and_then(|e| e.literal())
+            .map(|s| {
+                Decimal::from_str_exact(s)
+                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                    .and_then(|d| {
+                        instrument
+                            .try_make_price_from_decimal(d)
+                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                    })
+            })
+            .transpose()?;
+
+        let new_qty = amount_expr
+            .and_then(|e| e.literal())
+            .map(|s| {
+                Decimal::from_str_exact(s)
+                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                    .and_then(|d| {
+                        instrument
+                            .try_make_qty_from_decimal(d, Some(true))
+                            .map_err(|e| CommandError::new("invalid_input", e.to_string()))
+                    })
+                    .and_then(|remaining| amendment_total_quantity(&order, remaining))
+            })
+            .transpose()?;
+
+        let rx = {
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+                CommandError::new("internal", "VeloManualDesk strategy is not registered")
+            })?;
+            desk.modify_manual_order(&order, new_qty, new_price, None, None)
+                .map_err(|e| CommandError::new("amend_failed", e.to_string()))?
+        };
+
+        match timeout(ORDER_ACK_TIMEOUT, rx)
+            .await
+            .map_err(|_| CommandError::new("amend_timeout", "Amend timed out"))?
+            .map_err(|_| CommandError::new("amend_timeout", "Amend channel closed"))?
+        {
+            ManualActionAck::Confirmed => Ok(()),
+            ManualActionAck::Rejected(reason) => Err(CommandError::new("amend_rejected", reason)),
+        }
+    }
+
+    async fn close_all_positions(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<CloseBatchResult, CommandError> {
+        let open_positions: Vec<(InstrumentAny, OrderSide, Decimal)> = {
+            let cache = self.cache.borrow();
+            cache
+                .positions_open(None, instrument_id.as_ref(), None, None, None)
+                .into_iter()
+                .filter_map(|p| {
+                    if p.quantity.is_zero() {
+                        return None;
+                    }
+                    let inst = cache.instrument(&p.instrument_id)?.clone();
+                    let side = match p.side {
+                        PositionSide::Short => OrderSide::Sell,
+                        _ => OrderSide::Buy,
+                    };
+                    Some((inst, side, p.quantity.as_decimal().abs()))
+                })
+                .collect()
+        };
+
+        let mut items = Vec::new();
+        for (inst, pos_side, size) in open_positions {
+            let quote = self.query_quote(&inst).await.ok();
+            let close_cmd = CompiledCommand {
+                action: Action::Close { amount: None },
+                instrument: Some(inst.id().to_string()),
+                condition: None,
+                dependencies: vec![],
+                required_capabilities: vec![],
+                edge: false,
+                reduce_only: true,
+            };
+            let plan_ctx = PlanContext {
+                trader_id: self.trader_id,
+                strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                instrument: &inst,
+                quote,
+                mark_price: None,
+                available_quote_balance: None,
+                open_position_qty: Some((pos_side, size)),
+                ts_init: get_atomic_clock_realtime().get_time_ns(),
+            };
+            match OrderPlanner::plan(&close_cmd, &plan_ctx) {
+                Ok(PlannedSubmission::Single {
+                    order,
+                    params,
+                    risk,
+                }) => {
+                    // Enforce the same per-leg submit rate quota as single `close` orders (while
+                    // `reduce_only: true` continues to bypass pause / opening exposure limits).
+                    let gate_result = {
+                        let cache = self.cache.borrow();
+                        self.risk_gate.admit_with_leg_count(&cache, &risk, 1)
+                    };
+                    if let Err(err) = gate_result {
+                        items.push(velo_command::protocol::CloseBatchItem {
+                            instrument: inst.id(),
+                            outcome: velo_command::protocol::CloseBatchOutcome::Failed(err),
+                        });
+                        continue;
+                    }
+                    match self.submit_via_manual_desk(order, params) {
+                        Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
+                            Ok(Ok(
+                                ManualOrderAck::Accepted {
+                                    report: Some(r), ..
+                                }
+                                | ManualOrderAck::Filled {
+                                    report: Some(r), ..
+                                }
+                                | ManualOrderAck::Canceled {
+                                    report: Some(r), ..
+                                },
+                            )) => {
+                                items.push(velo_command::protocol::CloseBatchItem {
+                                    instrument: inst.id(),
+                                    outcome: velo_command::protocol::CloseBatchOutcome::Submitted(
+                                        r,
+                                    ),
+                                });
+                            }
+                            Ok(Ok(
+                                ManualOrderAck::Accepted { report: None, .. }
+                                | ManualOrderAck::Filled { report: None, .. },
+                            )) => {
+                                items.push(velo_command::protocol::CloseBatchItem {
+                                    instrument: inst.id(),
+                                    outcome: velo_command::protocol::CloseBatchOutcome::Flat,
+                                });
+                            }
+                            Ok(Ok(ManualOrderAck::Denied { reason, .. })) => {
+                                items.push(velo_command::protocol::CloseBatchItem {
+                                    instrument: inst.id(),
+                                    outcome: velo_command::protocol::CloseBatchOutcome::Failed(
+                                        denial_reason_to_cmd(&reason),
+                                    ),
+                                });
+                            }
+                            Ok(Ok(ManualOrderAck::Rejected { reason, .. })) => {
+                                items.push(velo_command::protocol::CloseBatchItem {
+                                    instrument: inst.id(),
+                                    outcome: velo_command::protocol::CloseBatchOutcome::Failed(
+                                        CommandError::new("order_rejected", reason),
+                                    ),
+                                });
+                            }
+                            _ => {
+                                items.push(velo_command::protocol::CloseBatchItem {
+                                    instrument: inst.id(),
+                                    outcome: velo_command::protocol::CloseBatchOutcome::Unknown(
+                                        CommandError::new(
+                                            "order_outcome_unknown",
+                                            "Close order timed out awaiting confirmation",
+                                        ),
+                                    ),
+                                });
+                            }
+                        },
+                        Err(e) => {
+                            items.push(velo_command::protocol::CloseBatchItem {
+                                instrument: inst.id(),
+                                outcome: velo_command::protocol::CloseBatchOutcome::Failed(e),
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    items.push(velo_command::protocol::CloseBatchItem {
+                        instrument: inst.id(),
+                        outcome: velo_command::protocol::CloseBatchOutcome::Failed(
+                            CommandError::new("internal", "Unexpected close plan shape"),
+                        ),
+                    });
+                }
+                Err(e) => {
+                    items.push(velo_command::protocol::CloseBatchItem {
+                        instrument: inst.id(),
+                        outcome: velo_command::protocol::CloseBatchOutcome::Failed(e),
+                    });
+                }
+            }
+        }
+
+        Ok(CloseBatchResult { items, omitted: 0 })
+    }
+}

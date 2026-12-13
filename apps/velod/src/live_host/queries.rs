@@ -1,0 +1,196 @@
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    accounts::Account,
+    data::QuoteTick,
+    events::AccountState,
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
+    instruments::{Instrument, InstrumentAny},
+    orders::Order,
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
+};
+use tokio::time::timeout;
+use velo_command::protocol::CommandError;
+
+use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, order_to_status_report, venue_err_to_cmd};
+
+impl LiveNodeContext {
+    /// Resolves an instrument by exact `InstrumentId` or symbol (e.g. `"BTC"` or `"BTC-USD-PERP"`).
+    pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
+        let cache = self.cache.borrow();
+        let trimmed = query.trim();
+        if let Ok(id) = trimmed.parse::<InstrumentId>()
+            && let Some(inst) = cache.instrument(&id)
+        {
+            return Ok(inst.clone());
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        for inst in cache.instruments(&self.primary_venue, None) {
+            if inst.raw_symbol().as_str().eq_ignore_ascii_case(&upper)
+                || inst.id().symbol.as_str().eq_ignore_ascii_case(&upper)
+                || inst
+                    .id()
+                    .symbol
+                    .as_str()
+                    .eq_ignore_ascii_case(&format!("{upper}-USD-PERP"))
+            {
+                return Ok(inst.clone());
+            }
+        }
+        Err(CommandError::new(
+            "unknown_instrument",
+            format!("Instrument {query:?} not found on {}", self.primary_venue),
+        ))
+    }
+
+    /// Reads a cached quote when present, otherwise fetches and caches a venue snapshot
+    /// so `RiskEngine` and execution adapters have a reference price.
+    pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
+        if let Some(quote) = self.cache.borrow().quote(&instrument.id()).copied() {
+            return Ok(quote);
+        }
+        let quote = self.query_venue_quote(instrument).await?;
+        let _ = self.cache.borrow_mut().add_quote(quote);
+        Ok(quote)
+    }
+
+    /// Requests a one-shot quote snapshot directly from the venue.
+    pub async fn query_venue_quote(
+        &self,
+        instrument: &InstrumentAny,
+    ) -> Result<QuoteTick, CommandError> {
+        let ext = self.require_extension(instrument.id().venue)?;
+        timeout(VENUE_QUERY_TIMEOUT, ext.query_quote(instrument))
+            .await
+            .map_err(|_| CommandError::new("market_data_unavailable", "Quote query timed out"))?
+            .map_err(venue_err_to_cmd)
+    }
+
+    pub(super) fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
+        let cache = self.cache.borrow();
+        let account = cache.account(&self.account_id).ok_or_else(|| {
+            CommandError::new(
+                "account_not_configured",
+                format!("Account {} not yet registered in cache", self.account_id),
+            )
+        })?;
+        Ok(account.last_event().unwrap_or_else(|| {
+            AccountState::new(
+                self.account_id,
+                account.account_type(),
+                account.balances().values().copied().collect(),
+                vec![],
+                true,
+                nautilus_core::UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                account.base_currency(),
+            )
+        }))
+    }
+
+    pub(super) fn query_positions_from_cache(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Vec<PositionStatusReport> {
+        let cache = self.cache.borrow();
+        let ts_now = get_atomic_clock_realtime().get_time_ns();
+        cache
+            .positions_open(None, instrument_id.as_ref(), None, None, None)
+            .into_iter()
+            .map(|p| {
+                PositionStatusReport::new(
+                    p.account_id,
+                    p.instrument_id,
+                    p.side,
+                    p.quantity,
+                    ts_now,
+                    ts_now,
+                    None,
+                    Some(p.id),
+                    Some(p.avg_px_open),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn query_open_orders_from_cache(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Vec<OrderStatusReport> {
+        let cache = self.cache.borrow();
+        cache
+            .orders_open(None, instrument_id.as_ref(), None, None, None)
+            .into_iter()
+            .filter_map(|o| order_to_status_report(&o, self.account_id))
+            .collect()
+    }
+
+    pub(super) fn query_order_from_cache(&self, id: &str) -> Option<OrderStatusReport> {
+        let cache = self.cache.borrow();
+        let cid = ClientOrderId::from(id);
+        if let Some(o) = cache.order(&cid) {
+            return order_to_status_report(&o, self.account_id);
+        }
+        let vid = VenueOrderId::from(id);
+        cache
+            .orders(None, None, None, None, None)
+            .into_iter()
+            .find(|o| o.venue_order_id() == Some(vid))
+            .and_then(|o| order_to_status_report(&o, self.account_id))
+    }
+
+    pub(super) fn query_order_history_from_cache(
+        &self,
+        instrument_id: Option<InstrumentId>,
+    ) -> Vec<OrderStatusReport> {
+        let cache = self.cache.borrow();
+        let mut out: Vec<OrderStatusReport> = cache
+            .orders(None, instrument_id.as_ref(), None, None, None)
+            .into_iter()
+            .filter_map(|o| order_to_status_report(&o, self.account_id))
+            .collect();
+        out.sort_by_key(|r| r.ts_last);
+        out
+    }
+
+    pub(super) fn query_fills_from_cache(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    ) -> Vec<FillReport> {
+        let cache = self.cache.borrow();
+        let mut fills = Vec::new();
+        for order in cache.orders(None, instrument_id.as_ref(), None, None, None) {
+            for event in order.events() {
+                if let nautilus_model::events::OrderEventAny::Filled(filled) = event {
+                    let ts_ms = filled.ts_event.as_millis();
+                    if start_ms.is_some_and(|s| ts_ms < s) || end_ms.is_some_and(|e| ts_ms > e) {
+                        continue;
+                    }
+                    let commission = filled
+                        .commission
+                        .unwrap_or_else(|| nautilus_model::types::Money::new(0.0, filled.currency));
+                    fills.push(FillReport::new(
+                        filled.account_id,
+                        filled.instrument_id,
+                        filled.venue_order_id,
+                        filled.trade_id,
+                        filled.order_side,
+                        filled.last_qty,
+                        filled.last_px,
+                        commission,
+                        filled.liquidity_side,
+                        Some(filled.client_order_id),
+                        None,
+                        filled.ts_event,
+                        filled.ts_init,
+                        None,
+                    ));
+                }
+            }
+        }
+        fills.sort_by_key(|f| f.ts_event);
+        fills
+    }
+}
