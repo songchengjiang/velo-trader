@@ -925,6 +925,21 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
         .unwrap();
     assert!(velod_help.status.success());
     let velod_help_text = String::from_utf8_lossy(&velod_help.stdout);
+    assert_velod_help_flags(&velod_help_text);
+}
+
+fn velod_long_option(line: &str) -> Option<&str> {
+    // Clap reserves four columns for "-x, " after the two-space indent.
+    // Keep the remaining indentation so wrapped help cannot become a declaration.
+    let declaration = line.strip_prefix("      ").or_else(|| {
+        let (short, long) = line.strip_prefix("  -")?.split_once(", ")?;
+        (short.chars().count() == 1).then_some(long)
+    })?;
+    let flag = declaration.split([' ', '=']).next()?;
+    flag.starts_with("--").then_some(flag)
+}
+
+fn assert_velod_help_flags(velod_help_text: &str) {
     let allowed_flags = [
         "--environment",
         "--offline",
@@ -943,15 +958,43 @@ async fn scenario_7_health_visibility_and_cli_hygiene() {
         !velod_help_text.contains("--execute"),
         "velod --help must NOT expose removed --execute flag:\n{velod_help_text}"
     );
-    for token in velod_help_text.split_whitespace() {
-        if token.starts_with("--") {
-            let flag = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-            assert!(
-                allowed_flags.contains(&flag),
-                "unexpected new CLI flag {flag:?} in velod --help:\n{velod_help_text}"
-            );
-        }
+    let flags: Vec<_> = velod_help_text
+        .lines()
+        .filter_map(velod_long_option)
+        .collect();
+    for flag in &flags {
+        assert!(
+            allowed_flags.contains(flag),
+            "unexpected new CLI flag {flag:?} in velod --help:\n{velod_help_text}"
+        );
     }
+    assert!(
+        flags.contains(&"--offline") && flags.contains(&"--help"),
+        "expected long and short-aliased options in velod --help:\n{velod_help_text}"
+    );
+}
+
+#[test]
+fn velod_help_ignores_inline_and_wrapped_examples() {
+    assert_velod_help_flags(
+        "Options:
+      --offline  See velo start --connect
+          --another-option is mentioned here.
+  -h, --help
+          -x, --example is also part of the description.",
+    );
+}
+
+#[test]
+#[should_panic(expected = "unexpected new CLI flag \"--connect\"")]
+fn velod_help_rejects_declared_connect() {
+    assert_velod_help_flags("Options:\n      --offline\n      --connect\n  -h, --help");
+}
+
+#[test]
+#[should_panic(expected = "unexpected new CLI flag \"--unexpected\"")]
+fn velod_help_rejects_unexpected_long_option_with_short_alias() {
+    assert_velod_help_flags("Options:\n      --offline\n  -x, --unexpected <VALUE>\n  -h, --help");
 }
 
 #[test]
