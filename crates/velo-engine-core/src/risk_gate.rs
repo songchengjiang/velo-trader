@@ -66,6 +66,15 @@ pub struct RiskAdmissionGate {
     opening_gates: Arc<Mutex<Vec<Arc<dyn OpeningGate>>>>,
 }
 
+/// Outcome of applying a persisted `paused` transition in [`RiskAdmissionGate::finish_set_paused`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseApplyOutcome {
+    /// This transition's commit sequence won and was applied to the gate.
+    Applied,
+    /// A newer commit sequence had already been applied; this stale transition was discarded.
+    Superseded,
+}
+
 /// RAII transition handle returned by [`RiskAdmissionGate::prepare_set_paused`].
 ///
 /// While an async `halt` (`paused == true`) persistence is in flight, this guard keeps
@@ -810,29 +819,37 @@ impl RiskAdmissionGate {
     }
 
     /// Completes a `paused` state transition in memory after any durable store write succeeded,
-    /// applying `paused` ONLY when `commit_seq` is at least as new as the last applied FIFO commit
-    /// sequence (or `0` for in-memory gates), atomically releasing any in-flight halt latch, and
-    /// synchronizing `RiskEngine` and all venue `opening_gate`s.
+    /// applying `paused` ONLY when `commit_seq` is strictly newer than the last applied FIFO
+    /// commit sequence (or `0` for in-memory gates), atomically releasing any in-flight halt
+    /// latch, and synchronizing `RiskEngine` and all venue `opening_gate`s.
+    ///
+    /// Returns the resulting [`RiskStatus`] together with [`PauseApplyOutcome::Applied`] when this
+    /// transition won and was applied, or [`PauseApplyOutcome::Superseded`] when a newer commit
+    /// sequence had already been applied so callers can skip stale side effects.
     pub fn finish_set_paused(
         &self,
         mut transition: PreparedPauseTransition,
         commit_seq: u64,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
-    ) -> RiskStatus {
-        let opening_blocked = {
+    ) -> (RiskStatus, PauseApplyOutcome) {
+        let (outcome, opening_blocked) = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
-            if commit_seq == 0 {
+            let outcome = if commit_seq == 0 {
                 guard.paused_commit_seq = guard.paused_commit_seq.saturating_add(1);
                 guard.settings.paused = transition.paused;
-            } else if commit_seq >= guard.paused_commit_seq {
+                PauseApplyOutcome::Applied
+            } else if commit_seq > guard.paused_commit_seq {
                 guard.paused_commit_seq = commit_seq;
                 guard.settings.paused = transition.paused;
-            }
+                PauseApplyOutcome::Applied
+            } else {
+                PauseApplyOutcome::Superseded
+            };
             if transition.halt_armed {
                 transition.halt_armed = false;
                 guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
             }
-            Self::opening_blocked_locked(&guard)
+            (outcome, Self::opening_blocked_locked(&guard))
         };
 
         if let Some(engine) = risk_engine {
@@ -845,7 +862,7 @@ impl RiskAdmissionGate {
 
         self.sync_opening_gates(opening_blocked);
 
-        self.status()
+        (self.status(), outcome)
     }
 
     /// Halts or resumes opening orders (`halt` / `resume`), persisting when DB-backed,
@@ -871,7 +888,9 @@ impl RiskAdmissionGate {
         } else {
             0
         };
-        Ok(self.finish_set_paused(transition, commit_seq, risk_engine))
+        Ok(self
+            .finish_set_paused(transition, commit_seq, risk_engine)
+            .0)
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.

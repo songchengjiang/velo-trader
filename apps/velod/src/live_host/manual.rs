@@ -38,6 +38,7 @@ use velo_command::{
 use crate::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualOrderAck, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
+    risk_gate::PauseApplyOutcome,
 };
 
 use super::{
@@ -81,8 +82,10 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::Halt => {
-                let status = self.set_risk_paused_async(true).await?;
-                if let Some(mgr) = self.smart_order_manager() {
+                let (status, outcome) = self.set_risk_paused_async(true).await?;
+                if outcome == PauseApplyOutcome::Applied
+                    && let Some(mgr) = self.smart_order_manager()
+                {
                     mgr.on_halt();
                 }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
@@ -108,12 +111,14 @@ impl LiveNodeContext {
                     ));
                 }
                 self.nuke_manager().record_explicit_resume().await?;
-                let status = self.set_risk_paused_async(false).await?;
-                self.nuke_state.sync_latched_flag(false);
-                if let Some(mgr) = self.smart_order_manager() {
-                    mgr.on_resume();
-                    if !self.risk_gate.account_reconcile_blocking() {
-                        let _ = mgr.complete_deferred_startup_recovery(self);
+                let (status, outcome) = self.set_risk_paused_async(false).await?;
+                if outcome == PauseApplyOutcome::Applied {
+                    self.nuke_state.sync_latched_flag(false);
+                    if let Some(mgr) = self.smart_order_manager() {
+                        mgr.on_resume();
+                        if !self.risk_gate.account_reconcile_blocking() {
+                            let _ = mgr.complete_deferred_startup_recovery(self);
+                        }
                     }
                 }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));

@@ -26,7 +26,7 @@ use velo_venues::VenueExtension;
 use crate::{
     intent_db::VeloIntentDatabase,
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
-    risk_gate::RiskAdmissionGate,
+    risk_gate::{PauseApplyOutcome, RiskAdmissionGate},
 };
 
 use super::{ActiveStrategyInstance, LiveNodeContext};
@@ -65,7 +65,10 @@ impl LiveNodeContext {
     /// order, keeps opening blocked fail-closed via the in-flight halt latch while `halt` is
     /// pending, and applies the committed `paused` flag guarded by its monotonic FIFO commit
     /// sequence so out-of-order async replies can never overwrite a newer SQLite commit.
-    pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
+    pub async fn set_risk_paused_async(
+        &self,
+        paused: bool,
+    ) -> Result<(RiskStatus, PauseApplyOutcome), CommandError> {
         let transition = self
             .risk_gate
             .prepare_set_paused(paused, Some(&self.risk_engine))?;

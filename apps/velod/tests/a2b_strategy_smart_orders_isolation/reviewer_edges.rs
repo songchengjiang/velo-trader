@@ -785,3 +785,715 @@ fn degraded_non_terminal_partial_fill_advances_committed_snapshot_before_termina
         ws_task.abort();
     });
 }
+
+#[test]
+fn r4_failed_older_cancel_never_rolls_back_newer_committed_cancel() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r4-older-cancel-fail.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r4-cancel-rev");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected smart order parent");
+        };
+        let parent_id = parent.parent_id;
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+        let child_oid = state.open_orders.lock().unwrap()[0].oid;
+        let next_oid_before = state.next_oid.load(Ordering::SeqCst);
+
+        let db = ctx.intent_db().unwrap().clone();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let durable_status = || {
+            raw.query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [parent_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let memory_status = || {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .unwrap()
+                .status
+        };
+
+        // Fail ONLY the first cancel attempt (t=101_000), allow the second (t=102_000) to commit.
+        raw.execute_batch(
+            "CREATE TRIGGER r4_fail_first_cancel BEFORE UPDATE ON smart_order_parents
+             WHEN NEW.status = 'canceling' AND NEW.updated_at_ms = 101000
+             BEGIN SELECT RAISE(ABORT, 'injected_first_cancel_failure'); END;
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+
+        let writes = db.write_count();
+        let mut blocker = std::pin::pin!(ctx.set_risk_paused_async(false));
+        assert!(futures::poll!(&mut blocker).is_pending());
+        wait_for(|| db.write_count() > writes).await;
+
+        mgr.set_test_clock_ms(Some(101_000));
+        let mut first_cancel = std::pin::pin!(mgr.cancel_parent(&parent_id));
+        assert!(futures::poll!(&mut first_cancel).is_pending());
+        wait_for(|| db.write_count() >= writes + 2).await;
+
+        mgr.set_test_clock_ms(Some(102_000));
+        let mut second_cancel = std::pin::pin!(mgr.cancel_parent(&parent_id));
+        assert!(futures::poll!(&mut second_cancel).is_pending());
+        wait_for(|| db.write_count() >= writes + 3).await;
+
+        raw.execute_batch("ROLLBACK").unwrap();
+        blocker.await.unwrap();
+        wait_for(|| durable_status() == "canceling").await;
+
+        // Drive the newer cancel past SQLite commit so it dispatches cancel to the mock venue.
+        for _ in 0..50 {
+            assert!(futures::poll!(&mut second_cancel).is_pending());
+            if state.cancel_request_count.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 1);
+
+        // Now resolve the older failed cancel last: it MUST return `algo_persist_failed` and MUST
+        // NOT roll back either in-memory state or SQLite from `canceling` back to `active`.
+        let err = first_cancel.await.unwrap_err();
+        assert_eq!(err.code, "algo_persist_failed");
+        db.flush_writes().unwrap();
+        assert_eq!(memory_status(), "canceling");
+        assert_eq!(durable_status(), "canceling");
+
+        // Confirm venue cancel -> parent finishes cleanly in `canceled` with zero resubmitted child.
+        state.inject_cancel_by_oid(child_oid, 1_700_000_030_000);
+        let settled = second_cancel.await.unwrap();
+        assert_eq!(settled.status, "canceled");
+        wait_for(|| durable_status() == "canceled").await;
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), next_oid_before);
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r4_double_failed_concurrent_cancels_roll_back_to_active() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r4-double-cancel-fail.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r4-cancel-2fail");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected smart order parent");
+        };
+        let parent_id = parent.parent_id;
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+
+        let db = ctx.intent_db().unwrap().clone();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let durable_status = || {
+            raw.query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [parent_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let durable_parent = || {
+            let state_json: String = raw
+                .query_row(
+                    "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
+                    [parent_id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<SmartOrderParent>(&state_json).unwrap()
+        };
+        wait_for(|| durable_parent().active_child_id.is_some()).await;
+
+        raw.execute_batch(
+            "CREATE TRIGGER r4_fail_both_cancels BEFORE UPDATE ON smart_order_parents
+             WHEN NEW.status = 'canceling'
+             BEGIN SELECT RAISE(ABORT, 'injected_all_cancels_fail'); END;
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+
+        let writes = db.write_count();
+        let mut blocker = std::pin::pin!(ctx.set_risk_paused_async(false));
+        assert!(futures::poll!(&mut blocker).is_pending());
+        wait_for(|| db.write_count() > writes).await;
+
+        let mut cancel_a = std::pin::pin!(mgr.cancel_parent(&parent_id));
+        assert!(futures::poll!(&mut cancel_a).is_pending());
+        let mut cancel_b = std::pin::pin!(mgr.cancel_parent(&parent_id));
+        assert!(futures::poll!(&mut cancel_b).is_pending());
+        wait_for(|| db.write_count() >= writes + 3).await;
+
+        raw.execute_batch("ROLLBACK").unwrap();
+        blocker.await.unwrap();
+
+        // Both overlapping cancel attempts fail; Call 1 finishes first while Call 2 is still
+        // pending, then Call 2 finishes last and MUST restore the original `active` baseline.
+        assert_eq!(cancel_a.await.unwrap_err().code, "algo_persist_failed");
+        assert_eq!(cancel_b.await.unwrap_err().code, "algo_persist_failed");
+        db.flush_writes().unwrap();
+
+        let mem_status = mgr
+            .query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == parent_id)
+            .unwrap()
+            .status;
+        assert_eq!(mem_status, "active");
+        assert_eq!(durable_status(), "active");
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r4_multi_parent_handover_preserves_concurrent_partial_fill() {
+    use nautilus_model::{identifiers::ClientOrderId, orders::Order};
+
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r4-multi-parent-handover.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r4-handover-fill");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        for target in ["49000", "48000"] {
+            ctx.execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: target.into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        }
+        wait_for(|| state.open_orders.lock().unwrap().len() == 2).await;
+
+        let mut parents = mgr
+            .query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+            .unwrap();
+        parents.sort_by(|a, b| a.parent_id.cmp(&b.parent_id));
+        let second_parent_id = parents[1].parent_id.clone();
+        let second_cid = ClientOrderId::from(parents[1].active_child_id.as_deref().unwrap());
+        wait_for(|| {
+            ctx.cache
+                .borrow()
+                .order(&second_cid)
+                .is_some_and(|o| o.venue_order_id().is_some())
+        })
+        .await;
+        let second_oid: u64 = ctx
+            .cache
+            .borrow()
+            .order(&second_cid)
+            .unwrap()
+            .venue_order_id()
+            .unwrap()
+            .as_str()
+            .parse()
+            .unwrap();
+
+        let db = ctx.intent_db().unwrap().clone();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let read_second_row = || {
+            let (status, filled): (String, String) = raw
+                .query_row(
+                    "SELECT status, filled_qty FROM smart_order_parents WHERE parent_id = ?1",
+                    [second_parent_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            (status, dec(&filled))
+        };
+
+        let writes_before = db.write_count();
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut handover = std::pin::pin!(mgr.cancel_strategy_parents_for_stop_or_handover(
+            sid,
+            Some((ctx.owner_epoch(), 1)),
+            tokio::time::Instant::now() + WAIT,
+            true,
+            false,
+        ));
+        assert!(futures::poll!(&mut handover).is_pending());
+        // Both parents' Canceling writes are enqueued synchronously before any `.await`.
+        wait_for(|| db.write_count() >= writes_before + 2).await;
+
+        // Inject a partial fill on parent #2 while SQLite is locked and handover awaits acks.
+        state.inject_fill_by_oid(second_oid, dec("0.005"), 1_700_000_040_000);
+        wait_for(|| db.write_count() >= writes_before + 3).await;
+        raw.execute_batch("ROLLBACK").unwrap();
+        wait_for(|| read_second_row().1 == dec("0.005")).await;
+
+        // Drive handover until both cancels reach the mock venue.
+        for _ in 0..75 {
+            assert!(futures::poll!(&mut handover).is_pending());
+            if state.cancel_request_count.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 2);
+        db.flush_writes().unwrap();
+
+        // Independent SQLite read MUST still have filled_qty == 0.005 and status == canceling!
+        let (status_during_cancel, fill_during_cancel) = read_second_row();
+        assert_eq!(status_during_cancel, "canceling");
+        assert_eq!(fill_during_cancel, dec("0.005"));
+
+        // Confirm both venue cancels -> handover resolves cleanly and SQLite preserves 0.005 fill.
+        let open = state.open_orders.lock().unwrap().clone();
+        for order in open {
+            state.inject_cancel_by_oid(order.oid, 1_700_000_041_000);
+        }
+        handover.await.unwrap();
+        db.flush_writes().unwrap();
+        let (final_status, final_fill) = read_second_row();
+        assert_eq!(final_status, "canceled");
+        assert_eq!(final_fill, dec("0.005"));
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r4_deadline_expiry_during_db_lock_submits_zero_children() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r4-deadline-db-lock.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r4-deadline");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+        let db = ctx.intent_db().unwrap().clone();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+
+        let durable_row = |pid: &str| {
+            let state_json: String = raw
+                .query_row(
+                    "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
+                    [pid],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let parsed = serde_json::from_str::<SmartOrderParent>(&state_json).unwrap();
+            (parsed.status.as_str().to_owned(), parsed.active_child_id)
+        };
+
+        // Part A: Clock passes Chase deadline (104_000 -> 105_000) while seed SQLite write awaits
+        // a DB lock -> 0 venue orders submitted, parent transitions cleanly to `expired`.
+        let oid_before_a = state.next_oid.load(Ordering::SeqCst);
+        let writes_a = db.write_count();
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let chase = StrategyTrade::Chase {
+            side: OrderSide::Buy,
+            amount: "0.02".into(),
+            target: "49000".into(),
+            duration_ms: Some(4_000),
+            repeg_threshold_ticks: Some(10),
+            reduce_only: false,
+        };
+        let mut submit_a =
+            std::pin::pin!(ctx.execute_strategy_trade_with_epoch(sid, 1, &chase, &instrument));
+        timeout(WAIT, async {
+            while db.write_count() <= writes_a {
+                assert!(futures::poll!(&mut submit_a).is_pending());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        mgr.set_test_clock_ms(Some(105_000));
+        raw.execute_batch("ROLLBACK").unwrap();
+        let res_a = submit_a.await.unwrap();
+        let Some(ExchangeResult::SmartOrder(parent_a)) = res_a.exchange else {
+            panic!("expected Chase smart order");
+        };
+        assert_eq!(parent_a.deadline_ms, Some(104_000));
+        wait_for(|| durable_row(&parent_a.parent_id).0 == "expired").await;
+        assert_eq!(
+            state.next_oid.load(Ordering::SeqCst),
+            oid_before_a,
+            "expired Chase parent must submit zero child orders after seed lock"
+        );
+        assert_eq!(durable_row(&parent_a.parent_id).1, None);
+        assert!(
+            !ctx.risk_gate
+                .has_parent_algo_reservation(&parent_a.parent_id)
+        );
+
+        // Part B: Clock passes LocalTwap deadline (115_000 -> 120_000) while slice #1's
+        // pre-dispatch persistence write awaits a DB lock in `execute_actions` -> slice #1 is
+        // rolled back cleanly, 0 venue orders sent for slice #1, and parent expires cleanly.
+        let twap = StrategyTrade::LocalTwap {
+            side: OrderSide::Buy,
+            amount: "0.002".into(),
+            duration_ms: Some(10_000),
+            slices: 2,
+            limit_price: Some("50100".into()),
+            reduce_only: false,
+        };
+        let res_b = ctx
+            .execute_strategy_trade_with_epoch(sid, 1, &twap, &instrument)
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent_b)) = res_b.exchange else {
+            panic!("expected LocalTwap smart order");
+        };
+        assert_eq!(parent_b.deadline_ms, Some(115_000));
+        wait_for(|| state.open_orders.lock().unwrap().len() == 1).await;
+        let slice0_oid = state.open_orders.lock().unwrap()[0].oid;
+        state.inject_fill_by_oid(slice0_oid, dec("0.001"), 1_700_000_050_000);
+        wait_for(|| state.open_orders.lock().unwrap().is_empty()).await;
+        wait_for(|| durable_row(&parent_b.parent_id).1.is_none()).await;
+
+        let oid_before_slice1 = state.next_oid.load(Ordering::SeqCst);
+        let writes_b = db.write_count();
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Trigger slice #1 pre-dispatch write at 110_000 (before deadline 115_000).
+        mgr.set_test_clock_ms(Some(110_000));
+        wait_for(|| db.write_count() > writes_b).await;
+        // Advance clock past deadline 115_000 BEFORE releasing the DB lock.
+        mgr.set_test_clock_ms(Some(120_000));
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        wait_for(|| durable_row(&parent_b.parent_id).0 == "expired").await;
+        assert_eq!(
+            state.next_oid.load(Ordering::SeqCst),
+            oid_before_slice1,
+            "slice #1 must NOT dispatch to venue after clock passes deadline during pre-dispatch DB lock"
+        );
+        assert_eq!(durable_row(&parent_b.parent_id).1, None);
+        assert!(
+            !ctx.risk_gate
+                .has_parent_algo_reservation(&parent_b.parent_id)
+        );
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r4_superseded_halt_and_resume_skip_stale_side_effects() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r4-stale-halt-resume.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r4-halt-resume");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected smart order parent");
+        };
+        let parent_id = parent.parent_id;
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let stored_paused = || {
+            raw.query_row(
+                "SELECT coalesce((SELECT paused FROM account_risk_settings), 0)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        let parent_status = || {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .unwrap()
+                .status
+        };
+
+        let halt_cmd = parse_command("halt").unwrap();
+        let resume_cmd = parse_command("resume").unwrap();
+
+        // Case 1: Earlier `halt` commits first, newer `resume` commits second and returns first,
+        // then earlier `halt` ack finishes -> MUST NOT pause the active smart-order parent.
+        let mut stale_halt = std::pin::pin!(ctx.execute_manual_command(&halt_cmd, None));
+        assert!(futures::poll!(&mut stale_halt).is_pending());
+        wait_for(stored_paused).await;
+
+        ctx.execute_manual_command(&resume_cmd, None).await.unwrap();
+        assert!(!stored_paused());
+
+        stale_halt.await.unwrap();
+        assert!(!ctx.risk_gate.settings().paused);
+        assert!(ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(parent_status(), "active");
+
+        // Case 2: Start paused so `stale_resume` genuinely commits `paused=false` to SQLite first,
+        // then newer `halt` commits second (`paused=true`) and returns first (pausing the parent),
+        // then earlier `stale_resume` ack finishes -> MUST NOT resume the paused smart-order parent.
+        ctx.execute_manual_command(&halt_cmd, None).await.unwrap();
+        assert!(stored_paused());
+        assert_eq!(parent_status(), "paused");
+
+        let mut stale_resume = std::pin::pin!(ctx.execute_manual_command(&resume_cmd, None));
+        timeout(WAIT, async {
+            while stored_paused() {
+                assert!(futures::poll!(&mut stale_resume).is_pending());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        ctx.execute_manual_command(&halt_cmd, None).await.unwrap();
+        assert!(stored_paused());
+        assert_eq!(parent_status(), "paused");
+
+        stale_resume.await.unwrap();
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(parent_status(), "paused");
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r4_pause_resume_reused_cid_stale_submit_task_cannot_steal_slot() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r4-stale-submit-token.sqlite");
+        let state = MockVenueState::new("49000", "50010");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r4-submit-token");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::LocalTwap {
+                    side: OrderSide::Buy,
+                    amount: "0.002".into(),
+                    slices: 2,
+                    duration_ms: Some(20_000),
+                    limit_price: Some("50100".into()),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected LocalTwap smart order");
+        };
+        let parent_id = parent.parent_id;
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+        let slice0_oid = state.open_orders.lock().unwrap()[0].oid;
+        state.inject_fill_by_oid(slice0_oid, dec("0.001"), 1_700_000_060_000);
+        wait_for(|| {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .is_some_and(|p| p.filled_qty == dec("0.001") && p.active_child_id.is_none())
+        })
+        .await;
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER r4_fail_pre_pause_slice1 BEFORE UPDATE ON smart_order_parents
+             WHEN NEW.updated_at_ms = 110000
+             BEGIN SELECT RAISE(ABORT, 'injected_pre_pause_slice1_fail'); END;
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+
+        let db = ctx.intent_db().unwrap().clone();
+        let w0 = db.write_count();
+        // Trigger slice #1 pre-dispatch write at 110_000 (token #1, will fail on SQLite trigger).
+        mgr.set_test_clock_ms(Some(110_000));
+        wait_for(|| db.write_count() > w0).await;
+
+        // Pause at 111_000 -> aborts token #1 and rolls back slice #1 cleanly.
+        mgr.set_test_clock_ms(Some(111_000));
+        mgr.pause_strategy_parents(sid, ctx.owner_epoch(), 1);
+
+        // Resume at 112_000 -> re-emits slice #1 with reused cid under token #2 (valid write).
+        mgr.set_test_clock_ms(Some(112_000));
+        let w_before_resume = db.write_count();
+        mgr.resume_strategy_parents(sid, ctx.owner_epoch(), 1);
+        wait_for(|| db.write_count() >= w_before_resume + 2).await;
+
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        // Resumed token #2 MUST commit and dispatch slice #1 to mock venue; stale token #1 MUST
+        // NOT steal token #2's slot or fail the parent.
+        wait_for(|| state.open_orders.lock().unwrap().len() == 1).await;
+        let summary = mgr
+            .query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == parent_id)
+            .unwrap();
+        assert_eq!(summary.status, "active");
+        assert_eq!(summary.last_error, None);
+        assert!(summary.active_child_id.is_some());
+
+        // Complete slice #1 fill -> parent finishes cleanly in `completed`.
+        let slice1_oid = state.open_orders.lock().unwrap()[0].oid;
+        state.inject_fill_by_oid(slice1_oid, dec("0.001"), 1_700_000_061_000);
+        wait_for(|| {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .is_some_and(|p| p.status == "completed" && p.filled_qty == dec("0.002"))
+        })
+        .await;
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}

@@ -98,6 +98,7 @@ struct ChildTrack {
 
 #[derive(Clone, Debug)]
 struct PendingChildSubmit {
+    submit_token: u64,
     cid: ClientOrderId,
     reduce_only: bool,
     allocated_notional: Decimal,
@@ -118,7 +119,7 @@ struct AttachedRuntime {
     quote_subs: HashMap<InstrumentId, QuoteSubGuard>,
     cancel_driver: watch::Sender<bool>,
     driver_handle: Option<JoinHandle<()>>,
-    pending_submit_handles: HashMap<ClientOrderId, JoinHandle<()>>,
+    pending_submit_handles: HashMap<u64, JoinHandle<()>>,
 }
 
 impl AttachedRuntime {
@@ -180,6 +181,30 @@ impl ManagerState {
             parent_id,
         )
     }
+
+    fn take_pending_child_submit(&mut self, parent_id: &str) -> Option<PendingChildSubmit> {
+        take_pending_child_submit_fields(
+            &mut self.pending_child_submits,
+            &mut self.attached,
+            parent_id,
+        )
+    }
+}
+
+fn take_pending_child_submit_fields(
+    pending_child_submits: &mut HashMap<String, PendingChildSubmit>,
+    attached: &mut Option<AttachedRuntime>,
+    parent_id: &str,
+) -> Option<PendingChildSubmit> {
+    let pending = pending_child_submits.remove(parent_id)?;
+    if let Some(attached) = attached.as_mut()
+        && let Some(handle) = attached
+            .pending_submit_handles
+            .remove(&pending.submit_token)
+    {
+        handle.abort();
+    }
+    Some(pending)
 }
 
 fn remove_awaiting_startup_reconcile_fields(
@@ -249,6 +274,24 @@ fn pending_child_valuation(parent: &SmartOrderParent) -> Option<ParentChildValua
     ))
 }
 
+type ParentPersistAckRx = Option<std::sync::mpsc::Receiver<anyhow::Result<()>>>;
+
+#[derive(Clone, Copy, Debug)]
+struct CancelRollbackOrigin {
+    prev_status: SmartOrderStatus,
+    prev_cancel_target: Option<SmartOrderStatus>,
+    prev_awaiting: bool,
+}
+
+#[derive(Debug, Default)]
+struct CancelPersistState {
+    pending: usize,
+    episode_start_rev: u64,
+    latest_cancel_rev: u64,
+    committed_cancel_rev: u64,
+    uncommitted_rollback: Option<CancelRollbackOrigin>,
+}
+
 /// Single-threaded `LocalSet` manager for `Chase`, `Swarm`, and `LocalTwap` parent orders.
 pub struct SmartOrderManager {
     state: RefCell<ManagerState>,
@@ -264,12 +307,14 @@ pub struct SmartOrderManager {
     // In-flight non-terminal FIFO writes whose commit acks are drained non-blockingly to advance
     // `committed_parents` ONLY once SQLite confirms `Ok(())`.
     pending_non_terminal_acks: RefCell<Vec<PendingNonTerminalAck>>,
-    // Refcount of in-flight async non-terminal `Canceling` SQLite writes per parent; while > 0,
-    // `visible_parent_summary` keeps returning the last committed snapshot.
-    pending_cancel_persists: RefCell<HashMap<String, usize>>,
+    // Per-parent cancel-persistence revision tracking: hides uncommitted `Canceling` transitions
+    // until a cancel commits, and ensures an older failed cancel can NEVER roll back a newer
+    // committed `Canceling` state in memory or SQLite.
+    cancel_persist_states: RefCell<HashMap<String, CancelPersistState>>,
     // A settled terminal event may have been sent or suppressed by an instance fence.
     settled_terminal_events: RefCell<HashSet<String>>,
     next_seq: Cell<u64>,
+    next_submit_token: Cell<u64>,
     state_notify: Rc<Notify>,
     wake_driver: Rc<Notify>,
     clock_override_ms: Cell<Option<u64>>,
@@ -278,23 +323,43 @@ pub struct SmartOrderManager {
 struct PendingCancelPersistGuard<'a> {
     mgr: &'a SmartOrderManager,
     parent_id: String,
+    rev: u64,
     active: bool,
 }
 
 impl<'a> PendingCancelPersistGuard<'a> {
-    fn arm(mgr: &'a SmartOrderManager, parent_id: &str) -> Self {
-        let mut map = mgr.pending_cancel_persists.borrow_mut();
-        *map.entry(parent_id.to_owned()).or_insert(0) += 1;
+    fn arm(
+        mgr: &'a SmartOrderManager,
+        parent_id: &str,
+        rev: u64,
+        rollback_origin: Option<CancelRollbackOrigin>,
+    ) -> Self {
+        let mut map = mgr.cancel_persist_states.borrow_mut();
+        let entry = map.entry(parent_id.to_owned()).or_default();
+        if entry.pending == 0
+            && let Some(origin) = rollback_origin
+        {
+            entry.episode_start_rev = rev;
+            entry.uncommitted_rollback = Some(origin);
+        }
+        entry.pending = entry.pending.saturating_add(1);
+        entry.latest_cancel_rev = entry.latest_cancel_rev.max(rev);
         Self {
             mgr,
             parent_id: parent_id.to_owned(),
+            rev,
             active: true,
         }
     }
 
-    fn release(mut self) -> usize {
+    fn commit(mut self) {
         self.active = false;
-        self.mgr.decrement_pending_cancel_persist(&self.parent_id)
+        self.mgr.commit_cancel_persist(&self.parent_id, self.rev);
+    }
+
+    fn abort(mut self) -> Option<(u64, CancelRollbackOrigin)> {
+        self.active = false;
+        self.mgr.abort_cancel_persist(&self.parent_id, self.rev)
     }
 }
 
@@ -302,7 +367,7 @@ impl Drop for PendingCancelPersistGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = self.mgr.decrement_pending_cancel_persist(&self.parent_id);
+            self.mgr.drop_cancel_persist(&self.parent_id);
         }
     }
 }
@@ -324,9 +389,10 @@ impl SmartOrderManager {
             committed_parents: RefCell::new(HashMap::new()),
             committed_parent_revs: RefCell::new(HashMap::new()),
             pending_non_terminal_acks: RefCell::new(Vec::new()),
-            pending_cancel_persists: RefCell::new(HashMap::new()),
+            cancel_persist_states: RefCell::new(HashMap::new()),
             settled_terminal_events: RefCell::new(HashSet::new()),
             next_seq: Cell::new(1),
+            next_submit_token: Cell::new(1),
             state_notify: Rc::new(Notify::new()),
             wake_driver: Rc::new(Notify::new()),
             clock_override_ms: Cell::new(None),
@@ -348,26 +414,61 @@ impl SmartOrderManager {
         *entry
     }
 
-    fn is_cancel_persist_pending(&self, parent_id: &str) -> bool {
-        self.pending_cancel_persists
-            .borrow()
-            .get(parent_id)
-            .copied()
-            .unwrap_or(0)
-            > 0
+    fn next_submit_token(&self) -> u64 {
+        let token = self.next_submit_token.get();
+        self.next_submit_token.set(token.saturating_add(1));
+        token
     }
 
-    fn decrement_pending_cancel_persist(&self, parent_id: &str) -> usize {
-        let mut map = self.pending_cancel_persists.borrow_mut();
-        if let Some(count) = map.get_mut(parent_id) {
-            *count = count.saturating_sub(1);
-            let remaining = *count;
-            if remaining == 0 {
-                map.remove(parent_id);
-            }
-            remaining
+    fn is_cancel_persist_pending(&self, parent_id: &str) -> bool {
+        self.cancel_persist_states
+            .borrow()
+            .get(parent_id)
+            .is_some_and(|s| s.pending > 0 && s.uncommitted_rollback.is_some())
+    }
+
+    fn mark_cancel_persist_committed(&self, parent_id: &str, rev: u64) {
+        let mut map = self.cancel_persist_states.borrow_mut();
+        let entry = map.entry(parent_id.to_owned()).or_default();
+        entry.committed_cancel_rev = entry.committed_cancel_rev.max(rev);
+        entry.uncommitted_rollback = None;
+    }
+
+    fn commit_cancel_persist(&self, parent_id: &str, rev: u64) {
+        let mut map = self.cancel_persist_states.borrow_mut();
+        let entry = map.entry(parent_id.to_owned()).or_default();
+        entry.pending = entry.pending.saturating_sub(1);
+        entry.committed_cancel_rev = entry.committed_cancel_rev.max(rev);
+        entry.uncommitted_rollback = None;
+    }
+
+    fn abort_cancel_persist(
+        &self,
+        parent_id: &str,
+        rev: u64,
+    ) -> Option<(u64, CancelRollbackOrigin)> {
+        let mut map = self.cancel_persist_states.borrow_mut();
+        let entry = map.get_mut(parent_id)?;
+        entry.pending = entry.pending.saturating_sub(1);
+        if entry.pending == 0
+            && entry.committed_cancel_rev < entry.episode_start_rev
+            && entry.committed_cancel_rev < rev
+        {
+            let episode_start_rev = entry.episode_start_rev;
+            let origin = entry.uncommitted_rollback.take()?;
+            Some((episode_start_rev, origin))
         } else {
-            0
+            None
+        }
+    }
+
+    fn drop_cancel_persist(&self, parent_id: &str) {
+        let mut map = self.cancel_persist_states.borrow_mut();
+        if let Some(entry) = map.get_mut(parent_id) {
+            entry.pending = entry.pending.saturating_sub(1);
+            if entry.pending == 0 {
+                entry.uncommitted_rollback = None;
+            }
         }
     }
 
@@ -457,7 +558,7 @@ impl SmartOrderManager {
         self.committed_parents.borrow_mut().clear();
         self.committed_parent_revs.borrow_mut().clear();
         self.pending_non_terminal_acks.borrow_mut().clear();
-        self.pending_cancel_persists.borrow_mut().clear();
+        self.cancel_persist_states.borrow_mut().clear();
         self.settled_terminal_events.borrow_mut().clear();
         let mut st = self.state.borrow_mut();
         if let Some(mut attached) = st.attached.take() {
@@ -760,7 +861,7 @@ impl SmartOrderManager {
         }
         self.ensure_quote_subscription(inst_id);
 
-        self.step_single_parent(&parent_id, now_ms);
+        self.step_single_parent(&parent_id, self.now_ms());
         self.wake_driver.notify_one();
 
         let st = self.state.borrow();
@@ -922,7 +1023,7 @@ impl SmartOrderManager {
         }
         self.ensure_quote_subscription(inst_id);
 
-        self.step_single_parent(&parent_id, now_ms);
+        self.step_single_parent(&parent_id, self.now_ms());
         self.wake_driver.notify_one();
 
         let st = self.state.borrow();
@@ -1078,6 +1179,7 @@ impl SmartOrderManager {
                 pending_child_submits,
                 last_persist_errors,
                 next_persist_retry_at,
+                attached,
                 ..
             } = &mut *st;
             for parent in parents.values_mut() {
@@ -1085,7 +1187,11 @@ impl SmartOrderManager {
                     && parent.owner_epoch == owner_epoch
                     && parent.run_epoch == run_epoch
                 {
-                    if let Some(pending) = pending_child_submits.remove(&parent.parent_id) {
+                    if let Some(pending) = take_pending_child_submit_fields(
+                        pending_child_submits,
+                        attached,
+                        &parent.parent_id,
+                    ) {
                         if !pending.reduce_only {
                             ctx.risk_gate.settle_parent_child(
                                 &parent.parent_id,
@@ -1233,6 +1339,7 @@ impl SmartOrderManager {
                 parent_id: String,
                 snapshot: Box<SmartOrderParent>,
                 rev: u64,
+                enqueued_rx: Result<ParentPersistAckRx, CommandError>,
                 actions: Vec<SmartOrderAction>,
                 inst_id: Option<InstrumentId>,
             },
@@ -1240,9 +1347,7 @@ impl SmartOrderManager {
                 parent_id: String,
                 snapshot: Box<SmartOrderParent>,
                 rev: u64,
-                prev_status: SmartOrderStatus,
-                prev_cancel_target: Option<SmartOrderStatus>,
-                prev_awaiting: bool,
+                enqueued_rx: Result<ParentPersistAckRx, CommandError>,
                 actions: Vec<SmartOrderAction>,
                 inst_id: Option<InstrumentId>,
                 guard: PendingCancelPersistGuard<'a>,
@@ -1262,6 +1367,7 @@ impl SmartOrderManager {
                 next_persist_retry_at,
                 last_deferred_recovery_error,
                 next_deferred_recovery_retry_at,
+                attached,
                 ..
             } = &mut *st;
 
@@ -1331,7 +1437,9 @@ impl SmartOrderManager {
                 let Some(parent) = parents.get_mut(&parent_id) else {
                     continue;
                 };
-                if let Some(pending) = pending_child_submits.remove(&parent_id) {
+                if let Some(pending) =
+                    take_pending_child_submit_fields(pending_child_submits, attached, &parent_id)
+                {
                     if !pending.reduce_only {
                         ctx.risk_gate.settle_parent_child(
                             &parent_id,
@@ -1345,11 +1453,22 @@ impl SmartOrderManager {
                 let prev_status = parent.status;
                 let prev_cancel_target = parent.cancel_target_status;
                 let prev_awaiting = parent.awaiting_cancel_confirm;
+                let rollback_origin =
+                    (prev_status != SmartOrderStatus::Canceling).then_some(CancelRollbackOrigin {
+                        prev_status,
+                        prev_cancel_target,
+                        prev_awaiting,
+                    });
                 let actions = parent.request_cancel(now_ms);
                 let inst_id = parent.instrument_id.parse::<InstrumentId>().ok();
                 let terminal = parent.status.is_terminal();
                 let rev = self.bump_parent_revision(&parent_id);
                 let snapshot = parent.clone();
+                // Enqueue EVERY parent's FIFO write synchronously inside this `LocalSet` pass
+                // BEFORE ANY `.await` yields so SQLite FIFO execution order always matches exact
+                // `LocalSet` mutation order and a later parent's snapshot can NEVER overwrite a
+                // partial fill committed while an earlier parent's ack was awaiting.
+                let enqueued_rx = Self::enqueue_parent_persist_strict(&ctx, &snapshot);
 
                 remove_awaiting_startup_reconcile_fields(
                     awaiting_startup_reconcile,
@@ -1373,18 +1492,18 @@ impl SmartOrderManager {
                         parent_id,
                         snapshot: Box::new(snapshot),
                         rev,
+                        enqueued_rx,
                         actions,
                         inst_id,
                     });
                 } else {
-                    let guard = PendingCancelPersistGuard::arm(self, &parent_id);
+                    let guard =
+                        PendingCancelPersistGuard::arm(self, &parent_id, rev, rollback_origin);
                     pending_persists.push(PendingStopPersist::NonTerminal {
                         parent_id,
                         snapshot: Box::new(snapshot),
                         rev,
-                        prev_status,
-                        prev_cancel_target,
-                        prev_awaiting,
+                        enqueued_rx,
                         actions,
                         inst_id,
                         guard,
@@ -1393,22 +1512,25 @@ impl SmartOrderManager {
             }
         }
 
+        let mut first_err: Option<CommandError> = None;
         for item in pending_persists {
             match item {
                 PendingStopPersist::Terminal {
                     parent_id,
                     snapshot,
                     rev,
+                    enqueued_rx,
                     actions,
                     inst_id,
                 } => {
-                    if let Err(err) = self
-                        .persist_terminal_parent_async(&ctx, &snapshot, rev)
-                        .await
+                    let persist_res = self
+                        .finish_terminal_parent_persist_async(&ctx, &snapshot, rev, enqueued_rx)
+                        .await;
+                    if let Err(err) = persist_res
                         && fail_on_unresolved
                     {
-                        self.wake_driver.notify_one();
-                        return Err(err);
+                        first_err.get_or_insert(err);
+                        continue;
                     }
                     if !actions.is_empty()
                         && let Some(inst_id) = inst_id
@@ -1420,17 +1542,21 @@ impl SmartOrderManager {
                     parent_id,
                     snapshot,
                     rev,
-                    prev_status,
-                    prev_cancel_target,
-                    prev_awaiting,
+                    enqueued_rx,
                     actions,
                     inst_id,
                     guard,
                 } => {
-                    let persist_res = self.persist_parent_strict_async(&ctx, &snapshot, rev).await;
-                    let remaining_pending = guard.release();
+                    let persist_res = match enqueued_rx {
+                        Ok(rx) => {
+                            self.await_enqueued_parent_persist_strict(&ctx, &snapshot, rev, rx)
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    };
                     match persist_res {
                         Ok(()) => {
+                            guard.commit();
                             let should_dispatch = {
                                 let mut st = self.state.borrow_mut();
                                 let live_is_terminal = st
@@ -1456,24 +1582,29 @@ impl SmartOrderManager {
                         }
                         Err(err) => {
                             if fail_on_unresolved {
-                                if remaining_pending == 0 {
+                                if let Some((episode_start_rev, origin)) = guard.abort() {
                                     let mut st = self.state.borrow_mut();
                                     if let Some(parent) = st.parents.get_mut(&parent_id)
                                         && parent.status == SmartOrderStatus::Canceling
                                     {
-                                        parent.status = prev_status;
-                                        parent.cancel_target_status = prev_cancel_target;
-                                        parent.awaiting_cancel_confirm = prev_awaiting;
+                                        parent.status = origin.prev_status;
+                                        parent.cancel_target_status = origin.prev_cancel_target;
+                                        parent.awaiting_cancel_confirm = origin.prev_awaiting;
                                         let new_rev = self.bump_parent_revision(&parent_id);
-                                        if new_rev > rev.saturating_add(1) {
+                                        if new_rev > episode_start_rev.saturating_add(1) {
                                             self.persist_parent_best_effort_with_rev(
                                                 &ctx, parent, new_rev,
                                             );
                                         }
                                     }
                                 }
-                                return Err(err);
+                                first_err.get_or_insert(err);
+                                continue;
                             }
+                            // Stop/nuke path keeps `Canceling` and dispatches cancel even on
+                            // persist error, so prevent any concurrent cancel failure from rolling
+                            // this parent back.
+                            guard.commit();
                             let should_dispatch = {
                                 let mut st = self.state.borrow_mut();
                                 st.last_persist_errors
@@ -1501,10 +1632,16 @@ impl SmartOrderManager {
         }
 
         if !reject_paper_cancel {
+            let dispatch_now_ms = self.now_ms();
             for (parent_id, inst_id, actions) in actions_to_dispatch {
-                self.execute_actions(&ctx, &parent_id, inst_id, actions, now_ms);
+                self.execute_actions(&ctx, &parent_id, inst_id, actions, dispatch_now_ms);
             }
             self.wake_driver.notify_one();
+        }
+
+        if let Some(err) = first_err {
+            self.wake_driver.notify_one();
+            return Err(err);
         }
 
         if !target_parent_ids.is_empty() {
@@ -1631,9 +1768,7 @@ impl SmartOrderManager {
             PersistNonTerminal {
                 candidate: Box<SmartOrderParent>,
                 rev: u64,
-                prev_status: SmartOrderStatus,
-                prev_cancel_target: Option<SmartOrderStatus>,
-                prev_awaiting: bool,
+                enqueued_rx: Result<ParentPersistAckRx, CommandError>,
                 actions: Vec<SmartOrderAction>,
                 inst_id: Option<InstrumentId>,
                 guard: PendingCancelPersistGuard<'a>,
@@ -1641,6 +1776,7 @@ impl SmartOrderManager {
             PersistTerminal {
                 candidate: Box<SmartOrderParent>,
                 rev: u64,
+                enqueued_rx: Result<ParentPersistAckRx, CommandError>,
                 actions: Vec<SmartOrderAction>,
                 inst_id: Option<InstrumentId>,
             },
@@ -1661,7 +1797,7 @@ impl SmartOrderManager {
             }
             // If a child slice is still awaiting pre-dispatch SQLite persistence (0 orders sent to
             // venue yet), roll it back cleanly before applying cancel so it is never dispatched.
-            if let Some(pending) = st.pending_child_submits.remove(parent_id) {
+            if let Some(pending) = st.take_pending_child_submit(parent_id) {
                 if !pending.reduce_only {
                     ctx.risk_gate.settle_parent_child(
                         parent_id,
@@ -1729,11 +1865,18 @@ impl SmartOrderManager {
                 let prev_status = parent.status;
                 let prev_cancel_target = parent.cancel_target_status;
                 let prev_awaiting = parent.awaiting_cancel_confirm;
+                let rollback_origin =
+                    (prev_status != SmartOrderStatus::Canceling).then_some(CancelRollbackOrigin {
+                        prev_status,
+                        prev_cancel_target,
+                        prev_awaiting,
+                    });
                 let actions = parent.request_cancel(now_ms);
                 let inst_id = parent.instrument_id.parse::<InstrumentId>().ok();
                 let terminal = parent.status.is_terminal();
                 let candidate = parent.clone();
                 let rev = self.bump_parent_revision(parent_id);
+                let enqueued_rx = Self::enqueue_parent_persist_strict(&ctx, &candidate);
                 st.remove_awaiting_startup_reconcile(parent_id);
 
                 if terminal {
@@ -1751,17 +1894,17 @@ impl SmartOrderManager {
                     CancelPlan::PersistTerminal {
                         candidate: Box::new(candidate),
                         rev,
+                        enqueued_rx,
                         actions,
                         inst_id,
                     }
                 } else {
-                    let guard = PendingCancelPersistGuard::arm(self, parent_id);
+                    let guard =
+                        PendingCancelPersistGuard::arm(self, parent_id, rev, rollback_origin);
                     CancelPlan::PersistNonTerminal {
                         candidate: Box::new(candidate),
                         rev,
-                        prev_status,
-                        prev_cancel_target,
-                        prev_awaiting,
+                        enqueued_rx,
                         actions,
                         inst_id,
                         guard,
@@ -1778,6 +1921,7 @@ impl SmartOrderManager {
                 if !terminal {
                     let rev = self.bump_parent_revision(parent_id);
                     self.persist_parent_strict(&ctx, &candidate, rev)?;
+                    self.mark_cancel_persist_committed(parent_id, rev);
                     st.last_persist_errors.remove(parent_id);
                     if st.last_persist_errors.is_empty() {
                         st.next_persist_retry_at = None;
@@ -1823,9 +1967,7 @@ impl SmartOrderManager {
             CancelPlan::PersistNonTerminal {
                 candidate,
                 rev,
-                prev_status,
-                prev_cancel_target,
-                prev_awaiting,
+                enqueued_rx,
                 actions,
                 inst_id,
                 guard,
@@ -1833,27 +1975,31 @@ impl SmartOrderManager {
                 // Persist `Canceling` strictly BEFORE dispatching child cancel, offloaded onto
                 // `spawn_blocking` while the FIFO writer is busy. NEVER overwrite live parent
                 // state with `candidate` after `.await` so concurrent fills are preserved!
-                let persist_res = self
-                    .persist_parent_strict_async(&ctx, &candidate, rev)
-                    .await;
-                let remaining_pending = guard.release();
+                let persist_res = match enqueued_rx {
+                    Ok(rx) => {
+                        self.await_enqueued_parent_persist_strict(&ctx, &candidate, rev, rx)
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
                 if let Err(err) = persist_res {
-                    if remaining_pending == 0 {
+                    if let Some((episode_start_rev, origin)) = guard.abort() {
                         let mut st = self.state.borrow_mut();
                         if let Some(parent) = st.parents.get_mut(parent_id)
                             && parent.status == SmartOrderStatus::Canceling
                         {
-                            parent.status = prev_status;
-                            parent.cancel_target_status = prev_cancel_target;
-                            parent.awaiting_cancel_confirm = prev_awaiting;
+                            parent.status = origin.prev_status;
+                            parent.cancel_target_status = origin.prev_cancel_target;
+                            parent.awaiting_cancel_confirm = origin.prev_awaiting;
                             let new_rev = self.bump_parent_revision(parent_id);
-                            if new_rev > rev.saturating_add(1) {
+                            if new_rev > episode_start_rev.saturating_add(1) {
                                 self.persist_parent_best_effort_with_rev(&ctx, parent, new_rev);
                             }
                         }
                     }
                     return Err(err);
                 }
+                guard.commit();
                 let (updated_snapshot, dispatch_actions, is_terminal_already) = {
                     let mut st = self.state.borrow_mut();
                     st.remove_awaiting_startup_reconcile(parent_id);
@@ -1892,11 +2038,12 @@ impl SmartOrderManager {
             CancelPlan::PersistTerminal {
                 candidate,
                 rev,
+                enqueued_rx,
                 actions,
                 inst_id,
             } => {
                 if let Err(err) = self
-                    .persist_terminal_parent_async(&ctx, &candidate, rev)
+                    .finish_terminal_parent_persist_async(&ctx, &candidate, rev, enqueued_rx)
                     .await
                 {
                     self.wake_driver.notify_one();
@@ -1909,7 +2056,7 @@ impl SmartOrderManager {
         if !actions.is_empty()
             && let Some(inst_id) = inst_id
         {
-            self.execute_actions(&ctx, parent_id, inst_id, actions, now_ms);
+            self.execute_actions(&ctx, parent_id, inst_id, actions, self.now_ms());
             self.wake_driver.notify_one();
         }
 
@@ -1982,11 +2129,16 @@ impl SmartOrderManager {
         let ManagerState {
             parents,
             pending_child_submits,
+            attached,
             ..
         } = &mut *st;
         for parent in parents.values_mut() {
             if !parent.reduce_only {
-                if let Some(pending) = pending_child_submits.remove(&parent.parent_id) {
+                if let Some(pending) = take_pending_child_submit_fields(
+                    pending_child_submits,
+                    attached,
+                    &parent.parent_id,
+                ) {
                     ctx.risk_gate.settle_parent_child(
                         &parent.parent_id,
                         &pending.cid,
@@ -3864,8 +4016,26 @@ impl SmartOrderManager {
         parent: &SmartOrderParent,
         rev: u64,
     ) -> Result<(), CommandError> {
+        let enqueued_rx = Self::enqueue_parent_persist_strict(ctx, parent);
+        self.finish_terminal_parent_persist_async(ctx, parent, rev, enqueued_rx)
+            .await
+    }
+
+    async fn finish_terminal_parent_persist_async(
+        &self,
+        ctx: &LiveNodeContext,
+        parent: &SmartOrderParent,
+        rev: u64,
+        enqueued_rx: Result<ParentPersistAckRx, CommandError>,
+    ) -> Result<(), CommandError> {
         debug_assert!(parent.status.is_terminal());
-        let persist_res = self.persist_parent_strict_async(ctx, parent, rev).await;
+        let persist_res = match enqueued_rx {
+            Ok(rx) => {
+                self.await_enqueued_parent_persist_strict(ctx, parent, rev, rx)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
         self.drain_committed_non_terminal_acks();
         let mut st = self.state.borrow_mut();
         if let Err(err) = persist_res {
@@ -4105,25 +4275,37 @@ impl SmartOrderManager {
         Ok(committed)
     }
 
-    async fn persist_parent_strict_async(
+    fn enqueue_parent_persist_strict(
+        ctx: &LiveNodeContext,
+        parent: &SmartOrderParent,
+    ) -> Result<ParentPersistAckRx, CommandError> {
+        let Some(db) = ctx.intent_db.as_ref() else {
+            return Ok(None);
+        };
+        let row = parent_to_persisted(parent)?;
+        let parent_id = &parent.parent_id;
+        // Enqueue synchronously on `LocalSet` BEFORE offloading the blocking reply wait so
+        // SQLite FIFO execution order ALWAYS matches `LocalSet` state-transition order.
+        let rx = db
+            .enqueue_upsert_smart_order_parent_with_ack(&row)
+            .map_err(|err| {
+                CommandError::new(
+                    "algo_persist_failed",
+                    format!("Failed to persist smart order {parent_id}: {err}"),
+                )
+            })?;
+        Ok(Some(rx))
+    }
+
+    async fn await_enqueued_parent_persist_strict(
         &self,
         ctx: &LiveNodeContext,
         parent: &SmartOrderParent,
         rev: u64,
+        rx: ParentPersistAckRx,
     ) -> Result<(), CommandError> {
-        if let Some(db) = ctx.intent_db.clone() {
-            let row = parent_to_persisted(parent)?;
+        if let Some(rx) = rx {
             let parent_id = parent.parent_id.clone();
-            // Enqueue synchronously on `LocalSet` BEFORE offloading the blocking reply wait so
-            // SQLite FIFO execution order ALWAYS matches `LocalSet` state-transition order.
-            let rx = db
-                .enqueue_upsert_smart_order_parent_with_ack(&row)
-                .map_err(|err| {
-                    CommandError::new(
-                        "algo_persist_failed",
-                        format!("Failed to persist smart order {parent_id}: {err}"),
-                    )
-                })?;
             let _guard = ctx.enter_blocking_db_op();
             tokio::task::spawn_blocking(move || {
                 rx.recv()
@@ -4893,17 +5075,24 @@ impl SmartOrderManager {
                         let client_order_id_owned = client_order_id.clone();
                         let ctx_clone = ctx.clone();
                         let owner_strategy_id_owned = owner_strategy_id.clone();
+                        let submit_token = self.next_submit_token();
 
                         {
                             let mut st = self.state.borrow_mut();
-                            st.pending_child_submits.insert(
+                            if let Some(prev) = st.pending_child_submits.insert(
                                 parent_id_owned.clone(),
                                 PendingChildSubmit {
+                                    submit_token,
                                     cid,
                                     reduce_only,
                                     allocated_notional: notional,
                                 },
-                            );
+                            ) && let Some(attached) = st.attached.as_mut()
+                                && let Some(prev_handle) =
+                                    attached.pending_submit_handles.remove(&prev.submit_token)
+                            {
+                                prev_handle.abort();
+                            }
                         }
 
                         let handle = tokio::task::spawn_local(async move {
@@ -4932,12 +5121,12 @@ impl SmartOrderManager {
                             let still_pending = {
                                 let mut st = mgr.state.borrow_mut();
                                 if let Some(attached) = st.attached.as_mut() {
-                                    attached.pending_submit_handles.remove(&cid);
+                                    attached.pending_submit_handles.remove(&submit_token);
                                 }
-                                let matches = st
-                                    .pending_child_submits
-                                    .get(&parent_id_owned)
-                                    .is_some_and(|p| p.cid == cid);
+                                let matches =
+                                    st.pending_child_submits.get(&parent_id_owned).is_some_and(
+                                        |p| p.submit_token == submit_token && p.cid == cid,
+                                    );
                                 if matches {
                                     st.pending_child_submits.remove(&parent_id_owned);
                                 }
@@ -4986,9 +5175,15 @@ impl SmartOrderManager {
                                 return;
                             }
 
-                            // Re-verify all lifecycle/risk/fence guards strictly BEFORE venue send.
+                            // Re-verify all lifecycle/deadline/risk/fence guards strictly BEFORE venue send.
                             let now_after = mgr.now_ms();
-                            let guard_block_reason: Option<bool> = {
+                            enum PreSendGuardOutcome {
+                                Allow,
+                                SkipUnchanged,
+                                BlockedRollback,
+                                ExpiredTerminal { persisted_sync: bool },
+                            }
+                            let guard_outcome = {
                                 let mut st = mgr.state.borrow_mut();
                                 let can_dispatch =
                                     st.parents.get(&parent_id_owned).is_some_and(|p| {
@@ -4999,7 +5194,41 @@ impl SmartOrderManager {
                                                 .contains(&parent_id_owned)
                                     });
                                 if !can_dispatch {
-                                    Some(false)
+                                    PreSendGuardOutcome::SkipUnchanged
+                                } else if st.parents.get(&parent_id_owned).is_some_and(|p| {
+                                    p.deadline_ms.is_some_and(|deadline| now_after >= deadline)
+                                }) {
+                                    if !reduce_only {
+                                        ctx_clone.risk_gate.settle_parent_child(
+                                            &parent_id_owned,
+                                            &cid,
+                                            Decimal::ZERO,
+                                            notional,
+                                        );
+                                    }
+                                    let ManagerState {
+                                        parents,
+                                        last_persist_errors,
+                                        next_persist_retry_at,
+                                        ..
+                                    } = &mut *st;
+                                    let persisted_sync =
+                                        if let Some(parent) = parents.get_mut(&parent_id_owned) {
+                                            parent.rollback_undispatched_submit(
+                                                &client_order_id_owned,
+                                                now_after,
+                                            );
+                                            let _ = parent.on_tick(now_after, None);
+                                            mgr.finalize_parent_after_transition(
+                                                &ctx_clone,
+                                                parent,
+                                                last_persist_errors,
+                                                next_persist_retry_at,
+                                            )
+                                        } else {
+                                            false
+                                        };
+                                    PreSendGuardOutcome::ExpiredTerminal { persisted_sync }
                                 } else {
                                     let strategy_blocked =
                                         owner_strategy_id_owned.as_deref().is_some_and(|sid| {
@@ -5029,7 +5258,7 @@ impl SmartOrderManager {
                                             parent.pause(now_after);
                                             mgr.persist_parent_best_effort(&ctx_clone, parent);
                                         }
-                                        Some(true)
+                                        PreSendGuardOutcome::BlockedRollback
                                     } else {
                                         st.children.insert(
                                             cid,
@@ -5043,23 +5272,35 @@ impl SmartOrderManager {
                                                 filled_notional: Decimal::ZERO,
                                             },
                                         );
-                                        None
+                                        PreSendGuardOutcome::Allow
                                     }
                                 }
                             };
 
-                            if guard_block_reason.is_some() {
-                                if !reduce_only {
-                                    ctx_clone.risk_gate.settle_parent_child(
-                                        &parent_id_owned,
-                                        &cid,
-                                        Decimal::ZERO,
-                                        notional,
-                                    );
+                            match guard_outcome {
+                                PreSendGuardOutcome::Allow => {}
+                                PreSendGuardOutcome::SkipUnchanged
+                                | PreSendGuardOutcome::BlockedRollback => {
+                                    if !reduce_only {
+                                        ctx_clone.risk_gate.settle_parent_child(
+                                            &parent_id_owned,
+                                            &cid,
+                                            Decimal::ZERO,
+                                            notional,
+                                        );
+                                    }
+                                    mgr.wake_driver.notify_one();
+                                    mgr.state_notify.notify_waiters();
+                                    return;
                                 }
-                                mgr.wake_driver.notify_one();
-                                mgr.state_notify.notify_waiters();
-                                return;
+                                PreSendGuardOutcome::ExpiredTerminal { persisted_sync } => {
+                                    if persisted_sync {
+                                        mgr.maybe_unpin_unused_quotes(inst_id);
+                                    }
+                                    mgr.wake_driver.notify_one();
+                                    mgr.state_notify.notify_waiters();
+                                    return;
+                                }
                             }
 
                             let submit_res = if owner_strategy_id_owned.is_some() {
@@ -5109,7 +5350,7 @@ impl SmartOrderManager {
                         });
 
                         if let Some(attached) = self.state.borrow_mut().attached.as_mut() {
-                            attached.pending_submit_handles.insert(cid, handle);
+                            attached.pending_submit_handles.insert(submit_token, handle);
                         }
                         continue;
                     }
@@ -5406,6 +5647,7 @@ impl EmergencyStopParticipant for SmartOrderManager {
                 next_persist_retry_at,
                 last_deferred_recovery_error,
                 next_deferred_recovery_retry_at,
+                attached,
                 ..
             } = &mut *st;
             for parent in parents.values_mut() {
@@ -5422,7 +5664,11 @@ impl EmergencyStopParticipant for SmartOrderManager {
                 if !parent.status.is_active() {
                     continue;
                 }
-                if let Some(pending) = pending_child_submits.remove(&parent.parent_id) {
+                if let Some(pending) = take_pending_child_submit_fields(
+                    pending_child_submits,
+                    attached,
+                    &parent.parent_id,
+                ) {
                     if let Some(ctx) = &ctx
                         && !pending.reduce_only
                     {
