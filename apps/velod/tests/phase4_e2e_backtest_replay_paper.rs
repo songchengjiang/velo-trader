@@ -97,8 +97,21 @@ fn velo_runner_bin() -> PathBuf {
     runner_bin
 }
 
+fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new(program);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    Command::new(program)
+}
+
 fn run_headless_backtest_json(args: &[&str]) -> Value {
-    let out = Command::new(velo_runner_bin())
+    let out = background_command(velo_runner_bin())
         .arg("run")
         .args(args)
         .arg("--json")
@@ -114,7 +127,7 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 }
 
 fn run_cli_bt_json(prefix: &str, args: &[&str]) -> Value {
-    let out = Command::new(velo_cli_bin())
+    let out = background_command(velo_cli_bin())
         .args([prefix, "run"])
         .args(args)
         .arg("--json")
@@ -135,6 +148,7 @@ struct E2eDaemon {
     environment: Environment,
     stdout: Receiver<String>,
     stderr: Receiver<String>,
+    tempdir: tempfile::TempDir,
 }
 
 impl E2eDaemon {
@@ -149,8 +163,10 @@ impl E2eDaemon {
             std::process::id(),
             NEXT_NS.fetch_add(1, Ordering::Relaxed)
         );
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velod"));
+        let tempdir = tempfile::tempdir().expect("daemon temp directory");
+        let mut cmd = background_command(env!("CARGO_BIN_EXE_velod"));
         cmd.env("VELO_IPC_NAMESPACE", &namespace)
+            .env("VELO_DATA_DIR", tempdir.path())
             .args([
                 "--environment",
                 environment.as_str(),
@@ -175,6 +191,7 @@ impl E2eDaemon {
             environment,
             stdout,
             stderr,
+            tempdir,
         };
         let ready = daemon.event("process_ready");
         assert_eq!(ready["environment"], environment.as_str());
@@ -189,12 +206,13 @@ impl E2eDaemon {
             cli_bin.is_file(),
             "build velo-cli before running phase4 e2e tests"
         );
-        let mut command = Command::new(cli_bin);
+        let mut command = background_command(cli_bin);
         command
             .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env("VELO_DATA_DIR", self.tempdir.path())
             .env(
                 "VELO_ALIASES_FILE",
-                std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
+                self.tempdir.path().join("aliases.json"),
             )
             .args(["--environment", self.environment.as_str()])
             .args(arguments);
@@ -362,7 +380,7 @@ fn e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input() 
     let noop_strat = dir.path().join("noop.ts");
     fs::write(&noop_strat, "export default { on_quote() {} };\n").unwrap();
     for bad in [&invalid, &wrong_schema] {
-        let out = Command::new(velo_runner_bin())
+        let out = background_command(velo_runner_bin())
             .args([
                 "run",
                 "--parquet",
@@ -398,7 +416,7 @@ export default {
     let parquet = dir.path().join("l2.parquet");
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
 
-    let bad_range = Command::new(velo_runner_bin())
+    let bad_range = background_command(velo_runner_bin())
         .args([
             "run",
             "--parquet",

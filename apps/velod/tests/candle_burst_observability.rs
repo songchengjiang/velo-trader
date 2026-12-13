@@ -208,12 +208,12 @@ impl CandleVenue {
                     let (mut sink, mut source) = ws.split();
                     let (push_tx, mut push_rx) = mpsc::unbounded_channel::<Vec<String>>();
 
-                    loop {
+                    'connection: loop {
                         tokio::select! {
                             Some(batch) = push_rx.recv() => {
                                 for frame in batch {
                                     if sink.send(Message::Text(frame.into())).await.is_err() {
-                                        return;
+                                        break 'connection;
                                     }
                                 }
                             }
@@ -240,7 +240,7 @@ impl CandleVenue {
                                             }
                                         });
                                         if sink.send(Message::Text(ack.to_string().into())).await.is_err() {
-                                            return;
+                                            break;
                                         }
                                         let feed = sub.get("type").and_then(Value::as_str).unwrap_or("");
                                         let coin = sub.get("coin").and_then(Value::as_str).unwrap_or("");
@@ -248,9 +248,13 @@ impl CandleVenue {
                                         if feed == "candle" && coin == "BTC" && interval == "1m" {
                                             if method == "subscribe" {
                                                 *ws_sender_conn.lock().unwrap() = Some(push_tx.clone());
-                                                subscribed_conn.notify_waiters();
+                                                // The test can start waiting after the subscription arrives.
+                                                subscribed_conn.notify_one();
                                             } else if method == "unsubscribe" {
-                                                *ws_sender_conn.lock().unwrap() = None;
+                                                let mut sender = ws_sender_conn.lock().unwrap();
+                                                if sender.as_ref().is_some_and(|tx| tx.same_channel(&push_tx)) {
+                                                    *sender = None;
+                                                }
                                             }
                                         }
                                     }
@@ -263,7 +267,10 @@ impl CandleVenue {
                             }
                         }
                     }
-                    *ws_sender_conn.lock().unwrap() = None;
+                    let mut sender = ws_sender_conn.lock().unwrap();
+                    if sender.as_ref().is_some_and(|tx| tx.same_channel(&push_tx)) {
+                        *sender = None;
+                    }
                 });
             }
         });
@@ -464,7 +471,8 @@ impl RunningTestnetVelod {
             .current_dir(&self.workdir)
             .stdin(Stdio::null())
             .env("VELO_IPC_NAMESPACE", &self.namespace)
-            .env("VELO_DATA_DIR", &self.data_dir);
+            .env("VELO_DATA_DIR", &self.data_dir)
+            .env("VELO_ALIASES_FILE", self.workdir.join("aliases.json"));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -621,7 +629,7 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     assert_eq!(dropped_status.bars_dropped, overflow_bars as u64);
     assert_eq!(dropped_status.market_events_dropped, overflow_bars as u64);
 
-    // Verify human CLI table AND `--json` output both surface the exact drop counts.
+    // Verify the human CLI table and the structured IPC status surface exact drop counts.
     let status_cmd = format!("strat status {run_id}");
     let table_out = daemon.run_cli(&[&status_cmd]);
     assert!(
@@ -654,11 +662,26 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     assert_eq!(drained.bars_dropped, overflow_bars as u64);
     assert_eq!(drained.market_events_dropped, overflow_bars as u64);
 
+    // Close the pending delimiter candle with one more frame after the backlog has drained.
+    let recovery_bar_ms = base_ms + total_closed_bars as u64 * MINUTE_MS;
+    venue.send_burst(vec![candle_frame(recovery_bar_ms + MINUTE_MS, 100)]);
+    let expected_processed = LIVE_BAR_QUEUE_CAPACITY + 1;
+    let recovered = daemon
+        .wait_status(&run_id, |st| st.bars_processed >= expected_processed as u64)
+        .await;
+    assert_eq!(recovered.bars_processed, expected_processed as u64);
+    assert_eq!(recovered.bars_dropped, overflow_bars as u64);
+    assert_eq!(recovered.market_events_dropped, overflow_bars as u64);
+
     let stopped = daemon.send_runs(&format!("strat stop {run_id}")).await;
     assert_eq!(stopped[0].state, StrategyState::Stopped);
-    assert_eq!(stopped[0].bars_processed, LIVE_BAR_QUEUE_CAPACITY as u64);
+    assert_eq!(stopped[0].bars_processed, expected_processed as u64);
     assert_eq!(stopped[0].bars_dropped, overflow_bars as u64);
     assert_eq!(stopped[0].market_events_dropped, overflow_bars as u64);
+    let perf = parse_bar_perf(&stopped[0].recent_logs);
+    assert_eq!(perf["count"], expected_processed);
+    assert_eq!(perf["gaps"], 1);
+    assert_eq!(perf["lastTs"], (recovery_bar_ms * 1_000_000).to_string());
 
     daemon.shutdown().await;
 }

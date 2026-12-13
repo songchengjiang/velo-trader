@@ -29,6 +29,21 @@
 
 ## 验证入口与交接
 
+### 三平台离线回归
+
+[CI](../../.github/workflows/ci.yml) 在 Windows、macOS、Ubuntu 使用同一执行列表。Cargo 依赖锁定，交易所传输限于回环，测试串行运行。
+
+| 业务链路 | 正常闭环 | 边界与失败 |
+| --- | --- | --- |
+| CLI 与 daemon | `pr4_single_entry_daemon` 验证启动/状态、同一端点上的多 CLI、停止/重启与环境隔离。`velo-command` 的 IPC 单测验证命名空间。 | `live_shutdown_regression` 验证启动超时和清理。`velod --bins` 验证连接失败后原端点恢复只读。 |
+| 品种、行情与账户查询 | `step_02` 验证 CLI 行情及账户结果，`step_10` 场景 2 验证跨终端挂单、成交、持仓和余额。`velod --lib` 验证目录排序和翻页。 | 目录分页测试验证超出末页后返回末页。`velo-command` 校验非法页码，`step_02` 校验需要标的的查询，`velod --bins` 验证只读和断开后的写入拒绝。 |
+| Paper 手动交易 | `step_02` 验证预演，`step_10` 场景 2 验证下单、成交、改单、撤单、平仓及另一个 CLI 的账户快照。 | `velo-engine` 的订单规划单测覆盖量价精度及非法参数，`step_10` 场景 2 验证暂停时拒绝开仓。`e2e_paper_amend_only_matches_available_quote_liquidity` 验证两个模拟限价单不能重复消费同一份流动性。 |
+| 策略与行情回调 | `step_02` 验证策略文件发现、原生行情回调与指标实例状态，`t1_2_strategy_controls` 验证热参数与生命周期。`candle_burst_observability` 验证 1,000 根已收盘 K 线按序交付。 | `step_02` 覆盖策略超时和同名实例按 ID 控制。`candle_burst_observability` 验证暂停溢出计数和恢复收数，`velod --bins` 验证独立队列的优先顺序及关闭行为。 |
+| 历史数据、回放与研究 | `velo-replay` 的 `step_08` 验证同时间戳行的稳定顺序，`step_10` 场景 3 验证交互回放，`headless_backtest` 和 `backtest_opt` 验证并行回测、寻优排序及留出区间。 | `phase4_e2e_backtest_replay_paper` 的指定用例验证错误输入保留原配置，极慢速回放可暂停、恢复和停止。`step_02` 的不同倍速回放对照带有 `#[ignore]`。 |
+| 网关、重启与对账 | `step_06` 和 `step_10` 验证重启恢复。`hyperliquid_phase1` 验证终态 IOC 报告归一化，`phase2_live_node` 的两条启动对账用例验证挂单、历史及实际成交，并保留真正开放的部分成交 GTC。 | `step_06` 覆盖读取异常时封闭，`velod --bins` 覆盖降级期间拒绝新风险及恢复就绪。 |
+
+`candle_burst_observability` 全部执行。`phase2_live_node` 和 `phase4_e2e_backtest_replay_paper` 按工作流列出的用例执行。真实场所的重连与对账、授权测试网委托、限流和 Release 性能抽测继续由第 07 和第 10 阶段验收。
+
 以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `velo-runner` 二进制（单入口守护进程通过 `velo start -d` / `velo status` / `velo stop` 托管，无头回测与寻优通过 `velo bt run` / `velo bt opt` 执行）。
 
 ```powershell
