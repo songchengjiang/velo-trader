@@ -1,9 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
+    fs::{self, File},
     io::Write,
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -76,6 +76,7 @@ pub struct Counts {
     pub recovery_position_holds: usize,
     pub fill_subscriptions: usize,
     pub candle_subscriptions: usize,
+    pub ioc_snapshot_holds: usize,
 }
 
 struct Ledger {
@@ -101,6 +102,16 @@ impl Ledger {
     }
 
     fn fill(&mut self, oid: u64, tid: u64, quantity: Decimal) -> Value {
+        self.fill_with_identity(oid, tid, quantity, None)
+    }
+
+    fn fill_with_identity(
+        &mut self,
+        oid: u64,
+        tid: u64,
+        quantity: Decimal,
+        same_transaction_as: Option<u64>,
+    ) -> Value {
         if let Some(fill) = self.fills.get(&tid) {
             assert_eq!(fill["oid"], oid);
             assert_eq!(decimal(&fill["sz"]), quantity);
@@ -127,15 +138,25 @@ impl Ledger {
             .filter_map(|fill| fill["time"].as_u64())
             .max()
             .map_or_else(now_ms, |previous| now_ms().max(previous + 1));
+        let (time, hash, wire_tid) = same_transaction_as.map_or_else(
+            || (json!(time), json!(format!("0x{tid:064x}")), json!(tid)),
+            |id| {
+                (
+                    self.fills[&id]["time"].clone(),
+                    self.fills[&id]["hash"].clone(),
+                    self.fills[&id]["tid"].clone(),
+                )
+            },
+        );
         let fill = json!({
             "coin": "BTC", "px": order.price.to_string(), "sz": quantity.to_string(),
             "side": order.side, "time": time, "startPosition": start.to_string(),
-            "dir": dir, "closedPnl": "0.0", "hash": format!("0x{tid:064x}"),
-            "oid": oid, "crossed": true, "fee": "0.0", "tid": tid,
+            "dir": dir, "closedPnl": "0.0", "hash": hash,
+            "oid": oid, "crossed": true, "fee": "0.0", "tid": wire_tid,
             "feeToken": "USDC", "cloid": order.cloid
         });
         self.fills.insert(tid, fill.clone());
-        self.record(json!({"event": "fill", "data": fill}));
+        self.record(json!({"event": "fill", "fixture_fill_id": tid, "data": fill}));
         fill
     }
 
@@ -145,6 +166,21 @@ impl Ledger {
         let update = order.update();
         self.record(json!({"event": "terminal", "data": update}));
         update
+    }
+
+    fn partial_ioc_ack(&self, frame: &Value) -> Option<Value> {
+        let filled = frame.pointer("/data/response/payload/response/data/statuses/0/filled")?;
+        let order = self.orders.get(&filled["oid"].as_u64()?)?;
+        (order.tif == "Ioc" && !order.remaining.is_zero()).then(|| filled.clone())
+    }
+
+    fn record_ioc_snapshot(&mut self, feed: &str, rows: &[Value]) {
+        let keys: Vec<_> = rows.iter().filter(|row| row["order"]["tif"] == "Ioc").map(|row| {
+            json!({"oid": row["order"]["oid"], "cloid": row["order"]["cloid"], "status": row["status"], "remaining": row["order"]["sz"]})
+        }).collect();
+        if !keys.is_empty() {
+            self.record(json!({"event": "ioc_snapshot", "feed": feed, "orders": keys}));
+        }
     }
 
     fn action(&mut self, action: &Value) -> Option<Value> {
@@ -290,7 +326,11 @@ impl Ledger {
                     .values()
                     .find(|o| *target == o.oid || *target == o.cloid)
                 {
-                    Some(order) => json!({"status": "order", "order": order.update()}),
+                    Some(order) => {
+                        let update = order.update();
+                        self.record_ioc_snapshot("orderStatus", std::slice::from_ref(&update));
+                        json!({"status": "order", "order": update})
+                    }
                     None => json!({"status": "unknownOid"}),
                 }
             }
@@ -301,9 +341,15 @@ impl Ledger {
                     .map(Order::update)
                     .chain(self.historical_sample.iter().cloned())
                     .collect();
+                self.record_ioc_snapshot("historicalOrders", &history);
                 json!(history)
             }
-            "userFills" | "userFillsByTime" => json!(self.fills.values().collect::<Vec<_>>()),
+            "userFills" | "userFillsByTime" => {
+                if !self.fills.is_empty() {
+                    self.record(json!({"event": "fill_snapshot", "feed": request["type"], "fill_ids": self.fills.keys().collect::<Vec<_>>()}));
+                }
+                json!(self.fills.values().collect::<Vec<_>>())
+            }
             "userFunding" => json!([]),
             "twapHistory" => {
                 self.twap_history_seen = true;
@@ -356,6 +402,9 @@ pub struct Venue {
     ledger: Arc<Mutex<Ledger>>,
     snapshot_hold: watch::Sender<bool>,
     position_hold: watch::Sender<bool>,
+    ioc_ack_hold: watch::Sender<bool>,
+    ioc_snapshot_hold: watch::Sender<bool>,
+    journal_path: PathBuf,
     push: broadcast::Sender<Push>,
     tasks: [JoinHandle<()>; 2],
 }
@@ -366,7 +415,8 @@ impl Venue {
         let ws = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let http_addr = http.local_addr().unwrap();
         let ws_addr = ws.local_addr().unwrap();
-        let journal = File::create_new(root.join("venue-ledger.jsonl")).unwrap();
+        let journal_path = root.join("venue-ledger.jsonl");
+        let journal = File::create_new(&journal_path).unwrap();
         let ledger = Arc::new(Mutex::new(Ledger {
             journal,
             counts: Counts::default(),
@@ -383,10 +433,18 @@ impl Venue {
         }));
         let (snapshot_hold, snapshots) = watch::channel(false);
         let (position_hold, positions) = watch::channel(false);
+        let (ioc_ack_hold, ioc_acks) = watch::channel(false);
+        let (ioc_snapshot_hold, ioc_snapshots) = watch::channel(false);
         let (push, _) = broadcast::channel(32);
         let tasks = [
-            tokio::spawn(http_server(http, Arc::clone(&ledger), snapshots, positions)),
-            tokio::spawn(ws_server(ws, Arc::clone(&ledger), push.clone())),
+            tokio::spawn(http_server(
+                http,
+                Arc::clone(&ledger),
+                snapshots,
+                positions,
+                ioc_snapshots,
+            )),
+            tokio::spawn(ws_server(ws, Arc::clone(&ledger), push.clone(), ioc_acks)),
         ];
         Self {
             http: http_addr,
@@ -394,6 +452,9 @@ impl Venue {
             ledger,
             snapshot_hold,
             position_hold,
+            ioc_ack_hold,
+            ioc_snapshot_hold,
+            journal_path,
             push,
             tasks,
         }
@@ -485,8 +546,47 @@ impl Venue {
         self.ledger.lock().unwrap().next_ioc_fill = Some(quantity);
     }
 
+    pub fn hold_ioc_ack(&self, hold: bool) {
+        self.ioc_ack_hold.send_replace(hold);
+    }
+
+    pub fn hold_ioc_snapshots(&self, hold: bool) {
+        self.ioc_snapshot_hold.send_replace(hold);
+    }
+
+    pub fn trace(&self) -> Vec<Value> {
+        let _ledger = self.ledger.lock().unwrap();
+        fs::read_to_string(&self.journal_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    pub fn quote(&self, bid: &str, ask: &str) {
+        self.push(
+            "bbo",
+            vec![json!({"coin": "BTC", "time": now_ms(), "bbo": [
+                {"px": bid, "sz": "2.0", "n": 1}, {"px": ask, "sz": "2.0", "n": 1}
+            ]})],
+        );
+    }
+
     pub fn book_fill(&self, oid: u64, tid: u64, quantity: Decimal) -> Value {
         self.ledger.lock().unwrap().fill(oid, tid, quantity)
+    }
+
+    pub fn book_same_transaction_fill(
+        &self,
+        oid: u64,
+        tid: u64,
+        quantity: Decimal,
+        first_tid: u64,
+    ) -> Value {
+        self.ledger
+            .lock()
+            .unwrap()
+            .fill_with_identity(oid, tid, quantity, Some(first_tid))
     }
 
     pub fn fill_ids(&self) -> BTreeSet<u64> {
@@ -513,8 +613,22 @@ impl Venue {
     }
 
     pub fn order_update(&self, oid: u64) {
-        let row = self.ledger.lock().unwrap().orders[&oid].update();
+        let row = {
+            let mut ledger = self.ledger.lock().unwrap();
+            let row = ledger.orders[&oid].update();
+            ledger.record(json!({"event": "order_update_enqueued", "data": row}));
+            row
+        };
         self.push("orderUpdates", vec![json!([row])]);
+    }
+
+    pub fn replay_acceptance(&self, oid: u64) {
+        let accepted = self
+            .trace()
+            .into_iter()
+            .find(|row| row["event"] == "accepted" && row["order"]["oid"] == oid)
+            .expect("durable original venue acceptance");
+        self.push("orderUpdates", vec![json!([{"order": accepted["order"], "status": "open", "statusTimestamp": accepted["order"]["timestamp"]}])]);
     }
 
     pub fn seed_pr27_ioc_sample(&self) -> Vec<(u64, Decimal)> {
@@ -644,6 +758,7 @@ async fn http_server(
     ledger: Arc<Mutex<Ledger>>,
     snapshots: watch::Receiver<bool>,
     positions: watch::Receiver<bool>,
+    ioc_snapshots: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
     loop {
@@ -654,10 +769,25 @@ async fn http_server(
                 let ledger = Arc::clone(&ledger);
                 let mut gate = snapshots.clone();
                 let mut position_gate = positions.clone();
+                let mut ioc_gate = ioc_snapshots.clone();
                 tasks.spawn(async move {
                     let Some((path, body)) = request(&mut stream).await else { return };
                     let response = match path.as_str() {
                         "/info" => {
+                            if matches!(body["type"].as_str(), Some("orderStatus" | "historicalOrders" | "openOrders" | "frontendOpenOrders"))
+                                && *ioc_gate.borrow() {
+                                {
+                                    let mut ledger = ledger.lock().unwrap();
+                                    ledger.counts.ioc_snapshot_holds += 1;
+                                    ledger.record(json!({"event": "ioc_snapshot_held", "feed": body["type"], "oid_or_cloid": body["oid"]}));
+                                }
+                                let mut eof = [0; 1];
+                                tokio::select! {
+                                    biased;
+                                    _ = stream.read(&mut eof) => return,
+                                    released = ioc_gate.wait_for(|hold| !hold) => if released.is_err() { return },
+                                }
+                            }
                             if matches!(body["type"].as_str(), Some("openOrders" | "frontendOpenOrders")) {
                                 ledger.lock().unwrap().counts.snapshot_reads += 1;
                                 if gate.wait_for(|hold| !hold).await.is_err() { return }
@@ -692,6 +822,7 @@ async fn ws_server(
     listener: TcpListener,
     ledger: Arc<Mutex<Ledger>>,
     push: broadcast::Sender<Push>,
+    ioc_acks: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
     loop {
@@ -699,7 +830,7 @@ async fn ws_server(
             accept = listener.accept() => {
                 let Ok((stream, peer)) = accept else { break };
                 assert!(peer.ip().is_loopback());
-                tasks.spawn(ws_client(stream, Arc::clone(&ledger), push.subscribe()));
+                tasks.spawn(ws_client(stream, Arc::clone(&ledger), push.subscribe(), ioc_acks.clone()));
             }
             task = tasks.join_next(), if !tasks.is_empty() => task.unwrap().unwrap(),
         }
@@ -710,6 +841,7 @@ async fn ws_client(
     stream: TcpStream,
     ledger: Arc<Mutex<Ledger>>,
     mut push: broadcast::Receiver<Push>,
+    mut ioc_acks: watch::Receiver<bool>,
 ) {
     let Ok(mut ws) = accept_async(stream).await else {
         return;
@@ -770,12 +902,38 @@ async fn ws_client(
             }
         };
         for frame in frames {
+            let terminal = (frame["channel"] == "orderUpdates")
+                .then(|| frame.pointer("/data/0"))
+                .flatten()
+                .filter(|row| row["status"] == "canceled" && row["order"]["tif"] == "Ioc");
+            let ack = ledger.lock().unwrap().partial_ioc_ack(&frame);
+            if let Some(ack) = &ack {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .record(json!({"event": "ioc_ack_waiting", "ack": ack}));
+                if ioc_acks.wait_for(|hold| !hold).await.is_err() {
+                    return;
+                }
+            }
             if ws
                 .send(Message::Text(frame.to_string().into()))
                 .await
                 .is_err()
             {
                 return;
+            }
+            if let Some(ack) = ack {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .record(json!({"event": "ioc_ack_sent", "ack": ack}));
+            }
+            if let Some(terminal) = terminal {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .record(json!({"event": "ioc_terminal_ws_sent", "order": terminal["order"]}));
             }
         }
     }

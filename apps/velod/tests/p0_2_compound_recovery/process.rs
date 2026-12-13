@@ -226,9 +226,17 @@ impl Daemon {
 
     pub async fn finish(
         expression: &str,
-        mut conn: LocalClient,
+        conn: LocalClient,
     ) -> Result<Option<ExchangeResult>, CommandError> {
-        let response = tokio::time::timeout(WAIT, read_frame(&mut conn))
+        Self::finish_with_timeout(expression, conn, WAIT).await
+    }
+
+    pub async fn finish_with_timeout(
+        expression: &str,
+        mut conn: LocalClient,
+        deadline: Duration,
+    ) -> Result<Option<ExchangeResult>, CommandError> {
+        let response = tokio::time::timeout(deadline, read_frame(&mut conn))
             .await
             .expect("command reply deadline")
             .expect("command frame");
