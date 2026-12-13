@@ -235,6 +235,19 @@ pub struct LiveNodeContext {
     nuke_inline_wait: Duration,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
+    active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,
+    order_instance_stamps: crate::bridge::SharedOrderInstanceStamps,
+}
+
+/// Registered active TS strategy instance tracked on [`LiveNodeContext`] for strict
+/// `(owner_strategy_id, owner_epoch, run_epoch)` fencing and execution-event routing.
+#[derive(Clone)]
+pub struct ActiveStrategyInstance {
+    pub identity: crate::bridge::StrategyInstanceIdentity,
+    pub frozen: Arc<AtomicBool>,
+    pub smart_orders_negotiated: bool,
+    pub exec_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<velo_command::strategy::StrategyExecutionEvent>>,
 }
 
 /// Typed execution outcome returned by [`LiveNodeContext::execute_strategy_trade`].
@@ -851,6 +864,8 @@ impl LiveNodeHost {
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
+            active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
+            order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -1068,6 +1083,8 @@ impl LiveNodeHost {
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
+            active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
+            order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -1323,6 +1340,8 @@ impl LiveNodeHost {
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
+            active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
+            order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -1515,6 +1534,199 @@ impl LiveNodeContext {
             .borrow()
             .as_ref()
             .and_then(std::rc::Weak::upgrade)
+    }
+
+    /// Returns the shared per-order `(owner_strategy_id, owner_epoch, run_epoch)` stamp map.
+    #[must_use]
+    pub fn order_instance_stamps(&self) -> crate::bridge::SharedOrderInstanceStamps {
+        Rc::clone(&self.order_instance_stamps)
+    }
+
+    /// Registers an active strategy instance for strict 3-tuple fencing and smart-order event routing.
+    pub fn register_strategy_instance(&self, instance: ActiveStrategyInstance) {
+        self.active_strategy_instances
+            .borrow_mut()
+            .insert(instance.identity.owner_strategy_id, instance);
+    }
+
+    /// Updates the frozen flag on a registered strategy instance only if its `(owner_epoch, run_epoch)` matches.
+    pub fn set_strategy_instance_frozen(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        frozen: bool,
+    ) {
+        if let Some(inst) = self.active_strategy_instances.borrow().get(&strategy_id)
+            && inst.identity.owner_epoch == owner_epoch
+            && inst.identity.run_epoch == run_epoch
+        {
+            inst.frozen.store(frozen, Ordering::Release);
+        }
+    }
+
+    /// Unregisters a strategy instance only if the slot still holds the matching `(owner_epoch, run_epoch)`
+    /// (preventing a stale instance teardown from unregistering a same-name replacement).
+    pub fn unregister_strategy_instance(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let mut map = self.active_strategy_instances.borrow_mut();
+        if map.get(&strategy_id).is_some_and(|inst| {
+            inst.identity.owner_epoch == owner_epoch && inst.identity.run_epoch == run_epoch
+        }) {
+            map.remove(&strategy_id);
+        }
+    }
+
+    /// Returns `true` ONLY when `(strategy_id, owner_epoch, run_epoch)` matches the currently
+    /// active AND unfrozen registered strategy instance (and current host `owner_epoch`).
+    #[must_use]
+    pub fn is_strategy_instance_active_unfrozen(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) -> bool {
+        if self.owner_epoch() != owner_epoch {
+            return false;
+        }
+        self.active_strategy_instances
+            .borrow()
+            .get(&strategy_id)
+            .is_some_and(|inst| {
+                inst.identity.owner_strategy_id == strategy_id
+                    && inst.identity.owner_epoch == owner_epoch
+                    && inst.identity.run_epoch == run_epoch
+                    && !inst.frozen.load(Ordering::Acquire)
+            })
+    }
+
+    /// Emits a `SmartOrderUpdated` execution event to the owning strategy instance ONLY when:
+    /// 1. `parent.owner_strategy_id` is `Some`,
+    /// 2. `(owner_strategy_id, owner_epoch, run_epoch)` matches the active AND unfrozen instance,
+    /// 3. `smart_orders` capability was negotiated for that instance.
+    pub fn deliver_strategy_smart_order_event(&self, parent: &smart_orders::SmartOrderParent) {
+        let Some(owner_sid) = parent.owner_strategy_id.as_deref() else {
+            return;
+        };
+        if self.owner_epoch() != parent.owner_epoch {
+            return;
+        }
+        let sid = StrategyId::from(owner_sid);
+        let tx = {
+            let map = self.active_strategy_instances.borrow();
+            map.get(&sid)
+                .filter(|inst| {
+                    inst.identity.owner_strategy_id == sid
+                        && inst.identity.owner_epoch == parent.owner_epoch
+                        && inst.identity.run_epoch == parent.run_epoch
+                        && !inst.frozen.load(Ordering::Acquire)
+                        && inst.smart_orders_negotiated
+                })
+                .and_then(|inst| inst.exec_tx.clone())
+        };
+        if let Some(tx) = tx
+            && let Ok(instrument_id) = parent.instrument_id.parse::<InstrumentId>()
+        {
+            let event = velo_command::strategy::StrategyExecutionEvent::SmartOrderUpdated(
+                Box::new(velo_command::strategy::SmartOrderEvent {
+                    strategy_id: sid,
+                    instrument_id,
+                    parent: velo_engine::smart_order_planner::parent_to_summary(parent),
+                }),
+            );
+            let _ = tx.send(event);
+        }
+    }
+
+    /// Submits a child order belonging to a strategy-owned smart order after strictly validating
+    /// that `(strategy_id, owner_epoch, run_epoch)` is still active and unfrozen.
+    pub(crate) fn submit_strategy_smart_order_child(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        order: OrderAny,
+        params: Option<Params>,
+    ) -> Result<(), CommandError> {
+        if !self.is_strategy_instance_active_unfrozen(strategy_id, owner_epoch, run_epoch) {
+            return Err(CommandError::new(
+                "strategy_fenced",
+                format!(
+                    "Strategy {strategy_id} (owner_epoch={owner_epoch}, run_epoch={run_epoch}) is frozen or inactive"
+                ),
+            ));
+        }
+        let position_id = if order.is_reduce_only() {
+            let cache = self.cache.borrow();
+            cache
+                .positions_open(
+                    None,
+                    Some(&order.instrument_id()),
+                    Some(&strategy_id),
+                    None,
+                    None,
+                )
+                .into_iter()
+                .find(|p| !p.quantity.is_zero())
+                .map(|p| p.id)
+        } else {
+            None
+        };
+        let cid = order.client_order_id();
+        self.order_instance_stamps.borrow_mut().insert(
+            cid,
+            crate::bridge::StrategyInstanceIdentity {
+                owner_strategy_id: strategy_id,
+                owner_epoch,
+                run_epoch,
+            },
+        );
+        let mut bridge =
+            try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(&strategy_id.inner())
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "strategy_not_found",
+                        format!("Strategy bridge {strategy_id} is not active"),
+                    )
+                })?;
+        bridge
+            .submit_smart_order_child(order, position_id, None, params)
+            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
+    }
+
+    /// Cancels an open smart-order child (manual or strategy-owned), working even after a strategy
+    /// bridge has been detached or across a daemon restart.
+    pub(crate) fn cancel_order_for_smart_order(&self, order: &OrderAny) -> anyhow::Result<()> {
+        let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+        if order.strategy_id() == manual_sid {
+            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
+            match try_get_actor_unchecked::<VeloManualDesk>(&key) {
+                Some(mut desk) => desk.cancel_manual_order(order, None).map(|_| ()),
+                None => Err(anyhow::anyhow!(
+                    "VeloManualDesk actor missing while canceling child {}",
+                    order.client_order_id()
+                )),
+            }
+        } else {
+            let cmd = TradingCommand::CancelOrder(CancelOrder::new(
+                self.trader_id,
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.venue_order_id(),
+                nautilus_core::UUID4::new(),
+                get_atomic_clock_realtime().get_time_ns(),
+                None,
+                None,
+            ));
+            msgbus::send_trading_command(MessagingSwitchboard::exec_engine_queue_execute(), cmd);
+            Ok(())
+        }
     }
 
     /// Recovers any persisted active smart-order parents from SQLite after startup reconciliation
@@ -2771,10 +2983,24 @@ impl LiveNodeContext {
 
     /// Executes a typed TS strategy trade directly through [`OrderPlanner::plan_strategy_trade`],
     /// `RiskAdmissionGate`, and the strategy's live [`crate::bridge::VeloStrategyBridge`] (or
-    /// `VenueExtension` for live native TWAP) with zero DSL formatting or parsing.
+    /// `VenueExtension` for live native TWAP / `SmartOrderManager` for local smart orders) with
+    /// zero DSL formatting or parsing.
     pub async fn execute_strategy_trade(
         &self,
         strategy_id: StrategyId,
+        trade: &StrategyTrade,
+        instrument: &InstrumentAny,
+    ) -> Result<StrategyTradeExecution, CommandError> {
+        self.execute_strategy_trade_with_epoch(strategy_id, 1, trade, instrument)
+            .await
+    }
+
+    /// Epoch-tagged variant of [`Self::execute_strategy_trade`] binding host-verified
+    /// `(strategy_id, owner_epoch, run_epoch)` onto strategy-owned smart orders.
+    pub async fn execute_strategy_trade_with_epoch(
+        &self,
+        strategy_id: StrategyId,
+        run_epoch: u64,
         trade: &StrategyTrade,
         instrument: &InstrumentAny,
     ) -> Result<StrategyTradeExecution, CommandError> {
@@ -2809,6 +3035,7 @@ impl LiveNodeContext {
                 | StrategyTrade::CancelAll {}
                 | StrategyTrade::Amend { .. }
                 | StrategyTrade::CancelTwap { .. }
+                | StrategyTrade::CancelAlgo { .. }
         );
         let quote = if needs_quote {
             self.query_quote(instrument).await.ok()
@@ -2968,6 +3195,30 @@ impl LiveNodeContext {
             PlannedStrategyTrade::CancelNativeTwap { twap_id } => {
                 let cancel = self.execute_cancel_native_twap(instrument, twap_id).await?;
                 result.exchange = Some(ExchangeResult::TwapCancel(cancel));
+            }
+            PlannedStrategyTrade::SmartOrder(plan) => {
+                let mgr = self.smart_order_manager().ok_or_else(|| {
+                    CommandError::new(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not attached to this node",
+                    )
+                })?;
+                let summary = mgr
+                    .submit_strategy_plan(strategy_id, run_epoch, *plan, quote)
+                    .await?;
+                result.exchange = Some(ExchangeResult::SmartOrder(summary));
+            }
+            PlannedStrategyTrade::CancelSmartOrder { parent_id } => {
+                let mgr = self.smart_order_manager().ok_or_else(|| {
+                    CommandError::new(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not attached to this node",
+                    )
+                })?;
+                let summary = mgr
+                    .cancel_strategy_parent(strategy_id, run_epoch, &parent_id)
+                    .await?;
+                result.exchange = Some(ExchangeResult::SmartOrder(summary));
             }
             PlannedStrategyTrade::Submit(sub) => match *sub {
                 PlannedSubmission::Single {
@@ -3598,6 +3849,27 @@ impl LiveNodeContext {
             Ok((deadline - now).min(cap))
         };
         let _ = remaining_budget(Duration::from_secs(1))?;
+
+        // Deterministic paper-simulation fault-injection hook for handover unresolved-order tests
+        // (never active in live testnet/mainnet mode because `paper_manual_quotes` is paper-only).
+        let reject_paper_cancel = self.paper_manual_quotes
+            && std::env::var_os("VELO_PAPER_SIM_REJECT_CANCEL")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+        // Fence and cancel any active strategy-owned smart-order parents FIRST so no background
+        // smart-order timer can emit a new child order while handover drains resting orders.
+        let mut canceled_count = 0usize;
+        if let Some(mgr) = self.smart_order_manager() {
+            canceled_count += mgr
+                .cancel_strategy_parents_for_stop_or_handover(
+                    strategy_id,
+                    deadline,
+                    true,
+                    reject_paper_cancel,
+                )
+                .await?;
+        }
+
         let mut pending = HashMap::new();
         let mut receivers = Vec::new();
         let now = get_atomic_clock_realtime().get_time_ns();
@@ -3631,14 +3903,7 @@ impl LiveNodeContext {
             by_inst
         };
 
-        let mut canceled_count = 0usize;
         let mut unresolved = Vec::new();
-
-        // Deterministic paper-simulation fault-injection hook for handover unresolved-order tests
-        // (never active in live testnet/mainnet mode because `paper_manual_quotes` is paper-only).
-        let reject_paper_cancel = self.paper_manual_quotes
-            && std::env::var_os("VELO_PAPER_SIM_REJECT_CANCEL")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         if !receivers.is_empty() && !reject_paper_cancel {
             let pending = RefCell::new(pending);

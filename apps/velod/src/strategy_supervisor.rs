@@ -13,7 +13,7 @@
 //!   or per-instrument OS relay threads.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     env,
     ffi::OsString,
     io,
@@ -57,11 +57,12 @@ use velo_command::{
         StrategyHandoverResult,
     },
     strategy::{
-        HANDOVER_DAEMON_TIMEOUT, LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES,
-        STRATEGY_PENDING_TRADES_ENV, STRATEGY_STOP_TIMEOUT, StrategyCustomCommandSpec,
-        StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-        StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus,
-        StrategyTrade, StrategyTradeResult,
+        CAPABILITY_SMART_ORDERS, HANDOVER_DAEMON_TIMEOUT, LIVE_PENDING_TRADES,
+        SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, STRATEGY_STOP_TIMEOUT,
+        StrategyCustomCommandSpec, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
+        StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult,
+        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        host_default_capabilities, negotiate_capabilities,
     },
     strategy_wire::{
         AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
@@ -73,20 +74,24 @@ use velo_command::{
 };
 use velo_engine::{
     backtest_strategy_core::{
-        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
-        confirmed_trade, instrument_to_info, normalize_strategy_data, order_to_status_report,
-        publish_strategy_status, validate_order_id, validate_query_range,
+        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query_with_smart_orders,
+        bounded_message, confirmed_trade, instrument_to_info, normalize_strategy_data,
+        order_to_status_report, publish_strategy_status, validate_order_id, validate_query_range,
     },
     strategy_staging::{StagedStrategy, resolve_start_workdir, stage_source},
 };
 
 use velod::{
-    backtest_host::{MountedBacktestStrategy, MountedHandler},
+    backtest_host::{
+        MountedBacktestStrategy, MountedHandler, SharedReplaySmartOrders,
+        with_thread_replay_smart_orders,
+    },
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput,
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
-        BufferedStrategyCommand, VeloStrategyBridge,
+        BufferedStrategyCommand, InstanceEventFilter, StrategyInstanceIdentity, VeloStrategyBridge,
     },
+    live_host::ActiveStrategyInstance,
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
     paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type},
 };
@@ -1440,7 +1445,14 @@ impl VeloStrategySupervisor {
             let _ = handle.await;
         }
         let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
-        detach_live(&self.backend, true, strategy_id);
+        let owner_epoch = self
+            .backend
+            .live_slot()
+            .map(|slot| slot.ctx.owner_epoch())
+            .unwrap_or(1);
+        fence_live_smart_orders(&self.backend, strategy_id, owner_epoch, run_epoch);
+        cancel_live_smart_orders_on_stop(&self.backend, strategy_id).await;
+        detach_live(&self.backend, true, strategy_id, owner_epoch, run_epoch);
         let mut runs = self.runs.lock().await;
         runs.entries
             .retain(|run| run.status.borrow().run_id != run_id);
@@ -2403,6 +2415,11 @@ async fn supervise_async(
 ) -> io::Result<Option<ControlReply>> {
     let instrument_id = instrument.id();
     let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
+    let frozen_flag = Arc::new(AtomicBool::new(false));
+    let live_owner_epoch = backend
+        .live_slot()
+        .map(|slot| slot.ctx.owner_epoch())
+        .unwrap_or(1);
 
     let mut attached_live_strategy = false;
     let startup = {
@@ -2428,6 +2445,8 @@ async fn supervise_async(
             let registered_commands = handshake.commands.clone();
             let mut host = AsyncHost::from_handshake(
                 handshake,
+                strategy_id,
+                live_owner_epoch,
                 instrument.clone(),
                 backend.clone(),
                 run_epoch,
@@ -2473,6 +2492,7 @@ async fn supervise_async(
             let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
             let all_bars = bar_type_table.clone();
 
+            let start_capabilities = host.start_capabilities();
             let startup_logs = match host
                 .callback(WireRequest::Start {
                     instrument_id,
@@ -2480,6 +2500,7 @@ async fn supervise_async(
                     indicator_bars,
                     bar_type_table,
                     initial_params: BTreeMap::new(),
+                    capabilities: start_capabilities,
                 })
                 .await
             {
@@ -2500,6 +2521,8 @@ async fn supervise_async(
                         }
                     };
                     let ctx = slot.ctx;
+                    let current_owner_epoch = ctx.owner_epoch();
+                    host.owner_epoch = current_owner_epoch;
                     let (market_tx, market_rx) = mpsc::channel(LIVE_MARKET_CHANNEL_CAPACITY);
                     let (bar_tx, bar_rx) = if all_bars.is_empty() {
                         (None, None)
@@ -2508,12 +2531,18 @@ async fn supervise_async(
                         (Some(tx), Some(rx))
                     };
                     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
+                    let exec_tx_for_ctx = exec_tx.clone();
                     let subs = BridgeSubscriptions {
                         instrument_id,
                         quotes: subscribed.quote,
                         trades: subscribed.trade,
                         book_deltas: subscribed.book_deltas,
                         bar_types: all_bars,
+                    };
+                    let identity = StrategyInstanceIdentity {
+                        owner_strategy_id: strategy_id,
+                        owner_epoch: current_owner_epoch,
+                        run_epoch,
                     };
                     let mut bridge = VeloStrategyBridge::new_live(
                         strategy_id,
@@ -2524,7 +2553,13 @@ async fn supervise_async(
                         ctx.risk_gate(),
                         ctx.intent_db(),
                         telemetry.clone(),
-                    );
+                    )
+                    .with_instance_filter(InstanceEventFilter {
+                        identity: identity.clone(),
+                        frozen: Arc::clone(&frozen_flag),
+                        stamps: ctx.order_instance_stamps(),
+                        smart_orders_negotiated: host.smart_orders_negotiated,
+                    });
                     if let Some(tx) = bar_tx {
                         bridge = bridge.with_live_bar_sender(tx);
                     }
@@ -2532,7 +2567,18 @@ async fn supervise_async(
                         let _ = host.terminate().await;
                         return Ok(StartupOutcome::Stop(None));
                     }
+                    ctx.register_strategy_instance(ActiveStrategyInstance {
+                        identity,
+                        frozen: Arc::clone(&frozen_flag),
+                        smart_orders_negotiated: host.smart_orders_negotiated,
+                        exec_tx: execution_callbacks.then_some(exec_tx_for_ctx),
+                    });
                     if let Err(e) = ctx.attach_strategy(bridge) {
+                        ctx.unregister_strategy_instance(
+                            strategy_id,
+                            current_owner_epoch,
+                            run_epoch,
+                        );
                         let _ = host.terminate().await;
                         return Err(io::Error::other(e.message));
                     }
@@ -2615,13 +2661,31 @@ async fn supervise_async(
     let (mut host, mut feed, mut exec_rx, startup_logs) = match startup {
         StartupOutcome::Ready(host, feed, exec_rx, logs) => (*host, feed, exec_rx, logs),
         StartupOutcome::Stop(reply) => {
-            detach_live(&backend, attached_live_strategy, strategy_id);
+            frozen_flag.store(true, Ordering::Release);
+            fence_live_smart_orders(&backend, strategy_id, live_owner_epoch, run_epoch);
+            cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+            detach_live(
+                &backend,
+                attached_live_strategy,
+                strategy_id,
+                live_owner_epoch,
+                run_epoch,
+            );
             return stop_outcome(reply, Ok(()));
         }
     };
 
     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
-        detach_live(&backend, attached_live_strategy, strategy_id);
+        frozen_flag.store(true, Ordering::Release);
+        fence_live_smart_orders(&backend, strategy_id, host.owner_epoch, host.run_epoch);
+        cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+        detach_live(
+            &backend,
+            attached_live_strategy,
+            strategy_id,
+            host.owner_epoch,
+            host.run_epoch,
+        );
         let _ = host.terminate().await;
         return stop_outcome(None, Ok(()));
     }
@@ -2650,6 +2714,7 @@ async fn supervise_async(
                             if reply.is_closed() { continue; }
                             let next = match action {
                                 ControlAction::Pause if state == StrategyState::Running => {
+                                    frozen_flag.store(true, Ordering::Release);
                                     for pending in &mut host.pending_trades {
                                         if pending.trade.is_ok() {
                                             pending.trade = Err(error("strategy_paused", "Strategy paused before trade dispatch"));
@@ -2670,10 +2735,20 @@ async fn supervise_async(
                                         )));
                                         continue;
                                     }
+                                    frozen_flag.store(false, Ordering::Release);
                                     feed.on_resume();
                                     StrategyState::Running
                                 }
-                                ControlAction::Stop => return Ok(Some(reply)),
+                                ControlAction::Stop => {
+                                    frozen_flag.store(true, Ordering::Release);
+                                    fence_live_smart_orders(
+                                        &backend,
+                                        strategy_id,
+                                        host.owner_epoch,
+                                        host.run_epoch,
+                                    );
+                                    return Ok(Some(reply));
+                                }
                                 _ => {
                                     let _ = reply.send(Err(error(
                                         "invalid_strategy_state",
@@ -2689,7 +2764,16 @@ async fn supervise_async(
                             let _ = reply.send(Ok(status.borrow().clone()));
                         }
                         Control::FreezeForHandover { new_epoch, reply } => {
+                            // Synchronously fence the old instance and its smart orders FIRST
+                            // before draining any queued trades or in-flight tasks.
+                            frozen_flag.store(true, Ordering::Release);
                             host.epoch_gate.store(new_epoch, Ordering::Release);
+                            fence_live_smart_orders(
+                                &backend,
+                                strategy_id,
+                                host.owner_epoch,
+                                host.run_epoch,
+                            );
                             for pending in &mut host.pending_trades {
                                 if pending.trade.is_ok() {
                                     pending.trade = Err(stale_run_epoch_error(host.run_epoch, new_epoch));
@@ -2843,7 +2927,12 @@ async fn supervise_async(
                     publish_strategy_status(status, &mut logs, output, |_| {});
                 }
                 exec_ev = async { exec_rx.as_mut().unwrap().recv().await }, if exec_rx.is_some() => {
-                    if let Some(ev) = exec_ev && running {
+                    if let Some(ev) = exec_ev
+                        && running
+                        && !frozen_flag.load(Ordering::Acquire)
+                        && check_run_epoch(host.run_epoch, &host.epoch_gate).is_ok()
+                        && host.should_deliver_exec_event(&ev)
+                    {
                         let output = host
                             .callback(WireRequest::Execution(Box::new(ev)))
                             .await?;
@@ -2880,25 +2969,76 @@ async fn supervise_async(
     }
     .await;
 
+    frozen_flag.store(true, Ordering::Release);
+    fence_live_smart_orders(&backend, strategy_id, host.owner_epoch, host.run_epoch);
+
     let reply = match loop_result {
         Ok(r) => r,
         Err(e) => {
-            detach_live(&backend, attached_live_strategy, strategy_id);
+            cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+            detach_live(
+                &backend,
+                attached_live_strategy,
+                strategy_id,
+                host.owner_epoch,
+                host.run_epoch,
+            );
             let _ = host.terminate().await;
             return Err(e);
         }
     };
 
     let (stop_logs, stopped) = host.stop(strategy_id, in_flight).await;
-    detach_live(&backend, attached_live_strategy, strategy_id);
+    cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+    detach_live(
+        &backend,
+        attached_live_strategy,
+        strategy_id,
+        host.owner_epoch,
+        host.run_epoch,
+    );
     publish_strategy_status(status, &mut logs, stop_logs, |current| {
         apply_bridge_drops(current, &telemetry);
     });
     stop_outcome(reply, stopped)
 }
 
-fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: StrategyId) {
+fn fence_live_smart_orders(
+    backend: &SupervisorBackend,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+) {
+    if let Ok(slot) = backend.live_slot() {
+        slot.ctx
+            .set_strategy_instance_frozen(strategy_id, owner_epoch, run_epoch, true);
+        if let Some(mgr) = slot.ctx.smart_order_manager() {
+            mgr.fence_strategy_parents(strategy_id, owner_epoch, run_epoch);
+        }
+    }
+}
+
+async fn cancel_live_smart_orders_on_stop(backend: &SupervisorBackend, strategy_id: StrategyId) {
+    if let Ok(slot) = backend.live_slot()
+        && let Some(mgr) = slot.ctx.smart_order_manager()
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _ = mgr
+            .cancel_strategy_parents_for_stop_or_handover(strategy_id, deadline, false, false)
+            .await;
+    }
+}
+
+fn detach_live(
+    backend: &SupervisorBackend,
+    attached: bool,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+) {
     if attached && let Ok(slot) = backend.live_slot() {
+        slot.ctx
+            .unregister_strategy_instance(strategy_id, owner_epoch, run_epoch);
         let _ = slot.ctx.remove_strategy(&strategy_id);
     }
 }
@@ -3106,6 +3246,7 @@ struct WireHostHandshake {
     param_schema: BTreeMap<String, StrategyParamSpec>,
     initial_params: BTreeMap<String, Value>,
     commands: Vec<StrategyCustomCommandSpec>,
+    capabilities: BTreeSet<String>,
 }
 
 async fn spawn_and_handshake(
@@ -3308,32 +3449,41 @@ async fn complete_host_handshake_with_deadline(
         }
     };
 
-    let (callbacks, indicators, execution_callbacks, param_schema, initial_params, commands) =
-        match ready {
-            WireReply::Ready {
-                callbacks,
-                indicators,
-                execution_callbacks,
-                param_schema,
-                initial_params,
-                commands,
-            } => (
-                callbacks,
-                indicators,
-                execution_callbacks,
-                param_schema,
-                initial_params,
-                commands,
-            ),
-            WireReply::Failed { message } => {
-                kill_child(&mut child).await;
-                return Err(io::Error::other(message));
-            }
-            _ => {
-                kill_child(&mut child).await;
-                return Err(io::Error::other("Invalid strategy host startup message"));
-            }
-        };
+    let (
+        callbacks,
+        indicators,
+        execution_callbacks,
+        param_schema,
+        initial_params,
+        commands,
+        capabilities,
+    ) = match ready {
+        WireReply::Ready {
+            callbacks,
+            indicators,
+            execution_callbacks,
+            param_schema,
+            initial_params,
+            commands,
+            capabilities,
+        } => (
+            callbacks,
+            indicators,
+            execution_callbacks,
+            param_schema,
+            initial_params,
+            commands,
+            capabilities,
+        ),
+        WireReply::Failed { message } => {
+            kill_child(&mut child).await;
+            return Err(io::Error::other(message));
+        }
+        _ => {
+            kill_child(&mut child).await;
+            return Err(io::Error::other("Invalid strategy host startup message"));
+        }
+    };
 
     Ok(WireHostHandshake {
         child,
@@ -3345,6 +3495,7 @@ async fn complete_host_handshake_with_deadline(
         param_schema,
         initial_params,
         commands,
+        capabilities,
     })
 }
 
@@ -3352,6 +3503,8 @@ struct AsyncHost {
     child: Child,
     reader: AsyncWireReader<ReadHalf<LocalConnection>>,
     writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
     instrument: InstrumentAny,
     backend: SupervisorBackend,
     run_epoch: u64,
@@ -3360,21 +3513,30 @@ struct AsyncHost {
     outstanding_trades: HashSet<u32>,
     pending_trades: VecDeque<QueuedTrade>,
     execution_callbacks: bool,
+    smart_orders_negotiated: bool,
+    runner_advertised_capabilities: BTreeSet<String>,
     last_quote: Option<nautilus_model::data::QuoteTick>,
 }
 
 impl AsyncHost {
     fn from_handshake(
         handshake: WireHostHandshake,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
         instrument: InstrumentAny,
         backend: SupervisorBackend,
         run_epoch: u64,
         epoch_gate: Arc<AtomicU64>,
     ) -> Self {
+        let negotiated =
+            negotiate_capabilities(&host_default_capabilities(), &handshake.capabilities);
+        let smart_orders_negotiated = negotiated.contains(CAPABILITY_SMART_ORDERS);
         Self {
             child: handshake.child,
             reader: handshake.reader,
             writer: handshake.writer,
+            strategy_id,
+            owner_epoch,
             instrument,
             backend,
             run_epoch,
@@ -3383,7 +3545,37 @@ impl AsyncHost {
             outstanding_trades: HashSet::new(),
             pending_trades: VecDeque::new(),
             execution_callbacks: handshake.execution_callbacks,
+            smart_orders_negotiated,
+            runner_advertised_capabilities: handshake.capabilities,
             last_quote: None,
+        }
+    }
+
+    fn start_capabilities(&self) -> BTreeSet<String> {
+        if self.runner_advertised_capabilities.is_empty() {
+            BTreeSet::new()
+        } else {
+            host_default_capabilities()
+        }
+    }
+
+    fn should_deliver_exec_event(&self, ev: &StrategyExecutionEvent) -> bool {
+        if let Ok(slot) = self.backend.live_slot()
+            && slot.ctx.owner_epoch() != self.owner_epoch
+        {
+            return false;
+        }
+        if ev.owner().0 != self.strategy_id {
+            return false;
+        }
+        match ev {
+            StrategyExecutionEvent::SmartOrderUpdated(smart) => {
+                self.smart_orders_negotiated
+                    && smart.parent.owner_strategy_id.as_deref() == Some(self.strategy_id.as_str())
+                    && smart.parent.owner_epoch == self.owner_epoch
+                    && smart.parent.run_epoch == self.run_epoch
+            }
+            _ => true,
         }
     }
 
@@ -3425,12 +3617,28 @@ impl AsyncHost {
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if query_budget.is_zero() {
+                    let result = if !self.smart_orders_negotiated
+                        && query.requires_smart_orders_capability()
+                    {
+                        StrategyQueryResult::Error {
+                            error: error(
+                                "unsupported_capability",
+                                "Smart orders require negotiated `smart_orders` capability",
+                            ),
+                        }
+                    } else if query_budget.is_zero() {
                         query_timed_out()
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(&self.backend, &self.instrument, query),
+                            execute_strategy_query(
+                                &self.backend,
+                                self.strategy_id,
+                                self.owner_epoch,
+                                self.run_epoch,
+                                &self.instrument,
+                                query,
+                            ),
                         )
                         .await
                         {
@@ -3528,20 +3736,46 @@ impl AsyncHost {
                     self.last_trade_id = id;
                     self.outstanding_trades.insert(id);
                     emitted_trade_ids.push(id);
+                    let gated = if !self.smart_orders_negotiated
+                        && trade.requires_smart_orders_capability()
+                    {
+                        Err(error(
+                            "unsupported_capability",
+                            "Smart orders require negotiated `smart_orders` capability",
+                        ))
+                    } else {
+                        Ok(trade)
+                    };
                     self.pending_trades.push_back(QueuedTrade {
                         id,
                         after,
-                        trade: Ok(trade),
+                        trade: gated,
                     });
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if query_budget.is_zero() {
+                    let result = if !self.smart_orders_negotiated
+                        && query.requires_smart_orders_capability()
+                    {
+                        StrategyQueryResult::Error {
+                            error: error(
+                                "unsupported_capability",
+                                "Smart orders require negotiated `smart_orders` capability",
+                            ),
+                        }
+                    } else if query_budget.is_zero() {
                         query_timed_out()
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(&self.backend, &self.instrument, query),
+                            execute_strategy_query(
+                                &self.backend,
+                                self.strategy_id,
+                                self.owner_epoch,
+                                self.run_epoch,
+                                &self.instrument,
+                                query,
+                            ),
                         )
                         .await
                         {
@@ -3590,20 +3824,46 @@ impl AsyncHost {
                     }
                     self.last_trade_id = id;
                     self.outstanding_trades.insert(id);
+                    let gated = if !self.smart_orders_negotiated
+                        && trade.requires_smart_orders_capability()
+                    {
+                        Err(error(
+                            "unsupported_capability",
+                            "Smart orders require negotiated `smart_orders` capability",
+                        ))
+                    } else {
+                        Ok(trade)
+                    };
                     self.pending_trades.push_back(QueuedTrade {
                         id,
                         after,
-                        trade: Ok(trade),
+                        trade: gated,
                     });
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if query_budget.is_zero() {
+                    let result = if !self.smart_orders_negotiated
+                        && query.requires_smart_orders_capability()
+                    {
+                        StrategyQueryResult::Error {
+                            error: error(
+                                "unsupported_capability",
+                                "Smart orders require negotiated `smart_orders` capability",
+                            ),
+                        }
+                    } else if query_budget.is_zero() {
                         query_timed_out()
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(&self.backend, &self.instrument, query),
+                            execute_strategy_query(
+                                &self.backend,
+                                self.strategy_id,
+                                self.owner_epoch,
+                                self.run_epoch,
+                                &self.instrument,
+                                query,
+                            ),
                         )
                         .await
                         {
@@ -3889,7 +4149,44 @@ struct SubprocessWireConn {
 struct SubprocessWireHost {
     inner: Option<SubprocessWireConn>,
     runtime: Option<tokio::runtime::Runtime>,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+    smart_orders_negotiated: bool,
+    smart_orders_attached: bool,
     instrument: InstrumentAny,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn answer_subprocess_replay_query(
+    instrument: &InstrumentAny,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+    smart_orders_negotiated: bool,
+    smart_orders_attached: bool,
+    query: StrategyQuery,
+    cache: Option<&Cache>,
+) -> StrategyQueryResult {
+    if !smart_orders_negotiated && query.requires_smart_orders_capability() {
+        return StrategyQueryResult::Error {
+            error: error(
+                "unsupported_capability",
+                "Smart orders require negotiated `smart_orders` capability",
+            ),
+        };
+    }
+    let res = with_thread_replay_smart_orders(|thread_so| {
+        let ctx = smart_orders_attached
+            .then_some(thread_so)
+            .flatten()
+            .map(|so| (so, strategy_id, owner_epoch, run_epoch));
+        answer_backtest_query_with_smart_orders(instrument, query, cache, ctx)
+    });
+    match res {
+        Ok(data) => StrategyQueryResult::Ok { data },
+        Err(error) => StrategyQueryResult::Error { error },
+    }
 }
 
 impl SubprocessWireHost {
@@ -3924,6 +4221,11 @@ impl SubprocessWireHost {
                 .as_mut()
                 .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
             let instrument = &self.instrument;
+            let strategy_id = self.strategy_id;
+            let owner_epoch = self.owner_epoch;
+            let run_epoch = self.run_epoch;
+            let smart_orders_negotiated = self.smart_orders_negotiated;
+            let smart_orders_attached = self.smart_orders_attached;
             rt.block_on(async move {
                 let exchange = async {
                     conn.writer
@@ -3952,10 +4254,16 @@ impl SubprocessWireHost {
                                 queued_trades.push((id, after, trade));
                             }
                             WireReply::Query { id, query } => {
-                                let result = match answer_backtest_query(instrument, query, cache) {
-                                    Ok(data) => StrategyQueryResult::Ok { data },
-                                    Err(error) => StrategyQueryResult::Error { error },
-                                };
+                                let result = answer_subprocess_replay_query(
+                                    instrument,
+                                    strategy_id,
+                                    owner_epoch,
+                                    run_epoch,
+                                    smart_orders_negotiated,
+                                    smart_orders_attached,
+                                    query,
+                                    cache,
+                                );
                                 let send_res = conn
                                     .writer
                                     .write_request(&WireRequest::QueryResult { id, result })
@@ -4025,6 +4333,11 @@ impl SubprocessWireHost {
             .as_mut()
             .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
         let instrument = &self.instrument;
+        let strategy_id = self.strategy_id;
+        let owner_epoch = self.owner_epoch;
+        let run_epoch = self.run_epoch;
+        let smart_orders_negotiated = self.smart_orders_negotiated;
+        let smart_orders_attached = self.smart_orders_attached;
         rt.block_on(async move {
             conn.writer
                 .write_request(&WireRequest::UpdateParams {
@@ -4055,10 +4368,16 @@ impl SubprocessWireHost {
                         return Ok(Err(classify_param_error(message)));
                     }
                     WireReply::Query { id, query } => {
-                        let result = match answer_backtest_query(instrument, query, cache) {
-                            Ok(data) => StrategyQueryResult::Ok { data },
-                            Err(error) => StrategyQueryResult::Error { error },
-                        };
+                        let result = answer_subprocess_replay_query(
+                            instrument,
+                            strategy_id,
+                            owner_epoch,
+                            run_epoch,
+                            smart_orders_negotiated,
+                            smart_orders_attached,
+                            query,
+                            cache,
+                        );
                         conn.writer
                             .write_request(&WireRequest::QueryResult { id, result })
                             .await
@@ -4090,6 +4409,11 @@ impl SubprocessWireHost {
             .as_mut()
             .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
         let instrument = &self.instrument;
+        let strategy_id = self.strategy_id;
+        let owner_epoch = self.owner_epoch;
+        let run_epoch = self.run_epoch;
+        let smart_orders_negotiated = self.smart_orders_negotiated;
+        let smart_orders_attached = self.smart_orders_attached;
         rt.block_on(async move {
             conn.writer
                 .write_request(&WireRequest::InvokeCommand {
@@ -4153,14 +4477,16 @@ impl SubprocessWireHost {
                                             to_cancel.push_back(follow_id);
                                         }
                                         WireReply::Query { id: qid, query } => {
-                                            let result =
-                                                match answer_backtest_query(instrument, query, cache)
-                                                {
-                                                    Ok(data) => StrategyQueryResult::Ok { data },
-                                                    Err(error) => {
-                                                        StrategyQueryResult::Error { error }
-                                                    }
-                                                };
+                                            let result = answer_subprocess_replay_query(
+                                                instrument,
+                                                strategy_id,
+                                                owner_epoch,
+                                                run_epoch,
+                                                smart_orders_negotiated,
+                                                smart_orders_attached,
+                                                query,
+                                                cache,
+                                            );
                                             conn.writer
                                                 .write_request(&WireRequest::QueryResult {
                                                     id: qid,
@@ -4189,10 +4515,16 @@ impl SubprocessWireHost {
                         queued_trades.push((id, after, trade));
                     }
                     WireReply::Query { id, query } => {
-                        let result = match answer_backtest_query(instrument, query, cache) {
-                            Ok(data) => StrategyQueryResult::Ok { data },
-                            Err(error) => StrategyQueryResult::Error { error },
-                        };
+                        let result = answer_subprocess_replay_query(
+                            instrument,
+                            strategy_id,
+                            owner_epoch,
+                            run_epoch,
+                            smart_orders_negotiated,
+                            smart_orders_attached,
+                            query,
+                            cache,
+                        );
                         conn.writer
                             .write_request(&WireRequest::QueryResult { id, result })
                             .await
@@ -4263,6 +4595,8 @@ pub struct SubprocessBacktestStepHandler {
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
     execution_callbacks: bool,
+    run_epoch: u64,
+    smart_orders_negotiated: bool,
     status_tx: watch::Sender<StrategyStatus>,
     paused: Arc<AtomicBool>,
     control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
@@ -4406,6 +4740,15 @@ impl SubprocessBacktestStepHandler {
         let param_schema = handshake.param_schema;
         let initial_params = handshake.initial_params;
         let registered_commands = handshake.commands;
+        let negotiated =
+            negotiate_capabilities(&host_default_capabilities(), &handshake.capabilities);
+        let smart_orders_negotiated = negotiated.contains(CAPABILITY_SMART_ORDERS);
+        let start_capabilities = if handshake.capabilities.is_empty() {
+            BTreeSet::new()
+        } else {
+            host_default_capabilities()
+        };
+        let run_epoch = status_tx.borrow().run_epoch.max(1);
 
         let subscribed = StrategyMarketCallbacks {
             quote: callbacks.quote || indicators.inputs.quote,
@@ -4423,6 +4766,11 @@ impl SubprocessBacktestStepHandler {
                 writer: handshake.writer,
             }),
             runtime: Some(runtime),
+            strategy_id,
+            owner_epoch: 1,
+            run_epoch,
+            smart_orders_negotiated,
+            smart_orders_attached: false,
             instrument: instrument.clone(),
         };
 
@@ -4439,6 +4787,8 @@ impl SubprocessBacktestStepHandler {
             core: BacktestStrategyCore::new(strategy_id, instrument),
             callbacks: subscribed,
             execution_callbacks,
+            run_epoch,
+            smart_orders_negotiated,
             status_tx,
             paused,
             control_rx,
@@ -4454,6 +4804,7 @@ impl SubprocessBacktestStepHandler {
                 indicator_bars,
                 bar_type_table: bar_type_table.clone(),
                 initial_params: BTreeMap::new(),
+                capabilities: start_capabilities,
             },
             None,
             0,
@@ -4505,7 +4856,32 @@ impl SubprocessBacktestStepHandler {
             .host
             .exchange_frame_with_cancel(request, cache, cancel)?;
         let mut logs = outcome.logs;
-        self.core.extend_queued_trades(outcome.queued_trades);
+        let mut allowed_trades = Vec::with_capacity(outcome.queued_trades.len());
+        let mut rejected_caps = Vec::new();
+        for (id, after, trade) in outcome.queued_trades {
+            if !self.smart_orders_negotiated && trade.requires_smart_orders_capability() {
+                rejected_caps.push(id);
+            } else {
+                allowed_trades.push((id, after, trade));
+            }
+        }
+        for id in rejected_caps {
+            let cap_err = error(
+                "unsupported_capability",
+                "Smart orders require negotiated `smart_orders` capability",
+            );
+            let res = self.host.exchange_frame_with_cancel(
+                WireRequest::TradeResult {
+                    id,
+                    result: StrategyTradeResult::Error { error: cap_err },
+                },
+                cache,
+                cancel,
+            )?;
+            logs.extend(res.logs);
+            allowed_trades.extend(res.queued_trades);
+        }
+        self.core.extend_queued_trades(allowed_trades);
         let host = &mut self.host;
         let (drain_logs, commands) =
             self.core
@@ -4530,6 +4906,25 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         self.core.take_startup_commands()
     }
 
+    fn run_epoch(&self) -> u64 {
+        self.run_epoch
+    }
+
+    fn smart_orders_negotiated(&self) -> bool {
+        self.smart_orders_negotiated
+    }
+
+    fn attach_replay_smart_orders(
+        &mut self,
+        _smart_orders: SharedReplaySmartOrders,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        self.host.owner_epoch = owner_epoch;
+        self.host.run_epoch = run_epoch;
+        self.host.smart_orders_attached = true;
+    }
+
     fn on_step_with_cache(
         &mut self,
         input: BacktestStepInput,
@@ -4543,6 +4938,8 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         // cleanly as soon as the strategy resumes (or finishes).
         self.core
             .observe_outcomes(&input.rejected_commands, &input.execution_events);
+        self.core
+            .observe_smart_order_outcomes(&input.smart_order_outcomes);
         if self.paused.load(Ordering::Acquire) {
             return BacktestStepOutput::default();
         }
@@ -4577,9 +4974,12 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
             }
         }
 
-        // 1. Deliver execution events (fills / position changes from Phase A) FIRST
+        // 1. Deliver execution events (fills / position changes / smart-order updates from Phase A) FIRST
         if self.execution_callbacks {
             for ev in input.execution_events {
+                if ev.is_smart_order_event() && !self.smart_orders_negotiated {
+                    continue;
+                }
                 match self.run_callback_sync(
                     WireRequest::Execution(Box::new(ev)),
                     Some(cache),
@@ -4912,6 +5312,9 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         }
         if self.execution_callbacks {
             for ev in trailing_exec_events {
+                if ev.is_smart_order_event() && !self.smart_orders_negotiated {
+                    continue;
+                }
                 if let Ok((logs, _)) =
                     self.run_callback_sync(WireRequest::Execution(Box::new(ev)), None, 0)
                 {
@@ -4937,9 +5340,49 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
 
 async fn execute_strategy_query(
     backend: &SupervisorBackend,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
     bound: &InstrumentAny,
     query: StrategyQuery,
 ) -> Result<Value, CommandError> {
+    if let StrategyQuery::Algos { instrument } = query {
+        let algos = match backend {
+            SupervisorBackend::Live { .. } => {
+                let slot = backend.live_slot()?;
+                let mgr = slot.ctx.smart_order_manager().ok_or_else(|| {
+                    error(
+                        "smart_order_unavailable",
+                        "SmartOrderManager is not attached to this node",
+                    )
+                })?;
+                mgr.query_parents_for_strategy(
+                    strategy_id,
+                    owner_epoch,
+                    run_epoch,
+                    instrument.as_deref(),
+                )?
+            }
+            SupervisorBackend::OfflinePaperFixture => Vec::new(),
+            SupervisorBackend::Backtest { .. } => {
+                return Err(error(
+                    "unsupported_query",
+                    "Use ReplaySmartOrders query channel for historical smart-order queries",
+                ));
+            }
+            SupervisorBackend::OfflineUnavailable(env) => {
+                return Err(crate::command::unconfigured_account(
+                    *env,
+                    "query smart orders",
+                ));
+            }
+        };
+        let mut data = serde_json::to_value(algos)
+            .map_err(|e| error("strategy_query_serialization_failed", e.to_string()))?;
+        normalize_strategy_data(&mut data, None);
+        return Ok(data);
+    }
+
     let on_bound = |instrument: Option<String>| instrument.or_else(|| Some(bound.id().to_string()));
     let mut order_id = None;
     let (mut start_ms, mut end_ms) = (None, None);
@@ -4981,6 +5424,7 @@ async fn execute_strategy_query(
         StrategyQuery::Status => ("status", None),
         StrategyQuery::Pending => ("pending", None),
         StrategyQuery::Risk => ("risk", None),
+        StrategyQuery::Algos { .. } => unreachable!("handled above"),
     };
     validate_query_range(start_ms, end_ms)?;
 
@@ -5186,7 +5630,7 @@ async fn execute_strategy_trade(
             }
             let exec = slot
                 .ctx
-                .execute_strategy_trade(strategy_id, &trade, bound)
+                .execute_strategy_trade_with_epoch(strategy_id, intent_epoch, &trade, bound)
                 .await?;
             (
                 *environment == Environment::Paper,
@@ -5203,6 +5647,12 @@ async fn execute_strategy_trade(
                 return Err(error(
                     "unsupported_in_mode",
                     "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
+                ));
+            }
+            if trade.requires_smart_orders_capability() {
+                return Err(error(
+                    "unsupported_in_mode",
+                    "Smart orders require an active paper/live node or replay/backtest engine",
                 ));
             }
             let quote =
@@ -5663,6 +6113,7 @@ mod tests {
                 param_schema: BTreeMap::new(),
                 initial_params: BTreeMap::new(),
                 commands: Vec::new(),
+                capabilities: BTreeSet::new(),
             })
             .expect("send Ready");
 
@@ -5805,6 +6256,7 @@ mod tests {
                 indicator_bars: BTreeMap::new(),
                 bar_type_table: Vec::new(),
                 initial_params: BTreeMap::new(),
+                capabilities: BTreeSet::new(),
             })
             .await
             .unwrap();
@@ -6072,6 +6524,7 @@ mod tests {
                 param_schema: BTreeMap::new(),
                 initial_params: BTreeMap::new(),
                 commands: Vec::new(),
+                capabilities: BTreeSet::new(),
             })
             .expect("send Ready");
 
@@ -8762,5 +9215,231 @@ export default VeloStrategy({
                 "committed handover target must flush its startup order on subsequent frames"
             );
         }));
+    }
+
+    /// Subprocess helper simulating a legacy v1 runner that omits `capabilities` in `Ready`,
+    /// verifies the host omits `capabilities` in `Start`, and attempts disallowed `Algos` query
+    /// and `Chase` trade to verify host-side `unsupported_capability` rejection (zero DSL fallback).
+    #[test]
+    #[ignore]
+    fn helper_legacy_runner_without_capabilities() {
+        use std::io::Write;
+
+        let endpoint_name = env::var(STRATEGY_ENDPOINT_ENV).expect("endpoint");
+        let token_hex = env::var(STRATEGY_TOKEN_ENV).expect("token");
+        let token = decode_token_hex(&token_hex).expect("token hex");
+        let mut stream = connect_sync(&Endpoint::from_raw_name(endpoint_name).expect("endpoint"))
+            .expect("connect");
+        stream.write_all(&token).expect("write token");
+        let write_stream = stream.try_clone().expect("try_clone");
+        let mut reader = SyncWireReader::new(stream);
+        let mut writer = SyncWireWriter::new(write_stream);
+
+        // 1. Legacy Ready (empty capabilities -> omitted on wire)
+        writer
+            .write_reply(&WireReply::Ready {
+                callbacks: StrategyMarketCallbacks {
+                    quote: true,
+                    ..Default::default()
+                },
+                indicators: StrategyIndicatorSubscriptions::default(),
+                execution_callbacks: true,
+                param_schema: BTreeMap::new(),
+                initial_params: BTreeMap::new(),
+                commands: Vec::new(),
+                capabilities: BTreeSet::new(),
+            })
+            .expect("write Ready");
+
+        // 2. Host MUST send Start with empty capabilities for legacy runner!
+        match reader.read_request().expect("read Start") {
+            Some(WireRequest::Start { capabilities, .. }) => {
+                assert!(
+                    capabilities.is_empty(),
+                    "New host must omit capabilities when talking to legacy runner"
+                );
+            }
+            other => panic!("Expected Start, got {other:?}"),
+        }
+
+        // 3. Even if a misbehaving legacy peer sends Query(Algos) + Trade(Chase), host MUST
+        //    reject both with `unsupported_capability` and zero DSL fallback!
+        writer
+            .write_reply(&WireReply::Query {
+                id: 1,
+                query: StrategyQuery::Algos { instrument: None },
+            })
+            .expect("send Algos query");
+        match reader.read_request().expect("read QueryResult") {
+            Some(WireRequest::QueryResult {
+                id: 1,
+                result: StrategyQueryResult::Error { error },
+            }) => {
+                assert_eq!(error.code, "unsupported_capability");
+            }
+            other => panic!("Expected unsupported_capability QueryResult, got {other:?}"),
+        }
+
+        writer
+            .write_reply(&WireReply::Trade {
+                id: 1,
+                trade: StrategyTrade::Chase {
+                    side: nautilus_model::enums::OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "50000".into(),
+                    duration_ms: None,
+                    repeg_threshold_ticks: None,
+                    reduce_only: false,
+                },
+                after: None,
+            })
+            .expect("send Chase trade");
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("send Completed");
+
+        match reader.read_request().expect("read TradeResult") {
+            Some(WireRequest::TradeResult {
+                id: 1,
+                result: StrategyTradeResult::Error { error },
+            }) => {
+                assert_eq!(error.code, "unsupported_capability");
+            }
+            other => panic!("Expected unsupported_capability TradeResult, got {other:?}"),
+        }
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("send TradeResult Completed");
+
+        assert_eq!(
+            reader.read_request().expect("read Stop"),
+            Some(WireRequest::Stop)
+        );
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("send Stop Completed");
+        assert_eq!(
+            reader.read_request().expect("read FinishStop"),
+            Some(WireRequest::FinishStop)
+        );
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("send FinishStop Completed");
+    }
+
+    #[tokio::test]
+    async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders() {
+        let endpoint = Endpoint::with_namespace(
+            Environment::Paper,
+            &format!("legacy-runner-cap-{}", std::process::id()),
+        )
+        .unwrap();
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let token = [0x3Cu8; WIRE_TOKEN_BYTES];
+        let exe = env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.arg("--exact")
+            .arg("strategy_supervisor::tests::helper_legacy_runner_without_capabilities")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
+            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+
+        let hs = complete_host_handshake(child, listener, token, None)
+            .await
+            .expect("handshake with legacy runner");
+        assert!(hs.capabilities.is_empty());
+
+        let inst = nautilus_model::instruments::InstrumentAny::CryptoPerpetual(
+            crate::command::instrument().unwrap(),
+        );
+        let strategy_id = StrategyId::from("VELO-STRAT-legacy-peer");
+        let epoch_gate = Arc::new(AtomicU64::new(1));
+        let mut host = AsyncHost::from_handshake(
+            hs,
+            strategy_id,
+            1,
+            inst.clone(),
+            SupervisorBackend::OfflinePaperFixture,
+            1,
+            epoch_gate,
+        );
+        assert!(
+            !host.smart_orders_negotiated,
+            "(new host, old runner) must NOT negotiate smart_orders"
+        );
+        assert!(
+            host.start_capabilities().is_empty(),
+            "New host must send empty capabilities on Start to legacy runner"
+        );
+
+        let start_caps = host.start_capabilities();
+        let _ = host
+            .callback(WireRequest::Start {
+                instrument_id: inst.id(),
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: Vec::new(),
+                initial_params: BTreeMap::new(),
+                capabilities: start_caps,
+            })
+            .await
+            .expect("Start callback succeeded with Algos rejected");
+
+        // Chase trade must be immediately marked rejected with `unsupported_capability`!
+        let idx = host
+            .rejected_trade()
+            .expect("Chase trade rejected locally on host");
+        let (tid, err) = host.pop_rejected_trade(idx);
+        assert_eq!(tid, 1);
+        assert_eq!(err.code, "unsupported_capability");
+        let _ = host
+            .trade_result(tid, StrategyTradeResult::Error { error: err }, true)
+            .await
+            .expect("TradeResult delivered");
+
+        // Host must NEVER deliver SmartOrderUpdated events to a legacy runner!
+        let so_ev = StrategyExecutionEvent::SmartOrderUpdated(Box::new(
+            velo_command::strategy::SmartOrderEvent {
+                strategy_id,
+                instrument_id: inst.id(),
+                parent: velo_command::protocol::SmartOrderSummary {
+                    parent_id: "ALGO-1".into(),
+                    kind: "chase".into(),
+                    account_id: "ACC".into(),
+                    instrument_id: inst.id().to_string(),
+                    side: nautilus_model::enums::OrderSide::Buy,
+                    reduce_only: false,
+                    status: "active".into(),
+                    total_qty: rust_decimal::Decimal::ONE,
+                    filled_qty: rust_decimal::Decimal::ZERO,
+                    remaining_qty: rust_decimal::Decimal::ONE,
+                    slice_index: 0,
+                    total_slices: None,
+                    price_bound: None,
+                    deadline_ms: None,
+                    active_child_id: None,
+                    seed: 1,
+                    owner_epoch: 1,
+                    run_epoch: 1,
+                    owner_strategy_id: Some(strategy_id.to_string()),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_error: None,
+                },
+            },
+        ));
+        assert!(
+            !host.should_deliver_exec_event(&so_ev),
+            "SmartOrderUpdated MUST be suppressed for legacy runner"
+        );
+
+        let (_logs, stop_res) = host.stop(strategy_id, FuturesUnordered::new()).await;
+        stop_res.expect("graceful stop with legacy runner");
     }
 }

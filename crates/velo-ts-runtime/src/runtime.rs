@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Write as _},
     fs::File,
     io::Read,
@@ -30,10 +30,11 @@ use serde_json::Value;
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec, StrategyExecutionEvent,
-        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
-        StrategyQueryResult, StrategyTrade, StrategyTradeResult, validate_command_args,
-        validate_command_specs, validate_param_schema, validate_param_updates,
+        CAPABILITY_SMART_ORDERS, SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec,
+        StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+        StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+        runner_default_capabilities, validate_command_args, validate_command_specs,
+        validate_param_schema, validate_param_updates,
     },
 };
 
@@ -1025,6 +1026,26 @@ impl StrategyRuntime {
         indicator_bars: BTreeMap<String, BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> Result<Vec<String>, String> {
+        let caps = runner_default_capabilities();
+        self.start_with_params_and_capabilities(
+            instrument_id,
+            bar_type,
+            indicator_bars,
+            initial_params,
+            &caps,
+        )
+        .await
+    }
+
+    pub async fn start_with_params_and_capabilities(
+        &mut self,
+        instrument_id: InstrumentId,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        initial_params: BTreeMap<String, Value>,
+        negotiated_capabilities: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let smart_orders_enabled = negotiated_capabilities.contains(CAPABILITY_SMART_ORDERS);
         let resolved_params = if initial_params.is_empty() {
             self.params.clone()
         } else {
@@ -1065,6 +1086,7 @@ impl StrategyRuntime {
                         "indicator_bars": indicator_bars,
                         "params": self.params,
                         "param_version": self.param_version,
+                        "smart_orders_enabled": smart_orders_enabled,
                     }),
                 )
                 .map_err(|error| error.to_string())?;

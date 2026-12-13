@@ -11,7 +11,7 @@
 //!   header + payload into a single `write_all` call.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
 };
 
@@ -184,6 +184,7 @@ pub enum WireRequest {
         indicator_bars: BTreeMap<String, BarType>,
         bar_type_table: Vec<BarType>,
         initial_params: BTreeMap<String, serde_json::Value>,
+        capabilities: BTreeSet<String>,
     },
     Quote(QuoteTick),
     TradeTick(TradeTick),
@@ -221,6 +222,7 @@ pub enum WireReply {
         param_schema: BTreeMap<String, StrategyParamSpec>,
         initial_params: BTreeMap<String, serde_json::Value>,
         commands: Vec<StrategyCustomCommandSpec>,
+        capabilities: BTreeSet<String>,
     },
     Completed {
         logs: Vec<String>,
@@ -296,6 +298,8 @@ struct WireStartPayload {
     bar_type_table: Vec<BarType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     initial_params: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    capabilities: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -339,6 +343,8 @@ struct WireReadyPayload {
     initial_params: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     commands: Vec<StrategyCustomCommandSpec>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    capabilities: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -395,6 +401,7 @@ pub fn encode_request_frame(
             indicator_bars,
             bar_type_table,
             initial_params,
+            capabilities,
         } => {
             if bar_type_table.len() > usize::from(u16::MAX) {
                 return Err(WireError::Protocol("bar_type_table exceeds u16::MAX"));
@@ -405,6 +412,7 @@ pub fn encode_request_frame(
                 indicator_bars: indicator_bars.clone(),
                 bar_type_table: bar_type_table.clone(),
                 initial_params: initial_params.clone(),
+                capabilities: capabilities.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             pending_bind = Some((*instrument_id, bar_type_table.clone()));
@@ -523,6 +531,7 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
             param_schema,
             initial_params,
             commands,
+            capabilities,
         } => {
             let payload = WireReadyPayload {
                 callbacks: *callbacks,
@@ -531,6 +540,7 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
                 param_schema: param_schema.clone(),
                 initial_params: initial_params.clone(),
                 commands: commands.clone(),
+                capabilities: capabilities.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_READY, FLAG_MSGPACK)
@@ -702,6 +712,7 @@ pub fn decode_request_payload(
                 indicator_bars: parsed.indicator_bars,
                 bar_type_table: parsed.bar_type_table,
                 initial_params: parsed.initial_params,
+                capabilities: parsed.capabilities,
             })
         }
         TYPE_EXECUTION => {
@@ -783,6 +794,7 @@ pub fn decode_reply_payload(
                 param_schema: parsed.param_schema,
                 initial_params: parsed.initial_params,
                 commands: parsed.commands,
+                capabilities: parsed.capabilities,
             })
         }
         TYPE_PARAMS_UPDATED => {
@@ -1748,6 +1760,7 @@ mod tests {
             indicator_bars,
             bar_type_table: table,
             initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
         let mut raw_start = Vec::new();
         encode_request_frame(&mut raw_start, &start, &mut writer_ctx).unwrap();
@@ -2275,6 +2288,7 @@ mod tests {
                 param_schema: BTreeMap::new(),
                 initial_params: BTreeMap::new(),
                 commands: Vec::new(),
+                capabilities: BTreeSet::new(),
             },
             WireReply::Completed {
                 logs: vec!["line 1".into(), "line 2".into()],
@@ -2335,6 +2349,7 @@ mod tests {
                     indicator_bars: BTreeMap::new(),
                     bar_type_table: vec![],
                     initial_params: BTreeMap::new(),
+                    capabilities: BTreeSet::new(),
                 })
                 .unwrap();
             writer
@@ -2382,6 +2397,7 @@ mod tests {
                         indicator_bars: BTreeMap::new(),
                         bar_type_table: vec![],
                         initial_params: BTreeMap::new(),
+                        capabilities: BTreeSet::new(),
                     })
                     .await
                     .unwrap();
@@ -2438,6 +2454,7 @@ mod tests {
             indicator_bars,
             bar_type_table: vec![bt],
             initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
 
         let mut buf = Vec::new();
@@ -2470,6 +2487,7 @@ mod tests {
             indicator_bars: indicator_bars.clone(),
             bar_type_table: vec![bt5, bt1],
             initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
         let payload = rmp_serde::to_vec_named(&wrong_order).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2484,6 +2502,7 @@ mod tests {
             indicator_bars,
             bar_type_table: vec![bt1],
             initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
         let payload = rmp_serde::to_vec_named(&missing_entry).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2500,6 +2519,7 @@ mod tests {
             indicator_bars: foreign_bars,
             bar_type_table: vec![foreign_bt],
             initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
         let payload = rmp_serde::to_vec_named(&foreign_start).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2552,6 +2572,7 @@ mod tests {
             indicator_bars: BTreeMap::new(),
             bar_type_table: vec![],
             initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
         encode_request_frame(&mut raw, &start, &mut ctx).unwrap();
         raw.push(0x00);
@@ -2753,6 +2774,7 @@ mod tests {
             param_schema,
             initial_params: initial_params.clone(),
             commands,
+            capabilities: crate::strategy::runner_default_capabilities(),
         };
         let mut buf = Vec::new();
         encode_reply_frame(&mut buf, &ready).unwrap();
@@ -2789,6 +2811,7 @@ mod tests {
             indicator_bars: BTreeMap::new(),
             bar_type_table: vec![],
             initial_params: initial_params.clone(),
+            capabilities: crate::strategy::host_default_capabilities(),
         };
         encode_request_frame(&mut buf, &start, &mut ctx).unwrap();
         assert_eq!(
@@ -2844,6 +2867,202 @@ mod tests {
         assert_eq!(
             decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
             completed
+        );
+    }
+
+    #[test]
+    fn capability_negotiation_all_four_peer_combinations_and_legacy_wire_frames() {
+        use crate::strategy::{
+            CAPABILITY_SMART_ORDERS, SmartOrderEvent, host_default_capabilities,
+            negotiate_capabilities, runner_default_capabilities,
+        };
+
+        // 1. Legacy v1 Start frame (omitting `capabilities`) decodes with empty capabilities.
+        let legacy_start_bytes = rmp_serde::to_vec_named(&json!({
+            "instrument_id": "BTC-USD-PERP.HYPERLIQUID"
+        }))
+        .unwrap();
+        let mut ctx = WireContext::default();
+        let decoded_legacy_start =
+            decode_request_payload(TYPE_START, FLAG_MSGPACK, &legacy_start_bytes, &mut ctx)
+                .unwrap();
+        let legacy_host_caps = match decoded_legacy_start {
+            WireRequest::Start { capabilities, .. } => {
+                assert!(capabilities.is_empty());
+                capabilities
+            }
+            other => panic!("expected Start, got {other:?}"),
+        };
+
+        // 2. Legacy v1 Ready frame (omitting `capabilities`) decodes with empty capabilities.
+        let legacy_ready_bytes = rmp_serde::to_vec_named(&json!({
+            "callbacks": {"quote": true, "trade": false, "book_deltas": false, "bar": false},
+            "indicators": {"inputs": {"quote": false, "trade": false, "book_deltas": false, "bar": false}, "timeframes": []},
+            "execution_callbacks": true
+        }))
+        .unwrap();
+        let decoded_legacy_ready =
+            decode_reply_payload(TYPE_READY, FLAG_MSGPACK, &legacy_ready_bytes).unwrap();
+        let legacy_runner_caps = match decoded_legacy_ready {
+            WireReply::Ready { capabilities, .. } => {
+                assert!(capabilities.is_empty());
+                capabilities
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        };
+
+        // 3. New host & new runner frames encode and decode `smart_orders` capability cleanly.
+        let new_host_caps = host_default_capabilities();
+        let new_runner_caps = runner_default_capabilities();
+        assert!(new_host_caps.contains(CAPABILITY_SMART_ORDERS));
+        assert!(new_runner_caps.contains(CAPABILITY_SMART_ORDERS));
+
+        let mut buf = Vec::new();
+        let mut enc_ctx = WireContext::default();
+        let new_start = WireRequest::Start {
+            instrument_id: btc_id(),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: vec![],
+            initial_params: BTreeMap::new(),
+            capabilities: new_host_caps.clone(),
+        };
+        encode_request_frame(&mut buf, &new_start, &mut enc_ctx).unwrap();
+        // Legacy peer struct without `capabilities` field decodes new Start frame cleanly.
+        #[derive(Deserialize)]
+        struct LegacyStartPayload {
+            instrument_id: InstrumentId,
+        }
+        let legacy_view: LegacyStartPayload =
+            decode_msgpack_exact(&buf[WIRE_HEADER_BYTES..]).unwrap();
+        assert_eq!(legacy_view.instrument_id, btc_id());
+
+        // When talking to a legacy runner (empty capabilities), new host omits `capabilities` key!
+        let compat_start = WireRequest::Start {
+            instrument_id: btc_id(),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: vec![],
+            initial_params: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
+        };
+        let mut compat_ctx = WireContext::default();
+        encode_request_frame(&mut buf, &compat_start, &mut compat_ctx).unwrap();
+        let compat_map: serde_json::Value =
+            decode_msgpack_exact(&buf[WIRE_HEADER_BYTES..]).unwrap();
+        assert!(
+            compat_map.get("capabilities").is_none(),
+            "empty capabilities must be omitted on wire for legacy v1 framing: {compat_map}"
+        );
+
+        // 4. All 4 combinations: (new,new), (new,old), (old,new), (old,old).
+        let nn = negotiate_capabilities(&new_host_caps, &new_runner_caps);
+        assert!(nn.contains(CAPABILITY_SMART_ORDERS));
+
+        let no = negotiate_capabilities(&new_host_caps, &legacy_runner_caps);
+        assert!(no.is_empty());
+
+        let on = negotiate_capabilities(&legacy_host_caps, &new_runner_caps);
+        assert!(on.is_empty());
+
+        let oo = negotiate_capabilities(&legacy_host_caps, &legacy_runner_caps);
+        assert!(oo.is_empty());
+
+        // 5. Smart-order trade, query, and parent lifecycle event round-trip cleanly on new peers.
+        for trade in [
+            StrategyTrade::Chase {
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                target: "50100".into(),
+                duration_ms: Some(30_000),
+                repeg_threshold_ticks: Some(2),
+                reduce_only: false,
+            },
+            StrategyTrade::Swarm {
+                side: OrderSide::Sell,
+                amount: "0.02".into(),
+                slices: 4,
+                irregular: true,
+                seed: Some(42),
+                duration_ms: Some(5_000),
+                limit_price: Some("49900".into()),
+                reduce_only: false,
+            },
+            StrategyTrade::LocalTwap {
+                side: OrderSide::Buy,
+                amount: "0.03".into(),
+                slices: 3,
+                duration_ms: Some(15_000),
+                limit_price: None,
+                reduce_only: true,
+            },
+            StrategyTrade::CancelAlgo {
+                parent_id: "ALGO-1-abcdef".into(),
+            },
+        ] {
+            assert!(trade.requires_smart_orders_capability());
+            let reply = WireReply::Trade {
+                id: 1,
+                trade: trade.clone(),
+                after: None,
+            };
+            encode_reply_frame(&mut buf, &reply).unwrap();
+            assert_eq!(
+                decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
+                reply
+            );
+        }
+
+        let algos_query = WireReply::Query {
+            id: 2,
+            query: StrategyQuery::Algos {
+                instrument: Some("BTC".into()),
+            },
+        };
+        assert!(
+            matches!(&algos_query, WireReply::Query { query, .. } if query.requires_smart_orders_capability())
+        );
+        encode_reply_frame(&mut buf, &algos_query).unwrap();
+        assert_eq!(
+            decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
+            algos_query
+        );
+
+        let parent_ev = StrategyExecutionEvent::SmartOrderUpdated(Box::new(SmartOrderEvent {
+            strategy_id: nautilus_model::identifiers::StrategyId::from("VELO-STRAT-1"),
+            instrument_id: btc_id(),
+            parent: crate::protocol::SmartOrderSummary {
+                parent_id: "ALGO-1-abcdef".into(),
+                kind: "chase".into(),
+                account_id: "HYPERLIQUID-001".into(),
+                instrument_id: btc_id().to_string(),
+                side: OrderSide::Buy,
+                reduce_only: false,
+                status: "active".into(),
+                total_qty: rust_decimal::Decimal::from_str_exact("0.01").unwrap(),
+                filled_qty: rust_decimal::Decimal::ZERO,
+                remaining_qty: rust_decimal::Decimal::from_str_exact("0.01").unwrap(),
+                slice_index: 0,
+                total_slices: None,
+                price_bound: Some(rust_decimal::Decimal::from_str_exact("50100").unwrap()),
+                deadline_ms: None,
+                active_child_id: Some("VELO-ALGO-1-abcdef-S0-A0".into()),
+                seed: 7,
+                owner_epoch: 1,
+                run_epoch: 1,
+                owner_strategy_id: Some("VELO-STRAT-1".into()),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                last_error: None,
+            },
+        }));
+        assert!(parent_ev.is_smart_order_event());
+        let exec_req = WireRequest::Execution(Box::new(parent_ev));
+        encode_request_frame(&mut buf, &exec_req, &mut enc_ctx).unwrap();
+        assert_eq!(
+            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut enc_ctx)
+                .unwrap(),
+            exec_req
         );
     }
 }

@@ -15,16 +15,21 @@ use nautilus_model::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::json;
 use smart_orders::{
-    ChildOrderType, ChildTimeInForce, MarketQuote, SmartOrderAction, SmartOrderParams,
-    SmartOrderParent, ceil_to_tick, derive_seed, floor_to_tick,
+    ChildOrderType, ChildTimeInForce, MarketQuote, SmartOrderAction, SmartOrderKind,
+    SmartOrderParams, SmartOrderParent, ceil_to_tick, derive_seed, exact_integer_steps,
+    floor_to_tick, plan_integer_step_slices, plan_swarm_slices,
 };
 use velo_command::{
     dsl::{Action, CompiledCommand, Expr, Expression, UnaryOp, Unit},
     protocol::{CommandError, SmartOrderSummary},
+    strategy::StrategyTrade,
 };
 use velo_venues::PARAMS_ORDER_LIMIT_PRICE_CAP;
 
-use crate::{intent_db::PersistedSmartOrderParent, order_planner::PlanContext};
+use crate::{
+    intent_db::PersistedSmartOrderParent,
+    order_planner::{PlanContext, parse_strategy_amount, parse_strategy_price},
+};
 
 /// Default local TWAP duration in seconds when omitted in `twap <side> <amount> into <slices>`.
 pub const DEFAULT_LOCAL_TWAP_DURATION_SECS: u64 = 60;
@@ -69,6 +74,7 @@ pub fn parent_to_summary(parent: &SmartOrderParent) -> SmartOrderSummary {
         seed: parent.seed,
         owner_epoch: parent.owner_epoch,
         run_epoch: parent.run_epoch,
+        owner_strategy_id: parent.owner_strategy_id.clone(),
         created_at_ms: parent.created_at_ms,
         updated_at_ms: parent.updated_at_ms,
         last_error: parent.last_error.clone(),
@@ -105,6 +111,335 @@ pub fn parent_to_persisted(
         created_at_ms: parent.created_at_ms,
         updated_at_ms: parent.updated_at_ms,
     })
+}
+
+/// Validated, quantized local smart-order parent plan derived directly from a typed
+/// [`StrategyTrade`] (`Chase`, `Swarm`, or `LocalTwap`) without any DSL formatting or parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedSmartOrder {
+    pub kind: SmartOrderKind,
+    pub instrument_id: String,
+    pub side: OrderSide,
+    pub reduce_only: bool,
+    pub total_qty: Decimal,
+    pub size_increment: Decimal,
+    pub price_increment: Decimal,
+    pub price_bound: Option<Decimal>,
+    pub duration_ms: Option<u64>,
+    pub slices: Option<u32>,
+    pub irregular: bool,
+    pub seed: Option<u64>,
+    pub repeg_threshold_ticks: u32,
+    pub parent_notional: Decimal,
+    pub budget_price: Decimal,
+}
+
+impl PlannedSmartOrder {
+    /// Materializes a [`SmartOrderParent`] bound to the host-authoritative account, strategy
+    /// owner (`None` for manual, `Some(strategy_id)` for TS strategies), epochs, and clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if parent state-machine construction fails validation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn into_parent(
+        self,
+        parent_id: String,
+        account_id: String,
+        owner_strategy_id: Option<String>,
+        owner_epoch: u64,
+        run_epoch: u64,
+        now_ms: u64,
+    ) -> Result<SmartOrderParent, CommandError> {
+        let effective_seed = self.seed.unwrap_or_else(|| derive_seed(&parent_id));
+        let deadline_ms = match self.kind {
+            SmartOrderKind::Chase => self.duration_ms.map(|dur| now_ms.saturating_add(dur)),
+            SmartOrderKind::Swarm => None,
+            SmartOrderKind::LocalTwap => Some(
+                now_ms.saturating_add(
+                    self.duration_ms
+                        .unwrap_or_else(|| DEFAULT_LOCAL_TWAP_DURATION_SECS.saturating_mul(1_000)),
+                ),
+            ),
+        };
+        let params = SmartOrderParams {
+            parent_id,
+            account_id,
+            instrument_id: self.instrument_id,
+            side: self.side,
+            reduce_only: self.reduce_only,
+            total_qty: self.total_qty,
+            size_increment: self.size_increment,
+            price_increment: self.price_increment,
+            deadline_ms,
+            price_bound: self.price_bound,
+            owner_epoch,
+            run_epoch,
+            seed: effective_seed,
+            now_ms,
+        };
+        let parent = match self.kind {
+            SmartOrderKind::Chase => {
+                SmartOrderParent::new_chase(params, self.repeg_threshold_ticks)
+            }
+            SmartOrderKind::Swarm => SmartOrderParent::new_swarm(
+                params,
+                self.slices.unwrap_or(1),
+                self.duration_ms.unwrap_or(0),
+                self.irregular,
+            ),
+            SmartOrderKind::LocalTwap => SmartOrderParent::new_local_twap(
+                params,
+                self.slices.unwrap_or(1),
+                self.duration_ms
+                    .unwrap_or_else(|| DEFAULT_LOCAL_TWAP_DURATION_SECS.saturating_mul(1_000)),
+            ),
+        }
+        .map_err(invalid)?;
+        Ok(parent.with_owner_strategy_id(owner_strategy_id))
+    }
+}
+
+/// Plans a typed [`StrategyTrade`] local smart order (`Chase`, `Swarm`, `LocalTwap`) directly into
+/// a [`PlannedSmartOrder`] with zero DSL formatting or parsing.
+///
+/// # Errors
+///
+/// Returns [`CommandError`] if any amount, price bound, slice count, duration, or step alignment
+/// is invalid or required market/balance/position context is missing.
+pub fn plan_strategy_smart_order(
+    trade: &StrategyTrade,
+    ctx: &PlanContext<'_>,
+) -> Result<PlannedSmartOrder, CommandError> {
+    let size_increment = ctx.instrument.size_increment().as_decimal();
+    let price_increment = ctx.instrument.price_increment().as_decimal();
+    if price_increment <= Decimal::ZERO {
+        return Err(invalid("Instrument price increment must be positive"));
+    }
+
+    match trade {
+        StrategyTrade::Chase {
+            side,
+            amount,
+            target,
+            duration_ms,
+            repeg_threshold_ticks,
+            reduce_only,
+        } => {
+            if matches!(duration_ms, Some(0)) {
+                return Err(invalid("Chase duration_ms must be positive"));
+            }
+            if matches!(repeg_threshold_ticks, Some(0)) {
+                return Err(invalid("Chase repeg_threshold_ticks must be positive"));
+            }
+            let amount_expr = parse_strategy_amount(amount, true, true)?;
+            let target_expr = parse_strategy_chase_target(target)?;
+            let ref_px = reference_price_for_side(ctx, *side)?;
+            let price_bound = resolve_chase_bound(ctx, *side, &target_expr, price_increment)?;
+            let total_qty = resolve_qty(ctx, &amount_expr, price_bound, *reduce_only)?;
+            let total_qty_dec = total_qty.as_decimal();
+            let _ = exact_integer_steps(total_qty_dec, size_increment).map_err(invalid)?;
+            let budget_px = match side {
+                OrderSide::Buy => price_bound.as_decimal(),
+                OrderSide::Sell => ref_px.as_decimal().max(price_bound.as_decimal()),
+            };
+            let parent_notional = total_qty_dec * budget_px;
+            Ok(PlannedSmartOrder {
+                kind: SmartOrderKind::Chase,
+                instrument_id: ctx.instrument.id().to_string(),
+                side: *side,
+                reduce_only: *reduce_only,
+                total_qty: total_qty_dec,
+                size_increment,
+                price_increment,
+                price_bound: Some(price_bound.as_decimal()),
+                duration_ms: *duration_ms,
+                slices: None,
+                irregular: false,
+                seed: None,
+                repeg_threshold_ticks: repeg_threshold_ticks.unwrap_or(1),
+                parent_notional,
+                budget_price: budget_px,
+            })
+        }
+        StrategyTrade::Swarm {
+            side,
+            amount,
+            slices,
+            irregular,
+            seed,
+            duration_ms,
+            limit_price,
+            reduce_only,
+        } => {
+            if !(1..=MAX_SMART_ORDER_SLICES).contains(slices) {
+                return Err(invalid(format!(
+                    "Slice count must be between 1 and {MAX_SMART_ORDER_SLICES}"
+                )));
+            }
+            let amount_expr = parse_strategy_amount(amount, true, true)?;
+            let ref_px = reference_price_for_side(ctx, *side)?;
+            let price_bound = limit_price
+                .as_deref()
+                .map(|raw| {
+                    let expr = parse_strategy_price(raw)?;
+                    resolve_price_expr(ctx.instrument, &expr, reference_mid(ctx))
+                })
+                .transpose()?;
+            let sizing_px = price_bound.unwrap_or(ref_px);
+            let total_qty = resolve_qty(ctx, &amount_expr, sizing_px, *reduce_only)?;
+            let total_qty_dec = total_qty.as_decimal();
+            let effective_duration_ms = duration_ms.unwrap_or_else(|| {
+                u64::from(slices.saturating_sub(1)).saturating_mul(DEFAULT_SWARM_SLICE_INTERVAL_MS)
+            });
+            // Pre-validate exact integer-step slice planning at plan time.
+            let _ = plan_swarm_slices(
+                total_qty_dec,
+                size_increment,
+                *slices,
+                effective_duration_ms,
+                *irregular,
+                seed.unwrap_or(0),
+            )
+            .map_err(invalid)?;
+            let budget_px =
+                budget_price_for_market_or_limit(ctx.instrument, *side, ref_px, price_bound);
+            let parent_notional = total_qty_dec * budget_px;
+            Ok(PlannedSmartOrder {
+                kind: SmartOrderKind::Swarm,
+                instrument_id: ctx.instrument.id().to_string(),
+                side: *side,
+                reduce_only: *reduce_only,
+                total_qty: total_qty_dec,
+                size_increment,
+                price_increment,
+                price_bound: price_bound.map(|p| p.as_decimal()),
+                duration_ms: Some(effective_duration_ms),
+                slices: Some(*slices),
+                irregular: *irregular,
+                seed: *seed,
+                repeg_threshold_ticks: 1,
+                parent_notional,
+                budget_price: budget_px,
+            })
+        }
+        StrategyTrade::LocalTwap {
+            side,
+            amount,
+            slices,
+            duration_ms,
+            limit_price,
+            reduce_only,
+        } => {
+            if !(1..=MAX_SMART_ORDER_SLICES).contains(slices) {
+                return Err(invalid(format!(
+                    "Slice count must be between 1 and {MAX_SMART_ORDER_SLICES}"
+                )));
+            }
+            if matches!(duration_ms, Some(0)) {
+                return Err(invalid("LocalTwap duration_ms must be positive"));
+            }
+            let amount_expr = parse_strategy_amount(amount, true, true)?;
+            let ref_px = reference_price_for_side(ctx, *side)?;
+            let price_bound = limit_price
+                .as_deref()
+                .map(|raw| {
+                    let expr = parse_strategy_price(raw)?;
+                    resolve_price_expr(ctx.instrument, &expr, reference_mid(ctx))
+                })
+                .transpose()?;
+            let sizing_px = price_bound.unwrap_or(ref_px);
+            let total_qty = resolve_qty(ctx, &amount_expr, sizing_px, *reduce_only)?;
+            let total_qty_dec = total_qty.as_decimal();
+            let effective_duration_ms = duration_ms
+                .unwrap_or_else(|| DEFAULT_LOCAL_TWAP_DURATION_SECS.saturating_mul(1_000));
+            let max_distinct_slices = effective_duration_ms.min(u64::from(u32::MAX)) as u32;
+            let effective_slices = (*slices).min(max_distinct_slices).max(1);
+            let _ = plan_integer_step_slices(total_qty_dec, size_increment, effective_slices)
+                .map_err(invalid)?;
+            let budget_px =
+                budget_price_for_market_or_limit(ctx.instrument, *side, ref_px, price_bound);
+            let parent_notional = total_qty_dec * budget_px;
+            Ok(PlannedSmartOrder {
+                kind: SmartOrderKind::LocalTwap,
+                instrument_id: ctx.instrument.id().to_string(),
+                side: *side,
+                reduce_only: *reduce_only,
+                total_qty: total_qty_dec,
+                size_increment,
+                price_increment,
+                price_bound: price_bound.map(|p| p.as_decimal()),
+                duration_ms: Some(effective_duration_ms),
+                slices: Some(*slices),
+                irregular: false,
+                seed: None,
+                repeg_threshold_ticks: 1,
+                parent_notional,
+                budget_price: budget_px,
+            })
+        }
+        _ => Err(CommandError::new(
+            "unsupported_command",
+            "Strategy trade is not a local smart order",
+        )),
+    }
+}
+
+fn parse_strategy_chase_target(raw: &str) -> Result<Expr, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return Err(invalid("Chase target price bound must be non-empty"));
+    }
+    let (sign, rest) = if let Some(after) = trimmed.strip_prefix('+') {
+        (Some(UnaryOp::Positive), after)
+    } else if let Some(after) = trimmed.strip_prefix('-') {
+        (Some(UnaryOp::Negate), after)
+    } else {
+        (None, trimmed)
+    };
+    let (unit, num_str) = if let Some(s) = rest.strip_suffix("bps") {
+        (Unit::BasisPoints, s)
+    } else if let Some(s) = rest.strip_suffix("BPS") {
+        (Unit::BasisPoints, s)
+    } else if let Some(s) = rest.strip_suffix('%') {
+        (Unit::Percent, s)
+    } else {
+        (Unit::Price, rest)
+    };
+    let parsed = Decimal::from_str_exact(num_str)
+        .map_err(|_| invalid(format!("Invalid chase target {raw:?}")))?;
+    if parsed < Decimal::ZERO {
+        return Err(invalid(format!("Invalid chase target {raw:?}")));
+    }
+    let num_expr = Expr {
+        unit,
+        value: Expression::Number {
+            decimal: num_str.to_owned(),
+        },
+    };
+    match sign {
+        Some(op) => {
+            let signed = Expr {
+                unit,
+                value: Expression::Unary {
+                    op,
+                    operand: Box::new(num_expr),
+                },
+            };
+            Ok(Expr {
+                unit: Unit::Price,
+                value: Expression::RelativePrice {
+                    offset: Box::new(signed),
+                },
+            })
+        }
+        None => {
+            if unit == Unit::Price && parsed <= Decimal::ZERO {
+                return Err(invalid("Chase target price bound must be positive"));
+            }
+            Ok(num_expr)
+        }
+    }
 }
 
 /// Builds a [`SmartOrderParent`] and its conservative parent notional budget from a compiled

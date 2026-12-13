@@ -145,6 +145,7 @@ export default VeloStrategy({
             indicator_bars,
             bar_type_table,
             initial_params: BTreeMap::new(),
+            capabilities: std::collections::BTreeSet::new(),
         })
         .await
         .unwrap();
@@ -314,4 +315,329 @@ export default VeloStrategy({
         .expect("child exit timeout")
         .unwrap();
     assert!(exit.success());
+}
+
+#[tokio::test]
+async fn strategy_wire_host_capability_negotiation_new_and_legacy_host() {
+    use std::collections::BTreeSet;
+    use velo_command::strategy::{
+        CAPABILITY_SMART_ORDERS, SmartOrderEvent, StrategyExecutionEvent, StrategyQuery,
+        StrategyQueryResult, StrategyTrade, StrategyTradeResult, host_default_capabilities,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let strategy_path = tmp.path().join("smart_cap_probe.ts");
+    std::fs::write(
+        &strategy_path,
+        r#"
+export default {
+  on_start(_ctx: any) {},
+  on_smart_order_event(ctx: any, ev: any) {
+    ctx.log(`so:${ev.parent.parent_id}:${ev.parent.status}`);
+  },
+  on_quote(ctx: any) {
+    try {
+      const algos = ctx.query.algos();
+      ctx.log(`algos_ok:${algos.length}`);
+    } catch (err: any) {
+      ctx.log(`algos_err:${err?.code ?? "unknown"}`);
+    }
+    const cases = [
+      ["chase", () => ctx.trade.chase({ side: "buy", amount: "0.01", target: "50100" })],
+      ["swarm", () => ctx.trade.swarm({ side: "buy", amount: "0.02", slices: 2, duration_ms: 1000 })],
+      ["local_twap", () => ctx.trade.localTwap({ side: "buy", amount: "0.02", slices: 2, duration_ms: 1000 })],
+      ["cancel_algo", () => ctx.trade.cancelAlgo({ parent_id: "ALGO-1" })],
+    ] as const;
+    for (const [name, fn] of cases) {
+      const p = fn();
+      p.then(
+        () => ctx.log(`${name}_ok`),
+        (err: any) => ctx.log(`${name}_err:${err?.code ?? "unknown"}`),
+      );
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+    // Helper to spawn real `velo-runner` strategy-host and perform handshake.
+    async fn spawn_runner(
+        strategy_path: &std::path::Path,
+        ns_suffix: &str,
+    ) -> (
+        Command,
+        tokio::process::Child,
+        AsyncWireReader<tokio::io::ReadHalf<velo_command::ipc::LocalConnection>>,
+        AsyncWireWriter<tokio::io::WriteHalf<velo_command::ipc::LocalConnection>>,
+        BTreeSet<String>,
+    ) {
+        let ep = Endpoint::with_namespace(
+            velo_command::protocol::Environment::Paper,
+            &format!("wire-cap-{ns_suffix}-{}", std::process::id()),
+        )
+        .unwrap();
+        let mut listener = LocalListener::bind(&ep).unwrap();
+        let token = [0x5Au8; WIRE_TOKEN_BYTES];
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velo-runner"));
+        cmd.env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
+            .env(STRATEGY_ENDPOINT_ENV, ep.name())
+            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+            .env(STRATEGY_SOURCE_ENV, strategy_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let mut conn = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("accept timeout")
+            .unwrap();
+        let mut got = [0u8; WIRE_TOKEN_BYTES];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, token);
+        let (rh, wh) = tokio::io::split(conn);
+        let mut reader = AsyncWireReader::new(rh);
+        let writer = AsyncWireWriter::new(wh);
+        let ready = reader.read_reply().await.unwrap().expect("Ready");
+        let caps = match ready {
+            WireReply::Ready { capabilities, .. } => capabilities,
+            other => panic!("Expected Ready, got {other:?}"),
+        };
+        (cmd, child, reader, writer, caps)
+    }
+
+    // 1. (old host, new runner): host omits `capabilities` -> runner rejects locally with `unsupported_capability`
+    {
+        let (_cmd, mut child, mut reader, mut writer, runner_caps) =
+            spawn_runner(&strategy_path, "legacy-host").await;
+        assert!(
+            runner_caps.contains(CAPABILITY_SMART_ORDERS),
+            "new runner must advertise smart_orders capability"
+        );
+        writer
+            .write_request(&WireRequest::Start {
+                instrument_id,
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: Vec::new(),
+                initial_params: BTreeMap::new(),
+                capabilities: BTreeSet::new(), // legacy host omits capabilities
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: Vec::new() })
+        );
+
+        writer
+            .write_request(&WireRequest::Quote(QuoteTick::new(
+                instrument_id,
+                Price::from("50000.0"),
+                Price::from("50001.0"),
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                100u64.into(),
+                101u64.into(),
+            )))
+            .await
+            .unwrap();
+        // Runner must NEVER emit any Query/Trade frame for smart orders when capability is absent!
+        let reply = reader.read_reply().await.unwrap().expect("Completed");
+        match reply {
+            WireReply::Completed { logs } => {
+                assert!(
+                    logs.contains(&"algos_err:unsupported_capability".to_owned()),
+                    "logs={logs:?}"
+                );
+                assert!(
+                    logs.contains(&"chase_err:unsupported_capability".to_owned()),
+                    "logs={logs:?}"
+                );
+                assert!(
+                    logs.contains(&"swarm_err:unsupported_capability".to_owned()),
+                    "logs={logs:?}"
+                );
+                assert!(
+                    logs.contains(&"local_twap_err:unsupported_capability".to_owned()),
+                    "logs={logs:?}"
+                );
+                assert!(
+                    logs.contains(&"cancel_algo_err:unsupported_capability".to_owned()),
+                    "logs={logs:?}"
+                );
+            }
+            other => panic!("Expected direct Completed with local rejections, got {other:?}"),
+        }
+
+        writer.write_request(&WireRequest::Stop).await.unwrap();
+        let _ = reader.read_reply().await.unwrap();
+        writer
+            .write_request(&WireRequest::FinishStop)
+            .await
+            .unwrap();
+        let _ = reader.read_reply().await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(3), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // 2. (new host, new runner): both confirm `smart_orders` -> typed Query(Algos), Trade(Chase/Swarm/LocalTwap/CancelAlgo), and SmartOrderUpdated work!
+    {
+        let (_cmd, mut child, mut reader, mut writer, runner_caps) =
+            spawn_runner(&strategy_path, "new-host").await;
+        assert!(runner_caps.contains(CAPABILITY_SMART_ORDERS));
+        writer
+            .write_request(&WireRequest::Start {
+                instrument_id,
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: Vec::new(),
+                initial_params: BTreeMap::new(),
+                capabilities: host_default_capabilities(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: Vec::new() })
+        );
+
+        writer
+            .write_request(&WireRequest::Quote(QuoteTick::new(
+                instrument_id,
+                Price::from("50000.0"),
+                Price::from("50001.0"),
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                200u64.into(),
+                201u64.into(),
+            )))
+            .await
+            .unwrap();
+
+        let mut seen_algos_query = false;
+        let mut trade_ids = Vec::new();
+        let mut seen_kinds = Vec::new();
+        let logs = loop {
+            match reader.read_reply().await.unwrap().expect("reply") {
+                WireReply::Query { id, query } => {
+                    assert!(matches!(query, StrategyQuery::Algos { .. }));
+                    seen_algos_query = true;
+                    writer
+                        .write_request(&WireRequest::QueryResult {
+                            id,
+                            result: StrategyQueryResult::Ok {
+                                data: serde_json::json!([]),
+                            },
+                        })
+                        .await
+                        .unwrap();
+                }
+                WireReply::Trade { id, trade, .. } => {
+                    trade_ids.push(id);
+                    match trade {
+                        StrategyTrade::Chase { .. } => seen_kinds.push("chase"),
+                        StrategyTrade::Swarm { .. } => seen_kinds.push("swarm"),
+                        StrategyTrade::LocalTwap { .. } => seen_kinds.push("local_twap"),
+                        StrategyTrade::CancelAlgo { .. } => seen_kinds.push("cancel_algo"),
+                        other => panic!("unexpected trade: {other:?}"),
+                    }
+                }
+                WireReply::Completed { logs } => break logs,
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        };
+        assert!(seen_algos_query);
+        assert_eq!(
+            seen_kinds,
+            vec!["chase", "swarm", "local_twap", "cancel_algo"]
+        );
+        assert!(logs.contains(&"algos_ok:0".to_owned()), "logs={logs:?}");
+
+        let mut settle_logs = Vec::new();
+        for id in trade_ids {
+            writer
+                .write_request(&WireRequest::TradeResult {
+                    id,
+                    result: StrategyTradeResult::Ok {
+                        data: serde_json::json!({ "ok": true }),
+                        dependency_succeeded: true,
+                    },
+                })
+                .await
+                .unwrap();
+            match reader.read_reply().await.unwrap().expect("Completed") {
+                WireReply::Completed { logs } => settle_logs.extend(logs),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        }
+        assert!(settle_logs.contains(&"chase_ok".to_owned()));
+        assert!(settle_logs.contains(&"swarm_ok".to_owned()));
+        assert!(settle_logs.contains(&"local_twap_ok".to_owned()));
+        assert!(settle_logs.contains(&"cancel_algo_ok".to_owned()));
+
+        // Deliver a typed SmartOrderUpdated event -> reaches on_smart_order_event!
+        let summary = velo_command::protocol::SmartOrderSummary {
+            parent_id: "ALGO-99".to_owned(),
+            kind: "chase".to_owned(),
+            account_id: "ACC-1".to_owned(),
+            instrument_id: instrument_id.to_string(),
+            side: OrderSide::Buy,
+            reduce_only: false,
+            status: "active".to_owned(),
+            total_qty: rust_decimal::Decimal::ONE,
+            filled_qty: rust_decimal::Decimal::ZERO,
+            remaining_qty: rust_decimal::Decimal::ONE,
+            slice_index: 0,
+            total_slices: None,
+            price_bound: None,
+            deadline_ms: None,
+            active_child_id: None,
+            seed: 1,
+            owner_epoch: 1,
+            run_epoch: 1,
+            owner_strategy_id: Some("VELO-STRAT-probe".to_owned()),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            last_error: None,
+        };
+        writer
+            .write_request(&WireRequest::Execution(Box::new(
+                StrategyExecutionEvent::SmartOrderUpdated(Box::new(SmartOrderEvent {
+                    strategy_id: nautilus_model::identifiers::StrategyId::from("VELO-STRAT-probe"),
+                    instrument_id,
+                    parent: summary,
+                })),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed {
+                logs: vec!["so:ALGO-99:active".to_owned()],
+            })
+        );
+
+        writer.write_request(&WireRequest::Stop).await.unwrap();
+        let _ = reader.read_reply().await.unwrap();
+        writer
+            .write_request(&WireRequest::FinishStop)
+            .await
+            .unwrap();
+        let _ = reader.read_reply().await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(3), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
 }

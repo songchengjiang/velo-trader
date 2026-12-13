@@ -44,8 +44,9 @@ use nautilus_model::{
     enums::{BookType, OrderStatus},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
-        OrderTriggered, OrderUpdated, PositionChanged, PositionClosed, PositionOpened,
+        OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
+        OrderRejected, OrderTriggered, OrderUpdated, PositionChanged, PositionClosed,
+        PositionOpened,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId},
     orders::{Order, OrderAny},
@@ -56,13 +57,19 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
+use smart_orders::SmartOrderAction;
 use tokio::sync::{mpsc, oneshot};
-use velo_command::{protocol::CommandError, strategy::StrategyExecutionEvent};
+use velo_command::{
+    protocol::{CommandError, SmartOrderSummary},
+    strategy::{SmartOrderEvent, StrategyExecutionEvent},
+};
 
 use crate::{
+    backtest_host::SharedReplaySmartOrders,
     intent_db::VeloIntentDatabase,
     manual_desk::{ManualActionAck, ManualOrderAck},
     risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    smart_order_planner::{PlannedSmartOrder, build_child_order},
 };
 
 /// Market data subscriptions declared by a TS strategy instance.
@@ -92,12 +99,44 @@ pub struct BacktestCommandRejection {
     pub error: CommandError,
 }
 
+/// Canonical 3-tuple identifying an active TS strategy instance for execution-event routing
+/// and smart-order ownership isolation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StrategyInstanceIdentity {
+    pub owner_strategy_id: StrategyId,
+    pub owner_epoch: u64,
+    pub run_epoch: u64,
+}
+
+/// Shared single-threaded map stamping every strategy-submitted order (direct or smart-order
+/// child) with the exact [`StrategyInstanceIdentity`] that created it.
+pub type SharedOrderInstanceStamps = Rc<RefCell<HashMap<ClientOrderId, StrategyInstanceIdentity>>>;
+
+/// Per-bridge execution-event isolation filter ensuring events are ONLY delivered to the
+/// currently active AND unfrozen instance matching all three of `(owner_strategy_id,
+/// owner_epoch, run_epoch)` and gating parent smart-order events on negotiated `smart_orders`.
+#[derive(Clone)]
+pub struct InstanceEventFilter {
+    pub identity: StrategyInstanceIdentity,
+    pub frozen: Arc<AtomicBool>,
+    pub stamps: SharedOrderInstanceStamps,
+    pub smart_orders_negotiated: bool,
+}
+
+/// Outcome of a buffered historical smart-order trade (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`).
+#[derive(Clone, Debug)]
+pub struct BacktestSmartOrderOutcome {
+    pub trade_id: u32,
+    pub result: Result<SmartOrderSummary, CommandError>,
+}
+
 /// Synchronous step frame delivered from `VeloStrategyBridge (Backtest)` to the TS runner.
 #[derive(Clone, Debug)]
 pub struct BacktestStepInput {
     pub ts_event_ns: u64,
     pub execution_events: Vec<StrategyExecutionEvent>,
     pub rejected_commands: Vec<BacktestCommandRejection>,
+    pub smart_order_outcomes: Vec<BacktestSmartOrderOutcome>,
     pub book_deltas: Option<Box<OrderBookDeltas>>,
     pub quote: Option<QuoteTick>,
     pub trade: Option<TradeTick>,
@@ -135,6 +174,14 @@ pub enum BufferedStrategyCommand {
         quantity: Option<Quantity>,
         price: Option<Price>,
         trigger_price: Option<Price>,
+    },
+    SubmitSmartOrder {
+        trade_id: u32,
+        plan: Box<PlannedSmartOrder>,
+    },
+    CancelSmartOrder {
+        trade_id: u32,
+        parent_id: String,
     },
 }
 
@@ -183,6 +230,26 @@ pub trait BacktestStepHandler: 'static {
     /// strictly between frames on the `BacktestEngine` thread.
     fn poll_controls(&mut self, _cache: &Cache, _ts_ns: u64) -> BacktestStepOutput {
         BacktestStepOutput::default()
+    }
+
+    /// Attaches the engine-thread [`SharedReplaySmartOrders`] registry so this handler can answer
+    /// synchronous `ctx.query.algos()` queries scoped to `(strategy_id, owner_epoch, run_epoch)`.
+    fn attach_replay_smart_orders(
+        &mut self,
+        _smart_orders: SharedReplaySmartOrders,
+        _owner_epoch: u64,
+        _run_epoch: u64,
+    ) {
+    }
+
+    /// Returns this strategy instance's monotonic `run_epoch` (defaults to `1`).
+    fn run_epoch(&self) -> u64 {
+        1
+    }
+
+    /// Returns whether the `smart_orders` wire capability was negotiated with this strategy.
+    fn smart_orders_negotiated(&self) -> bool {
+        true
     }
 }
 
@@ -424,6 +491,10 @@ pub enum BridgeMode {
         pending_exec_events: Vec<StrategyExecutionEvent>,
         /// Commands denied by `RiskAdmissionGate` or local submit failures awaiting Phase B delivery.
         pending_command_rejections: Vec<BacktestCommandRejection>,
+        /// Outcomes for buffered smart-order submissions/cancellations awaiting Phase B settlement.
+        pending_smart_order_outcomes: Vec<BacktestSmartOrderOutcome>,
+        /// Shared engine-thread `ReplaySmartOrders` instance for deterministic strategy smart orders.
+        smart_orders: Option<SharedReplaySmartOrders>,
         /// Whether this strategy has faulted and should stop processing further frames.
         faulted: bool,
         /// Whether this strategy has been frozen for handover (blocks Phase A flush & callbacks).
@@ -442,6 +513,8 @@ pub struct VeloStrategyBridge {
     risk_gate: RiskAdmissionGate,
     intent_db: Option<VeloIntentDatabase>,
     telemetry: BridgeTelemetry,
+    instance_filter: Option<InstanceEventFilter>,
+    last_fill_stamp: Option<(u64, InstrumentId, Option<StrategyInstanceIdentity>)>,
 }
 
 impl fmt::Debug for VeloStrategyBridge {
@@ -489,7 +562,30 @@ impl VeloStrategyBridge {
             risk_gate,
             intent_db,
             telemetry,
+            instance_filter: None,
+            last_fill_stamp: None,
         }
+    }
+
+    /// Attaches an [`InstanceEventFilter`] validating `(owner_strategy_id, owner_epoch, run_epoch)`
+    /// and unfrozen state before dispatching any execution event to this strategy instance.
+    #[must_use]
+    pub fn with_instance_filter(mut self, filter: InstanceEventFilter) -> Self {
+        self.instance_filter = Some(filter);
+        self
+    }
+
+    /// Attaches the engine-thread [`SharedReplaySmartOrders`] registry in `BridgeMode::Backtest`.
+    #[must_use]
+    pub fn with_replay_smart_orders(mut self, smart_orders: SharedReplaySmartOrders) -> Self {
+        if let BridgeMode::Backtest {
+            smart_orders: ref mut slot,
+            ..
+        } = self.mode
+        {
+            *slot = Some(smart_orders);
+        }
+        self
     }
 
     /// Attaches a dedicated bounded channel for closed [`Bar`] events in `BridgeMode::Live` so
@@ -588,6 +684,8 @@ impl VeloStrategyBridge {
                 pending_deltas: None,
                 pending_exec_events: Vec::new(),
                 pending_command_rejections: Vec::new(),
+                pending_smart_order_outcomes: Vec::new(),
+                smart_orders: None,
                 faulted: false,
                 frozen: false,
                 activation_gate,
@@ -595,6 +693,8 @@ impl VeloStrategyBridge {
             risk_gate,
             intent_db: None,
             telemetry,
+            instance_filter: None,
+            last_fill_stamp: None,
         }
     }
 
@@ -602,6 +702,97 @@ impl VeloStrategyBridge {
     #[must_use]
     pub const fn strategy_id(&self) -> StrategyId {
         self.strategy_id
+    }
+
+    fn stamp_submitted_order(&self, cid: ClientOrderId) {
+        if let Some(filter) = &self.instance_filter {
+            filter
+                .stamps
+                .borrow_mut()
+                .insert(cid, filter.identity.clone());
+        }
+    }
+
+    fn current_instance_epochs(&self) -> (u64, u64) {
+        match &self.instance_filter {
+            Some(filter) => (filter.identity.owner_epoch, filter.identity.run_epoch),
+            None => (self.risk_gate.owner_epoch(), 1),
+        }
+    }
+
+    fn smart_orders_negotiated(&self) -> bool {
+        self.instance_filter
+            .as_ref()
+            .is_none_or(|f| f.smart_orders_negotiated)
+    }
+
+    fn should_deliver_execution_event(&self, event: &StrategyExecutionEvent) -> bool {
+        let Some(filter) = &self.instance_filter else {
+            return true;
+        };
+        if filter.frozen.load(Ordering::Acquire) {
+            return false;
+        }
+        if event.owner().0 != filter.identity.owner_strategy_id {
+            return false;
+        }
+        match event {
+            StrategyExecutionEvent::SmartOrderUpdated(e) => {
+                filter.smart_orders_negotiated
+                    && e.parent.owner_strategy_id.as_deref()
+                        == Some(filter.identity.owner_strategy_id.as_str())
+                    && e.parent.owner_epoch == filter.identity.owner_epoch
+                    && e.parent.run_epoch == filter.identity.run_epoch
+            }
+            StrategyExecutionEvent::OrderAccepted(e) => {
+                filter.stamps.borrow().get(&e.client_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::OrderCanceled(e) => {
+                filter.stamps.borrow().get(&e.client_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::OrderDenied(e) => {
+                filter.stamps.borrow().get(&e.client_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::OrderFilled(e) => {
+                filter.stamps.borrow().get(&e.client_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::OrderRejected(e) => {
+                filter.stamps.borrow().get(&e.client_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::OrderTriggered(e) => {
+                filter.stamps.borrow().get(&e.client_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::PositionOpened(e) => {
+                if let Some((ts, inst, ref fill_stamp)) = self.last_fill_stamp
+                    && ts == e.ts_event.as_u64()
+                    && inst == e.instrument_id
+                {
+                    return fill_stamp.as_ref() == Some(&filter.identity);
+                }
+                filter.stamps.borrow().get(&e.opening_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::PositionChanged(e) => {
+                if let Some((ts, inst, ref fill_stamp)) = self.last_fill_stamp
+                    && ts == e.ts_event.as_u64()
+                    && inst == e.instrument_id
+                {
+                    return fill_stamp.as_ref() == Some(&filter.identity);
+                }
+                filter.stamps.borrow().get(&e.opening_order_id) == Some(&filter.identity)
+            }
+            StrategyExecutionEvent::PositionClosed(e) => {
+                if let Some((ts, inst, ref fill_stamp)) = self.last_fill_stamp
+                    && ts == e.ts_event.as_u64()
+                    && inst == e.instrument_id
+                {
+                    return fill_stamp.as_ref() == Some(&filter.identity);
+                }
+                if let Some(closing_cid) = e.closing_order_id {
+                    return filter.stamps.borrow().get(&closing_cid) == Some(&filter.identity);
+                }
+                filter.stamps.borrow().get(&e.opening_order_id) == Some(&filter.identity)
+            }
+        }
     }
 
     /// Submits a single order from a live strategy and returns its ACK receiver.
@@ -624,6 +815,7 @@ impl VeloStrategyBridge {
             }
         };
         let rx = waiters.register_order(cid);
+        self.stamp_submitted_order(cid);
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
             waiters.resolve_order(
                 &cid,
@@ -636,6 +828,35 @@ impl VeloStrategyBridge {
             return Err(err);
         }
         Ok(rx)
+    }
+
+    /// Submits a strategy-owned smart-order child through this live bridge (stamping the active
+    /// instance identity before submission and checking unfrozen state).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if not in `Live` mode, if the strategy instance is frozen, or if Nautilus
+    /// `Strategy::submit_order` fails.
+    pub fn submit_smart_order_child(
+        &mut self,
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        if !matches!(self.mode, BridgeMode::Live { .. }) {
+            anyhow::bail!("submit_smart_order_child is only valid in BridgeMode::Live");
+        }
+        if self
+            .instance_filter
+            .as_ref()
+            .is_some_and(|f| f.frozen.load(Ordering::Acquire))
+        {
+            anyhow::bail!("Strategy instance is frozen and cannot submit smart-order children");
+        }
+        let cid = order.client_order_id();
+        self.stamp_submitted_order(cid);
+        Strategy::submit_order(self, order, position_id, client_id, params)
     }
 
     /// Submits an atomic order list from a live strategy and returns ACK receivers.
@@ -659,6 +880,7 @@ impl VeloStrategyBridge {
         let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
         let mut receivers = Vec::with_capacity(cids.len());
         for &cid in &cids {
+            self.stamp_submitted_order(cid);
             receivers.push((cid, waiters.register_order(cid)));
         }
         let _intent_list_guard = self.intent_db.as_ref().and_then(|db| {
@@ -797,6 +1019,9 @@ impl VeloStrategyBridge {
     }
 
     fn push_execution_event(&mut self, event: StrategyExecutionEvent) {
+        if !self.should_deliver_execution_event(&event) {
+            return;
+        }
         self.telemetry
             .execution_events_seen
             .fetch_add(1, Ordering::Relaxed);
@@ -810,6 +1035,305 @@ impl VeloStrategyBridge {
             } => {
                 pending_exec_events.push(event);
             }
+        }
+    }
+
+    fn emit_smart_order_summary_event(&mut self, summary: SmartOrderSummary) {
+        if !self.smart_orders_negotiated() {
+            return;
+        }
+        let Ok(inst_id) = summary.instrument_id.parse::<InstrumentId>() else {
+            return;
+        };
+        self.push_execution_event(StrategyExecutionEvent::SmartOrderUpdated(Box::new(
+            SmartOrderEvent {
+                strategy_id: self.strategy_id,
+                instrument_id: inst_id,
+                parent: summary,
+            },
+        )));
+    }
+
+    fn execute_backtest_smart_order_actions(
+        &mut self,
+        parent_id: &str,
+        actions: Vec<SmartOrderAction>,
+        quote_tick: Option<QuoteTick>,
+        ts_now: UnixNanos,
+        now_ms: u64,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        let smart_orders = match &self.mode {
+            BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
+            BridgeMode::Live { .. } => None,
+        };
+        let Some(smart_orders) = smart_orders else {
+            return;
+        };
+        let inst_id = self.subscriptions.instrument_id;
+        let cache_rc = DataActorNative::cache_rc(self);
+        let instrument = cache_rc.borrow().instrument(&inst_id).cloned();
+
+        for action in actions {
+            match action {
+                SmartOrderAction::SubmitChild {
+                    ref client_order_id,
+                    reduce_only,
+                    ..
+                } => {
+                    let is_frozen = matches!(&self.mode, BridgeMode::Backtest { frozen: true, .. })
+                        || self
+                            .instance_filter
+                            .as_ref()
+                            .is_some_and(|f| f.frozen.load(Ordering::Acquire));
+                    if is_frozen {
+                        smart_orders.borrow_mut().rollback_strategy_submit_on_pause(
+                            parent_id,
+                            client_order_id,
+                            now_ms,
+                        );
+                        continue;
+                    }
+                    if !reduce_only && self.risk_gate.settings().paused {
+                        smart_orders.borrow_mut().rollback_strategy_submit_on_pause(
+                            parent_id,
+                            client_order_id,
+                            now_ms,
+                        );
+                        continue;
+                    }
+                    let Some(ref inst) = instrument else {
+                        let summary = smart_orders.borrow_mut().fail_strategy_child_sync(
+                            parent_id,
+                            client_order_id.clone(),
+                            format!("Instrument {inst_id} missing from Cache"),
+                            quote_tick,
+                            &self.risk_gate,
+                            now_ms,
+                        );
+                        if let Some(summary) = summary {
+                            self.emit_smart_order_summary_event(summary);
+                        }
+                        continue;
+                    };
+                    let trader_id = DataActorNative::core(self).trader_id().unwrap_or_default();
+                    let (order, params, notional) = match build_child_order(
+                        trader_id,
+                        self.strategy_id,
+                        inst,
+                        &action,
+                        quote_tick,
+                        ts_now,
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let summary = smart_orders.borrow_mut().fail_strategy_child_sync(
+                                parent_id,
+                                client_order_id.clone(),
+                                err.message,
+                                quote_tick,
+                                &self.risk_gate,
+                                now_ms,
+                            );
+                            if let Some(summary) = summary {
+                                self.emit_smart_order_summary_event(summary);
+                            }
+                            continue;
+                        }
+                    };
+                    let cid = order.client_order_id();
+                    let alloc_res = if reduce_only {
+                        self.risk_gate.check_submit_rate_limit(1)
+                    } else {
+                        let cache = cache_rc.borrow();
+                        self.risk_gate
+                            .allocate_child_from_parent(parent_id, cid, notional, &cache)
+                    };
+                    if let Err(err) = alloc_res {
+                        let summary = smart_orders.borrow_mut().fail_strategy_child_sync(
+                            parent_id,
+                            client_order_id.clone(),
+                            err.message,
+                            quote_tick,
+                            &self.risk_gate,
+                            now_ms,
+                        );
+                        if let Some(summary) = summary {
+                            self.emit_smart_order_summary_event(summary);
+                        }
+                        continue;
+                    }
+                    smart_orders.borrow_mut().record_strategy_child_submitted(
+                        parent_id,
+                        cid,
+                        reduce_only,
+                        notional,
+                    );
+                    let position_id = if order.is_reduce_only() {
+                        cache_rc
+                            .borrow()
+                            .positions_open(
+                                None,
+                                Some(&order.instrument_id()),
+                                Some(&self.strategy_id),
+                                None,
+                                None,
+                            )
+                            .into_iter()
+                            .find(|p| {
+                                !p.quantity.is_zero() && order.would_reduce_only(p.side, p.quantity)
+                            })
+                            .map(|p| p.id)
+                    } else {
+                        None
+                    };
+                    self.stamp_submitted_order(cid);
+                    if let Err(err) = Strategy::submit_order(self, order, position_id, None, params)
+                    {
+                        smart_orders.borrow_mut().settle_failed_strategy_submit(
+                            parent_id,
+                            cid,
+                            &self.risk_gate,
+                        );
+                        let summary = smart_orders.borrow_mut().fail_strategy_child_sync(
+                            parent_id,
+                            client_order_id.clone(),
+                            err.to_string(),
+                            quote_tick,
+                            &self.risk_gate,
+                            now_ms,
+                        );
+                        if let Some(summary) = summary {
+                            self.emit_smart_order_summary_event(summary);
+                        }
+                    }
+                }
+                SmartOrderAction::CancelChild { client_order_id } => {
+                    let cid = ClientOrderId::from(client_order_id.as_str());
+                    let closed_info = cache_rc
+                        .borrow()
+                        .order(&cid)
+                        .map(|o| (o.is_closed(), o.status(), o.filled_qty().as_decimal()));
+                    match closed_info {
+                        Some((true, status, filled_qty)) => {
+                            let res = smart_orders.borrow_mut().reconcile_closed_strategy_child(
+                                parent_id,
+                                cid,
+                                status,
+                                filled_qty,
+                                quote_tick,
+                                &self.risk_gate,
+                                now_ms,
+                            );
+                            if let Some((follow, summary)) = res {
+                                if let Some(summary) = summary {
+                                    self.emit_smart_order_summary_event(summary);
+                                }
+                                self.execute_backtest_smart_order_actions(
+                                    parent_id, follow, quote_tick, ts_now, now_ms,
+                                );
+                            }
+                        }
+                        Some((false, _, _)) => {
+                            if let Err(err) = Strategy::cancel_order(self, cid, None, None) {
+                                smart_orders.borrow_mut().record_strategy_cancel_error(
+                                    parent_id,
+                                    format!(
+                                        "Cancel child {client_order_id} dispatch failed: {err}"
+                                    ),
+                                    now_ms,
+                                );
+                            }
+                        }
+                        None => {
+                            smart_orders.borrow_mut().record_strategy_cancel_error(
+                                parent_id,
+                                format!(
+                                    "Cancel child {client_order_id} failed: order missing from Cache"
+                                ),
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn tick_backtest_smart_orders(&mut self, ts_now: UnixNanos, quote_tick: Option<QuoteTick>) {
+        let smart_orders = match &self.mode {
+            BridgeMode::Backtest {
+                smart_orders,
+                faulted: false,
+                frozen: false,
+                ..
+            } => smart_orders.clone(),
+            _ => None,
+        };
+        let Some(smart_orders) = smart_orders else {
+            return;
+        };
+        let now_ms = ts_now.as_u64() / 1_000_000;
+        let (owner_epoch, run_epoch) = self.current_instance_epochs();
+        let quote_tick = quote_tick.or_else(|| {
+            DataActorNative::cache_rc(self)
+                .borrow()
+                .quote(&self.subscriptions.instrument_id)
+                .copied()
+        });
+        let stepped = smart_orders.borrow_mut().tick_strategy_parents(
+            self.strategy_id,
+            owner_epoch,
+            run_epoch,
+            quote_tick,
+            &self.risk_gate,
+            now_ms,
+        );
+        for (parent_id, actions, summary) in stepped {
+            if let Some(summary) = summary {
+                self.emit_smart_order_summary_event(summary);
+            }
+            self.execute_backtest_smart_order_actions(
+                &parent_id, actions, quote_tick, ts_now, now_ms,
+            );
+        }
+    }
+
+    fn forward_backtest_smart_order_child_event(&mut self, event: &OrderEventAny) {
+        let smart_orders = match &self.mode {
+            BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
+            BridgeMode::Live { .. } => None,
+        };
+        let Some(smart_orders) = smart_orders else {
+            return;
+        };
+        let cache_rc = DataActorNative::cache_rc(self);
+        let ts_now = event.ts_event();
+        let now_ms = ts_now.as_u64() / 1_000_000;
+        let quote_tick = cache_rc
+            .borrow()
+            .quote(&self.subscriptions.instrument_id)
+            .copied();
+        let handled = {
+            let cache = cache_rc.borrow();
+            smart_orders.borrow_mut().handle_strategy_child_event(
+                self.strategy_id,
+                event,
+                &cache,
+                quote_tick,
+                &self.risk_gate,
+                now_ms,
+            )
+        };
+        if let Some((parent_id, actions, summary)) = handled {
+            if let Some(summary) = summary {
+                self.emit_smart_order_summary_event(summary);
+            }
+            self.execute_backtest_smart_order_actions(
+                &parent_id, actions, quote_tick, ts_now, now_ms,
+            );
         }
     }
 
@@ -900,6 +1424,7 @@ impl VeloStrategyBridge {
                     ..
                 } => {
                     let cid = order.client_order_id();
+                    self.stamp_submitted_order(cid);
                     if let Err(err) = Strategy::submit_order(self, order, position_id, None, params)
                     {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
@@ -924,6 +1449,9 @@ impl VeloStrategyBridge {
                 } => {
                     let cids: Vec<ClientOrderId> =
                         orders.iter().map(Order::client_order_id).collect();
+                    for &cid in &cids {
+                        self.stamp_submitted_order(cid);
+                    }
                     if let Err(err) =
                         Strategy::submit_order_list(self, orders, position_id, None, params)
                     {
@@ -979,8 +1507,139 @@ impl VeloStrategyBridge {
                         );
                     }
                 }
+                BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan } => {
+                    let smart_orders = match &self.mode {
+                        BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
+                        BridgeMode::Live { .. } => None,
+                    };
+                    let ts_now = UnixNanos::from(current_ts_ns);
+                    let now_ms = current_ts_ns / 1_000_000;
+                    let (owner_epoch, run_epoch) = self.current_instance_epochs();
+                    let cache_rc = DataActorNative::cache_rc(self);
+                    let quote_tick = cache_rc
+                        .borrow()
+                        .quote(&self.subscriptions.instrument_id)
+                        .copied();
+                    let account_id = cache_rc
+                        .borrow()
+                        .account_for_venue(&self.subscriptions.instrument_id.venue)
+                        .map(|a| a.id().to_string())
+                        .unwrap_or_else(|| {
+                            format!("{}-001", self.subscriptions.instrument_id.venue)
+                        });
+                    let outcome = match smart_orders {
+                        Some(so) => {
+                            let submit_res = {
+                                let cache = cache_rc.borrow();
+                                so.borrow_mut().submit_strategy_parent(
+                                    self.strategy_id,
+                                    owner_epoch,
+                                    run_epoch,
+                                    self.subscriptions.instrument_id,
+                                    account_id,
+                                    *plan,
+                                    &cache,
+                                    quote_tick,
+                                    &self.risk_gate,
+                                    now_ms,
+                                )
+                            };
+                            match submit_res {
+                                Ok((parent_id, actions)) => {
+                                    self.execute_backtest_smart_order_actions(
+                                        &parent_id, actions, quote_tick, ts_now, now_ms,
+                                    );
+                                    so.borrow().summary_for(&parent_id).ok_or_else(|| {
+                                        CommandError::new(
+                                            "internal",
+                                            "Smart order disappeared after insert",
+                                        )
+                                    })
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        None => Err(CommandError::new(
+                            "smart_order_unavailable",
+                            "ReplaySmartOrders is not attached to this backtest bridge",
+                        )),
+                    };
+                    if let Ok(ref summary) = outcome {
+                        self.emit_smart_order_summary_event(summary.clone());
+                    }
+                    if let BridgeMode::Backtest {
+                        pending_smart_order_outcomes,
+                        ..
+                    } = &mut self.mode
+                    {
+                        pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
+                            trade_id,
+                            result: outcome,
+                        });
+                    }
+                }
+                BufferedStrategyCommand::CancelSmartOrder {
+                    trade_id,
+                    parent_id,
+                } => {
+                    let smart_orders = match &self.mode {
+                        BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
+                        BridgeMode::Live { .. } => None,
+                    };
+                    let ts_now = UnixNanos::from(current_ts_ns);
+                    let now_ms = current_ts_ns / 1_000_000;
+                    let (owner_epoch, run_epoch) = self.current_instance_epochs();
+                    let quote_tick = DataActorNative::cache_rc(self)
+                        .borrow()
+                        .quote(&self.subscriptions.instrument_id)
+                        .copied();
+                    let outcome = match smart_orders {
+                        Some(so) => {
+                            let cancel_res = so.borrow_mut().cancel_strategy_parent(
+                                self.strategy_id,
+                                owner_epoch,
+                                run_epoch,
+                                &parent_id,
+                                &self.risk_gate,
+                                now_ms,
+                            );
+                            match cancel_res {
+                                Ok(actions) => {
+                                    self.execute_backtest_smart_order_actions(
+                                        &parent_id, actions, quote_tick, ts_now, now_ms,
+                                    );
+                                    so.borrow().summary_for(&parent_id).ok_or_else(|| {
+                                        CommandError::new(
+                                            "algo_not_found",
+                                            format!("Smart order {parent_id:?} not found"),
+                                        )
+                                    })
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        None => Err(CommandError::new(
+                            "smart_order_unavailable",
+                            "ReplaySmartOrders is not attached to this backtest bridge",
+                        )),
+                    };
+                    if let Ok(ref summary) = outcome {
+                        self.emit_smart_order_summary_event(summary.clone());
+                    }
+                    if let BridgeMode::Backtest {
+                        pending_smart_order_outcomes,
+                        ..
+                    } = &mut self.mode
+                    {
+                        pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
+                            trade_id,
+                            result: outcome,
+                        });
+                    }
+                }
             }
         }
+        self.tick_backtest_smart_orders(UnixNanos::from(current_ts_ns), None);
     }
 
     /// Phase B helper for `BridgeMode::Backtest`: buffers commands emitted during frame `k`
@@ -1148,16 +1807,41 @@ impl VeloStrategyBridge {
     /// unsubmitted commands (releasing their risk reservations) so no intervening frame between
     /// freeze/cancel and detach can ever submit or fill a buffered source order.
     pub fn freeze_and_discard_buffered_for_handover(&mut self) {
-        if let BridgeMode::Backtest {
-            handler,
-            pending_deltas,
-            frozen,
-            ..
-        } = &mut self.mode
-        {
-            *frozen = true;
-            *pending_deltas = None;
-            let _ = handler.take_startup_commands();
+        if let Some(filter) = &self.instance_filter {
+            filter.frozen.store(true, Ordering::Release);
+        }
+        let smart_orders = match &mut self.mode {
+            BridgeMode::Backtest {
+                handler,
+                pending_deltas,
+                frozen,
+                smart_orders,
+                ..
+            } => {
+                *frozen = true;
+                *pending_deltas = None;
+                let _ = handler.take_startup_commands();
+                smart_orders.clone()
+            }
+            BridgeMode::Live { .. } => None,
+        };
+        if let Some(so) = smart_orders {
+            let ts_now = DataActorNative::clock_rc(self).borrow().timestamp_ns();
+            let now_ms = ts_now.as_u64() / 1_000_000;
+            let quote_tick = DataActorNative::cache_rc(self)
+                .borrow()
+                .quote(&self.subscriptions.instrument_id)
+                .copied();
+            let cancels = so.borrow_mut().fence_and_cancel_strategy_parents(
+                self.strategy_id,
+                &self.risk_gate,
+                now_ms,
+            );
+            for (parent_id, actions) in cancels {
+                self.execute_backtest_smart_order_actions(
+                    &parent_id, actions, quote_tick, ts_now, now_ms,
+                );
+            }
         }
         self.release_buffered_backtest_reservations();
         self.telemetry
@@ -1320,6 +2004,7 @@ impl DataActor for VeloStrategyBridge {
                 if !had_deltas {
                     self.flush_backtest_next_frame_buffer(ts_ns);
                 }
+                self.tick_backtest_smart_orders(quote.ts_event, Some(*quote));
 
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
@@ -1328,6 +2013,7 @@ impl DataActor for VeloStrategyBridge {
                         pending_deltas,
                         pending_exec_events,
                         pending_command_rejections,
+                        pending_smart_order_outcomes,
                         faulted,
                         frozen,
                         ..
@@ -1338,10 +2024,12 @@ impl DataActor for VeloStrategyBridge {
                         let deltas_for_ts = pending_deltas.take().filter(|_| wants_deltas);
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
+                        let smart_order_outcomes = std::mem::take(pending_smart_order_outcomes);
                         let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
                             rejected_commands,
+                            smart_order_outcomes,
                             book_deltas: deltas_for_ts,
                             quote: wants_quotes.then_some(*quote),
                             trade: None,
@@ -1387,6 +2075,7 @@ impl DataActor for VeloStrategyBridge {
                         handler,
                         pending_exec_events,
                         pending_command_rejections,
+                        pending_smart_order_outcomes,
                         faulted,
                         frozen,
                         ..
@@ -1396,10 +2085,12 @@ impl DataActor for VeloStrategyBridge {
                         }
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
+                        let smart_order_outcomes = std::mem::take(pending_smart_order_outcomes);
                         let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
                             rejected_commands,
+                            smart_order_outcomes,
                             book_deltas: None,
                             quote: None,
                             trade: Some(*tick),
@@ -1446,6 +2137,7 @@ impl DataActor for VeloStrategyBridge {
                         handler,
                         pending_exec_events,
                         pending_command_rejections,
+                        pending_smart_order_outcomes,
                         faulted,
                         frozen,
                         ..
@@ -1455,10 +2147,12 @@ impl DataActor for VeloStrategyBridge {
                         }
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
+                        let smart_order_outcomes = std::mem::take(pending_smart_order_outcomes);
                         let input = BacktestStepInput {
                             ts_event_ns: ts_ns,
                             execution_events: exec_events,
                             rejected_commands,
+                            smart_order_outcomes,
                             book_deltas: None,
                             quote: None,
                             trade: None,
@@ -1479,6 +2173,7 @@ impl DataActor for VeloStrategyBridge {
 nautilus_strategy!(VeloStrategyBridge, {
     fn on_order_denied(&mut self, event: OrderDenied) {
         self.cleanup_terminal(&event.client_order_id);
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::Denied(event));
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
                 &event.client_order_id,
@@ -1493,6 +2188,7 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
         self.cleanup_terminal(&event.client_order_id);
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::Rejected(event));
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
                 &event.client_order_id,
@@ -1536,6 +2232,11 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_filled(&mut self, event: &OrderFilled) {
+        let fill_stamp = self
+            .instance_filter
+            .as_ref()
+            .and_then(|f| f.stamps.borrow().get(&event.client_order_id).cloned());
+        self.last_fill_stamp = Some((event.ts_event.as_u64(), event.instrument_id, fill_stamp));
         let (is_closed, is_fully_filled, is_immediate_tif) = DataActorNative::cache_rc(self)
             .borrow()
             .order(&event.client_order_id)
@@ -1553,6 +2254,7 @@ nautilus_strategy!(VeloStrategyBridge, {
         if is_closed {
             self.cleanup_terminal(&event.client_order_id);
         }
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::Filled(event.clone()));
         let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             if is_fully_filled {
@@ -1583,6 +2285,7 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
         self.cleanup_terminal(&event.client_order_id);
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::Canceled(*event));
         let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
@@ -1600,6 +2303,7 @@ nautilus_strategy!(VeloStrategyBridge, {
 
     fn on_order_expired(&mut self, event: OrderExpired) {
         self.cleanup_terminal(&event.client_order_id);
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::Expired(event));
         let report = self.build_order_report(event.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(
@@ -1614,6 +2318,7 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::CancelRejected(event));
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_cancel(
                 &event.client_order_id,
@@ -1623,6 +2328,7 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        self.forward_backtest_smart_order_child_event(&OrderEventAny::CancelDenied(event));
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_cancel(
                 &event.client_order_id,

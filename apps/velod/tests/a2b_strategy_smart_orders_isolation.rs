@@ -1,0 +1,2359 @@
+//! Post-Phase-1 PR A2b integration & edge-case test suite:
+//! TS Strategy Smart-Orders (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`, `Algos`) &
+//! Strategy Instance Isolation (`item:73` / `item:70 e1217`).
+//!
+//! Covers all 5 A2b pillars and every required edge case strictly offline / on loopback:
+//! 1. TS strategy smart-order surface (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`, `Algos`)
+//!    with host-bound strategy identity, SQLite `state_json` ownership persistence & legacy
+//!    manual fallback, cross-strategy / manual ownership denial (`algo_ownership_denied`),
+//!    and full manual operator visibility & cancel authority.
+//! 2. Edge-case #1 — Partial fills (including late partial/full fill after cancel request /
+//!    cancel timeout -> accurate cumulative fill accounting and strictly single reservation
+//!    release with zero double-release and zero leak).
+//! 3. Edge-case #2 — Old instance timer vs handover race (fencing blocks overdue slice timer
+//!    with zero leaked children and zero smart-order inheritance by new instance).
+//! 4. Edge-case #3 — Cancel-interrupted restart + active strategy parent + slow/incomplete
+//!    startup snapshot (never auto-resumes strategy-owned parents, pauses safely during
+//!    incomplete snapshot, reconciles & cancels open children cleanly, single release).
+//! 5. Edge-case #4 — Same-name strategy replacement late fill (old instance's late fill
+//!    reconciles storage/risk/reservations cleanly without leaking into the replacement
+//!    instance's `on_order_event`, `on_position_event`, or `on_smart_order_event`).
+//! 6. Edge-case #5 — Deterministic `ReplaySmartOrders` in BOTH Backtest (`velo-runner run`)
+//!    and Replay (`velod --environment replay`) modes (identical input + fixed seed ->
+//!    identical child order sequence, fills, and summary).
+//! 7. `strategy_wire` v1 capability negotiation with a real mock legacy runner (`Ready` without
+//!    `capabilities`) verifying exact legacy v1 `Start` framing, `unsupported_capability`
+//!    rejections (zero DSL fallback), and `SmartOrderUpdated` suppression.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self as std_mpsc, Receiver},
+    },
+    time::{Duration, Instant},
+};
+
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use futures_util::{SinkExt, StreamExt};
+use nautilus_model::{
+    enums::OrderSide,
+    identifiers::{AccountId, InstrumentId, StrategyId, TraderId, Venue},
+    instruments::Instrument,
+    types::{Currency, Money},
+};
+use parquet::arrow::ArrowWriter;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use smart_orders::{SmartOrderParams, SmartOrderParent, SmartOrderStatus};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+    task::LocalSet,
+    time::timeout,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use velo_command::{
+    dsl::compile as parse_command,
+    protocol::{Environment, ExchangeResult},
+    strategy::{
+        CAPABILITY_SMART_ORDERS, StrategyExecutionEvent, StrategyQuery, StrategyTrade,
+        host_default_capabilities, negotiate_capabilities,
+    },
+    strategy_wire::{SyncWireWriter, WireReply, WireRequest},
+};
+use velo_engine::{
+    bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, InstanceEventFilter,
+        StrategyInstanceIdentity, VeloStrategyBridge,
+    },
+    smart_order_planner::parent_to_persisted,
+};
+use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
+use velod::{
+    live_host::{
+        ActiveStrategyInstance, LIVE_NODE_TEST_LOCK, LiveNodeContext, LiveNodeHost,
+        LiveNodeHostConfig,
+    },
+    smart_order_manager::SmartOrderManager,
+};
+
+const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_ACCOUNT_ADDR: &str = "0x0000000000000000000000000000000000000001";
+const WAIT: Duration = Duration::from_secs(20);
+static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
+
+fn dec(s: &str) -> Decimal {
+    Decimal::from_str_exact(s).unwrap()
+}
+
+fn test_credentials() -> VenueCredentials {
+    VenueCredentials {
+        api_key: None,
+        api_secret: TEST_PRIVATE_KEY.to_owned(),
+        account_address: Some(TEST_ACCOUNT_ADDR.to_owned()),
+        vault_address: None,
+    }
+}
+
+fn run_isolated_local_test<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, f());
+    })
+    .join()
+    .expect("isolated local test thread panicked");
+}
+
+fn velo_cli_bin() -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        bin.is_file(),
+        "Expected {} next to velod; run `cargo build --locked --offline --workspace --bins`",
+        bin.display()
+    );
+    bin
+}
+
+fn velo_runner_bin() -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        bin.is_file(),
+        "Expected {} next to velod; run `cargo build --locked --offline --workspace --bins`",
+        bin.display()
+    );
+    bin
+}
+
+fn write_replay_l2_parquet(path: &Path, frames: &[(i64, &str, &str)]) {
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        frames.len() * 2,
+    )));
+    let mut times = Vec::with_capacity(frames.len());
+    for &(ts, bid, ask) in frames {
+        times.push(ts);
+        for price in [bid, ask] {
+            let side = levels.values();
+            let level = side.values();
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(price);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("5.0000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
+            level.append(true);
+            side.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn attach_live_strategy_instance(
+    ctx: &LiveNodeContext,
+    strategy_id: StrategyId,
+    inst_id: InstrumentId,
+    run_epoch: u64,
+    smart_orders_negotiated: bool,
+) -> (
+    Arc<AtomicBool>,
+    mpsc::UnboundedReceiver<StrategyExecutionEvent>,
+) {
+    let frozen = Arc::new(AtomicBool::new(false));
+    let (market_tx, _market_rx) = mpsc::channel(64);
+    let (exec_tx, exec_rx) = mpsc::unbounded_channel();
+    let identity = StrategyInstanceIdentity {
+        owner_strategy_id: strategy_id,
+        owner_epoch: ctx.owner_epoch(),
+        run_epoch,
+    };
+    let bridge = VeloStrategyBridge::new_live(
+        strategy_id,
+        BridgeSubscriptions {
+            instrument_id: inst_id,
+            quotes: true,
+            trades: false,
+            book_deltas: false,
+            bar_types: vec![],
+        },
+        market_tx,
+        exec_tx.clone(),
+        BridgeLiveWaiters::new(),
+        ctx.risk_gate(),
+        ctx.intent_db(),
+        BridgeTelemetry::default(),
+    )
+    .with_instance_filter(InstanceEventFilter {
+        identity: identity.clone(),
+        frozen: Arc::clone(&frozen),
+        stamps: ctx.order_instance_stamps(),
+        smart_orders_negotiated,
+    });
+    ctx.register_strategy_instance(ActiveStrategyInstance {
+        identity,
+        frozen: Arc::clone(&frozen),
+        smart_orders_negotiated,
+        exec_tx: Some(exec_tx),
+    });
+    ctx.attach_strategy(bridge).unwrap();
+    (frozen, exec_rx)
+}
+
+#[derive(Clone, Debug)]
+struct MockOpenOrder {
+    oid: u64,
+    cloid: Option<String>,
+    coin: String,
+    side: String,
+    limit_px: String,
+    orig_sz: String,
+    leaves_sz: String,
+}
+
+struct MockVenueState {
+    next_oid: AtomicU64,
+    next_tid: AtomicU64,
+    open_orders: Mutex<Vec<MockOpenOrder>>,
+    positions: Mutex<BTreeMap<String, Decimal>>,
+    current_bid_ask: Mutex<(String, String)>,
+    ws_push_tx: tokio::sync::broadcast::Sender<Value>,
+    /// When `true`, venue acknowledges cancel RPC with "ok" WITHOUT emitting `canceled` update
+    /// or removing the resting order, allowing tests to deterministically inject late fills or
+    /// cancel timeouts!
+    suppress_cancel_confirm: AtomicBool,
+    twap_seen: AtomicBool,
+    hold_post_twap_ch: AtomicBool,
+    release_ch: tokio::sync::Notify,
+}
+
+impl MockVenueState {
+    fn new(bid: &str, ask: &str) -> Arc<Self> {
+        let (ws_push_tx, _) = tokio::sync::broadcast::channel(64);
+        Arc::new(Self {
+            next_oid: AtomicU64::new(95_000),
+            next_tid: AtomicU64::new(700_000),
+            open_orders: Mutex::new(Vec::new()),
+            positions: Mutex::new(BTreeMap::new()),
+            current_bid_ask: Mutex::new((bid.to_owned(), ask.to_owned())),
+            ws_push_tx,
+            suppress_cancel_confirm: AtomicBool::new(false),
+            twap_seen: AtomicBool::new(false),
+            hold_post_twap_ch: AtomicBool::new(false),
+            release_ch: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn apply_fill(&self, coin: &str, side: &str, qty: Decimal) {
+        let mut positions = self.positions.lock().unwrap();
+        let entry = positions.entry(coin.to_owned()).or_insert(Decimal::ZERO);
+        if side == "B" {
+            *entry += qty;
+        } else {
+            *entry -= qty;
+        }
+        if entry.is_zero() {
+            positions.remove(coin);
+        }
+    }
+
+    fn coin_szi(&self, coin: &str) -> Decimal {
+        self.positions
+            .lock()
+            .unwrap()
+            .get(coin)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    /// Injects a partial or full fill on an open mock order identified by `oid`, updating resting
+    /// state and broadcasting Hyperliquid `orderUpdates` + `userEvents` frames over WS.
+    fn inject_fill_by_oid(&self, oid: u64, fill_qty: Decimal, time_ms: u64) {
+        let mut orders = self.open_orders.lock().unwrap();
+        let idx = orders
+            .iter()
+            .position(|o| o.oid == oid)
+            .expect("open order must exist for injected fill");
+        let order = orders[idx].clone();
+        let cur_leaves = Decimal::from_str_exact(&order.leaves_sz).unwrap();
+        assert!(
+            fill_qty > Decimal::ZERO && fill_qty <= cur_leaves,
+            "fill_qty {fill_qty} must be in (0, {cur_leaves}]"
+        );
+        let next_leaves = cur_leaves - fill_qty;
+        let is_full = next_leaves.is_zero();
+        if is_full {
+            orders.remove(idx);
+        } else {
+            orders[idx].leaves_sz = next_leaves.normalize().to_string();
+        }
+        drop(orders);
+
+        let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
+        let start_pos = self.coin_szi(&order.coin).normalize().to_string();
+        self.apply_fill(&order.coin, &order.side, fill_qty);
+
+        let mut order_obj = json!({
+            "coin": order.coin,
+            "side": order.side,
+            "limitPx": order.limit_px,
+            "sz": next_leaves.normalize().to_string(),
+            "oid": order.oid,
+            "timestamp": time_ms,
+            "origSz": order.orig_sz,
+        });
+        if let Some(ref c) = order.cloid {
+            order_obj["cloid"] = json!(c);
+        }
+        let status_str = if is_full { "filled" } else { "open" };
+        let _ = self.ws_push_tx.send(json!({
+            "channel": "orderUpdates",
+            "data": [{
+                "order": order_obj,
+                "status": status_str,
+                "statusTimestamp": time_ms
+            }]
+        }));
+
+        let mut fill_obj = json!({
+            "coin": order.coin,
+            "px": order.limit_px,
+            "sz": fill_qty.normalize().to_string(),
+            "side": order.side,
+            "time": time_ms,
+            "startPosition": start_pos,
+            "dir": if order.side == "B" { "Open Long" } else { "Close Long" },
+            "closedPnl": "0.0",
+            "hash": format!("0x{tid:016x}"),
+            "oid": order.oid,
+            "crossed": false,
+            "fee": "0.0",
+            "tid": tid,
+            "feeToken": "USDC",
+        });
+        if let Some(ref c) = order.cloid {
+            fill_obj["cloid"] = json!(c);
+        }
+        let _ = self.ws_push_tx.send(json!({
+            "channel": "userEvents",
+            "data": { "fills": [fill_obj] }
+        }));
+    }
+
+    /// Injects a cancel confirmation on an open mock order identified by `oid`.
+    fn inject_cancel_by_oid(&self, oid: u64, time_ms: u64) {
+        let mut orders = self.open_orders.lock().unwrap();
+        let idx = orders
+            .iter()
+            .position(|o| o.oid == oid)
+            .expect("open order must exist for injected cancel");
+        let order = orders.remove(idx);
+        drop(orders);
+
+        let mut order_obj = json!({
+            "coin": order.coin,
+            "side": order.side,
+            "limitPx": order.limit_px,
+            "sz": order.leaves_sz,
+            "oid": order.oid,
+            "timestamp": time_ms,
+            "origSz": order.orig_sz,
+        });
+        if let Some(ref c) = order.cloid {
+            order_obj["cloid"] = json!(c);
+        }
+        let _ = self.ws_push_tx.send(json!({
+            "channel": "orderUpdates",
+            "data": [{
+                "order": order_obj,
+                "status": "canceled",
+                "statusTimestamp": time_ms
+            }]
+        }));
+    }
+}
+
+async fn spawn_mock_http_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(0);
+                let body_bytes = &buf[end..buf.len().min(end + content_len)];
+                let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                let (bid, ask) = state.current_bid_ask.lock().unwrap().clone();
+
+                let resp_json = match req_type {
+                    "allPerpMetas" => json!([{
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }
+                        ]
+                    }]),
+                    "meta" => json!({
+                        "universe": [
+                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }
+                        ]
+                    }),
+                    "metaAndAssetCtxs" => json!([
+                        {
+                            "universe": [
+                                { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }
+                            ]
+                        },
+                        [{
+                            "funding": "0.0001",
+                            "openInterest": "1000.0",
+                            "prevDayPx": bid,
+                            "dayNtlVlm": "10000000.0",
+                            "premium": "0.0001",
+                            "oraclePx": bid,
+                            "markPx": bid,
+                            "midPx": bid,
+                            "impactPxs": [bid, ask]
+                        }]
+                    ]),
+                    "spotMeta" => json!({
+                        "tokens": [
+                            { "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }
+                        ],
+                        "universe": []
+                    }),
+                    "spotMetaAndAssetCtxs" => json!([{
+                        "tokens": [
+                            { "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }
+                        ],
+                        "universe": []
+                    }, []]),
+                    "perpDexs" => json!([null]),
+                    "userAbstraction" => json!("disabled"),
+                    "activeAssetData" => json!({
+                        "user": TEST_ACCOUNT_ADDR,
+                        "coin": "BTC",
+                        "leverage": { "type": "cross", "value": 10 },
+                        "maxTradeSzs": ["10.0", "10.0"],
+                        "availableToTrade": ["100000.0", "100000.0"],
+                        "markPx": bid
+                    }),
+                    "l2Book" => json!({
+                        "coin": "BTC",
+                        "time": 1_700_000_000_000u64,
+                        "levels": [
+                            [{ "px": bid, "sz": "5.0", "n": 1 }],
+                            [{ "px": ask, "sz": "5.0", "n": 1 }]
+                        ]
+                    }),
+                    "clearinghouseState" => {
+                        if state.twap_seen.load(Ordering::SeqCst) {
+                            while state.hold_post_twap_ch.load(Ordering::SeqCst) {
+                                state.release_ch.notified().await;
+                            }
+                        }
+                        let szi = state.coin_szi("BTC");
+                        let asset_positions = if szi.is_zero() {
+                            vec![]
+                        } else {
+                            vec![json!({
+                                "type": "oneWay",
+                                "position": {
+                                    "coin": "BTC",
+                                    "szi": szi.normalize().to_string(),
+                                    "entryPx": "50000.0",
+                                    "positionValue": (szi.abs() * dec("50000")).normalize().to_string(),
+                                    "unrealizedPnl": "0.0",
+                                    "returnOnEquity": "0.0",
+                                    "liquidationPx": "10000.0",
+                                    "marginUsed": "100.0",
+                                    "maxLeverage": 50,
+                                    "leverage": { "type": "cross", "value": 10 },
+                                    "cumFunding": { "allTime": "0.0", "sinceOpen": "0.0", "sinceChange": "0.0" }
+                                }
+                            })]
+                        };
+                        json!({
+                            "marginSummary": {
+                                "accountValue": "100000.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0",
+                                "totalMarginUsed": "0.0"
+                            },
+                            "crossMarginSummary": {
+                                "accountValue": "100000.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0",
+                                "totalMarginUsed": "0.0"
+                            },
+                            "crossMaintenanceMarginUsed": "0.0",
+                            "withdrawable": "100000.0",
+                            "assetPositions": asset_positions,
+                            "time": 1_700_000_000_000u64
+                        })
+                    }
+                    "spotClearinghouseState" => json!({ "balances": [] }),
+                    "frontendOpenOrders" | "openOrders" => {
+                        let orders = state.open_orders.lock().unwrap();
+                        let list: Vec<Value> = orders
+                            .iter()
+                            .map(|o| {
+                                let mut obj = json!({
+                                    "coin": o.coin,
+                                    "side": o.side,
+                                    "limitPx": o.limit_px,
+                                    "sz": o.leaves_sz,
+                                    "oid": o.oid,
+                                    "timestamp": 1_700_000_000_000u64,
+                                    "origSz": o.orig_sz,
+                                    "reduceOnly": false,
+                                    "isTrigger": false,
+                                    "orderType": "Limit",
+                                    "tif": "Gtc"
+                                });
+                                if let Some(ref c) = o.cloid {
+                                    obj["cloid"] = json!(c);
+                                }
+                                obj
+                            })
+                            .collect();
+                        json!(list)
+                    }
+                    "twapHistory" => {
+                        state.twap_seen.store(true, Ordering::SeqCst);
+                        json!([])
+                    }
+                    "historicalOrders" | "userFills" | "userFillsByTime" | "userFunding" => {
+                        json!([])
+                    }
+                    _ => json!({}),
+                };
+
+                let body = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_mock_ws_server(
+    state: Arc<MockVenueState>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                let mut push_rx = state.ws_push_tx.subscribe();
+                loop {
+                    let msg = tokio::select! {
+                        incoming = ws.next() => {
+                            match incoming {
+                                Some(Ok(m)) => m,
+                                _ => break,
+                            }
+                        }
+                        Ok(pushed) = push_rx.recv() => {
+                            let _ = ws.send(Message::Text(pushed.to_string().into())).await;
+                            continue;
+                        }
+                    };
+                    let Message::Text(text) = msg else {
+                        if let Message::Ping(p) = msg {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "ping" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"channel": "pong"}).to_string().into()))
+                                .await;
+                        }
+                        "subscribe" => {
+                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                            let ack = json!({
+                                "channel": "subscriptionResponse",
+                                "data": {
+                                    "method": "subscribe",
+                                    "subscription": sub
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                        }
+                        "post" => {
+                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                            let action = val
+                                .pointer("/request/payload/action")
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let action_type =
+                                action.get("type").and_then(Value::as_str).unwrap_or("");
+
+                            let mut ws_pushes: Vec<Value> = Vec::new();
+                            let response_payload = match action_type {
+                                "order" => {
+                                    let orders = action
+                                        .get("orders")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    for o in &orders {
+                                        let oid = state.next_oid.fetch_add(1, Ordering::Relaxed);
+                                        let coin = "BTC";
+                                        let cloid = o
+                                            .get("c")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        let side_str = if o
+                                            .get("b")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true)
+                                        {
+                                            "B"
+                                        } else {
+                                            "A"
+                                        };
+                                        let limit_px = o
+                                            .get("p")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("50000.0")
+                                            .to_owned();
+                                        let sz = o
+                                            .get("s")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("0.01")
+                                            .to_owned();
+                                        state.open_orders.lock().unwrap().push(MockOpenOrder {
+                                            oid,
+                                            cloid: cloid.clone(),
+                                            coin: coin.to_owned(),
+                                            side: side_str.to_owned(),
+                                            limit_px: limit_px.clone(),
+                                            orig_sz: sz.clone(),
+                                            leaves_sz: sz.clone(),
+                                        });
+                                        let mut resting = json!({ "oid": oid });
+                                        if let Some(ref c) = cloid {
+                                            resting["cloid"] = json!(c);
+                                        }
+                                        statuses.push(json!({ "resting": resting }));
+
+                                        let mut order_obj = json!({
+                                            "coin": coin,
+                                            "side": side_str,
+                                            "limitPx": limit_px,
+                                            "sz": sz,
+                                            "oid": oid,
+                                            "timestamp": 1_700_000_000_000u64,
+                                            "origSz": sz,
+                                        });
+                                        if let Some(ref c) = cloid {
+                                            order_obj["cloid"] = json!(c);
+                                        }
+                                        updates.push(json!({
+                                            "order": order_obj,
+                                            "status": "open",
+                                            "statusTimestamp": 1_700_000_000_000u64
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "order",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                "cancel" | "cancelByCloid" => {
+                                    let suppress =
+                                        state.suppress_cancel_confirm.load(Ordering::SeqCst);
+                                    let mut orders = state.open_orders.lock().unwrap();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    for cancel in action["cancels"].as_array().unwrap() {
+                                        let index = orders.iter().position(|order| {
+                                            cancel["o"].as_u64() == Some(order.oid)
+                                                || order.cloid.as_deref().is_some_and(|cloid| {
+                                                    cancel["cloid"].as_str() == Some(cloid)
+                                                })
+                                        });
+                                        let Some(index) = index else {
+                                            statuses.push(json!({ "error": "Order was never placed, already canceled, or filled." }));
+                                            continue;
+                                        };
+                                        statuses.push(json!("success"));
+                                        if suppress {
+                                            continue;
+                                        }
+                                        let order = orders.remove(index);
+                                        let mut order_obj = json!({
+                                            "coin": order.coin,
+                                            "side": order.side,
+                                            "limitPx": order.limit_px,
+                                            "sz": order.leaves_sz,
+                                            "oid": order.oid,
+                                            "timestamp": 1_700_000_000_010u64,
+                                            "origSz": order.orig_sz,
+                                        });
+                                        if let Some(ref c) = order.cloid {
+                                            order_obj["cloid"] = json!(c);
+                                        }
+                                        updates.push(json!({
+                                            "order": order_obj,
+                                            "status": "canceled",
+                                            "statusTimestamp": 1_700_000_000_010u64
+                                        }));
+                                    }
+                                    if !updates.is_empty() {
+                                        ws_pushes.push(json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        }));
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "cancel",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                _ => json!({ "status": "ok", "response": { "type": "default" } }),
+                            };
+
+                            let reply = json!({
+                                "channel": "post",
+                                "data": {
+                                    "id": req_id,
+                                    "response": {
+                                        "type": "action",
+                                        "payload": response_payload
+                                    }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                            for push in ws_pushes {
+                                let _ = ws.send(Message::Text(push.to_string().into())).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+fn build_mock_live_host(
+    http_addr: SocketAddr,
+    ws_addr: SocketAddr,
+    db_path: &Path,
+    max_market_exposure: Option<Decimal>,
+) -> LiveNodeHost {
+    let registry = VenueRegistry::with_defaults();
+    let cfg = LiveNodeHostConfig {
+        trader_id: TraderId::from("TRADER-A2B"),
+        venue: Venue::from("HYPERLIQUID"),
+        venue_env: VenueEnvironment::Testnet,
+        account_id: AccountId::from("HYPERLIQUID-A2B-001"),
+        live_options: VenueLiveOptions {
+            environment: VenueEnvironment::Testnet,
+            connect_execution: true,
+            account_id: Some(AccountId::from("HYPERLIQUID-A2B-001")),
+            base_url_http: Some(format!("http://{http_addr}")),
+            base_url_ws: Some(format!("ws://{ws_addr}")),
+            ..VenueLiveOptions::default()
+        },
+        credentials: Some(test_credentials()),
+        intent_db_path: Some(db_path.to_path_buf()),
+        preopened_intent_db: None,
+        max_order_notional: None,
+        max_market_exposure,
+        clear_risk_limits: false,
+        defer_risk_limit_commit: false,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
+    };
+    let mut host = LiveNodeHost::build(&registry, cfg).unwrap();
+    host.set_initial_reconcile_grace(Duration::from_millis(50));
+    host
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Typed Strategy Smart-Order Surface, Host-Bound Ownership, Isolation,
+//         Manual Authority, and Legacy state_json Backward Compatibility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper() {
+    run_isolated_local_test(|| async {
+        let registry = VenueRegistry::with_defaults();
+        let host = LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-A2B-PAPER"),
+            Venue::from("HYPERLIQUID"),
+            Money::new(100_000.0, Currency::USDC()),
+            true,
+            None,
+            None,
+            Some(dec("50000")),
+        )
+        .unwrap();
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        mgr.set_test_clock_ms(Some(10_000));
+
+        let inst = ctx.resolve_instrument("BTC").unwrap();
+        let inst_id = inst.id();
+        let alpha_id = StrategyId::from("VELO-STRAT-alpha");
+        let beta_id = StrategyId::from("VELO-STRAT-beta");
+
+        let (_alpha_frozen, mut alpha_rx) =
+            attach_live_strategy_instance(&ctx, alpha_id, inst_id, 1, true);
+        let (_beta_frozen, _beta_rx) =
+            attach_live_strategy_instance(&ctx, beta_id, inst_id, 1, true);
+
+        // 1. Submit a manual Chase smart order (`owner_strategy_id == None`).
+        let manual_cmd = parse_command("chase buy 0.01 to 49000 for BTC").unwrap();
+        let manual_summary = mgr.submit_command(&manual_cmd, Some("BTC")).await.unwrap();
+        assert_eq!(manual_summary.owner_strategy_id, None);
+
+        // 2. Strategy Alpha submits typed Chase, Swarm, and LocalTwap (zero DSL!).
+        let alpha_chase_exec = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(2),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(alpha_chase) = alpha_chase_exec.exchange.unwrap() else {
+            panic!("expected ExchangeResult::SmartOrder for Chase");
+        };
+        assert_eq!(
+            alpha_chase.owner_strategy_id.as_deref(),
+            Some("VELO-STRAT-alpha")
+        );
+
+        let alpha_swarm_exec = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::Swarm {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    slices: 2,
+                    irregular: true,
+                    seed: Some(777),
+                    duration_ms: Some(10_000),
+                    limit_price: Some("49000".into()),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(alpha_swarm) = alpha_swarm_exec.exchange.unwrap() else {
+            panic!("expected ExchangeResult::SmartOrder for Swarm");
+        };
+        assert_eq!(
+            alpha_swarm.owner_strategy_id.as_deref(),
+            Some("VELO-STRAT-alpha")
+        );
+
+        let alpha_twap_exec = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::LocalTwap {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    slices: 2,
+                    duration_ms: Some(10_000),
+                    limit_price: Some("49000".into()),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(alpha_twap) = alpha_twap_exec.exchange.unwrap() else {
+            panic!("expected ExchangeResult::SmartOrder for LocalTwap");
+        };
+        assert_eq!(
+            alpha_twap.owner_strategy_id.as_deref(),
+            Some("VELO-STRAT-alpha")
+        );
+
+        // 3. Strategy Beta submits its own Chase smart order.
+        let beta_chase_exec = ctx
+            .execute_strategy_trade_with_epoch(
+                beta_id,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: None,
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(beta_chase) = beta_chase_exec.exchange.unwrap() else {
+            panic!("expected ExchangeResult::SmartOrder for Beta Chase");
+        };
+        assert_eq!(
+            beta_chase.owner_strategy_id.as_deref(),
+            Some("VELO-STRAT-beta")
+        );
+
+        // 4. Isolation on `Algos` query: each strategy sees ONLY its own smart orders.
+        let alpha_algos = mgr
+            .query_parents_for_strategy(alpha_id, ctx.owner_epoch(), 1, None)
+            .unwrap();
+        assert_eq!(alpha_algos.len(), 3);
+        assert!(
+            alpha_algos
+                .iter()
+                .all(|a| a.owner_strategy_id.as_deref() == Some("VELO-STRAT-alpha"))
+        );
+
+        let beta_algos = mgr
+            .query_parents_for_strategy(beta_id, ctx.owner_epoch(), 1, None)
+            .unwrap();
+        assert_eq!(beta_algos.len(), 1);
+        assert_eq!(beta_algos[0].parent_id, beta_chase.parent_id);
+
+        // Manual operator view sees ALL 5 smart orders with explicit `owner_strategy_id`.
+        let all_algos = mgr.query_parents(None).unwrap();
+        assert_eq!(all_algos.len(), 5);
+        assert!(
+            all_algos
+                .iter()
+                .any(|a| a.parent_id == manual_summary.parent_id && a.owner_strategy_id.is_none())
+        );
+
+        // 5. Isolation on `CancelAlgo`: Alpha CANNOT cancel Beta's or manual operator's smart order!
+        let err_manual = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::CancelAlgo {
+                    parent_id: manual_summary.parent_id.clone(),
+                },
+                &inst,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_manual.code, "algo_ownership_denied");
+
+        let err_beta = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::CancelAlgo {
+                    parent_id: beta_chase.parent_id.clone(),
+                },
+                &inst,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_beta.code, "algo_ownership_denied");
+
+        // 6. Alpha CAN cancel its own smart order and receives `SmartOrderUpdated`.
+        let canceled_alpha = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::CancelAlgo {
+                    parent_id: alpha_chase.parent_id.clone(),
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(canceled_summary) = canceled_alpha.exchange.unwrap() else {
+            panic!("expected SmartOrder summary");
+        };
+        assert_eq!(canceled_summary.status, "canceled");
+
+        let mut saw_alpha_so_event = false;
+        while let Ok(ev) = alpha_rx.try_recv() {
+            if let StrategyExecutionEvent::SmartOrderUpdated(so) = ev
+                && so.parent.parent_id == alpha_chase.parent_id
+            {
+                saw_alpha_so_event = true;
+            }
+        }
+        assert!(
+            saw_alpha_so_event,
+            "owning strategy must receive SmartOrderUpdated events when smart_orders is negotiated"
+        );
+
+        // 7. Manual operator retains full authority to cancel Beta's strategy-owned smart order!
+        let manual_cancel_beta = mgr.cancel_parent(&beta_chase.parent_id).await.unwrap();
+        assert_eq!(manual_cancel_beta.status, "canceled");
+        assert_eq!(
+            manual_cancel_beta.owner_strategy_id.as_deref(),
+            Some("VELO-STRAT-beta")
+        );
+
+        // Clean up remaining parents before shutdown.
+        let _ = mgr.cancel_parent(&manual_summary.parent_id).await;
+        let _ = mgr.cancel_parent(&alpha_swarm.parent_id).await;
+        let _ = mgr.cancel_parent(&alpha_twap.parent_id).await;
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 2 (Edge-Case #1): Partial Fills + Late Partial/Full Fill After Cancel
+//                        Request / Timeout -> Strictly Single Reservation Release
+// ---------------------------------------------------------------------------
+
+#[test]
+fn partial_fill_and_late_fill_after_cancel_request_releases_reservation_strictly_once() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("edge1_partial_fills.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        let inst = ctx.resolve_instrument("BTC").unwrap();
+        let inst_id = inst.id();
+        let alpha_id = StrategyId::from("VELO-STRAT-alpha");
+        let (_frozen, _rx) = attach_live_strategy_instance(&ctx, alpha_id, inst_id, 1, true);
+
+        // --- Scenario A: Partial fill -> cancel requested (venue delays cancel) -> late partial fill -> cancel confirms ---
+        let exec_a = ctx
+            .execute_strategy_trade_with_epoch(
+                alpha_id,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.04".into(),
+                    target: "50000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(parent_a) = exec_a.exchange.unwrap() else {
+            panic!("expected SmartOrder");
+        };
+        assert!(
+            ctx.risk_gate
+                .has_parent_algo_reservation(&parent_a.parent_id)
+        );
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent_a.parent_id),
+            0
+        );
+
+        // Wait for child order to rest on mock venue.
+        let child_a = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("child A resting");
+
+        // 1. Inject initial partial fill (0.015 BTC) while order remains open.
+        state.inject_fill_by_oid(child_a.oid, dec("0.015"), 1_700_000_001_000);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let list = mgr.query_parents(None).unwrap();
+                if let Some(p) = list.iter().find(|p| p.parent_id == parent_a.parent_id)
+                    && p.filled_qty == dec("0.015")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("partial fill reflected on parent A");
+        // Reservation MUST remain held while child is still open!
+        assert!(
+            ctx.risk_gate
+                .has_parent_algo_reservation(&parent_a.parent_id)
+        );
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent_a.parent_id),
+            0
+        );
+
+        // 2. Suppress cancel confirmation to simulate cancel timeout / in-flight cancel race.
+        state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+        let cancel_req = mgr
+            .cancel_strategy_parents_for_stop_or_handover(
+                alpha_id,
+                tokio::time::Instant::now() + Duration::from_millis(120),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let _ = cancel_req;
+
+        // Parent A must still be `canceling` and reservation STILL held (never early-released on timeout!).
+        let mid_a = mgr
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == parent_a.parent_id)
+            .unwrap();
+        assert_eq!(mid_a.status, "canceling");
+        assert!(
+            ctx.risk_gate
+                .has_parent_algo_reservation(&parent_a.parent_id)
+        );
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent_a.parent_id),
+            0
+        );
+
+        // 3. Inject late partial fill (0.010 BTC) AFTER cancel request/timeout, followed by cancel confirm.
+        state.inject_fill_by_oid(child_a.oid, dec("0.010"), 1_700_000_002_000);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Still open -> still held!
+        assert!(
+            ctx.risk_gate
+                .has_parent_algo_reservation(&parent_a.parent_id)
+        );
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent_a.parent_id),
+            0
+        );
+
+        state.inject_cancel_by_oid(child_a.oid, 1_700_000_003_000);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == parent_a.parent_id)
+                    .unwrap();
+                if p.status == "canceled" {
+                    assert_eq!(p.filled_qty, dec("0.025"));
+                    assert_eq!(p.remaining_qty, dec("0.015"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("parent A converged to canceled");
+        assert!(
+            !ctx.risk_gate
+                .has_parent_algo_reservation(&parent_a.parent_id)
+        );
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent_a.parent_id),
+            1,
+            "reservation must be released strictly once"
+        );
+
+        // --- Scenario B: Cancel requested/timed out, then LATE FULL FILL completes order ---
+        let beta_id = StrategyId::from("VELO-STRAT-beta");
+        let (_frozen_b, _rx_b) = attach_live_strategy_instance(&ctx, beta_id, inst_id, 1, true);
+        let exec_b = ctx
+            .execute_strategy_trade_with_epoch(
+                beta_id,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "50000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(parent_b) = exec_b.exchange.unwrap() else {
+            panic!("expected SmartOrder B");
+        };
+        let child_b = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("child B resting");
+
+        let _ = mgr
+            .cancel_strategy_parents_for_stop_or_handover(
+                beta_id,
+                tokio::time::Instant::now() + Duration::from_millis(120),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            ctx.risk_gate
+                .has_parent_algo_reservation(&parent_b.parent_id)
+        );
+
+        // Late full fill arrives before cancel completes!
+        state.inject_fill_by_oid(child_b.oid, dec("0.02"), 1_700_000_004_000);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == parent_b.parent_id)
+                    .unwrap();
+                if p.status == "completed" {
+                    assert_eq!(p.filled_qty, dec("0.02"));
+                    assert_eq!(p.remaining_qty, Decimal::ZERO);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("parent B converged to completed on late full fill");
+        assert!(
+            !ctx.risk_gate
+                .has_parent_algo_reservation(&parent_b.parent_id)
+        );
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent_b.parent_id),
+            1,
+            "late full fill must release reservation strictly once"
+        );
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 3 (Edge-Case #2): Old Instance Timer vs Handover Race
+// ---------------------------------------------------------------------------
+
+#[test]
+fn old_instance_timer_vs_handover_race_fences_children_and_blocks_inheritance() {
+    run_isolated_local_test(|| async {
+        let registry = VenueRegistry::with_defaults();
+        let host = LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-A2B-RACE"),
+            Venue::from("HYPERLIQUID"),
+            Money::new(100_000.0, Currency::USDC()),
+            true,
+            None,
+            None,
+            Some(dec("50000")),
+        )
+        .unwrap();
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        mgr.set_test_clock_ms(Some(1_000));
+
+        let inst = ctx.resolve_instrument("BTC").unwrap();
+        let inst_id = inst.id();
+        let old_id = StrategyId::from("VELO-STRAT-old");
+        let (_old_frozen, _old_rx) = attach_live_strategy_instance(&ctx, old_id, inst_id, 1, true);
+
+        // Submit a 4-slice LocalTwap (slice 0 immediately at t=1000, slice 1 at t=2000, ...).
+        let exec = ctx
+            .execute_strategy_trade_with_epoch(
+                old_id,
+                1,
+                &StrategyTrade::LocalTwap {
+                    side: OrderSide::Buy,
+                    amount: "0.04".into(),
+                    slices: 4,
+                    duration_ms: Some(4_000),
+                    limit_price: None,
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let ExchangeResult::SmartOrder(parent) = exec.exchange.unwrap() else {
+            panic!("expected SmartOrder");
+        };
+
+        // Wait for slice 0 to fill on the simulated paper exchange.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == parent.parent_id)
+                    .unwrap();
+                if p.filled_qty >= dec("0.01") && p.active_child_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("slice 0 filled");
+
+        let orders_before_race = ctx
+            .cache
+            .borrow()
+            .orders(None, None, Some(&old_id), None, None)
+            .len();
+        assert_eq!(
+            orders_before_race, 1,
+            "only slice 0 should exist before handover"
+        );
+
+        // RACE: Freeze/fence old instance right as slice 1 becomes due on the smart-order timer!
+        mgr.fence_strategy_parents(old_id, ctx.owner_epoch(), 1);
+        mgr.set_test_clock_ms(Some(2_500)); // Past slice 1's 2000ms schedule!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let orders_after_timer = ctx
+            .cache
+            .borrow()
+            .orders(None, None, Some(&old_id), None, None)
+            .len();
+        assert_eq!(
+            orders_after_timer, 1,
+            "fenced old instance must NOT emit slice 1 when timer fires during handover"
+        );
+
+        // Complete handover cancel reconciliation.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        ctx.cancel_strategy_orders_for_handover(old_id, Some(inst_id), deadline)
+            .await
+            .unwrap();
+
+        let final_parent = mgr
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == parent.parent_id)
+            .unwrap();
+        assert_eq!(final_parent.status, "canceled");
+        assert!(!ctx.risk_gate.has_parent_algo_reservation(&parent.parent_id));
+        assert_eq!(
+            ctx.risk_gate.parent_algo_release_count(&parent.parent_id),
+            1
+        );
+
+        // Mount replacement strategy (new target or same strategy with run_epoch=2): inherits ZERO parents!
+        let new_id = StrategyId::from("VELO-STRAT-new");
+        let (_new_frozen, _new_rx) = attach_live_strategy_instance(&ctx, new_id, inst_id, 2, true);
+        assert!(
+            mgr.query_parents_for_strategy(new_id, ctx.owner_epoch(), 2, None)
+                .unwrap()
+                .is_empty(),
+            "handover target must NOT inherit old instance's smart orders"
+        );
+        assert!(
+            mgr.query_parents_for_strategy(old_id, ctx.owner_epoch(), 2, None)
+                .unwrap()
+                .is_empty(),
+            "same-name replacement epoch must NOT inherit old epoch's smart orders"
+        );
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 4 (Edge-Case #3): Cancel-Interrupted Restart + Active Strategy Parent
+//                        + Slow/Incomplete Startup Snapshot Recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cancel_interrupted_restart_and_slow_snapshot_never_auto_resumes_strategy_parents() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("edge3_restart.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let alpha_id = StrategyId::from("VELO-STRAT-alpha");
+
+        // --- Run 1: Create two strategy-owned smart orders with open children on the mock venue ---
+        let (canceling_pid, active_pid) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            let inst = ctx.resolve_instrument("BTC").unwrap();
+            let (_frozen, _rx) = attach_live_strategy_instance(&ctx, alpha_id, inst.id(), 1, true);
+
+            // Suppress cancel confirmations so `canceling_pid` stays mid-cancel at simulated crash.
+            state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+
+            let p1 = match ctx
+                .execute_strategy_trade_with_epoch(
+                    alpha_id,
+                    1,
+                    &StrategyTrade::Chase {
+                        side: OrderSide::Buy,
+                        amount: "0.02".into(),
+                        target: "50000".into(),
+                        duration_ms: Some(60_000),
+                        repeg_threshold_ticks: Some(10),
+                        reduce_only: false,
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap()
+                .exchange
+                .unwrap()
+            {
+                ExchangeResult::SmartOrder(s) => s,
+                other => panic!("expected SmartOrder, got {other:?}"),
+            };
+
+            let p2 = match ctx
+                .execute_strategy_trade_with_epoch(
+                    alpha_id,
+                    1,
+                    &StrategyTrade::Chase {
+                        side: OrderSide::Buy,
+                        amount: "0.02".into(),
+                        target: "49990".into(),
+                        duration_ms: Some(60_000),
+                        repeg_threshold_ticks: Some(10),
+                        reduce_only: false,
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap()
+                .exchange
+                .unwrap()
+            {
+                ExchangeResult::SmartOrder(s) => s,
+                other => panic!("expected SmartOrder, got {other:?}"),
+            };
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if state.open_orders.lock().unwrap().len() >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("both strategy children resting on mock venue");
+
+            // Request cancel on p1 only (interrupted by crash before cancel confirms!).
+            let _ =
+                tokio::time::timeout(Duration::from_millis(150), mgr.cancel_parent(&p1.parent_id))
+                    .await;
+
+            // Verify SQLite has p1=Canceling and p2=Active with owner_strategy_id persisted.
+            let db = ctx.intent_db().unwrap();
+            let rows = db.load_active_smart_order_parents().unwrap();
+            let row1 = rows.iter().find(|r| r.parent_id == p1.parent_id).unwrap();
+            let dec1: SmartOrderParent = serde_json::from_str(&row1.state_json).unwrap();
+            assert_eq!(dec1.status, SmartOrderStatus::Canceling);
+            assert_eq!(dec1.owner_strategy_id.as_deref(), Some("VELO-STRAT-alpha"));
+
+            let row2 = rows.iter().find(|r| r.parent_id == p2.parent_id).unwrap();
+            let dec2: SmartOrderParent = serde_json::from_str(&row2.state_json).unwrap();
+            assert_eq!(dec2.status, SmartOrderStatus::Active);
+            assert_eq!(dec2.owner_strategy_id.as_deref(), Some("VELO-STRAT-alpha"));
+
+            // Also persist a legacy manual row without `owner_strategy_id` in SQLite to prove
+            // backward-compatible deserialization as `None`.
+            let legacy_parent = SmartOrderParent::new_chase(
+                SmartOrderParams {
+                    parent_id: "ALGO-LEGACY-MANUAL".into(),
+                    account_id: ctx.account_id.to_string(),
+                    instrument_id: inst.id().to_string(),
+                    side: OrderSide::Buy,
+                    reduce_only: false,
+                    total_qty: dec("0.01"),
+                    size_increment: dec("0.0001"),
+                    price_increment: dec("0.1"),
+                    deadline_ms: None,
+                    price_bound: Some(dec("48000")),
+                    owner_epoch: ctx.owner_epoch(),
+                    run_epoch: 1,
+                    seed: 1,
+                    now_ms: 1_000,
+                },
+                5,
+            )
+            .unwrap();
+            let mut legacy_row = parent_to_persisted(&legacy_parent).unwrap();
+            let mut v: Value = serde_json::from_str(&legacy_row.state_json).unwrap();
+            v.as_object_mut().unwrap().remove("owner_strategy_id");
+            v["status"] = json!("completed");
+            legacy_row.status = "completed".into();
+            legacy_row.state_json = v.to_string();
+            db.upsert_smart_order_parent(&legacy_row).unwrap();
+
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (p1.parent_id, p2.parent_id)
+        };
+
+        // --- Run 2: Restart with slow/incomplete startup snapshot first, then release snapshot ---
+        state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        // While startup snapshot is still incomplete (`hold_post_twap_ch == true`), verify
+        // zero new orders were submitted on the mock venue!
+        let open_during_slow_snapshot = state.open_orders.lock().unwrap().len();
+        assert_eq!(
+            open_during_slow_snapshot, 2,
+            "slow startup snapshot must NOT submit any new slices for recovered strategy parents"
+        );
+
+        // Now release the startup snapshot -> `complete_deferred_startup_recovery` runs!
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let parents = mgr2.query_parents(None).unwrap();
+                let p1 = parents.iter().find(|p| p.parent_id == canceling_pid);
+                let p2 = parents.iter().find(|p| p.parent_id == active_pid);
+                if let (Some(p1), Some(p2)) = (p1, p2)
+                    && p1.status == "canceled"
+                    && p1.active_child_id.is_none()
+                    && p2.status == "halted"
+                    && p2.active_child_id.is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("both recovered strategy parents converged cleanly after snapshot completion");
+
+        // Zero open orders left on the mock venue!
+        assert!(
+            state.open_orders.lock().unwrap().is_empty(),
+            "all leftover strategy children must be canceled after restart recovery"
+        );
+
+        // Verify reservations released at most once (and zero remaining reservation).
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&canceling_pid));
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&active_pid));
+        assert!(ctx2.risk_gate.parent_algo_release_count(&canceling_pid) <= 1);
+        assert!(ctx2.risk_gate.parent_algo_release_count(&active_pid) <= 1);
+
+        // Verify legacy row without `owner_strategy_id` deserialized as manual (`None`).
+        let all_parents = mgr2.query_parents(None).unwrap();
+        let legacy = all_parents
+            .iter()
+            .find(|p| p.parent_id == "ALGO-LEGACY-MANUAL")
+            .expect("legacy manual row visible");
+        assert_eq!(legacy.owner_strategy_id, None);
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 5 (Edge-Case #4): Same-Name Strategy Replacement Late Fill
+// ---------------------------------------------------------------------------
+
+#[test]
+fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_instance() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("edge4_same_name_late_fill.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        let inst = ctx.resolve_instrument("BTC").unwrap();
+        let inst_id = inst.id();
+        let same_sid = StrategyId::from("VELO-STRAT-same");
+
+        // --- Instance 1 (`run_epoch = 1`) submits a Chase smart order ---
+        let (frozen_1, _rx_1) = attach_live_strategy_instance(&ctx, same_sid, inst_id, 1, true);
+        let p1 = match ctx
+            .execute_strategy_trade_with_epoch(
+                same_sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "50000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        {
+            ExchangeResult::SmartOrder(s) => s,
+            other => panic!("expected SmartOrder, got {other:?}"),
+        };
+
+        let child_1 = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("instance 1 child resting");
+
+        // Freeze & stop Instance 1 while mock venue delays cancel so child_1 stays resting.
+        state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+        frozen_1.store(true, Ordering::Release);
+        mgr.fence_strategy_parents(same_sid, ctx.owner_epoch(), 1);
+        let _ = mgr
+            .cancel_strategy_parents_for_stop_or_handover(
+                same_sid,
+                tokio::time::Instant::now() + Duration::from_millis(120),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        ctx.unregister_strategy_instance(same_sid, ctx.owner_epoch(), 1);
+        ctx.remove_strategy(&same_sid).unwrap();
+
+        // --- Instance 2 mounts with EXACT SAME `strategy_id`, newer `run_epoch = 2` ---
+        let (_frozen_2, mut rx_2) = attach_live_strategy_instance(&ctx, same_sid, inst_id, 2, true);
+        assert!(
+            mgr.query_parents_for_strategy(same_sid, ctx.owner_epoch(), 2, None)
+                .unwrap()
+                .is_empty(),
+            "Instance 2 must NOT see Instance 1's smart order"
+        );
+
+        // Now inject the LATE FULL FILL on Instance 1's child order!
+        state.inject_fill_by_oid(child_1.oid, dec("0.02"), 1_700_000_010_000);
+
+        // Wait for storage/SmartOrderManager/risk_gate to reconcile Instance 1's late fill.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == p1.parent_id)
+                    .unwrap();
+                if p.status == "completed" {
+                    assert_eq!(p.filled_qty, dec("0.02"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Instance 1 parent reconciled on late fill");
+
+        assert!(!ctx.risk_gate.has_parent_algo_reservation(&p1.parent_id));
+        assert_eq!(ctx.risk_gate.parent_algo_release_count(&p1.parent_id), 1);
+
+        // Give the message bus a moment and assert Instance 2 received ZERO leaked events!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut leaked_events = Vec::new();
+        while let Ok(ev) = rx_2.try_recv() {
+            leaked_events.push(ev);
+        }
+        assert!(
+            leaked_events.is_empty(),
+            "Instance 2 reusing same strategy_id MUST NOT receive Instance 1's late fill/position/smart-order events, got: {leaked_events:?}"
+        );
+
+        // Sanity check: Instance 2's OWN smart order DOES deliver events to `rx_2`!
+        state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+        let p2 = match ctx
+            .execute_strategy_trade_with_epoch(
+                same_sid,
+                2,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "49990".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        {
+            ExchangeResult::SmartOrder(s) => s,
+            other => panic!("expected SmartOrder 2, got {other:?}"),
+        };
+        let mut saw_p2_event = false;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(StrategyExecutionEvent::SmartOrderUpdated(so)) = rx_2.try_recv()
+                    && so.parent.parent_id == p2.parent_id
+                {
+                    saw_p2_event = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Instance 2 receives its own SmartOrderUpdated event");
+        assert!(saw_p2_event);
+
+        let _ = mgr.cancel_parent(&p2.parent_id).await;
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `strategy_wire` v1 Capability Intersection (New Host + Legacy Runner
+//         & Legacy Host + Legacy Runner wire compatibility)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strategy_wire_v1_capability_intersection_and_legacy_wire_framing() {
+    let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+    // Verify all 4 intersection combinations explicitly.
+    let new_host_caps = host_default_capabilities();
+    let new_runner_caps = velo_command::strategy::runner_default_capabilities();
+    let legacy_caps: BTreeSet<String> = BTreeSet::new();
+
+    assert!(
+        negotiate_capabilities(&new_host_caps, &new_runner_caps).contains(CAPABILITY_SMART_ORDERS),
+        "(new host, new runner) must negotiate smart_orders"
+    );
+    assert!(
+        negotiate_capabilities(&new_host_caps, &legacy_caps).is_empty(),
+        "(new host, old runner) intersection must be empty"
+    );
+    assert!(
+        negotiate_capabilities(&legacy_caps, &new_runner_caps).is_empty(),
+        "(old host, new runner) intersection must be empty"
+    );
+    assert!(
+        negotiate_capabilities(&legacy_caps, &legacy_caps).is_empty(),
+        "(old host, old runner) intersection must be empty"
+    );
+
+    // When talking to a legacy runner (Ready omitted `capabilities`), the host omits
+    // `capabilities` on `Start` (empty set skipped on serialization) -> byte-identical legacy v1!
+    let legacy_start = WireRequest::Start {
+        instrument_id: inst_id,
+        bar_type: None,
+        indicator_bars: BTreeMap::new(),
+        bar_type_table: Vec::new(),
+        initial_params: BTreeMap::new(),
+        capabilities: BTreeSet::new(),
+    };
+    let mut encoded_legacy_start = Vec::new();
+    SyncWireWriter::new(&mut encoded_legacy_start)
+        .write_request(&legacy_start)
+        .unwrap();
+    assert!(
+        !encoded_legacy_start
+            .windows(b"capabilities".len())
+            .any(|w| w == b"capabilities"),
+        "Start frame for legacy runner MUST omit `capabilities` key"
+    );
+
+    let legacy_ready = WireReply::Ready {
+        callbacks: Default::default(),
+        indicators: Default::default(),
+        execution_callbacks: false,
+        param_schema: BTreeMap::new(),
+        initial_params: BTreeMap::new(),
+        commands: Vec::new(),
+        capabilities: BTreeSet::new(),
+    };
+    let mut encoded_legacy_ready = Vec::new();
+    SyncWireWriter::new(&mut encoded_legacy_ready)
+        .write_reply(&legacy_ready)
+        .unwrap();
+    assert!(
+        !encoded_legacy_ready
+            .windows(b"capabilities".len())
+            .any(|w| w == b"capabilities"),
+        "Legacy Ready frame MUST omit `capabilities` key"
+    );
+
+    // Verify `requires_smart_orders_capability()` classifies every smart-order query/trade cleanly.
+    assert!(StrategyQuery::Algos { instrument: None }.requires_smart_orders_capability());
+    assert!(!StrategyQuery::Status.requires_smart_orders_capability());
+    assert!(
+        StrategyTrade::Chase {
+            side: OrderSide::Buy,
+            amount: "0.01".into(),
+            target: "50000".into(),
+            duration_ms: None,
+            repeg_threshold_ticks: None,
+            reduce_only: false,
+        }
+        .requires_smart_orders_capability()
+    );
+    assert!(
+        StrategyTrade::CancelAlgo {
+            parent_id: "ALGO-1".into(),
+        }
+        .requires_smart_orders_capability()
+    );
+    assert!(!StrategyTrade::CancelAll {}.requires_smart_orders_capability());
+}
+
+// ---------------------------------------------------------------------------
+// Test 7 (Edge-Case #5): Deterministic `ReplaySmartOrders` in Backtest & Replay
+// ---------------------------------------------------------------------------
+
+struct E2eDaemon {
+    child: Child,
+    namespace: String,
+    environment: Environment,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl E2eDaemon {
+    fn spawn(environment: Environment, extra_args: &[&str], workdir: &Path) -> Self {
+        let id = NEXT_NS.fetch_add(1, Ordering::Relaxed);
+        let namespace = format!("a2b-{}-{id}", std::process::id());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velod"));
+        cmd.env("VELO_IPC_NAMESPACE", &namespace)
+            .env("VELO_RUNNER", velo_runner_bin())
+            .env("VELO_STRATEGY_DIR", workdir.join("strategies"))
+            .args([
+                "--environment",
+                environment.as_str(),
+                "--shutdown-on-stdin-eof",
+            ])
+            .args(extra_args)
+            .current_dir(workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let stdout = spawn_line_reader(child.stdout.take().unwrap());
+        let stderr = spawn_line_reader(child.stderr.take().unwrap());
+        let daemon = Self {
+            child,
+            namespace,
+            environment,
+            stdout,
+            stderr,
+        };
+        daemon.wait_event("process_ready");
+        daemon
+    }
+
+    fn wait_event(&self, expected: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.stdout.recv_timeout(remaining) {
+                Ok(line) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line)
+                        && v["event"] == expected
+                    {
+                        return v;
+                    }
+                    seen.push(line);
+                }
+                Err(err) => {
+                    let stderr: Vec<_> = self.stderr.try_iter().collect();
+                    panic!(
+                        "timed out waiting for `{expected}` ({err}); stdout={seen:?}; stderr={stderr:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn cli(&self, expression: &str) -> Value {
+        let out = Command::new(velo_cli_bin())
+            .env("VELO_IPC_NAMESPACE", &self.namespace)
+            .env(
+                "VELO_ALIASES_FILE",
+                std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
+            )
+            .args(["--environment", self.environment.as_str(), expression])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "velo `{expression}` failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.wait_event("command_result")
+    }
+}
+
+impl Drop for E2eDaemon {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_line_reader(pipe: impl std::io::Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = std_mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx
+}
+
+#[test]
+fn deterministic_replay_smart_orders_in_backtest_and_replay_modes() {
+    let tmp = TempDir::new().unwrap();
+    let strat_dir = tmp.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+    fs::create_dir_all(tmp.path().join("indicators")).unwrap();
+
+    let parquet_path = tmp.path().join("btc_smart_orders.parquet");
+    let base_ms: i64 = 1_700_000_000_000;
+    let end_ms: i64 = base_ms + 23 * 500;
+    let frames: Vec<(i64, &str, &str)> = (0..24)
+        .map(|i| {
+            let ts = base_ms + i * 500;
+            if i % 4 == 0 {
+                (ts, "50000.0", "50010.0")
+            } else if i % 4 == 1 {
+                (ts, "50005.0", "50015.0")
+            } else if i % 4 == 2 {
+                (ts, "50010.0", "50020.0")
+            } else {
+                (ts, "50002.0", "50012.0")
+            }
+        })
+        .collect();
+    write_replay_l2_parquet(&parquet_path, &frames);
+
+    let strategy_path = strat_dir.join("smart_algo_strat.ts");
+    fs::write(
+        &strategy_path,
+        r#"
+let tick = 0;
+let chaseParentId: string | null = null;
+export default {
+  on_start(ctx: any) {
+    ctx.log("start");
+  },
+  on_smart_order_event(ctx: any, ev: any) {
+    ctx.log(`so:${ev.parent.kind}:${ev.parent.status}:filled=${ev.parent.filled_qty}`);
+  },
+  on_order_event(ctx: any, ev: any) {
+    if (ev.type === "OrderFilled") {
+      ctx.log(`fill:${ev.client_order_id}:${ev.last_qty}@${ev.last_px}`);
+    }
+  },
+  on_quote(ctx: any) {
+    tick++;
+    if (tick === 1) {
+      ctx.trade.swarm({
+        side: "buy",
+        amount: "0.04",
+        slices: 4,
+        irregular: true,
+        seed: 424242,
+        duration_ms: 3000,
+      }).then((r: any) => ctx.log(`swarm_id:${r.exchange?.data?.parent_id ?? "none"}`));
+
+      ctx.trade.chase({
+        side: "buy",
+        amount: "0.01",
+        target: "49500",
+        duration_ms: 8000,
+      }).then((r: any) => {
+        chaseParentId = r.exchange?.data?.parent_id ?? null;
+        ctx.log(`chase_id:${chaseParentId}`);
+      });
+    } else if (tick === 6) {
+      if (chaseParentId) {
+        ctx.trade.cancelAlgo({ parent_id: chaseParentId }).then((r: any) => {
+          ctx.log(`canceled_chase:${r.exchange?.data?.status ?? "none"}`);
+        });
+      }
+      ctx.trade.localTwap({
+        side: "sell",
+        amount: "0.02",
+        slices: 2,
+        duration_ms: 1500,
+      }).then((r: any) => ctx.log(`twap_id:${r.exchange?.data?.parent_id ?? "none"}`));
+    } else if (tick === 20) {
+      const algos = ctx.query.algos();
+      ctx.log(`algos_count:${algos.length}`);
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    // --- Part A: Backtest (`velo-runner run --json`, BacktestRunMode::Batch) ---
+    let from_str = base_ms.to_string();
+    let to_str = end_ms.to_string();
+    let run_backtest = || -> Value {
+        let out = Command::new(velo_runner_bin())
+            .args([
+                "run",
+                "--parquet",
+                parquet_path.to_str().unwrap(),
+                "--from",
+                &from_str,
+                "--to",
+                &to_str,
+                "--strategy",
+                strategy_path.to_str().unwrap(),
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "velo-runner backtest failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let bt_run1 = run_backtest();
+    let bt_run2 = run_backtest();
+
+    // Verify real fills, algos query, cancelAlgo, and smart-order events occurred in Backtest!
+    assert_eq!(bt_run1["status"], "completed", "backtest: {bt_run1}");
+    let bt_fills = bt_run1
+        .pointer("/summary/fill_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bt1_logs: Vec<String> = bt_run1
+        .pointer("/strategies/0/recent_logs")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    let bt2_logs: Vec<String> = bt_run2
+        .pointer("/strategies/0/recent_logs")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    let bt1_fill_logs = bt1_logs.iter().filter(|l| l.starts_with("fill:")).count();
+    assert!(
+        bt1_fill_logs >= 4 && bt_fills >= 6,
+        "Expected >= 6 smart-order child fills (4 swarm + 2 localTwap), bt_fills={bt_fills}, fill_logs={bt1_fill_logs}, logs={bt1_logs:?}"
+    );
+    assert!(
+        bt1_logs.iter().any(|l| l == "algos_count:3"),
+        "bt1_logs={bt1_logs:?}"
+    );
+    assert!(
+        bt1_logs.iter().any(|l| l == "so:chase:canceled:filled=0"),
+        "bt1_logs={bt1_logs:?}"
+    );
+    assert!(
+        bt1_logs
+            .iter()
+            .any(|l| l == "so:swarm:completed:filled=0.04000"),
+        "bt1_logs={bt1_logs:?}"
+    );
+    assert!(
+        bt1_logs
+            .iter()
+            .any(|l| l == "so:local_twap:completed:filled=0.02000"),
+        "bt1_logs={bt1_logs:?}"
+    );
+    assert_eq!(
+        bt1_logs, bt2_logs,
+        "Backtest child order sequence, fills, and smart-order events MUST be 100% deterministic across fixed-seed runs"
+    );
+    assert_eq!(
+        bt_run1.get("metrics"),
+        bt_run2.get("metrics"),
+        "Backtest metrics MUST be 100% identical across fixed-seed runs"
+    );
+    assert_eq!(
+        bt_run1.get("summary"),
+        bt_run2.get("summary"),
+        "Backtest summary MUST be 100% identical across fixed-seed runs"
+    );
+
+    // --- Part B: Replay (`velod --environment replay` + `velo-runner` subprocess) ---
+    let quoted_pq = parquet_path.to_str().unwrap().replace('\\', "/");
+    let run_replay = || -> (Value, Vec<String>) {
+        let daemon = E2eDaemon::spawn(Environment::Replay, &[], tmp.path());
+        daemon.cli(&format!(
+            "replay input \"{quoted_pq}\" from {base_ms} to {end_ms} speed 10000"
+        ));
+        daemon.cli("strat start smart_algo_strat for btc");
+        daemon.cli("replay start");
+
+        let deadline = Instant::now() + WAIT;
+        let final_status = loop {
+            let st = daemon.cli("replay status");
+            let state = st
+                .pointer("/result/exchange/data/state")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if state == "completed" {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replay did not finish in time: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        let strat_status = daemon.cli("strat status smart_algo_strat");
+        let logs: Vec<String> = strat_status
+            .pointer("/result/exchange/data/0/recent_logs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+
+        // Also check `query algos` CLI query surfaces strategy ownership cleanly!
+        let algos_out = daemon.cli("query algos");
+        let algos_arr = algos_out
+            .pointer("/result/exchange/data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            algos_arr.iter().any(|a| {
+                a.get("owner_strategy_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("VELO-STRAT-"))
+            }),
+            "CLI `algos` must surface strategy owner_strategy_id: {algos_out}"
+        );
+        (final_status, logs)
+    };
+
+    let (rp_status1, rp_logs1) = run_replay();
+    let (rp_status2, rp_logs2) = run_replay();
+
+    assert!(
+        rp_logs1.iter().any(|l| l == "algos_count:3"),
+        "rp_logs1={rp_logs1:?}"
+    );
+    assert!(
+        rp_logs1.iter().any(|l| l == "so:chase:canceled:filled=0"),
+        "rp_logs1={rp_logs1:?}"
+    );
+    assert!(
+        rp_logs1
+            .iter()
+            .any(|l| l == "so:swarm:completed:filled=0.04000"),
+        "rp_logs1={rp_logs1:?}"
+    );
+    assert!(
+        rp_logs1
+            .iter()
+            .any(|l| l == "so:local_twap:completed:filled=0.02000"),
+        "rp_logs1={rp_logs1:?}"
+    );
+    assert!(
+        rp_logs1.iter().any(|l| l.starts_with("fill:VELO-ALGO-")),
+        "Replay must execute strategy smart-order children: rp_logs1={rp_logs1:?}"
+    );
+    assert_eq!(
+        rp_logs1, rp_logs2,
+        "Replay child order sequence, fills, and smart-order events MUST be 100% deterministic across fixed-seed runs"
+    );
+    assert_eq!(
+        rp_status1.pointer("/result/exchange/data/summary"),
+        rp_status2.pointer("/result/exchange/data/summary"),
+        "Replay summary MUST be 100% identical across fixed-seed runs"
+    );
+}

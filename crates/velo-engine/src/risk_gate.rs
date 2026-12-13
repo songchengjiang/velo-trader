@@ -177,6 +177,8 @@ struct RiskGateState {
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
     /// Opening local smart-order parent budget pools keyed by `parent_id`.
     parent_algos: HashMap<String, ParentAlgoReservation>,
+    /// Cumulative terminal release count per `parent_id` (guarantees strictly single release).
+    parent_algo_release_counts: HashMap<String, u64>,
     /// Active opening native TWAPs keyed by venue `twap_id`, valued by quantity × live price.
     active_twaps: BTreeMap<u64, ActiveNativeTwap>,
     /// Post-`twapHistory` cold-start/recovery position lag reservations keyed by `InstrumentId`.
@@ -1034,14 +1036,17 @@ impl RiskAdmissionGate {
         } else {
             false
         };
-        if remove_parent {
-            guard.parent_algos.remove(parent_id);
+        if remove_parent && guard.parent_algos.remove(parent_id).is_some() {
+            *guard
+                .parent_algo_release_counts
+                .entry(parent_id.to_owned())
+                .or_insert(0) += 1;
         }
     }
 
     /// Releases all remaining unallocated parent budget once the parent reaches a terminal state.
     /// Any still-in-flight child allocation stays tracked until [`Self::settle_parent_child`]
-    /// settles it, after which the parent entry is removed automatically.
+    /// settles it, after which the parent entry is removed automatically (strictly once).
     pub fn release_parent_algo(&self, parent_id: &str) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         let remove_now = if let Some(parent) = guard.parent_algos.get_mut(parent_id) {
@@ -1051,9 +1056,62 @@ impl RiskAdmissionGate {
         } else {
             false
         };
-        if remove_now {
-            guard.parent_algos.remove(parent_id);
+        if remove_now && guard.parent_algos.remove(parent_id).is_some() {
+            *guard
+                .parent_algo_release_counts
+                .entry(parent_id.to_owned())
+                .or_insert(0) += 1;
         }
+    }
+
+    /// Registers a closing/canceling parent's already-open recovered child order (e.g. after a
+    /// cancel-interrupted restart) so its reservation is tracked while open and released strictly
+    /// once upon child terminal confirmation, even if opening orders are paused.
+    pub fn restore_closing_parent_child(
+        &self,
+        parent_id: &str,
+        instrument_id: InstrumentId,
+        child_cid: ClientOrderId,
+        child_notional: Decimal,
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let entry = guard
+            .parent_algos
+            .entry(parent_id.to_owned())
+            .or_insert_with(|| ParentAlgoReservation {
+                instrument_id,
+                reserved_remaining_notional: Decimal::ZERO,
+                allocated_children: HashMap::new(),
+                active: false,
+            });
+        entry.active = false;
+        entry
+            .allocated_children
+            .entry(child_cid)
+            .or_insert_with(|| child_notional.max(Decimal::ZERO));
+    }
+
+    /// Returns the number of times `parent_id`'s parent-algo reservation has reached final
+    /// terminal removal (0 while active or awaiting child terminal confirmation, 1 once released).
+    #[must_use]
+    pub fn parent_algo_release_count(&self, parent_id: &str) -> u64 {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .parent_algo_release_counts
+            .get(parent_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` if `parent_id` currently holds an active or awaiting-child parent reservation.
+    #[must_use]
+    pub fn has_parent_algo_reservation(&self, parent_id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .parent_algos
+            .contains_key(parent_id)
     }
 
     /// Returns the total currently reserved parent-algo notional on `instrument_id` (excluding any

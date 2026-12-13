@@ -256,6 +256,8 @@ pub struct SmartOrderParent {
     pub owner_epoch: u64,
     pub run_epoch: u64,
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_strategy_id: Option<String>,
     pub status: SmartOrderStatus,
     pub active_child_id: Option<String>,
     pub active_child_qty: Decimal,
@@ -311,6 +313,7 @@ impl SmartOrderParent {
             owner_epoch: params.owner_epoch,
             run_epoch: params.run_epoch,
             seed: params.seed,
+            owner_strategy_id: None,
             status: SmartOrderStatus::Active,
             active_child_id: None,
             active_child_qty: Decimal::ZERO,
@@ -371,6 +374,7 @@ impl SmartOrderParent {
             owner_epoch: params.owner_epoch,
             run_epoch: params.run_epoch,
             seed: params.seed,
+            owner_strategy_id: None,
             status: SmartOrderStatus::Active,
             active_child_id: None,
             active_child_qty: Decimal::ZERO,
@@ -440,6 +444,7 @@ impl SmartOrderParent {
             owner_epoch: params.owner_epoch,
             run_epoch: params.run_epoch,
             seed: params.seed,
+            owner_strategy_id: None,
             status: SmartOrderStatus::Active,
             active_child_id: None,
             active_child_qty: Decimal::ZERO,
@@ -457,6 +462,19 @@ impl SmartOrderParent {
             updated_at_ms: params.now_ms,
             last_error: None,
         })
+    }
+
+    /// Binds an optional strategy owner identity onto this parent order (`None` = manual order).
+    #[must_use]
+    pub fn with_owner_strategy_id(mut self, owner_strategy_id: Option<String>) -> Self {
+        self.owner_strategy_id = owner_strategy_id;
+        self
+    }
+
+    /// Returns `true` when this parent smart order is owned by a TS strategy instance.
+    #[must_use]
+    pub fn is_strategy_owned(&self) -> bool {
+        self.owner_strategy_id.is_some()
     }
 
     /// Returns total planned slice count for `Swarm` / `LocalTwap`, or `None` for `Chase`.

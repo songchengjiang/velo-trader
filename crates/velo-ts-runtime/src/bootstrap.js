@@ -55,10 +55,11 @@
     PositionOpened: "on_position_event",
     PositionChanged: "on_position_event",
     PositionClosed: "on_position_event",
+    SmartOrderUpdated: "on_smart_order_event",
   });
   const names = [
     "on_start", "on_param_change", "on_quote", "on_trade", "on_book_deltas", "on_bar",
-    "on_order_event", "on_position_event", "on_stop",
+    "on_order_event", "on_position_event", "on_smart_order_event", "on_stop",
   ];
   const paramSpecFields = ["type", "default", "min", "max", "unit", "enum", "description"];
   const commandArgSpecFields = ["type", "required", "default", "description"];
@@ -81,6 +82,10 @@
       amend: deny,
       cancelAll: deny,
       cancelTwap: deny,
+      chase: deny,
+      swarm: deny,
+      localTwap: deny,
+      cancelAlgo: deny,
       close: deny,
       protect: deny,
     });
@@ -441,6 +446,9 @@
     validateInteger(trade.slippage_bps, "trade slippage_bps");
     validateInteger(trade.slices, "trade slices");
     validateInteger(trade.minutes, "trade minutes");
+    validateInteger(trade.duration_ms, "trade duration_ms");
+    validateInteger(trade.repeg_threshold_ticks, "trade repeg_threshold_ticks");
+    validateInteger(trade.seed, "trade seed");
     return trade;
   }
 
@@ -526,6 +534,7 @@
     const paramSpecs = prepareParams(strategy.params);
     const commands = prepareCommands(strategy.commands);
     let mainBarType;
+    let smartOrdersEnabled = true;
     let liveParams = freeze(create(null));
     let liveParamVersion = 1;
     let pendingParams;
@@ -616,6 +625,9 @@
       }
       if (name === "on_start" && details !== undefined) {
         mainBarType = details.bar_type;
+        if (details.smart_orders_enabled !== undefined) {
+          smartOrdersEnabled = details.smart_orders_enabled === true;
+        }
         if (details.params !== undefined) {
           liveParams = freezeNullRecord(details.params);
           liveParamVersion = details.param_version ?? 1;
@@ -627,6 +639,12 @@
       function request(query, options) {
         if (!active) {
           throw new StrategyError("Strategy queries require the current callback context");
+        }
+        if (query.kind === "algos" && !smartOrdersEnabled) {
+          throw commandError({
+            code: "unsupported_capability",
+            message: "Smart orders capability ('smart_orders') was not negotiated with host",
+          });
         }
         setPrototypeOf(query, null);
         if (options !== undefined && options !== null) {
@@ -649,8 +667,17 @@
           if (!active) {
             throw new StrategyError("Strategy trades require the current callback context");
           }
-          if (name === "on_stop" && kind !== "cancel") {
+          if (name === "on_stop" && kind !== "cancel" && kind !== "cancel_algo") {
             throw new StrategyError("Strategy on_stop may only cancel a specific order");
+          }
+          if (
+            (kind === "chase" || kind === "swarm" || kind === "local_twap" || kind === "cancel_algo") &&
+            !smartOrdersEnabled
+          ) {
+            throw commandError({
+              code: "unsupported_capability",
+              message: "Smart orders capability ('smart_orders') was not negotiated with host",
+            });
           }
           const trade = stringify(tradePayload(kind, fields, options));
           const after = tradeDependency(options?.after);
@@ -710,6 +737,7 @@
         funding: (options) => request({ kind: "funding" }, options),
         leverage: (instrument) => request({ kind: "leverage", instrument }),
         twap: (instrument) => request({ kind: "twap", instrument }),
+        algos: (instrument) => request({ kind: "algos", instrument }),
         status: () => request({ kind: "status" }),
         pending: () => request({ kind: "pending" }),
         risk: () => request({ kind: "risk" }),
@@ -732,6 +760,10 @@
         amend: (options) => submitTrade("amend", ["order_id", "price", "amount"], options),
         cancelAll: (options) => submitTrade("cancel_all", [], options),
         cancelTwap: (options) => submitTrade("cancel_twap", ["twap_id"], options),
+        chase: (options) => submitTrade("chase", ["side", "amount", "target", "duration_ms", "repeg_threshold_ticks", "reduce_only"], options),
+        swarm: (options) => submitTrade("swarm", ["side", "amount", "slices", "irregular", "seed", "duration_ms", "limit_price", "reduce_only"], options),
+        localTwap: (options) => submitTrade("local_twap", ["side", "amount", "slices", "duration_ms", "limit_price", "reduce_only"], options),
+        cancelAlgo: (options) => submitTrade("cancel_algo", ["parent_id"], options),
         close: (options) => submitTrade("close", ["amount"], options),
         protect: (options) => submitTrade("protect", ["amount", "sl", "tp"], options),
       });
@@ -780,8 +812,15 @@
         }
         if (event !== undefined) {
           if (!isFrozen(event)) {
-            if (name === "on_book_deltas") freezeBookDeltas(event);
-            freezeTimedEvent(event);
+            if (name === "on_smart_order_event") {
+              if (event.parent != null && typeof event.parent === "object") {
+                freeze(event.parent);
+              }
+              freeze(event);
+            } else {
+              if (name === "on_book_deltas") freezeBookDeltas(event);
+              freezeTimedEvent(event);
+            }
           }
           indicators.update(name, event);
         }
@@ -801,7 +840,10 @@
       }
     }
 
-    const hasExecutionCallbacks = hooks.on_order_event !== undefined || hooks.on_position_event !== undefined;
+    const hasExecutionCallbacks =
+      hooks.on_order_event !== undefined ||
+      hooks.on_position_event !== undefined ||
+      hooks.on_smart_order_event !== undefined;
     return [invoke, {
       quote: hooks.on_quote !== undefined,
       trade: hooks.on_trade !== undefined,

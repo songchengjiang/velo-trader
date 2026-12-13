@@ -416,6 +416,7 @@ mod tests {
                     param_schema: std::collections::BTreeMap::new(),
                     initial_params: std::collections::BTreeMap::new(),
                     commands: Vec::new(),
+                    capabilities: crate::strategy::runner_default_capabilities(),
                 })
                 .unwrap();
             assert_eq!(reader.read_request().unwrap(), Some(WireRequest::Stop));
