@@ -1287,13 +1287,9 @@ fn incomplete_exchange(exchange: Option<&ExchangeResult>) -> Option<&'static str
         {
             Some("Some cancellations did not complete")
         }
-        Some(ExchangeResult::CloseBatch(batch))
-            if batch.omitted > 0 || batch.items.iter().any(|item| item.outcome.is_incomplete()) =>
-        {
-            Some(
-                "Some close orders are incomplete. Run 'query positions for <symbol>' and verify any unknown order before retrying.",
-            )
-        }
+        Some(ExchangeResult::CloseBatch(batch)) if batch.is_incomplete() => Some(
+            "Some close orders are incomplete. Run 'query positions for <symbol>' and verify any unknown order before retrying.",
+        ),
         Some(ExchangeResult::Protection(legs))
             if legs.len() != 2
                 || legs.iter().any(|leg| {
@@ -3050,8 +3046,8 @@ mod tests {
                         limit: None,
                         quote: None,
                         market_estimate: None,
-                        exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult {
-                            items: vec![
+                        exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                            vec![
                                 CloseBatchItem {
                                     instrument: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                                     outcome: CloseBatchOutcome::Submitted(btc_report),
@@ -3065,14 +3061,13 @@ mod tests {
                                 },
                                 CloseBatchItem {
                                     instrument: InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"),
-                                    outcome: CloseBatchOutcome::Unsubmitted(CommandError::new(
-                                        "close_deadline_exceeded",
+                                    outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                                        velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE,
                                         "Close batch deadline reached before submission; order was not submitted",
                                     )),
                                 },
                             ],
-                            omitted: 0,
-                        })),
+                        ))),
                     },
                 };
                 let _ = write_frame(&mut stream, &reply).await;
@@ -3121,6 +3116,154 @@ mod tests {
         assert!(
             rendered.contains("SOL-USD-PERP.HYPERLIQUID"),
             "missing SOL row:\n{rendered}"
+        );
+        assert!(
+            err.to_string().contains("incomplete"),
+            "unexpected err: {err}"
+        );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_all_large_truncated_batch_displays_preserved_receipt_exact_counts_and_exits_nonzero()
+     {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use velo_command::{
+            ipc::LocalListener,
+            protocol::{
+                CLOSE_UNSUBMITTED_DEADLINE_CODE, CloseBatchItem, CloseBatchOutcome,
+                CloseBatchResult, CloseBatchSummary, CommandResult, IpcRequest,
+            },
+        };
+
+        let ns = format!("cli-close-all-large-{}", std::process::id());
+        let endpoint = Endpoint::with_namespace(Environment::Mainnet, &ns).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let expr = match req {
+                    IpcRequest::Command(cmd) => cmd.expression,
+                    IpcRequest::GuardedCommand(g) => g.guarded_command.expression,
+                    IpcRequest::Control(_) => continue,
+                };
+                let btc_report = OrderStatusReport::new(
+                    AccountId::new("HYPERLIQUID-001"),
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    Some(ClientOrderId::from("VELO-CLS-BTC-LARGE")),
+                    VenueOrderId::new("97777"),
+                    Some(OrderSide::Sell),
+                    OrderType::Market,
+                    TimeInForce::Ioc,
+                    OrderStatus::Filled,
+                    Quantity::from("0.0100"),
+                    Quantity::from("0.0100"),
+                    1.into(),
+                    2.into(),
+                    3.into(),
+                    None,
+                );
+                let mut items = vec![CloseBatchItem {
+                    instrument: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    outcome: CloseBatchOutcome::Submitted(btc_report),
+                }];
+                for idx in 0..100 {
+                    items.push(CloseBatchItem {
+                        instrument: InstrumentId::from(
+                            format!("POS{idx:03}-USD-PERP.HYPERLIQUID").as_str(),
+                        ),
+                        outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                            CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                            "Close batch deadline reached before submission; order was not submitted",
+                        )),
+                    });
+                }
+                let batch = CloseBatchResult {
+                    items,
+                    omitted: 220,
+                    summary: Some(CloseBatchSummary {
+                        total: 321,
+                        submitted: 1,
+                        filled: 1,
+                        incomplete: 0,
+                        unknown: 0,
+                        failed: 0,
+                        unsubmitted: 320,
+                        flat: 0,
+                    }),
+                };
+                let reply = Reply::CommandResult {
+                    simulated: false,
+                    result: CommandResult {
+                        command: compile(&expr).unwrap(),
+                        limit: None,
+                        quote: None,
+                        market_estimate: None,
+                        exchange: Some(ExchangeResult::CloseBatch(batch)),
+                    },
+                };
+                let _ = write_frame(&mut stream, &reply).await;
+            }
+        });
+
+        let mut inst = None;
+        let mut live = true;
+        let mut out = Vec::new();
+        let err = execute_on_endpoint(
+            &endpoint,
+            false,
+            Environment::Mainnet,
+            &mut inst,
+            &mut live,
+            None,
+            None,
+            None,
+            "close all",
+            &mut out,
+        )
+        .await
+        .expect_err("truncated close all batch with 320 unsubmitted items must exit non-zero");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with("velo: incomplete | close all\n"),
+            "expected incomplete header, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Close Summary"),
+            "expected Close Summary table:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("97777") && rendered.contains("0.0100"),
+            "preserved BTC filled order ID and qty must appear:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("321") && rendered.contains("320") && rendered.contains("220"),
+            "exact total (321), unsubmitted (320), and omitted (220) counts must appear:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "220 additional results omitted (1 submitted, 0 unknown, 0 failed, 320 unsubmitted total)"
+            ),
+            "omitted footer must report truthful counts:\n{rendered}"
         );
         assert!(
             err.to_string().contains("incomplete"),

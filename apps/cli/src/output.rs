@@ -12,7 +12,7 @@ use velo_command::{
         DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, NukeReport,
         NukeStatusSummary, NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState,
         RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, SmartOrderSummary,
-        TwapHistoryRow,
+        TwapHistoryRow, is_unsubmitted_close_error,
     },
     strategy::StrategyStatus,
 };
@@ -1038,6 +1038,36 @@ fn write_cancel_batch(output: &mut impl Write, batch: &CancelBatchResult) -> io:
 }
 
 fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::Result<()> {
+    let summary = batch.effective_summary();
+    let total = summary.total.max(batch.items.len() + batch.omitted);
+    let omitted = batch.omitted.max(total.saturating_sub(batch.items.len()));
+    if total > 0 && (batch.summary.is_some() || omitted > 0) {
+        table(
+            output,
+            "Close Summary",
+            [
+                "Total",
+                "Submitted",
+                "Filled",
+                "Incomplete",
+                "Unknown",
+                "Failed",
+                "Unsubmitted",
+                "Omitted",
+            ],
+            [[
+                total.to_string(),
+                summary.submitted.to_string(),
+                summary.filled.to_string(),
+                summary.incomplete.to_string(),
+                summary.unknown.to_string(),
+                summary.failed.to_string(),
+                summary.unsubmitted.to_string(),
+                omitted.to_string(),
+            ]],
+            "",
+        )?;
+    }
     table(
         output,
         "Close Results",
@@ -1057,7 +1087,9 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
                     ("INCOMPLETE", Some(order), None)
                 }
                 CloseBatchOutcome::Submitted(order) => ("SUBMITTED", Some(order), None),
-                CloseBatchOutcome::Unsubmitted(error) => ("UNSUBMITTED", None, Some(error)),
+                CloseBatchOutcome::Failed(error) if is_unsubmitted_close_error(error) => {
+                    ("UNSUBMITTED", None, Some(error))
+                }
                 CloseBatchOutcome::Failed(error) => ("FAILED", None, Some(error)),
                 CloseBatchOutcome::Unknown(error) => ("UNKNOWN", None, Some(error)),
             };
@@ -1073,21 +1105,24 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
         }),
         "No open perpetual positions",
     )?;
-    if batch.omitted > 0 {
+    if omitted > 0 {
         writeln!(
             output,
-            "  {} additional results omitted. Run 'query positions' and 'query pending'.",
-            batch.omitted
+            "  {omitted} additional results omitted ({} submitted, {} unknown, {} failed, {} unsubmitted total). Run 'query positions' and 'query pending'.",
+            summary.submitted, summary.unknown, summary.failed, summary.unsubmitted,
         )?;
     }
-    if batch.items.iter().any(|item| {
-        matches!(
-            item.outcome,
-            CloseBatchOutcome::Submitted(_)
-                | CloseBatchOutcome::Unknown(_)
-                | CloseBatchOutcome::Unsubmitted(_)
-        )
-    }) {
+    if summary.submitted > 0
+        || summary.unknown > 0
+        || summary.unsubmitted > 0
+        || omitted > 0
+        || batch.items.iter().any(|item| {
+            matches!(
+                item.outcome,
+                CloseBatchOutcome::Submitted(_) | CloseBatchOutcome::Unknown(_)
+            ) || item.outcome.is_unsubmitted()
+        })
+    {
         writeln!(
             output,
             "  Check remaining positions with 'query positions for <symbol>'."
@@ -1946,6 +1981,7 @@ mod tests {
                 outcome: CloseBatchOutcome::Submitted(report.clone()),
             }],
             omitted: 0,
+            summary: None,
         });
         assert!(crate::incomplete_exchange(Some(&partial)).is_some());
 
@@ -1964,6 +2000,7 @@ mod tests {
                 },
             ],
             omitted: 2,
+            summary: None,
         });
         let mut output = Vec::new();
         write_exchange(&mut output, &batch).unwrap();
@@ -2870,29 +2907,26 @@ mod tests {
             3.into(),
             None,
         );
-        let batch = ExchangeResult::CloseBatch(CloseBatchResult {
-            items: vec![
-                CloseBatchItem {
-                    instrument: btc,
-                    outcome: CloseBatchOutcome::Submitted(filled),
-                },
-                CloseBatchItem {
-                    instrument: eth,
-                    outcome: CloseBatchOutcome::Unknown(CommandError::new(
-                        "order_outcome_unknown",
-                        "Close order CLS-ETH timed out awaiting confirmation",
-                    )),
-                },
-                CloseBatchItem {
-                    instrument: sol,
-                    outcome: CloseBatchOutcome::Unsubmitted(CommandError::new(
-                        "close_deadline_exceeded",
-                        "Close batch deadline reached before submission; order was not submitted",
-                    )),
-                },
-            ],
-            omitted: 0,
-        });
+        let batch = ExchangeResult::CloseBatch(CloseBatchResult::from_items(vec![
+            CloseBatchItem {
+                instrument: btc,
+                outcome: CloseBatchOutcome::Submitted(filled),
+            },
+            CloseBatchItem {
+                instrument: eth,
+                outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                    "order_outcome_unknown",
+                    "Close order CLS-ETH timed out awaiting confirmation",
+                )),
+            },
+            CloseBatchItem {
+                instrument: sol,
+                outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                    velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                    "Close batch deadline reached before submission; order was not submitted",
+                )),
+            },
+        ]));
         let mut out = Vec::new();
         write_exchange(&mut out, &batch).unwrap();
         let rendered = String::from_utf8(out).unwrap();

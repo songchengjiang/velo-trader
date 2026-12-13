@@ -5920,6 +5920,7 @@ mod hot_swap_tests {
     enum CloseAllIpcScenario {
         DeadlineBudget,
         ClientDisconnect,
+        LargeBatch321Positions,
     }
 
     fn run_close_all_ipc_scenario(ns_prefix: &str, scenario: CloseAllIpcScenario) {
@@ -5940,7 +5941,7 @@ mod hot_swap_tests {
             sync::{Notify, broadcast},
         };
         use tokio_tungstenite::tungstenite::Message;
-        use velo_command::protocol::CloseBatchOutcome;
+        use velo_command::protocol::{CLOSE_UNSUBMITTED_DEADLINE_CODE, CloseBatchOutcome};
         use velo_venues::{VenueEnvironment, VenueLiveOptions};
         use velod::live_host::LiveNodeHostConfig;
 
@@ -5983,6 +5984,7 @@ mod hot_swap_tests {
                 ws_tx,
             });
 
+            let large_batch_mode = scenario == CloseAllIpcScenario::LargeBatch321Positions;
             let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let http_addr = http_listener.local_addr().unwrap();
             let http_state = Arc::clone(&venue_state);
@@ -6025,22 +6027,29 @@ mod hot_swap_tests {
                         let req: Value =
                             serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
                         let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let universe = if large_batch_mode {
+                            let mut u = Vec::with_capacity(321);
+                            u.push(json!({ "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }));
+                            for idx in 0..320 {
+                                u.push(json!({
+                                    "name": format!("POS{idx:03}"),
+                                    "szDecimals": 2,
+                                    "maxLeverage": 20,
+                                    "onlyIsolated": false
+                                }));
+                            }
+                            u
+                        } else {
+                            vec![
+                                json!({ "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }),
+                                json!({ "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }),
+                                json!({ "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }),
+                            ]
+                        };
                         let resp = match req_type {
-                            "allPerpMetas" => json!([{
-                                "universe": [
-                                    { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                                    { "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                                    { "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }
-                                ]
-                            }]),
+                            "allPerpMetas" => json!([{ "universe": universe }]),
                             "perpDexs" => json!([null]),
-                            "meta" => json!({
-                                "universe": [
-                                    { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                                    { "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                                    { "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }
-                                ]
-                            }),
+                            "meta" => json!({ "universe": universe }),
                             "spotMeta" => json!({
                                 "tokens": [{
                                     "name": "USDC",
@@ -6052,23 +6061,26 @@ mod hot_swap_tests {
                                 }],
                                 "universe": []
                             }),
-                            "metaAndAssetCtxs" => json!([
-                                {
-                                    "universe": [
-                                        { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                                        { "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                                        { "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }
+                            "metaAndAssetCtxs" => {
+                                let ctxs: Vec<Value> = if large_batch_mode {
+                                    let mut c = Vec::with_capacity(321);
+                                    c.push(json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] }));
+                                    for _ in 0..320 {
+                                        c.push(json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }));
+                                    }
+                                    c
+                                } else {
+                                    vec![
+                                        json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] }),
+                                        json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "3000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "3000.0", "markPx": "3000.0", "midPx": "3000.0", "impactPxs": ["2999.0", "3001.0"] }),
+                                        json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }),
                                     ]
-                                },
-                                [
-                                    { "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] },
-                                    { "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "3000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "3000.0", "markPx": "3000.0", "midPx": "3000.0", "impactPxs": ["2999.0", "3001.0"] },
-                                    { "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }
-                                ]
-                            ]),
+                                };
+                                json!([{ "universe": universe }, ctxs])
+                            }
                             "l2Book" => {
                                 let coin = req.get("coin").and_then(Value::as_str).unwrap_or("BTC");
-                                if coin == "ETH" {
+                                if coin == "ETH" || coin == "POS000" {
                                     while state.hold_eth_l2.load(Ordering::SeqCst) {
                                         state.eth_l2_entered.notify_waiters();
                                         state.eth_l2_release.notified().await;
@@ -6081,6 +6093,7 @@ mod hot_swap_tests {
                                 let (bid, ask) = match coin {
                                     "ETH" => ("2999.0", "3001.0"),
                                     "SOL" => ("99.9", "100.1"),
+                                    c if c.starts_with("POS") => ("99.9", "100.1"),
                                     _ => ("49999.0", "50001.0"),
                                 };
                                 json!({
@@ -6115,12 +6128,22 @@ mod hot_swap_tests {
                                         }
                                     })
                                 };
-                                json!({
-                                    "assetPositions": [
+                                let asset_positions = if large_batch_mode {
+                                    let mut pos = Vec::with_capacity(321);
+                                    pos.push(make_pos("BTC", "50000.0", "0.01", "500.0"));
+                                    for idx in 0..320 {
+                                        pos.push(make_pos(&format!("POS{idx:03}"), "100.0", "1.0", "100.0"));
+                                    }
+                                    pos
+                                } else {
+                                    vec![
                                         make_pos("BTC", "50000.0", "0.01", "500.0"),
                                         make_pos("ETH", "3000.0", "0.25", "750.0"),
-                                        make_pos("SOL", "100.0", "2.0", "200.0")
-                                    ],
+                                        make_pos("SOL", "100.0", "2.0", "200.0"),
+                                    ]
+                                };
+                                json!({
+                                    "assetPositions": asset_positions,
                                     "crossMaintenanceMarginUsed": "0.0",
                                     "crossMarginSummary": {
                                         "accountValue": "100000.0",
@@ -6400,6 +6423,7 @@ mod hot_swap_tests {
             let close_batch_budget = match scenario {
                 CloseAllIpcScenario::DeadlineBudget => Duration::from_millis(450),
                 CloseAllIpcScenario::ClientDisconnect => Duration::from_secs(10),
+                CloseAllIpcScenario::LargeBatch321Positions => Duration::from_millis(400),
             };
             let registry = Arc::new(VenueRegistry::with_defaults());
             let presets = default_presets();
@@ -6555,11 +6579,18 @@ mod hot_swap_tests {
                         batch.items[2].instrument,
                         InstrumentId::from("SOL-USD-PERP.HYPERLIQUID")
                     );
-                    let CloseBatchOutcome::Unsubmitted(ref sol_err) = batch.items[2].outcome else {
-                        panic!("expected SOL Unsubmitted, got: {:?}", batch.items[2].outcome);
+                    assert!(batch.items[2].outcome.is_unsubmitted());
+                    let CloseBatchOutcome::Failed(ref sol_err) = batch.items[2].outcome else {
+                        panic!("expected SOL Unsubmitted (v7.0 Failed), got: {:?}", batch.items[2].outcome);
                     };
                     assert!(batch.items[2].outcome.is_incomplete());
-                    assert_eq!(sol_err.code, "close_deadline_exceeded");
+                    assert_eq!(sol_err.code, CLOSE_UNSUBMITTED_DEADLINE_CODE);
+                    let summary = batch.summary.expect("summary must be populated");
+                    assert_eq!(summary.total, 3);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.unknown, 1);
+                    assert_eq!(summary.unsubmitted, 1);
 
                     // Wait past another budget window to guarantee zero subsequent orders or retries.
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -6622,6 +6653,162 @@ mod hot_swap_tests {
                     assert_eq!(submitted[0]["s"], "0.01");
                     assert_eq!(submitted[0]["r"], true);
                 }
+                CloseAllIpcScenario::LargeBatch321Positions => {
+                    // Hold POS000's l2Book quote past the 400ms daemon budget so BTC fills and
+                    // all 320 remaining positions (POS000..POS319) stop as deadline-unsubmitted,
+                    // producing a >64 KiB raw CloseBatch that velod must bound in priority order.
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let reply: Reply = timeout(Duration::from_secs(5), read_frame(&mut client))
+                        .await
+                        .expect("large 321-position close all must return cleanly before timeout")
+                        .expect("large close all frame must fit under 64 KiB")
+                        .expect("non-empty reply");
+
+                    // Release the held POS000 HTTP handler cleanly before shutdown.
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+
+                    let wire_bytes = serde_json::to_vec(&reply).unwrap();
+                    assert!(
+                        wire_bytes.len() <= MAX_FRAME_BYTES,
+                        "replied close all frame must be <= 64 KiB, got {}",
+                        wire_bytes.len()
+                    );
+
+                    // Verify exact 8e9a681f v7.0 client schema deserializes the real velod reply!
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "event", rename_all = "snake_case")]
+                    enum Legacy8e9a681fReply {
+                        CommandResult {
+                            result: Legacy8e9a681fCommandResult,
+                        },
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCommandResult {
+                        exchange: Option<Legacy8e9a681fExchangeResult>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                    enum Legacy8e9a681fExchangeResult {
+                        CloseBatch(Legacy8e9a681fCloseBatchResult),
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchResult {
+                        items: Vec<Legacy8e9a681fCloseBatchItem>,
+                        #[serde(default)]
+                        omitted: usize,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchItem {
+                        instrument: InstrumentId,
+                        outcome: Legacy8e9a681fCloseBatchOutcome,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+                    #[expect(
+                        clippy::large_enum_variant,
+                        reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+                    )]
+                    enum Legacy8e9a681fCloseBatchOutcome {
+                        Flat,
+                        Submitted(nautilus_model::reports::OrderStatusReport),
+                        Failed(CommandError),
+                        Unknown(#[expect(dead_code)] CommandError),
+                    }
+
+                    let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+                        serde_json::from_slice(&wire_bytes).expect(
+                            "8e9a681f v7.0 client must deserialize bounded 321-position reply",
+                        );
+                    let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) =
+                        legacy_res.exchange
+                    else {
+                        panic!("expected legacy CloseBatch");
+                    };
+                    assert_eq!(
+                        legacy_batch.items[0].instrument,
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+                    );
+                    assert!(matches!(
+                        &legacy_batch.items[0].outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Submitted(r)
+                            if r.order_status == OrderStatus::Filled
+                                && r.filled_qty == Quantity::from("0.0100")
+                    ));
+                    assert!(
+                        legacy_batch.items[1..].iter().all(|item| matches!(
+                            &item.outcome,
+                            Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+                        )),
+                        "remaining legacy items must deserialize cleanly as v7.0 Failed(close_deadline_exceeded)"
+                    );
+                    assert!(legacy_batch.omitted > 0);
+
+                    let Reply::CommandResult { simulated, result } = reply else {
+                        panic!("expected CloseBatch CommandResult (NOT response_too_large), got: {reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete());
+                    assert!(batch.omitted > 0, "expected lower-priority unsubmitted items omitted");
+                    assert_eq!(batch.items.len() + batch.omitted, 321);
+                    let summary = batch
+                        .summary
+                        .expect("bounded large batch must carry truthful summary counts");
+                    assert_eq!(summary.total, 321);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.incomplete, 0);
+                    assert_eq!(summary.unknown, 0);
+                    assert_eq!(summary.failed, 0);
+                    assert_eq!(summary.unsubmitted, 320);
+
+                    // Filled BTC receipt MUST be preserved first with full order IDs & filled qty.
+                    assert_eq!(
+                        batch.items[0].instrument,
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected preserved BTC Submitted receipt, got: {:?}", batch.items[0].outcome);
+                    };
+                    assert_eq!(btc_report.order_status, OrderStatus::Filled);
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert!(btc_report.client_order_id.is_some());
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    assert!(
+                        batch.items[1..]
+                            .iter()
+                            .all(|item| item.outcome.is_unsubmitted()),
+                        "all remaining kept items must be unsubmitted"
+                    );
+
+                    // Zero subsequent orders or retries after budget exhaustion.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        1,
+                        "only BTC may be submitted; zero POS000..POS319 orders or retries allowed: {submitted:?}"
+                    );
+                    assert_eq!(submitted[0]["a"], 0);
+                    assert_eq!(submitted[0]["s"], "0.01");
+                    assert_eq!(submitted[0]["r"], true);
+                }
             }
 
             send_shutdown(&endpoint).await;
@@ -6643,7 +6830,8 @@ mod hot_swap_tests {
                         "expected unresolved ETH client order ID at shutdown, got: {err}"
                     );
                 }
-                CloseAllIpcScenario::ClientDisconnect => {
+                CloseAllIpcScenario::ClientDisconnect
+                | CloseAllIpcScenario::LargeBatch321Positions => {
                     hot_swap.shutdown_active_host().await.unwrap();
                 }
             }
@@ -6663,6 +6851,14 @@ mod hot_swap_tests {
         run_close_all_ipc_scenario(
             "close-all-disconnect",
             CloseAllIpcScenario::ClientDisconnect,
+        );
+    }
+
+    #[test]
+    fn close_all_large_321_position_batch_fits_64kib_ipc_frame_and_preserves_filled_receipt() {
+        run_close_all_ipc_scenario(
+            "close-all-large-321",
+            CloseAllIpcScenario::LargeBatch321Positions,
         );
     }
 }

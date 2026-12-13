@@ -25,7 +25,8 @@ use ustr::Ustr;
 use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
-        CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
+        CANCEL_BATCH_CONFIRM_TIMEOUT, CLOSE_UNSUBMITTED_DEADLINE_CODE,
+        CLOSE_UNSUBMITTED_DISCONNECTED_CODE, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
         CancelResult, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandError,
         CommandResult, ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage,
         MarginAdjustment, MarginSettings, MarginSettingsChange, TwapHistoryRow,
@@ -1382,7 +1383,7 @@ impl LiveNodeContext {
             }
         }
 
-        Ok(CloseBatchResult { items, omitted: 0 })
+        Ok(CloseBatchResult::from_items(items))
     }
 }
 
@@ -1407,14 +1408,14 @@ async fn wait_cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
 
 fn close_deadline_error() -> CommandError {
     CommandError::new(
-        "close_deadline_exceeded",
+        CLOSE_UNSUBMITTED_DEADLINE_CODE,
         "Close batch deadline reached before submission; order was not submitted",
     )
 }
 
 fn close_disconnected_error() -> CommandError {
     CommandError::new(
-        "client_disconnected",
+        CLOSE_UNSUBMITTED_DISCONNECTED_CODE,
         "Client disconnected before submission; order was not submitted",
     )
 }
@@ -1428,13 +1429,13 @@ fn mark_unsubmitted(
     if let Some(inst_id) = first {
         items.push(CloseBatchItem {
             instrument: inst_id,
-            outcome: CloseBatchOutcome::Unsubmitted(reason.clone()),
+            outcome: CloseBatchOutcome::unsubmitted(reason.clone()),
         });
     }
     for (inst, _, _) in rest {
         items.push(CloseBatchItem {
             instrument: inst.id(),
-            outcome: CloseBatchOutcome::Unsubmitted(reason.clone()),
+            outcome: CloseBatchOutcome::unsubmitted(reason.clone()),
         });
     }
 }
