@@ -2106,8 +2106,9 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
     venue.seed_external_order(EXTERNAL_CLOID);
     let original = venue.orders().pop().expect("seeded external order");
     assert_eq!(original.cloid, EXTERNAL_CLOID);
+    let path = case.db_path();
     let daemon = case.spawn(&venue, &[]).await;
-    assert!(!case.db_path().exists());
+    assert!(!path.exists());
     assert!(!daemon.info().await.execute_enabled);
     assert!(!matches!(
         daemon.command(BUY).await,
@@ -2151,7 +2152,18 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
         };
         status
     };
+    let read_persisted_pause = || {
+        read_db(&path)
+            .query_row(
+                "SELECT paused FROM account_risk_settings WHERE account_id = ?1",
+                ["HYPERLIQUID-001"],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .expect("read account pause from independent SQLite connection")
+    };
     let risk_before = read_risk().await;
+    let persisted_before = read_persisted_pause();
     let attempt = daemon.command(BUY).await;
     if matches!(attempt, Ok(Some(ExchangeResult::Order(_)))) {
         venue
@@ -2160,17 +2172,39 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
             })
             .await;
     }
+    let persisted_after_open = read_persisted_pause();
     let after_open = read_risk().await;
+    let halt = daemon.command("halt").await;
+    let persisted_after_halt = read_persisted_pause();
+    let after_halt = read_risk().await;
     let resume = daemon.command("resume").await;
+    let persisted_after_resume = read_persisted_pause();
     let after_resume = read_risk().await;
     let pending_after = pending_claimed(pending_orders(&daemon).await);
     eprintln!(
-        "external OID={} recovery={status:?}, wire orphan count={orphan_count:?}, opening={attempt:?}, resume={resume:?}, paused before/open/resume={}/{}/{}",
-        original.oid, risk_before.paused, after_open.paused, after_resume.paused
+        "external OID={} recovery={status:?}, wire orphan count={orphan_count:?}, opening={attempt:?}, halt={halt:?}, resume={resume:?}",
+        original.oid
     );
-    let adopted_before_reap = intents(&case.db_path()).contains(EXTERNAL_CLOID);
+    let adopted_before_reap = intents(&path).contains(EXTERNAL_CLOID);
     daemon.crash();
-    let adopted_after_reap = intents(&case.db_path()).contains(EXTERNAL_CLOID);
+    let persisted_after_reap = read_persisted_pause();
+    let ipc_pause = [
+        risk_before.paused,
+        after_open.paused,
+        after_halt.paused,
+        after_resume.paused,
+    ];
+    eprintln!(
+        "orphan pause IPC before/open/halt/resume={ipc_pause:?}, SQLite before/open/halt/resume/reaped={:?}",
+        [
+            persisted_before,
+            persisted_after_open,
+            persisted_after_halt,
+            persisted_after_resume,
+            persisted_after_reap,
+        ]
+    );
+    let adopted_after_reap = intents(&path).contains(EXTERNAL_CLOID);
     let order_open = venue.orders().iter().any(|order| {
         order.oid == original.oid && order.cloid == EXTERNAL_CLOID && order.status == "open"
     });
@@ -2193,8 +2227,18 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
                 .as_deref()
                 .is_some_and(|error| has_marker(error, marker)),
             rejects_with(attempt.as_ref().err(), "reconciliation_required", &[marker]),
+            matches!(&halt, Ok(Some(ExchangeResult::RiskStatus(risk))) if risk.paused),
             rejects_with(resume.as_ref().err(), "reconciliation_required", &[marker]),
-            [risk_before.paused, after_open.paused, after_resume.paused],
+            ipc_pause,
+            [
+                persisted_before.unwrap_or_default(),
+                persisted_after_open.unwrap_or_default(),
+            ],
+            [
+                persisted_after_halt,
+                persisted_after_resume,
+                persisted_after_reap,
+            ],
             sends.order_attempts,
             sends.accepted_cloids,
         ),
@@ -2205,11 +2249,14 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
             true,
             true,
             true,
-            [risk_before.paused; 3],
+            true,
+            [false, false, true, true],
+            [false, false],
+            [Some(true); 3],
             0,
             0,
         ),
-        "orphan reconciliation must keep the opening gate latched without sending"
+        "orphan reconciliation must reject openings before halt, preserve the committed halt on rejected resume, and send nothing"
     );
 }
 
