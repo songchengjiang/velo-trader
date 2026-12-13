@@ -8,8 +8,8 @@ mod venue;
 use std::{
     collections::BTreeSet,
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -24,14 +24,12 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use velo_command::{
     protocol::{
-        ExchangeResult, NukeTaskState, PendingOrders, RecoveryState, RecoveryStatus,
+        CommandError, ExchangeResult, NukeTaskState, PendingOrders, RecoveryState, RecoveryStatus,
         SmartOrderSummary,
     },
     strategy::{HANDOVER_DAEMON_TIMEOUT, StrategyState, StrategyStatus},
 };
-use velo_engine::{
-    CURRENT_SCHEMA_VERSION, MIGRATIONS, VeloIntentDatabase, intent_db::deterministic_cloid_hex,
-};
+use velo_engine::{CURRENT_SCHEMA_VERSION, VeloIntentDatabase, intent_db::deterministic_cloid_hex};
 
 use process::{Case, Daemon, until};
 use venue::{Venue, now_ms};
@@ -1166,7 +1164,7 @@ async fn observe_ioc_cleanup(daemon: &Daemon, path: &Path, cloid: &str, stage: &
     (global, ipc_has_order, wal_has_order)
 }
 
-async fn run_partial_ioc(terminal_push: bool) -> [IocPending; 2] {
+async fn run_partial_ioc(terminal_push: bool) {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     let path = case.db_path();
@@ -1354,10 +1352,17 @@ async fn run_partial_ioc(terminal_push: bool) -> [IocPending; 2] {
             "explicit terminal WS should clear the exact row before and across restarts"
         );
     }
-    pending
+    // Compare the unmodified first Ready samples as well as the eventual cleanup.
+    // Deferred until both daemon lifetimes have been checked and reaped.
+    assert_eq!(
+        ([first.first_ready, second.first_ready], pending),
+        ([IOC_CLEARED; 2], [IOC_CLEARED; 2]),
+        "terminal IOC must be clear on each first Ready observation (global pending, same cloid in IPC, same cloid in WAL) and after each bounded cleanup observation"
+    );
 }
 
 struct IocRecovery {
+    first_ready: IocPending,
     pending: IocPending,
     intent_after_reap: Option<(String, String)>,
     same_cid: bool,
@@ -1375,9 +1380,9 @@ async fn recover_ioc(
     let trace_start = venue.trace().len();
     let after = case.spawn(venue, &[]).await;
     let published = connect(&after, &path).await;
-    let public_pending = ioc_pending(&after, &path, &order.cloid, published.pending_count).await;
+    let first_ready = ioc_pending(&after, &path, &order.cloid, published.pending_count).await;
     eprintln!(
-        "IOC {stage} first observed {:?}: (global pending, query pending, WAL)={public_pending:?}",
+        "IOC {stage} first observed {:?}: (global pending, query pending, WAL)={first_ready:?}",
         published.state
     );
     let ExchangeResult::Orders(open) = exchange(&after, "query orders for BTC").await else {
@@ -1436,6 +1441,7 @@ async fn recover_ioc(
         intent_after_reap.is_some()
     );
     IocRecovery {
+        first_ready,
         pending,
         intent_after_reap,
         same_cid,
@@ -1445,16 +1451,12 @@ async fn recover_ioc(
 
 #[tokio::test]
 async fn s6_reduce_only_ioc_keeps_actual_fill_and_cancels_remainder_after_restart() {
-    assert_eq!(
-        run_partial_ioc(false).await,
-        [IOC_CLEARED; 2],
-        "terminal IOC must clear global pending and the same cloid from query pending and WAL on both startups"
-    );
+    run_partial_ioc(false).await;
 }
 
 #[tokio::test]
 async fn s6_reduce_only_ioc_with_live_terminal_ws_clears_before_and_after_restart() {
-    assert_eq!(run_partial_ioc(true).await, [IOC_CLEARED; 2]);
+    run_partial_ioc(true).await;
 }
 
 fn init_db(path: &Path) -> VeloIntentDatabase {
@@ -1539,25 +1541,51 @@ impl DatabaseFiles {
     }
 
     fn log(&self, path: &Path, label: &str, stage: &str) {
-        fn fingerprint(bytes: &[u8]) -> (usize, String) {
-            let mut hasher = DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            (bytes.len(), format!("{:016x}", hasher.finish()))
-        }
         let shm = match fs::metadata(sqlite_sidecar(path, "shm")) {
             Ok(metadata) => Some(metadata.len()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => panic!("stat fixture SHM: {error}"),
         };
         eprintln!(
-            "SQLite files {label}/{stage}: main={:?}, WAL={:?} (byte length, fixture hash), SHM length={shm:?}",
-            fingerprint(&self.main),
-            self.wal.as_deref().map(fingerprint)
+            "SQLite files {label}/{stage}: main length={}, WAL length={:?}, SHM length={shm:?}",
+            self.main.len(),
+            self.wal.as_ref().map(Vec::len)
         );
+        // Optional evidence export copies the exact bytes just compared by the test.
+        // The diagnostics runner hashes these copies without reopening SQLite.
+        if let Some(root) = std::env::var_os("VELO_P0_2_SNAPSHOT_DIR") {
+            static NEXT_SNAPSHOT: AtomicUsize = AtomicUsize::new(0);
+            let sequence = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{}-{sequence:03}-{label}-{stage}", std::process::id());
+            let directory = PathBuf::from(root).join(&name);
+            fs::create_dir(&directory).expect("create isolated SQLite evidence directory");
+            self.copy_to(&directory.join("snapshot.db"));
+            eprintln!("SQLite SHA-256 evidence sample: {name}");
+        }
     }
 }
 
-async fn refuses_and_preserves(case: &Case, venue: &Venue, expected: &str) -> bool {
+fn has_marker(message: &str, marker: &str) -> bool {
+    message
+        .split(|c: char| c.is_ascii_whitespace() || ",;[](){}|".contains(c))
+        .any(|token| token == marker)
+}
+
+fn rejects_with(error: Option<&CommandError>, code: &str, markers: &[&str]) -> bool {
+    error.is_some_and(|error| {
+        error.code == code
+            && markers
+                .iter()
+                .all(|marker| has_marker(&error.message, marker))
+    })
+}
+
+async fn refuses_and_preserves(
+    case: &Case,
+    venue: &Venue,
+    expected: &str,
+    markers: &[&str],
+) -> bool {
     let path = case.db_path();
     let initial = DatabaseFiles::read(&path);
     initial.log(&path, "velod case", "before startup");
@@ -1570,17 +1598,15 @@ async fn refuses_and_preserves(case: &Case, venue: &Venue, expected: &str) -> bo
     let reaped = DatabaseFiles::read(&path);
     reaped.log(&path, "velod case", "after reap");
     eprintln!(
-        "connect reply={reply:?}, execution enabled={enabled}, bytes unchanged={}/{}",
+        "connect reply={reply:?}, expected code={expected}, markers={markers:?}, execution enabled={enabled}, bytes unchanged={}/{}",
         initial == refused,
         initial == reaped
     );
-    assert_eq!(
-        reply.expect_err("open must refuse invalid database").code,
-        expected
-    );
-    assert!(!enabled);
     assert_sends(venue, 0, 0);
-    initial == refused && initial == reaped
+    rejects_with(reply.as_ref().err(), expected, markers)
+        && !enabled
+        && initial == refused
+        && initial == reaped
 }
 
 fn fixture_wal_writer(path: &Path) -> Connection {
@@ -1711,7 +1737,7 @@ mod wal_shape {
         venue: &Venue,
         writer: Connection,
         shape: (bool, bool),
-        reason: &str,
+        markers: &[&str],
     ) -> bool {
         assert!(
             writer.is_autocommit(),
@@ -1760,12 +1786,8 @@ mod wal_shape {
         probe.crash();
         let reaped = capture("after reap");
         eprintln!(
-            "shape connect reply={reply:?}, execution enabled={enabled}, probe execution enabled={probe_enabled}"
+            "shape connect reply={reply:?}, expected code=db_schema_incomplete, markers={markers:?}, execution enabled={enabled}, probe execution enabled={probe_enabled}"
         );
-        let error = reply.expect_err("same-version shape visible only in WAL must refuse");
-        assert_eq!(error.code, "testnet_execution_init_failed");
-        assert!(error.message.contains(reason), "{error:?}");
-        assert!(!enabled && !probe_enabled);
         assert_sends(venue, 0, 0);
         assert_sends(&probe_venue, 0, 0);
 
@@ -1815,25 +1837,31 @@ mod wal_shape {
         drop(native_keeper);
         drop(probe_keeper);
         capture("after closing keepers");
-        stages.iter().all(|stage| stage[0] == seeded)
+        rejects_with(reply.as_ref().err(), "db_schema_incomplete", markers)
+            && !enabled
+            && !probe_enabled
+            && stages.iter().all(|stage| stage[0] == seeded)
             && logical_results.into_iter().flatten().all(|ok| ok)
     }
 
     #[tokio::test]
     async fn same_version_shape_wal_is_preserved_on_refusal() {
         let mut modified = Vec::new();
-        for (label, ddl, shape, reason) in [
+        for (label, ddl, shape, markers) in [
             (
                 "missing table",
                 "DROP TABLE nuke_tasks;",
                 (false, true),
-                "no such table: nuke_tasks",
+                ["reason=missing_table", "table=nuke_tasks"],
             ),
             (
                 "missing column",
                 "ALTER TABLE account_risk_settings RENAME COLUMN paused TO wrong_paused;",
                 (true, false),
-                "no such column: paused",
+                [
+                    "reason=missing_column",
+                    "column=account_risk_settings.paused",
+                ],
             ),
         ] {
             let case = Case::new();
@@ -1843,13 +1871,13 @@ mod wal_shape {
             let writer = shape_fixture_writer(&path);
             writer.execute_batch(ddl).unwrap();
             eprintln!("invalid WAL-only database fault={label}");
-            if !compare_shape_refusal(&case, &venue, writer, shape, reason).await {
+            if !compare_shape_refusal(&case, &venue, writer, shape, &markers).await {
                 modified.push(label);
             }
         }
         assert!(
             modified.is_empty(),
-            "item 142 e2516: byte preservation on refusal failed for {modified:?}"
+            "item 142 e2516: preflight refusal and byte preservation must both hold for {modified:?}"
         );
     }
 }
@@ -1868,82 +1896,134 @@ async fn incompatible_database_is_refused_and_preserved() {
         )
         .unwrap();
     assert!(
-        refuses_and_preserves(&case, &venue, "db_schema_version_too_new").await,
+        refuses_and_preserves(&case, &venue, "db_schema_version_too_new", &[]).await,
         "future schema refusal must preserve main file and WAL"
     );
 }
 
 #[tokio::test]
 async fn supported_old_database_is_refused_and_preserved() {
+    const V1_CHECKSUM: &str = "b5ccc99f255092c16cefc6da846b232e72ff1f499dd97d4c5e4309a07703b31a";
+    const V2_CHECKSUM: &str = "2ea4779affc7acb01b1478006a1bba449d167957a20078bb56bdd41967bf1269";
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     let path = case.db_path();
-    let backup_dir = case.root().join("old-backups");
-    drop(
-        VeloIntentDatabase::open_with_migrations_for_test(
-            &path,
-            AccountId::from("HYPERLIQUID-001"),
-            Some(&backup_dir),
-            &MIGRATIONS[..2],
-        )
-        .unwrap(),
-    );
-    // P0-1 / item 142. Leave a committed seed row in an existing WAL, without a
-    // checkpoint or a write lock while velod attempts to open the database.
-    let seed_writer = Connection::open(&path).unwrap();
+    // The historical schema is checkpointed into the main file. The seed transaction
+    // is committed afterwards, with autocheckpoint disabled and the idle keeper held.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(include_str!("fixtures/p0_2_legacy_v2.sql"))
+        .unwrap();
+    let seed_writer = fixture_wal_writer(&path);
     seed_writer
         .execute_batch(
-            "PRAGMA wal_autocheckpoint=0;
-        INSERT INTO account_risk_settings VALUES ('HYPERLIQUID-001', '1350', '2750', 1);",
+            "INSERT INTO account_risk_settings VALUES ('HYPERLIQUID-001', '1350', '2750', 1);",
         )
         .unwrap();
-    let wal = path.with_file_name(format!(
-        "{}-wal",
-        path.file_name().unwrap().to_string_lossy()
-    ));
-    let old_wal = fs::read(&wal).expect("pre-existing committed v2 WAL");
-    assert!(old_wal.len() > 32);
-    let old_main = fs::read(&path).unwrap();
-    let snapshot = || {
-        let db = read_db(&path);
+    assert!(seed_writer.is_autocommit());
+
+    let inspect = |files: &DatabaseFiles| {
+        let directory = tempfile::tempdir_in(case.root()).unwrap();
+        let copy = directory.path().join("inspect.db");
+        files.copy_to(&copy);
+        let db = read_db(&copy);
+        let inventory: Vec<String> = db
+            .prepare("SELECT type || ':' || name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
         let migrations: Vec<(u32, String)> = db
             .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let seed: (String, String, bool) = db.query_row("SELECT max_order_notional, max_market_exposure, paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
-        (migrations, seed)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let meta: (u32, bool) = db
+            .query_row(
+                "SELECT owner_epoch, restored_requires_reconcile FROM db_meta WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let seed: Option<(String, String, bool)> = db.query_row(
+            "SELECT max_order_notional, max_market_exposure, paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().unwrap();
+        (inventory, migrations, meta, seed)
     };
-    let original = snapshot();
+
+    let original = DatabaseFiles::read(&path);
+    original.log(&path, "legacy v2", "before startup");
+    assert!(original.wal.as_ref().is_some_and(|wal| wal.len() > 32));
+    let baseline = inspect(&original);
     assert_eq!(
-        original.0.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-        [1, 2]
+        baseline.0,
+        [
+            "index:idx_native_attempts_pending",
+            "index:idx_order_intents_account_cloid",
+            "table:account_risk_settings",
+            "table:db_meta",
+            "table:native_order_attempts",
+            "table:nuke_tasks",
+            "table:order_intents",
+            "table:schema_migrations",
+        ]
     );
+    assert_eq!(
+        baseline.1,
+        [(1, V1_CHECKSUM.into()), (2, V2_CHECKSUM.into())]
+    );
+    assert_eq!(baseline.2, (1, false));
+    assert_eq!(baseline.3, Some(("1350".into(), "2750".into(), true)));
+    let main_only = DatabaseFiles {
+        main: original.main.clone(),
+        wal: None,
+    };
+    assert!(
+        inspect(&main_only).3.is_none(),
+        "committed seed must exist only in the WAL at startup"
+    );
+
     let daemon = case.spawn(&venue, &[]).await;
     let reply = daemon.command("connect").await;
-    let code = reply.as_ref().err().map(|error| error.code.as_str());
-    let before_reap = snapshot();
     let enabled = daemon.info().await.execute_enabled;
+    let refused = DatabaseFiles::read(&path);
+    refused.log(&path, "legacy v2", "connect returned");
     daemon.crash();
-    let after_reap = snapshot();
-    let wal_unchanged = fs::read(&wal).is_ok_and(|bytes| bytes == old_wal);
-    let main_unchanged = fs::read(&path).is_ok_and(|bytes| bytes == old_main);
+    let reaped = DatabaseFiles::read(&path);
+    reaped.log(&path, "legacy v2", "after reap");
+
+    let while_running = inspect(&refused);
+    let after_reap = inspect(&reaped);
     eprintln!(
-        "P0-1 v2 refusal code={code:?}, execution enabled={enabled}, logical versions before reap={:?}, after reap={:?}, seed unchanged={}, WAL unchanged={wal_unchanged}, main unchanged={main_unchanged}",
-        before_reap.0.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-        after_reap.0.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-        after_reap.1 == original.1
+        "P0-1 v2 reply={reply:?}, execution enabled={enabled}, inventory={:?}, historical migrations={:?}, seed={:?}; migrations after connect={:?}, after reap={:?}, bytes unchanged={}/{}",
+        baseline.0,
+        baseline.1,
+        baseline.3,
+        while_running.1,
+        after_reap.1,
+        original == refused,
+        original == reaped
     );
     assert_sends(&venue, 0, 0);
     assert!(
-        code.is_some_and(|code| code.starts_with("db_schema_"))
-            && !enabled
-            && before_reap == original
-            && after_reap == original
-            && wal_unchanged
-            && main_unchanged,
+        rejects_with(
+            reply.as_ref().err(),
+            "db_schema_version_unsupported",
+            &[
+                "reason=legacy_schema",
+                "actual=2",
+                &format!("expected={CURRENT_SCHEMA_VERSION}")
+            ]
+        ) && !enabled
+            && while_running == baseline
+            && after_reap == baseline
+            && original == refused
+            && original == reaped,
         "v5 must refuse old schema with a database schema error and preserve original v2 contents (P0-1 item 142)"
     );
 }
@@ -1956,42 +2036,67 @@ async fn interrupted_database_creation_is_refused_and_preserved() {
     let fixture_writer = fixture_wal_writer(&case.db_path());
     fixture_writer.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);").unwrap();
     assert!(
-        refuses_and_preserves(&case, &venue, "db_migration_checksum_mismatch").await,
+        refuses_and_preserves(
+            &case,
+            &venue,
+            "db_schema_incomplete",
+            &["reason=missing_table", "table=db_meta"],
+        )
+        .await,
         "partial-create residue refusal must preserve main file and WAL"
     );
 }
 
 #[tokio::test]
 async fn corrupt_database_and_missing_same_version_shape_are_refused_and_preserved() {
+    let mut failures = Vec::new();
     for fault in ["truncated database", "missing table", "missing column"] {
         let case = Case::new();
         let venue = Venue::new(case.root()).await;
         let path = case.db_path();
         drop(init_db(&path));
-        let error =
+        let (code, markers): (&str, &[&str]) =
             match fault {
                 "truncated database" => {
                     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
                     file.set_len(64).unwrap();
-                    "db_integrity_check_failed"
+                    (
+                        "db_integrity_check_failed",
+                        &["reason=integrity_check_failed"],
+                    )
                 }
                 "missing table" => {
                     Connection::open(&path)
                         .unwrap()
                         .execute_batch("DROP TABLE nuke_tasks;")
                         .unwrap();
-                    "testnet_execution_init_failed"
+                    (
+                        "db_schema_incomplete",
+                        &["reason=missing_table", "table=nuke_tasks"],
+                    )
                 }
                 _ => {
                     Connection::open(&path).unwrap().execute_batch(
                     "ALTER TABLE account_risk_settings RENAME COLUMN paused TO wrong_paused;",
                 ).unwrap();
-                    "testnet_execution_init_failed"
+                    (
+                        "db_schema_incomplete",
+                        &[
+                            "reason=missing_column",
+                            "column=account_risk_settings.paused",
+                        ],
+                    )
                 }
             };
         eprintln!("invalid checkpointed database fault={fault}");
-        assert!(refuses_and_preserves(&case, &venue, error).await);
+        if !refuses_and_preserves(&case, &venue, code, markers).await {
+            failures.push(fault);
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "exact preflight refusal and byte preservation must both hold for: {failures:?}"
+    );
 }
 
 #[tokio::test]
@@ -1999,6 +2104,8 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     venue.seed_external_order(EXTERNAL_CLOID);
+    let original = venue.orders().pop().expect("seeded external order");
+    assert_eq!(original.cloid, EXTERNAL_CLOID);
     let daemon = case.spawn(&venue, &[]).await;
     assert!(!case.db_path().exists());
     assert!(!daemon.info().await.execute_enabled);
@@ -2011,8 +2118,40 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
         .command("connect")
         .await
         .expect("read venue state on connect");
-    let status = daemon.status().await;
+    // Read the wire response so the existing build can finish the entire probe
+    // even though the 142 recovery field is not yet in its Rust protocol type.
+    let mut connection = daemon.begin("query recovery").await;
+    let reply: serde_json::Value = tokio::time::timeout(
+        process::WAIT,
+        velo_command::ipc::read_frame(&mut connection),
+    )
+    .await
+    .expect("recovery reply deadline")
+    .expect("recovery reply frame")
+    .expect("recovery reply");
+    assert_eq!(reply["event"], "command_result");
+    let exchange_data = &reply["result"]["exchange"];
+    assert_eq!(exchange_data["kind"], "recovery_status");
+    let data = &exchange_data["data"];
+    let status: RecoveryStatus = serde_json::from_value(data.clone()).unwrap();
+    let orphan_count = data["orphan_open_order_count"]
+        .as_u64()
+        .and_then(|count| u32::try_from(count).ok());
     assert_orphan_seen(&daemon, &venue).await;
+    let pending_claimed = |pending: PendingOrders| {
+        pending
+            .orders
+            .iter()
+            .any(|row| row.cloid.as_deref() == Some(EXTERNAL_CLOID))
+    };
+    let pending_before = pending_claimed(pending_orders(&daemon).await);
+    let read_risk = async || {
+        let ExchangeResult::RiskStatus(status) = exchange(&daemon, "query risk").await else {
+            panic!("risk status reply");
+        };
+        status
+    };
+    let risk_before = read_risk().await;
     let attempt = daemon.command(BUY).await;
     if matches!(attempt, Ok(Some(ExchangeResult::Order(_)))) {
         venue
@@ -2021,21 +2160,57 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
             })
             .await;
     }
+    let after_open = read_risk().await;
+    let resume = daemon.command("resume").await;
+    let after_resume = read_risk().await;
+    let pending_after = pending_claimed(pending_orders(&daemon).await);
     eprintln!(
-        "orphan reconciliation state={:?}, opening result={attempt:?}",
-        status.state
+        "external OID={} recovery={status:?}, wire orphan count={orphan_count:?}, opening={attempt:?}, resume={resume:?}, paused before/open/resume={}/{}/{}",
+        original.oid, risk_before.paused, after_open.paused, after_resume.paused
     );
-    assert!(
-        !intents(&case.db_path()).contains(EXTERNAL_CLOID),
-        "orphan order became owned"
-    );
-    assert_eq!(venue.orders()[0].status, "open");
-    assert_sends(&venue, 0, 0);
-    assert!(
-        attempt.is_err(),
-        "opening must remain blocked beside an unreconciled orphan"
-    );
+    let adopted_before_reap = intents(&case.db_path()).contains(EXTERNAL_CLOID);
     daemon.crash();
+    let adopted_after_reap = intents(&case.db_path()).contains(EXTERNAL_CLOID);
+    let order_open = venue.orders().iter().any(|order| {
+        order.oid == original.oid && order.cloid == EXTERNAL_CLOID && order.status == "open"
+    });
+    let sends = venue.counts();
+    eprintln!(
+        "orphan after reap: external OID={} still open={order_open}, adopted={adopted_before_reap}/{adopted_after_reap}, sends={}/{}",
+        original.oid, sends.order_attempts, sends.accepted_cloids
+    );
+    assert!(!pending_before && !pending_after && !adopted_before_reap && !adopted_after_reap);
+    assert!(order_open, "original external order must remain open");
+    assert!(risk_before.max_market_exposure.is_none());
+    let marker = "reason=orphan_open_orders";
+    assert_eq!(
+        (
+            status.state,
+            status.execution_connected,
+            orphan_count,
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|error| has_marker(error, marker)),
+            rejects_with(attempt.as_ref().err(), "reconciliation_required", &[marker]),
+            rejects_with(resume.as_ref().err(), "reconciliation_required", &[marker]),
+            [risk_before.paused, after_open.paused, after_resume.paused],
+            sends.order_attempts,
+            sends.accepted_cloids,
+        ),
+        (
+            RecoveryState::WaitingForReconciliation,
+            true,
+            Some(1),
+            true,
+            true,
+            true,
+            [risk_before.paused; 3],
+            0,
+            0,
+        ),
+        "orphan reconciliation must keep the opening gate latched without sending"
+    );
 }
 
 async fn assert_orphan_seen(daemon: &Daemon, venue: &Venue) {
