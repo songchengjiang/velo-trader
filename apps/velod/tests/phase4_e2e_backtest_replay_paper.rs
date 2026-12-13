@@ -22,7 +22,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use nautilus_model::{
     enums::{OrderStatus, OrderType, TimeInForce},
-    types::Quantity,
+    reports::{FillReport, OrderStatusReport},
+    types::{Price, Quantity},
 };
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
@@ -181,7 +182,7 @@ impl E2eDaemon {
         daemon
     }
 
-    fn cli_command(&self, expression: &str) -> Command {
+    fn cli_command(&self, arguments: &[&str]) -> Command {
         let cli_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
             .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
         assert!(
@@ -195,12 +196,15 @@ impl E2eDaemon {
                 "VELO_ALIASES_FILE",
                 std::env::temp_dir().join(format!("{}-aliases.json", self.namespace)),
             )
-            .args(["--environment", self.environment.as_str(), expression]);
+            .args(["--environment", self.environment.as_str()])
+            .args(arguments);
         command
     }
 
     fn run_cli(&self, expression: &str) -> Output {
-        self.cli_command(expression).output().expect("run velo cli")
+        self.cli_command(&[expression])
+            .output()
+            .expect("run velo cli")
     }
 
     fn cli(&self, expression: &str) -> (Output, Value) {
@@ -1060,6 +1064,110 @@ fn check_paper_cancel_all_bounded_details(count: usize) {
 }
 
 #[test]
+fn e2e_offline_paper_rejects_unknown_query_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[
+            ("VELO_DATA_DIR", dir.path().to_str().unwrap()),
+            ("VELO_PAPER_SIM", "0"),
+        ],
+    );
+
+    for target in ["impossible", "typo"] {
+        let output = daemon.run_cli(&format!("query {target}"));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let diagnostic = format!("unsupported_query: Unsupported query target {target:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&diagnostic));
+        assert_eq!(
+            daemon.event("command_error")["error"]["code"],
+            "unsupported_query"
+        );
+    }
+
+    let (output, instruments) = daemon.cli("query instruments");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("BTC-USD-PERP.HYPERLIQUID"));
+    assert_eq!(
+        instruments["result"]["exchange"]["data"]["instruments"][0]["symbol"],
+        "BTC"
+    );
+    daemon.stop();
+}
+
+#[test]
+fn e2e_paper_limit_ioc_receipts_are_submission_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        None,
+        &[
+            ("VELO_DATA_DIR", dir.path().to_str().unwrap()),
+            ("VELO_PAPER_SIM", "1"),
+            ("VELO_PAPER_SIM_STATIC_QUOTES", "1"),
+        ],
+    );
+
+    let output = daemon
+        .cli_command(&["--instrument", "BTC", "query quote"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let quote = daemon.event("command_result");
+    let quote: nautilus_model::data::QuoteTick =
+        serde_json::from_value(quote["result"]["quote"].clone()).unwrap();
+    assert_eq!(quote.bid_price, Price::from("50000.0"));
+    assert_eq!(quote.ask_price, Price::from("50001.0"));
+    assert_eq!(quote.bid_size, Quantity::from("2.00000"));
+    assert_eq!(quote.ask_size, Quantity::from("2.00000"));
+
+    let mut order_ids = Vec::new();
+    for (limit, status, filled) in [
+        (50000, OrderStatus::Canceled, "0.00000"),
+        (50010, OrderStatus::Filled, "0.00100"),
+    ] {
+        let (output, event) = daemon.cli(&format!("limit buy 0.001 at {limit} tif ioc for BTC"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Order Receipt") && stdout.contains("ACCEPTED"),
+            "{stdout}"
+        );
+        let receipt: OrderStatusReport =
+            serde_json::from_value(event["result"]["exchange"]["data"].clone()).unwrap();
+        assert_eq!(receipt.order_status, OrderStatus::Accepted);
+        assert_eq!(receipt.time_in_force, TimeInForce::Ioc);
+        assert_eq!(receipt.quantity, Quantity::from("0.00100"));
+        assert!(receipt.filled_qty.is_zero());
+
+        let (output, event) = daemon.cli(&format!("query order {}", receipt.venue_order_id));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Order Status"));
+        let latest: OrderStatusReport =
+            serde_json::from_value(event["result"]["exchange"]["data"].clone()).unwrap();
+        assert_eq!(latest.venue_order_id, receipt.venue_order_id);
+        assert_eq!(latest.client_order_id, receipt.client_order_id);
+        assert_eq!(latest.order_status, status);
+        assert_eq!(latest.quantity, receipt.quantity);
+        assert_eq!(latest.filled_qty, Quantity::from(filled));
+        order_ids.push(receipt.venue_order_id);
+    }
+
+    let (output, open) = daemon.cli("query orders");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No open orders"));
+    assert_eq!(open["result"]["exchange"]["data"], serde_json::json!([]));
+    let (_, fills) = daemon.cli("query fills");
+    let fills: Vec<FillReport> =
+        serde_json::from_value(fills["result"]["exchange"]["data"].clone()).unwrap();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, order_ids[1]);
+    assert_eq!(fills[0].last_qty, Quantity::from("0.00100"));
+    assert_eq!(fills[0].last_px, quote.ask_price);
+    daemon.stop();
+}
+
+#[test]
 fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
     let daemon = E2eDaemon::spawn(
         Environment::Paper,
@@ -1099,7 +1207,7 @@ fn e2e_paper_zero_fill_market_ioc_returns_its_canceled_order_receipt() {
                 };
                 result.exchange.unwrap()
             };
-            let mut cli = tokio::process::Command::from(daemon.cli_command("buy 0.01 for eth"));
+            let mut cli = tokio::process::Command::from(daemon.cli_command(&["buy 0.01 for eth"]));
             let observe = async {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {

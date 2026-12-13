@@ -2,6 +2,8 @@
 
 **前置：02、03、04。** 通过真实 CLI、`velod` 与内置 NautilusTrader 模拟组件（`apps/velod/src/paper_sim.rs` 中的 `VeloPaperExecClientFactory`，经 `LiveNodeBuilder::add_simulated_exec_client` 挂载 `SimulatedExchange` + `BacktestExecutionClient`），用独立纸面账户跑完“预演 → 下单 → 部分成交 → 撤余 → 平仓”。当前架构实现覆盖于 `apps/velod/tests/phase4_paper_node.rs` 与 `apps/velod/tests/phase4_e2e_backtest_replay_paper.rs`。接口和表的业务语义见[交易执行设计](../design/execution.md)，推进规则见[实施总表](README.md)。
 
+Paper 手动提交单笔订单时，`Order Receipt` 显示首个提交确认对应的订单快照。IOC 限价单可能先返回 `ACCEPTED` 且成交量为零，随后立即成交或撤销。用回执中的 `Order ID` 执行 `query order <id>` 查看最新状态和累计成交量，用 `query fills` 查看成交明细。
+
 ## 实现顺序
 
 1. 在 `apps/velod/src/execution/` 和 `ledger/` 中持久化订单意图和场所事实。纸面适配器将请求和行情映射到 NautilusTrader 模拟场所，并读取其订单与成交事件。在 03 的迁移机制中创建业务表、外键和唯一键。`(scope,request_id)` 唯一命令、`(scope,client_order_id)` 唯一场所意图、`(scope,fact_kind,source_key)` 唯一场所事实、`(scope,account_revision)` 唯一变化包。`scope=(environment,venue,account)`。重复相同成交不重新记账，同一事实键下经济字段矛盾时登记待核实。
