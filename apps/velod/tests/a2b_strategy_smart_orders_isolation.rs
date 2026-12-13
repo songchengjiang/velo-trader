@@ -7356,9 +7356,34 @@ fn unpriced_market_child_recovered_without_quote_blocks_and_upgrades_on_quote_fa
                         "reduce_only order MUST remain allowed during unvalued recovery window",
                     );
             }
-            // Cancel on the parent must NOT be blocked either.
-            let _ =
-                tokio::time::timeout(Duration::from_millis(120), mgr2.cancel_parent(&p_id)).await;
+            // Cancel on the parent must NOT be blocked either: assert the real cancel outcome,
+            // status, and venue cancel request count rather than discarding the result.
+            let cancel_before_no_quote = state.cancel_request_count.load(Ordering::SeqCst);
+            let cancel_summary =
+                tokio::time::timeout(Duration::from_secs(2), mgr2.cancel_parent(&p_id))
+                    .await
+                    .expect("cancel_parent must not time out during unvalued recovery window")
+                    .expect(
+                        "cancel_parent must not be risk-blocked during unvalued recovery window",
+                    );
+            assert_eq!(cancel_summary.status, "halted", "{cancel_summary:?}");
+            assert_eq!(
+                cancel_summary.active_child_id.as_deref(),
+                Some(cid_str.as_str()),
+                "{cancel_summary:?}"
+            );
+            assert!(
+                cancel_summary
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("order missing from Cache")),
+                "expected cancel dispatch to reach Cache lookup without risk block, got {cancel_summary:?}"
+            );
+            assert_eq!(
+                state.cancel_request_count.load(Ordering::SeqCst),
+                cancel_before_no_quote,
+                "absent child cannot dispatch a venue cancel before entering Cache"
+            );
 
             // Phase 2: Quote arrives (`50000`) BEFORE the child order arrives in `Cache`!
             // True exposure is `0.02 * 50000 = 1000`. Under `1500` cap:
@@ -7465,6 +7490,18 @@ fn unpriced_market_child_recovered_without_quote_blocks_and_upgrades_on_quote_fa
                 assert_eq!(err_over.code, "risk_market_limit");
             }
 
+            // Once the child enters Cache, verify the driver dispatches a real venue cancel request.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if state.cancel_request_count.load(Ordering::SeqCst) > cancel_before_no_quote {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("driver must dispatch venue cancel once unpriced child enters Cache");
+
             // Phase 4: Late fill (0.01 @ 50000 = 500) + terminal cancel -> accurate fill accounting
             // and strictly single release (release_count == 1), then new $900 opening order fits
             // (`500 pos + 900 new = 1400 <= 1500`)!
@@ -7560,8 +7597,10 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
         let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
         let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
 
-        // --- Run 1: Persist manual `Active` non-reduce_only parent (`0.02 @ 49900 = 998`) ---
-        let (p_id, cid_str, order_resting, oid, inst_id) = {
+        // --- Run 1: Persist manual `Active` non-reduce_only parent (`0.02 @ 49900 = 998`) plus a
+        // separate `reduce_only` parent so we can exercise a real venue cancel in the fault window
+        // without disturbing `p_id` or adding opening exposure. ---
+        let (p_id, cid_str, order_resting, oid, ro_id, order_ro_resting, inst_id) = {
             let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
             let (ctx, mut hosted) = host.spawn_hosted(None);
             hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
@@ -7599,13 +7638,48 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
             .await
             .expect("manual Active child resting in Cache");
 
+            let ro_cmd = parse_command("chase sell 0.005 to 50500 reduce for BTC").unwrap();
+            let ro_p = mgr.submit_command(&ro_cmd, Some("BTC")).await.unwrap();
+            let (ro_cid_str, ro_ord) = timeout(Duration::from_secs(5), async {
+                loop {
+                    let cur = mgr
+                        .query_parents(None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|x| x.parent_id == ro_p.parent_id)
+                        .unwrap();
+                    if let Some(c) = cur.active_child_id.as_deref() {
+                        let ro_cid = ClientOrderId::from(c);
+                        let cache = ctx.cache.borrow();
+                        if let Some(o) = cache.order(&ro_cid)
+                            && nautilus_model::orders::Order::venue_order_id(&*o).is_some()
+                        {
+                            return (c.to_owned(), (*o).clone());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("reduce_only cancel probe child resting in Cache");
+
             let db = ctx.intent_db().unwrap();
             db.remove_order_intent(&ClientOrderId::from(cid_str.as_str()))
+                .unwrap();
+            db.remove_order_intent(&ClientOrderId::from(ro_cid_str.as_str()))
                 .unwrap();
 
             mgr.shutdown().await;
             hosted.stop_and_dispose().await.unwrap();
-            (p.parent_id, cid_str, ord, oid, inst_id)
+            (
+                p.parent_id,
+                cid_str,
+                ord,
+                oid,
+                ro_p.parent_id,
+                ro_ord,
+                inst_id,
+            )
         };
 
         // --- Run 2: Slow snapshot + SQLite `order_intents` read fault across `Ready` ---
@@ -7619,6 +7693,10 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
         let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("1500")));
         let (ctx2, mut hosted2) = host2.spawn_hosted(None);
         hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_ro_resting, None, None, false)
+            .unwrap();
 
         let cid = ClientOrderId::from(cid_str.as_str());
         assert!(ctx2.cache.borrow().order(&cid).is_none());
@@ -7710,11 +7788,18 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
                 )
                 .expect("reduce_only order must remain allowed during SQLite read-fault window");
         }
-        // Canceling an existing order MUST NOT be blocked by the risk gate during the fault window.
-        let cancel_probe = mgr2.cancel_parent("nonexistent-probe").await.unwrap_err();
-        assert_eq!(
-            cancel_probe.code, "algo_not_found",
-            "cancel path must not be risk-blocked during SQLite read-fault window"
+        // Canceling a real existing parent MUST NOT be blocked by the risk gate during the fault
+        // window: assert real cancel status and venue cancel request count.
+        let cancel_before_fault_probe = state.cancel_request_count.load(Ordering::SeqCst);
+        let ro_canceled = mgr2
+            .cancel_parent(&ro_id)
+            .await
+            .expect("real cancel must not be risk-blocked during SQLite read-fault window");
+        assert_eq!(ro_canceled.status, "canceled", "{ro_canceled:?}");
+        assert!(ro_canceled.active_child_id.is_none(), "{ro_canceled:?}");
+        assert!(
+            state.cancel_request_count.load(Ordering::SeqCst) > cancel_before_fault_probe,
+            "real cancel must dispatch to venue during SQLite read-fault window"
         );
 
         // Restore `order_intents` readability -> automatic deferred-reconcile retry succeeds!
@@ -7763,6 +7848,7 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
 
         // Populate Cache -> NO double-counting (`observed = 998`, `reserved = 0`), then late partial
         // fill (`0.01 @ 49900 = 499`) + cancel confirm -> strictly single release!
+        let cancel_before_cache_pop = state.cancel_request_count.load(Ordering::SeqCst);
         state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
         ctx2.cache
             .borrow_mut()
@@ -7794,7 +7880,7 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
 
         timeout(Duration::from_secs(5), async {
             loop {
-                if state.cancel_request_count.load(Ordering::SeqCst) >= 1 {
+                if state.cancel_request_count.load(Ordering::SeqCst) > cancel_before_cache_pop {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -7871,4 +7957,528 @@ fn slow_snapshot_manual_active_preserves_risk_reservation_during_sqlite_read_fau
         http_h.abort();
         ws_h.abort();
     });
+}
+
+/// Regression for PR #32 Round-4 `item:102 e2069`–`e2070`:
+/// Reloaded persisted intents hydrate into `Cache` in `Submitted` state (`is_open() == false`,
+/// `is_closed() == false`). When a priced `Submitted` child (`0.02 @ 49900 = $998`) is in `Cache`
+/// before `recover_from_db` during a slow-snapshot SQLite `order_intents` read-fault window:
+/// - `restore_deferred_parent_reservation` MUST retain the priced non-closed child so `$998` is
+///   counted ONCE even though `Submitted` orders are excluded from `Cache::orders_open()`.
+/// - Before the first successful retry after account `Ready`, `$600` opening under a `$1500` limit
+///   is rejected specifically at the risk layer (`risk_market_limit`), `$400` opening is allowed,
+///   and `reduce_only` and real cancels are NOT blocked.
+/// - Both interleavings (`OrderAccepted` before SQLite retry vs SQLite retry before `OrderAccepted`)
+///   preserve exact single-counted exposure (`active_cids` dedup), accurate late partial fill
+///   accounting, zero spurious child re-dispatch, and strictly single terminal release
+///   (`parent_algo_release_count == 1`).
+#[test]
+fn slow_snapshot_submitted_priced_child_in_cache_preserves_risk_reservation_across_interleavings() {
+    for accepted_before_retry in [true, false] {
+        run_isolated_local_test(move || async move {
+            use nautilus_model::{
+                enums::OrderStatus,
+                events::OrderEventAny,
+                identifiers::ClientOrderId,
+                orders::{Order, OrderAny},
+            };
+            use velo_engine::risk_gate::ProposedRiskOrder;
+
+            let tmp = TempDir::new().unwrap();
+            let db_path = tmp.path().join(format!(
+                "e2069_submitted_priced_child_interleaving_{accepted_before_retry}.db"
+            ));
+            let state = MockVenueState::new("50000.0", "50010.0");
+            let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+            let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+            // --- Run 1: Persist manual `Active` non-reduce_only parent (`0.02 @ 49900 = 998`)
+            // plus a separate `reduce_only` parent so we can exercise a real venue cancel during
+            // the fault window without disturbing `p_id`. ---
+            let (p_id, cid_str, order_resting, oid, ro_id, order_ro_resting, inst_id) = {
+                let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+                let (ctx, mut hosted) = host.spawn_hosted(None);
+                hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+                let mgr = Rc::new(SmartOrderManager::new());
+                mgr.attach_context(&ctx);
+                let inst_id = ctx.resolve_instrument("BTC").unwrap().id();
+
+                let cmd = parse_command("chase buy 0.02 to 49900 for BTC").unwrap();
+                let p = mgr.submit_command(&cmd, Some("BTC")).await.unwrap();
+
+                let (cid_str, ord, oid) = timeout(Duration::from_secs(5), async {
+                    loop {
+                        let cur = mgr
+                            .query_parents(None)
+                            .unwrap()
+                            .into_iter()
+                            .find(|x| x.parent_id == p.parent_id)
+                            .unwrap();
+                        if let Some(c) = cur.active_child_id.as_deref() {
+                            let cid = ClientOrderId::from(c);
+                            let cache = ctx.cache.borrow();
+                            if let Some(o) = cache.order(&cid)
+                                && let Some(vid) = Order::venue_order_id(&*o)
+                            {
+                                return (
+                                    c.to_owned(),
+                                    (*o).clone(),
+                                    vid.as_str().parse::<u64>().unwrap(),
+                                );
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("manual Active child resting in Cache");
+
+                let ro_cmd = parse_command("chase sell 0.005 to 50500 reduce for BTC").unwrap();
+                let ro_p = mgr.submit_command(&ro_cmd, Some("BTC")).await.unwrap();
+                let (ro_cid_str, ro_ord) = timeout(Duration::from_secs(5), async {
+                    loop {
+                        let cur = mgr
+                            .query_parents(None)
+                            .unwrap()
+                            .into_iter()
+                            .find(|x| x.parent_id == ro_p.parent_id)
+                            .unwrap();
+                        if let Some(c) = cur.active_child_id.as_deref() {
+                            let ro_cid = ClientOrderId::from(c);
+                            let cache = ctx.cache.borrow();
+                            if let Some(o) = cache.order(&ro_cid)
+                                && Order::venue_order_id(&*o).is_some()
+                            {
+                                return (c.to_owned(), (*o).clone());
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("reduce_only cancel probe child resting in Cache");
+
+                let db = ctx.intent_db().unwrap();
+                db.remove_order_intent(&ClientOrderId::from(cid_str.as_str()))
+                    .unwrap();
+                db.remove_order_intent(&ClientOrderId::from(ro_cid_str.as_str()))
+                    .unwrap();
+
+                mgr.shutdown().await;
+                hosted.stop_and_dispose().await.unwrap();
+                (
+                    p.parent_id,
+                    cid_str,
+                    ord,
+                    oid,
+                    ro_p.parent_id,
+                    ro_ord,
+                    inst_id,
+                )
+            };
+
+            // --- Run 2: Slow snapshot + hydrated `Submitted` child in Cache + SQLite read fault ---
+            let oid_count_before_fault = state.next_oid.load(Ordering::SeqCst);
+            let cancel_before_fault = state.cancel_request_count.load(Ordering::SeqCst);
+            state.twap_seen.store(false, Ordering::SeqCst);
+            state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+            state
+                .hide_open_orders_until_release
+                .store(true, Ordering::SeqCst);
+            state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+
+            let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("1500")));
+            let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+            hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+            let cid = ClientOrderId::from(cid_str.as_str());
+            assert!(ctx2.risk_gate.account_reconcile_blocking());
+
+            // Seed pending intent in `order_intents` AND hydrate the SAME CID into `Cache` in
+            // `Submitted` state (matching `hydrate_reloaded_order`: `is_open() == false`,
+            // `is_closed() == false`) BEFORE calling `recover_from_db`. Also hydrate the resting
+            // `reduce_only` order for our real fault-window cancel check (contributes zero exposure).
+            {
+                use nautilus_common::cache::database::CacheDatabaseAdapter;
+                let db2 = ctx2.intent_db().unwrap();
+                let intent_order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+                    order_resting.init_event().clone(),
+                )])
+                .unwrap();
+                db2.add_order(&intent_order, None).unwrap();
+
+                let submitted_events: Vec<OrderEventAny> = order_resting
+                    .events()
+                    .into_iter()
+                    .filter(|ev| {
+                        matches!(
+                            ev,
+                            OrderEventAny::Initialized(_) | OrderEventAny::Submitted(_)
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let submitted_ord = OrderAny::from_events(submitted_events).unwrap();
+                assert_eq!(submitted_ord.status(), OrderStatus::Submitted);
+                assert!(!submitted_ord.is_open());
+                assert!(!submitted_ord.is_closed());
+                assert_eq!(submitted_ord.leaves_qty().as_decimal(), dec("0.02"));
+                assert_eq!(
+                    submitted_ord.price().map(|p| p.as_decimal()),
+                    Some(dec("49900"))
+                );
+                let mut cache = ctx2.cache.borrow_mut();
+                cache.add_order(submitted_ord, None, None, false).unwrap();
+                cache
+                    .add_order(order_ro_resting, None, None, false)
+                    .unwrap();
+            }
+
+            // Explicit preconditions BEFORE `recover_from_db`:
+            {
+                let cache = ctx2.cache.borrow();
+                let cached = cache
+                    .order(&cid)
+                    .expect("Submitted child must be hydrated in Cache");
+                assert!(
+                    cached.leaves_qty().as_decimal() > Decimal::ZERO,
+                    "hydrated Submitted child must have positive leaves"
+                );
+                assert_eq!(cached.leaves_qty().as_decimal(), dec("0.02"));
+                assert!(
+                    !cache
+                        .orders_open(None, Some(&inst_id), None, None, None)
+                        .iter()
+                        .any(|o| o.client_order_id() == cid),
+                    "Submitted child MUST NOT appear in Cache::orders_open()"
+                );
+            }
+            assert!(
+                ctx2.intent_db()
+                    .unwrap()
+                    .list_order_intents()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.client_order_id == cid),
+                "pending intent for CID must still exist in order_intents"
+            );
+
+            let mgr2 = Rc::new(SmartOrderManager::new());
+            mgr2.attach_context(&ctx2);
+            mgr2.recover_from_db().await.unwrap();
+            assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+
+            // Keep `smart_order_parents` writable and inject the `order_intents` SQLite read fault.
+            {
+                let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+                raw_conn
+                    .execute_batch("ALTER TABLE order_intents RENAME TO order_intents_hidden;")
+                    .unwrap();
+            }
+
+            // Lift account readiness gate (`Ready`) while `order_intents` read is failing!
+            state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+            state.release_ch.notify_waiters();
+
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    if !ctx2.risk_gate.account_reconcile_blocking()
+                        && mgr2.deferred_recovery_error_count() >= 1
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("Ready must lift account gate and record deferred SQLite read error");
+
+            // --- Fault-window assertions (BEFORE first successful retry) ---
+            assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+            assert!(
+                !ctx2
+                    .cache
+                    .borrow()
+                    .orders_open(None, Some(&inst_id), None, None, None)
+                    .iter()
+                    .any(|o| o.client_order_id() == cid),
+                "Submitted child must still be absent from Cache::orders_open() in fault window"
+            );
+            assert!(
+                ctx2.risk_gate.has_parent_algo_reservation(&p_id),
+                "parent reservation must stay held for priced Submitted child during fault window (accepted_before_retry={accepted_before_retry})"
+            );
+            assert_eq!(
+                ctx2.risk_gate
+                    .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+                dec("998"),
+                "priced Submitted child ($998) must be counted ONCE in fault window (accepted_before_retry={accepted_before_retry})"
+            );
+
+            // Opening $600 under $1500 limit -> rejected specifically at risk layer (`risk_market_limit`)!
+            let cmd_600 = parse_command("chase buy 0.012 to 50000 for BTC").unwrap();
+            let err_600 = mgr2
+                .submit_command(&cmd_600, Some("BTC"))
+                .await
+                .expect_err("600 opening order must be rejected when 998 Submitted child is held under 1500 cap");
+            assert_eq!(
+                err_600.code, "risk_market_limit",
+                "rejection MUST occur at risk layer (risk_market_limit), got {err_600:?}"
+            );
+            assert!(
+                err_600.message.contains("Market exposure exceeds"),
+                "expected market exposure limit error, got {err_600:?}"
+            );
+
+            // Opening $400 under $1500 limit (`998 + 400 = 1398 <= 1500`) -> ALLOWED!
+            {
+                let cache = ctx2.cache.borrow();
+                let probe_400 = ClientOrderId::from("TEST-OPEN-400-SUBMITTED-FAULT");
+                ctx2.risk_gate
+                    .admit(
+                        &cache,
+                        &[ProposedRiskOrder {
+                            client_order_id: probe_400,
+                            instrument_id: inst_id,
+                            reduce_only: false,
+                            notional: Some(dec("400")),
+                        }],
+                    )
+                    .expect("400 opening order must be allowed (998 + 400 <= 1500)");
+                ctx2.risk_gate.release(&probe_400);
+
+                // `reduce_only` -> ALLOWED!
+                ctx2.risk_gate
+                    .admit(
+                        &cache,
+                        &[ProposedRiskOrder {
+                            client_order_id: ClientOrderId::from("TEST-REDUCE-SUBMITTED-FAULT"),
+                            instrument_id: inst_id,
+                            reduce_only: true,
+                            notional: Some(dec("600")),
+                        }],
+                    )
+                    .expect("reduce_only must remain allowed during fault window");
+            }
+
+            // Real cancel on existing parent MUST NOT be blocked during the fault window!
+            let ro_canceled = mgr2
+                .cancel_parent(&ro_id)
+                .await
+                .expect("real cancel must succeed during fault window");
+            assert_eq!(ro_canceled.status, "canceled", "{ro_canceled:?}");
+            assert!(ro_canceled.active_child_id.is_none(), "{ro_canceled:?}");
+            assert!(
+                state.cancel_request_count.load(Ordering::SeqCst) > cancel_before_fault,
+                "real cancel must dispatch to venue during fault window"
+            );
+
+            let assert_single_counted_under_1500 = |label: &str| {
+                let cache = ctx2.cache.borrow();
+                let err = ctx2
+                    .risk_gate
+                    .admit(
+                        &cache,
+                        &[ProposedRiskOrder {
+                            client_order_id: ClientOrderId::from(format!("TEST-600-{label}")),
+                            instrument_id: inst_id,
+                            reduce_only: false,
+                            notional: Some(dec("600")),
+                        }],
+                    )
+                    .unwrap_err();
+                assert_eq!(err.code, "risk_market_limit", "({label}): {err:?}");
+
+                let probe_ok = ClientOrderId::from(format!("TEST-400-{label}"));
+                ctx2.risk_gate
+                    .admit(
+                        &cache,
+                        &[ProposedRiskOrder {
+                            client_order_id: probe_ok,
+                            instrument_id: inst_id,
+                            reduce_only: false,
+                            notional: Some(dec("400")),
+                        }],
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("$400 must be allowed without double-counting ({label}): {e:?}")
+                    });
+                ctx2.risk_gate.release(&probe_ok);
+            };
+
+            let publish_accepted = || {
+                let acc_ev = order_resting
+                    .events()
+                    .into_iter()
+                    .find(|ev| matches!(ev, OrderEventAny::Accepted(_)))
+                    .cloned()
+                    .expect("resting order must carry OrderAccepted event");
+                let topic = nautilus_common::msgbus::switchboard::get_event_order_topic(
+                    order_resting.strategy_id(),
+                );
+                ctx2.cache
+                    .borrow_mut()
+                    .add_order(order_resting.clone(), None, None, true)
+                    .unwrap();
+                nautilus_common::msgbus::publish_order_event(topic, &acc_ev);
+                assert!(
+                    ctx2.cache
+                        .borrow()
+                        .orders_open(None, Some(&inst_id), None, None, None)
+                        .iter()
+                        .any(|o| o.client_order_id() == cid),
+                    "OrderAccepted must place child in Cache::orders_open()"
+                );
+            };
+
+            let restore_order_intents = || {
+                let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+                raw_conn
+                    .execute_batch("ALTER TABLE order_intents_hidden RENAME TO order_intents;")
+                    .unwrap();
+            };
+
+            if accepted_before_retry {
+                // --- Interleaving 1: `OrderAccepted` enters `orders_open()` BEFORE retry succeeds ---
+                publish_accepted();
+                assert_eq!(
+                    ctx2.risk_gate
+                        .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+                    Decimal::ZERO,
+                    "OrderAccepted before retry must deduplicate via active_cids (zero double-count)"
+                );
+                assert_single_counted_under_1500("I1-ACCEPTED-BEFORE-RETRY");
+
+                restore_order_intents();
+                timeout(Duration::from_secs(10), async {
+                    loop {
+                        if mgr2.awaiting_startup_reconcile_count() == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("deferred recovery retry must succeed (Interleaving 1)");
+
+                assert_eq!(
+                    ctx2.risk_gate
+                        .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+                    Decimal::ZERO,
+                    "exposure must remain single-counted after retry (Interleaving 1)"
+                );
+                assert_single_counted_under_1500("I1-AFTER-RETRY");
+            } else {
+                // --- Interleaving 2: SQLite retry succeeds BEFORE `OrderAccepted` enters `orders_open()` ---
+                restore_order_intents();
+                timeout(Duration::from_secs(10), async {
+                    loop {
+                        if mgr2.awaiting_startup_reconcile_count() == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("deferred recovery retry must succeed (Interleaving 2)");
+
+                assert!(
+                    !ctx2
+                        .cache
+                        .borrow()
+                        .orders_open(None, Some(&inst_id), None, None, None)
+                        .iter()
+                        .any(|o| o.client_order_id() == cid),
+                    "child still Submitted before OrderAccepted (Interleaving 2)"
+                );
+                assert_eq!(
+                    ctx2.risk_gate
+                        .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+                    dec("998"),
+                    "$998 must remain reserved after retry while still Submitted (Interleaving 2)"
+                );
+                assert_single_counted_under_1500("I2-RETRY-BEFORE-ACCEPTED");
+
+                publish_accepted();
+                assert_eq!(
+                    ctx2.risk_gate
+                        .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+                    Decimal::ZERO,
+                    "OrderAccepted after retry must deduplicate via active_cids (Interleaving 2)"
+                );
+                assert_single_counted_under_1500("I2-AFTER-ACCEPTED");
+            }
+
+            assert_eq!(
+                state.next_oid.load(Ordering::SeqCst),
+                oid_count_before_fault,
+                "zero spurious child re-dispatch across recovery (accepted_before_retry={accepted_before_retry})"
+            );
+            assert_eq!(ctx2.risk_gate.parent_algo_release_count(&p_id), 0);
+
+            // Late partial fill (`0.01 @ 49900`) -> accounted accurately, no spurious re-dispatch!
+            state.inject_fill_by_oid(oid, dec("0.01"), 1_700_000_000_250);
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let cur = mgr2
+                        .query_parents(None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p.parent_id == p_id)
+                        .unwrap();
+                    if cur.filled_qty == dec("0.01") {
+                        assert_eq!(cur.remaining_qty, dec("0.01"));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("late partial fill must be accounted accurately");
+
+            assert_eq!(
+                state.next_oid.load(Ordering::SeqCst),
+                oid_count_before_fault,
+                "zero spurious child re-dispatch after late partial fill"
+            );
+
+            // Terminal cancel -> settles cleanly and releases exposure STRICTLY ONCE (`release_count == 1`)!
+            let canceled_p = mgr2
+                .cancel_parent(&p_id)
+                .await
+                .expect("canceling recovered parent after partial fill must succeed");
+            assert_eq!(canceled_p.status, "canceled", "{canceled_p:?}");
+            assert!(canceled_p.active_child_id.is_none(), "{canceled_p:?}");
+            assert_eq!(canceled_p.filled_qty, dec("0.01"));
+
+            assert!(!ctx2.risk_gate.has_parent_algo_reservation(&p_id));
+            assert_eq!(
+                ctx2.risk_gate
+                    .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+                Decimal::ZERO
+            );
+            assert_eq!(
+                ctx2.risk_gate.parent_algo_release_count(&p_id),
+                1,
+                "exposure must release STRICTLY ONCE on terminal state (accepted_before_retry={accepted_before_retry})"
+            );
+            assert_eq!(
+                state.next_oid.load(Ordering::SeqCst),
+                oid_count_before_fault,
+                "still zero spurious child re-dispatch through terminal state"
+            );
+
+            // Subsequent opening order within remaining cap (`500 pos + 900 new = 1400 <= 1500`) succeeds!
+            let cmd_after = parse_command("chase buy 0.018 to 50000 for BTC").unwrap();
+            let after_summary = mgr2.submit_command(&cmd_after, Some("BTC")).await.expect(
+                "new 900 opening order must succeed within 1500 cap after terminal release",
+            );
+            let _ = mgr2.cancel_parent(&after_summary.parent_id).await;
+
+            mgr2.shutdown().await;
+            hosted2.stop_and_dispose().await.unwrap();
+            http_h.abort();
+            ws_h.abort();
+        });
+    }
 }

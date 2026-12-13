@@ -1877,18 +1877,15 @@ impl SmartOrderManager {
             if defer_opening_restore && parent.status.is_active() && !parent.reduce_only {
                 let deferred_active =
                     !parent.is_strategy_owned() && parent.status != SmartOrderStatus::Canceling;
-                // Only pre-reserve a child in `RiskAdmissionGate` while parked when the child is
-                // absent from `Cache` (`deferred_missing_child`) or open in `Cache` without a
-                // fixed order/bound price (`UnpricedQty`). A priced limit child already open in
-                // `Cache` is already counted directly by `observed_market_exposure(&ctx.cache)`.
+                // Retain EVERY non-closed recovered child (absent from `Cache`, `UnpricedQty`, AND
+                // priced `Submitted`/`Accepted` orders in `Cache`). Reloaded persisted intents
+                // hydrate into `Cache` in `Submitted` state (`is_open() == false`,
+                // `is_closed() == false`), so they are NOT in `Cache::orders_open()` yet; once an
+                // order enters `Cache::orders_open()`, `RiskAdmissionGate::parent_reservation_exposure`
+                // deduplicates it via `active_cids` so exposure is never double-counted.
                 let child_arg = deferred_missing_child
                     .and_then(|(cid, val)| val.map(|v| (cid, v)))
-                    .or_else(|| {
-                        recovered_open_child.and_then(|(cid, _, _, val)| {
-                            matches!(val, ParentChildValuation::UnpricedQty(_))
-                                .then_some((cid, val))
-                        })
-                    });
+                    .or_else(|| recovered_open_child.map(|(cid, _, _, val)| (cid, val)));
                 let child_leaves = if let Some((_, leaves, _, _)) = recovered_open_child {
                     leaves
                 } else if deferred_missing_child.is_some() {
@@ -2031,9 +2028,7 @@ impl SmartOrderManager {
                 let has_deferred_child_reservation = !parent.reduce_only
                     && parent.status.is_active()
                     && (deferred_missing_child.is_some_and(|(_, val)| val.is_some())
-                        || recovered_open_child.is_some_and(|(_, _, _, val)| {
-                            matches!(val, ParentChildValuation::UnpricedQty(_))
-                        }));
+                        || recovered_open_child.is_some());
                 let open_child_entry = recovered_open_child
                     .map(|(cid, _, notional, val)| {
                         (
