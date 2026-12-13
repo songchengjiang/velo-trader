@@ -38,7 +38,6 @@ use velo_command::{
 use crate::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualOrderAck, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
-    risk_gate::{PauseApplyOutcome, PendingResumeArmOutcome},
 };
 
 use super::{
@@ -82,12 +81,7 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::Halt => {
-                let (status, outcome) = self.set_risk_paused_async(true).await?;
-                if outcome == PauseApplyOutcome::Applied
-                    && let Some(mgr) = self.smart_order_manager()
-                {
-                    mgr.on_halt();
-                }
+                let (status, _outcome) = self.set_risk_paused_async(true).await?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
@@ -118,32 +112,7 @@ impl LiveNodeContext {
                     result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
                     return Ok(result);
                 }
-                let (status, outcome) = self.set_risk_paused_async(false).await?;
-                match outcome {
-                    PauseApplyOutcome::Applied => {
-                        self.apply_resume_side_effects();
-                    }
-                    PauseApplyOutcome::AppliedDeferred {
-                        issue_seq,
-                        commit_seq,
-                    } => match self.risk_gate.arm_pending_resume(issue_seq, commit_seq) {
-                        PendingResumeArmOutcome::ReadyNow => {
-                            self.apply_resume_side_effects();
-                        }
-                        PendingResumeArmOutcome::Armed => {
-                            if let Some(mgr) = self.smart_order_manager() {
-                                if !self.risk_gate.is_paused_or_halting()
-                                    && !self.is_nuke_in_progress()
-                                {
-                                    mgr.on_resume_parked_only();
-                                }
-                                mgr.wake_driver_for_pending_resume();
-                            }
-                        }
-                        PendingResumeArmOutcome::Superseded => {}
-                    },
-                    PauseApplyOutcome::Superseded => {}
-                }
+                let (status, _outcome) = self.set_risk_paused_async(false).await?;
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }

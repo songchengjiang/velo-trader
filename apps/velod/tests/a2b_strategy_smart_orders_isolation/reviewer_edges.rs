@@ -2087,7 +2087,10 @@ fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
         assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
 
         let raw = rusqlite::Connection::open(&db_path).unwrap();
-        if outcome == R7ParkedHaltOutcome::WriteFails {
+        if matches!(
+            outcome,
+            R7ParkedHaltOutcome::WriteFails | R7ParkedHaltOutcome::DroppedBeforeReply
+        ) {
             raw.execute_batch(
                 "CREATE TRIGGER r7_fail_halt_write BEFORE UPDATE ON account_risk_settings
                  WHEN NEW.paused = 1
@@ -2101,7 +2104,10 @@ fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
         raw.execute_batch("BEGIN IMMEDIATE").unwrap();
         let mut halt_in_flight = Box::pin(ctx2.execute_manual_command(&halt_cmd, None));
         assert!(futures::poll!(&mut halt_in_flight).is_pending());
-        if outcome != R7ParkedHaltOutcome::WriteFails {
+        if !matches!(
+            outcome,
+            R7ParkedHaltOutcome::WriteFails | R7ParkedHaltOutcome::DroppedBeforeReply
+        ) {
             raw.execute_batch("ROLLBACK").unwrap();
         }
 
@@ -2171,6 +2177,11 @@ fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
                 halt_in_flight.await.unwrap();
             }
             R7ParkedHaltOutcome::DroppedBeforeReply => {
+                // Case B (write-failure-then-cancel): unblock SQLite so the injected trigger fails
+                // the `halt` write while the caller future is dropped before receiving the reply.
+                // The detached LocalSet owner task must abort `PreparedPauseTransition`, release
+                // `in_flight_halts`, open `opening_gate`, and complete deferred startup recovery.
+                raw.execute_batch("ROLLBACK").unwrap();
                 drop(halt_in_flight);
                 wait_for(|| mgr2.awaiting_startup_reconcile_count() == 0).await;
             }
@@ -2213,6 +2224,392 @@ fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
 
         mgr2.shutdown().await;
         hosted2.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r8_dropped_committed_halt_applies_pause_keeps_opening_blocked_and_pauses_parents() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r8-dropped-committed-halt.sqlite");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        let push_bbo = |bid: &str, ask: &str, time_ms: u64| {
+            *state.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
+            let _ = state.ws_push_tx.send(json!({
+                "channel": "bbo",
+                "data": {
+                    "coin": "BTC",
+                    "time": time_ms,
+                    "bbo": [
+                        { "px": bid, "sz": "5.0", "n": 1 },
+                        { "px": ask, "sz": "5.0", "n": 1 }
+                    ]
+                }
+            }));
+        };
+
+        // Session 1: Create an active manual opening Chase with a resting child order at 50000.0.
+        let parent_id = {
+            let host1 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+            let (ctx1, mut hosted1) = host1.spawn_hosted(None);
+            hosted1.wait_until_ready(&ctx1, WAIT).await.unwrap();
+
+            let mgr1 = Rc::new(SmartOrderManager::new());
+            mgr1.attach_context(&ctx1);
+            let cmd = parse_command("chase buy 0.010 to 50100 for BTC").unwrap();
+            let res = ctx1
+                .execute_manual_command(&cmd, Some("BTC"))
+                .await
+                .expect("submit opening chase in session 1");
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder summary");
+            };
+            assert_eq!(summary.status, "active");
+            wait_for(|| state.open_orders.lock().unwrap().len() == 1).await;
+
+            mgr1.shutdown().await;
+            hosted1.stop_and_dispose().await.unwrap();
+            summary.parent_id
+        };
+
+        let original_oid = state.open_orders.lock().unwrap()[0].oid;
+        let oid_after_session1 = state.next_oid.load(Ordering::SeqCst);
+
+        // Session 2: Restart with slow startup snapshot (`WaitingForReconciliation`).
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state.cancel_request_count.store(0, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+        let (ctx2, hosted2) = host2.spawn_hosted(None);
+        ctx2.wait_until_running(WAIT).await.unwrap();
+        wait_for(|| ctx2.recovery_gate.as_ref().is_some_and(|g| g.state().ready)).await;
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        let retrieve_parent = || {
+            mgr2.query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .expect("recovered Chase parent must exist")
+        };
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let durable_paused = || -> bool {
+            raw.query_row("SELECT paused FROM account_risk_settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let stored_parent_status = || -> String {
+            raw.query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [&parent_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let halt_cmd = parse_command("halt").unwrap();
+        let resume_cmd = parse_command("resume").unwrap();
+
+        // Part A: `execute_manual_command("halt")` commits `paused=true` durably in SQLite and is
+        // then dropped BEFORE receiving its reply while a parked parent awaits startup recovery.
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut halt_in_flight = Box::pin(ctx2.execute_manual_command(&halt_cmd, None));
+        assert!(futures::poll!(&mut halt_in_flight).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+        wait_for(|| ctx2.recovery_status().state == velo_command::protocol::RecoveryState::Ready)
+            .await;
+        wait_for(durable_paused).await;
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert!(ctx2.risk_gate.has_in_flight_halt());
+
+        drop(halt_in_flight);
+        // Zero-gap fail-closed invariant: opening gate stays closed immediately on drop.
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+
+        // Detached LocalSet owner task must apply `paused=true`, clear `in_flight_halts`, keep
+        // opening gate closed & RiskEngine in Reducing, and run `on_halt()` pausing the parent.
+        wait_for(|| ctx2.risk_gate.settings().paused && !ctx2.risk_gate.has_in_flight_halt()).await;
+        wait_for(|| stored_parent_status() == "paused").await;
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(
+            ctx2.risk_engine.borrow().trading_state(),
+            nautilus_model::enums::TradingState::Reducing
+        );
+        assert_eq!(retrieve_parent().status, "paused");
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+
+        // Moving BBO while paused must NOT open the gate, resume the parent, or emit any order.
+        push_bbo("50020.0", "50022.0", 1_700_000_006_000);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert!(ctx2.risk_gate.settings().paused);
+        assert_eq!(retrieve_parent().status, "paused");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_after_session1);
+        assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state.open_orders.lock().unwrap()[0].oid, original_oid);
+
+        // Subsequent explicit `resume` recovers cleanly to `active` and re-pegs to 50020.
+        ctx2.execute_manual_command(&resume_cmd, None)
+            .await
+            .unwrap();
+        assert!(!ctx2.risk_gate.settings().paused);
+        assert!(ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 0);
+        wait_for(|| {
+            let orders = state.open_orders.lock().unwrap();
+            orders.len() == 1 && orders[0].limit_px == "50020"
+        })
+        .await;
+        assert_eq!(retrieve_parent().status, "active");
+
+        // Part B: Direct `set_risk_paused_async(true)` dropped AFTER durable SQLite commit on a
+        // live (non-parked) active opening parent must STILL keep opening blocked and run
+        // `on_halt()` pausing the parent with 0 new venue orders on a subsequent BBO move.
+        let oid_before_part_b = state.next_oid.load(Ordering::SeqCst);
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut direct_halt = Box::pin(ctx2.set_risk_paused_async(true));
+        assert!(futures::poll!(&mut direct_halt).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+        wait_for(durable_paused).await;
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert!(ctx2.risk_gate.has_in_flight_halt());
+
+        drop(direct_halt);
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        wait_for(|| ctx2.risk_gate.settings().paused && !ctx2.risk_gate.has_in_flight_halt()).await;
+        wait_for(|| stored_parent_status() == "paused").await;
+        assert_eq!(retrieve_parent().status, "paused");
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(
+            ctx2.risk_engine.borrow().trading_state(),
+            nautilus_model::enums::TradingState::Reducing
+        );
+
+        push_bbo("50040.0", "50042.0", 1_700_000_007_000);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_before_part_b);
+        assert_eq!(retrieve_parent().status, "paused");
+
+        let empty_cache = nautilus_common::cache::Cache::default();
+        assert!(
+            ctx2.risk_gate
+                .parent_algo_reserved_exposure(&empty_cache, btc_id)
+                > Decimal::ZERO
+        );
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r8_dropped_earlier_halt_superseded_by_newer_resume_completes_deferred_recovery() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r8-dropped-superseded-halt.sqlite");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let parent_id = {
+            let host1 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+            let (ctx1, mut hosted1) = host1.spawn_hosted(None);
+            hosted1.wait_until_ready(&ctx1, WAIT).await.unwrap();
+
+            let mgr1 = Rc::new(SmartOrderManager::new());
+            mgr1.attach_context(&ctx1);
+            let cmd = parse_command("chase buy 0.010 to 50100 for BTC").unwrap();
+            let res = ctx1
+                .execute_manual_command(&cmd, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder summary");
+            };
+            wait_for(|| state.open_orders.lock().unwrap().len() == 1).await;
+
+            mgr1.shutdown().await;
+            hosted1.stop_and_dispose().await.unwrap();
+            summary.parent_id
+        };
+
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state.cancel_request_count.store(0, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+        let (ctx2, hosted2) = host2.spawn_hosted(None);
+        ctx2.wait_until_running(WAIT).await.unwrap();
+        wait_for(|| ctx2.recovery_gate.as_ref().is_some_and(|g| g.state().ready)).await;
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        let retrieve_parent = || {
+            mgr2.query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .expect("recovered Chase parent must exist")
+        };
+
+        let halt_cmd = parse_command("halt").unwrap();
+        let resume_cmd = parse_command("resume").unwrap();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+
+        // Enqueue earlier `halt`, unblock SQLite so it commits, reach `Ready`, then commit a newer
+        // `resume` (which defers behind the earlier `halt`'s latch), then DROP the earlier `halt`
+        // caller future!
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut earlier_halt = Box::pin(ctx2.execute_manual_command(&halt_cmd, None));
+        assert!(futures::poll!(&mut earlier_halt).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+        wait_for(|| ctx2.recovery_status().state == velo_command::protocol::RecoveryState::Ready)
+            .await;
+
+        ctx2.execute_manual_command(&resume_cmd, None)
+            .await
+            .unwrap();
+        assert!(!ctx2.risk_gate.settings().paused);
+        assert!(ctx2.risk_gate.has_in_flight_halt());
+        assert!(ctx2.risk_gate.has_pending_resume());
+        assert!(!ctx2.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+
+        // Case C: Dropping the earlier superseded `halt` future hands off to the detached owner
+        // task, which sees `Superseded`, releases `in_flight_halts`, opens `opening_gate`, and
+        // completes deferred resume + startup recovery cleanly!
+        drop(earlier_halt);
+        wait_for(|| {
+            ctx2.opening_gate.as_ref().unwrap().state().ready
+                && mgr2.awaiting_startup_reconcile_count() == 0
+        })
+        .await;
+        assert!(!ctx2.risk_gate.settings().paused);
+        assert!(!ctx2.risk_gate.has_in_flight_halt());
+        assert!(!ctx2.risk_gate.has_pending_resume());
+        assert_eq!(retrieve_parent().status, "active");
+
+        *state.current_bid_ask.lock().unwrap() = ("50020.0".to_owned(), "50022.0".to_owned());
+        let _ = state.ws_push_tx.send(json!({
+            "channel": "bbo",
+            "data": {
+                "coin": "BTC",
+                "time": 1_700_000_008_000_u64,
+                "bbo": [
+                    { "px": "50020.0", "sz": "5.0", "n": 1 },
+                    { "px": "50022.0", "sz": "5.0", "n": 1 }
+                ]
+            }
+        }));
+        wait_for(|| {
+            let orders = state.open_orders.lock().unwrap();
+            orders.len() == 1 && orders[0].limit_px == "50020"
+        })
+        .await;
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r8_dropped_committed_resume_applies_resume_and_resumes_paused_parent() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r8-dropped-committed-resume.sqlite");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("30000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        let cmd = parse_command("chase buy 0.010 to 50100 for BTC").unwrap();
+        let res = ctx.execute_manual_command(&cmd, Some("BTC")).await.unwrap();
+        let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+            panic!("expected SmartOrder summary");
+        };
+        let parent_id = summary.parent_id;
+        wait_for(|| state.open_orders.lock().unwrap().len() == 1).await;
+        let first_oid = state.open_orders.lock().unwrap()[0].oid;
+
+        let halt_cmd = parse_command("halt").unwrap();
+        let resume_cmd = parse_command("resume").unwrap();
+        ctx.execute_manual_command(&halt_cmd, None).await.unwrap();
+        state.inject_cancel_by_oid(first_oid, 1_700_000_010_000);
+        let retrieve_parent = || {
+            mgr.query_parents(Some("BTC"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == parent_id)
+                .unwrap()
+        };
+        wait_for(|| retrieve_parent().active_child_id.is_none()).await;
+        assert_eq!(retrieve_parent().status, "paused");
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let durable_paused = || -> bool {
+            raw.query_row("SELECT paused FROM account_risk_settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let oid_before = state.next_oid.load(Ordering::SeqCst);
+
+        // Hold SQLite lock, drive `execute_manual_command("resume")` until it enqueues
+        // `paused=false` onto the FIFO, release lock so SQLite commits `paused=false`, then DROP
+        // the caller future before awaiting the reply.
+        let db = ctx.intent_db().unwrap().clone();
+        let writes_before = db.write_count();
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut resume_in_flight = Box::pin(ctx.execute_manual_command(&resume_cmd, None));
+        timeout(WAIT, async {
+            while db.write_count() <= writes_before {
+                assert!(futures::poll!(&mut resume_in_flight).is_pending());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("resume did not enqueue paused=false onto FIFO");
+        raw.execute_batch("ROLLBACK").unwrap();
+        wait_for(|| !durable_paused()).await;
+
+        drop(resume_in_flight);
+        wait_for(|| {
+            !ctx.risk_gate.settings().paused && ctx.opening_gate.as_ref().unwrap().state().ready
+        })
+        .await;
+        wait_for(|| state.next_oid.load(Ordering::SeqCst) > oid_before).await;
+        assert_eq!(retrieve_parent().status, "active");
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
         http_task.abort();
         ws_task.abort();
     });

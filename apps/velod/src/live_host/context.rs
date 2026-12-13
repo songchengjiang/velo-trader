@@ -26,7 +26,10 @@ use velo_venues::VenueExtension;
 use crate::{
     intent_db::VeloIntentDatabase,
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
-    risk_gate::{PauseApplyOutcome, RiskAdmissionGate},
+    risk_gate::{
+        PauseApplyOutcome, PendingResumeArmOutcome, PreparedPauseTransition, RiskAdmissionGate,
+    },
+    risk_store::AccountRiskSettings,
 };
 
 use super::{ActiveStrategyInstance, LiveNodeContext};
@@ -41,6 +44,90 @@ pub(crate) struct BlockingDbOpGuard {
 impl Drop for BlockingDbOpGuard {
     fn drop(&mut self) {
         self.counter.set(self.counter.get().saturating_sub(1));
+    }
+}
+
+struct InFlightPauseOp {
+    ctx: LiveNodeContext,
+    transition: PreparedPauseTransition,
+    paused: bool,
+    _blocking_guard: BlockingDbOpGuard,
+    db_wait: tokio::task::JoinHandle<anyhow::Result<(AccountRiskSettings, u64)>>,
+}
+
+impl InFlightPauseOp {
+    fn finish_with_join_result(
+        self,
+        join_res: Result<anyhow::Result<(AccountRiskSettings, u64)>, tokio::task::JoinError>,
+    ) -> Result<(RiskStatus, PauseApplyOutcome), CommandError> {
+        let Self {
+            ctx,
+            transition,
+            paused,
+            _blocking_guard,
+            db_wait: _,
+        } = self;
+        drop(_blocking_guard);
+        let res = join_res
+            .map_err(|e| {
+                CommandError::new(
+                    "risk_unavailable",
+                    format!("risk persistence task failed: {e}"),
+                )
+            })
+            .and_then(|inner| {
+                inner.map_err(|e| CommandError::new("risk_unavailable", e.to_string()))
+            });
+        match res {
+            Ok((_, commit_seq)) => {
+                let (status, outcome) =
+                    ctx.risk_gate
+                        .finish_set_paused(transition, commit_seq, Some(&ctx.risk_engine));
+                ctx.apply_pause_transition_outcome(paused, outcome);
+                Ok((status, outcome))
+            }
+            Err(err) => {
+                ctx.risk_gate
+                    .abort_set_paused(transition, Some(&ctx.risk_engine));
+                if !ctx.complete_pending_resume_if_ready() {
+                    ctx.complete_deferred_smart_order_recovery_if_ready();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn complete_detached(mut self) {
+        let join_res = (&mut self.db_wait).await;
+        let _ = self.finish_with_join_result(join_res);
+    }
+}
+
+/// Cancel-safety guard for [`LiveNodeContext::set_risk_paused_async`].
+///
+/// While the caller future is alive, it awaits the SQLite FIFO reply directly and disarms this
+/// guard before applying `finish_set_paused` and all winning side effects. If the caller future
+/// is dropped/cancelled after enqueueing onto SQLite's FIFO (including after SQLite has already
+/// durably committed), `Drop` hands off [`InFlightPauseOp`] — together with its
+/// [`PreparedPauseTransition`] and [`BlockingDbOpGuard`] — to a detached
+/// `tokio::task::spawn_local` owner task instead of dropping `PreparedPauseTransition`
+/// prematurely. That keeps the fail-closed `in_flight_halts` latch armed with zero gap and
+/// ensures both commit application (`finish_set_paused` + `on_halt` / `on_resume` / deferred
+/// resume) and write-failure rollback (`abort_set_paused` + recovery) complete independently of
+/// the caller future's lifetime.
+struct CancelSafePauseOp {
+    op: Option<InFlightPauseOp>,
+}
+
+impl Drop for CancelSafePauseOp {
+    fn drop(&mut self) {
+        if let Some(op) = self.op.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                tokio::task::spawn_local(async move {
+                    op.complete_detached().await;
+                });
+            }));
+        }
     }
 }
 
@@ -63,8 +150,10 @@ impl LiveNodeContext {
     /// Halts or resumes opening orders without blocking the single-threaded `LocalSet` on
     /// SQLite's FIFO writer. Enqueues the pause update immediately in strict `LocalSet` FIFO
     /// order, keeps opening blocked fail-closed via the in-flight halt latch while `halt` is
-    /// pending, and applies the committed `paused` flag guarded by its monotonic FIFO commit
-    /// sequence so out-of-order async replies can never overwrite a newer SQLite commit.
+    /// pending, applies the committed `paused` flag guarded by its monotonic FIFO commit
+    /// sequence together with all winning side effects (`on_halt`, `on_resume`, deferred resume,
+    /// and recovery), and hands off to a detached `LocalSet` owner task if the caller future is
+    /// dropped/cancelled before completion so SQLite and in-memory state can never diverge.
     pub async fn set_risk_paused_async(
         &self,
         paused: bool,
@@ -72,54 +161,88 @@ impl LiveNodeContext {
         let transition = self
             .risk_gate
             .prepare_set_paused(paused, Some(&self.risk_engine))?;
-        let commit_seq = if let Some(store) = transition.store() {
-            let rx = match store.enqueue_set_risk_paused_with_seq(paused) {
-                Ok(rx) => rx,
-                Err(e) => {
-                    self.risk_gate
-                        .abort_set_paused(transition, Some(&self.risk_engine));
-                    if !self.complete_pending_resume_if_ready() {
-                        self.complete_deferred_smart_order_recovery_if_ready();
-                    }
-                    return Err(CommandError::new("risk_unavailable", e.to_string()));
+        let Some(store) = transition.store() else {
+            let (status, outcome) =
+                self.risk_gate
+                    .finish_set_paused(transition, 0, Some(&self.risk_engine));
+            self.apply_pause_transition_outcome(paused, outcome);
+            return Ok((status, outcome));
+        };
+        let rx = match store.enqueue_set_risk_paused_with_seq(paused) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.risk_gate
+                    .abort_set_paused(transition, Some(&self.risk_engine));
+                if !self.complete_pending_resume_if_ready() {
+                    self.complete_deferred_smart_order_recovery_if_ready();
                 }
-            };
-            let _guard = self.enter_blocking_db_op();
-            let res = tokio::task::spawn_blocking(move || {
-                rx.recv()
-                    .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
-            })
-            .await
-            .map_err(|e| {
-                CommandError::new(
-                    "risk_unavailable",
-                    format!("risk persistence task failed: {e}"),
-                )
-            })
-            .and_then(|inner| {
-                inner.map_err(|e| CommandError::new("risk_unavailable", e.to_string()))
-            });
-            match res {
-                Ok((_, seq)) => seq,
-                Err(err) => {
-                    self.risk_gate
-                        .abort_set_paused(transition, Some(&self.risk_engine));
-                    if !self.complete_pending_resume_if_ready() {
-                        self.complete_deferred_smart_order_recovery_if_ready();
-                    }
-                    return Err(err);
+                return Err(CommandError::new("risk_unavailable", e.to_string()));
+            }
+        };
+        let blocking_guard = self.enter_blocking_db_op();
+        let db_wait = tokio::task::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+        });
+        let mut cancel_safe = CancelSafePauseOp {
+            op: Some(InFlightPauseOp {
+                ctx: self.clone(),
+                transition,
+                paused,
+                _blocking_guard: blocking_guard,
+                db_wait,
+            }),
+        };
+        let join_res = (&mut cancel_safe
+            .op
+            .as_mut()
+            .expect("in-flight pause op present before await")
+            .db_wait)
+            .await;
+        let op = cancel_safe
+            .op
+            .take()
+            .expect("in-flight pause op present after await");
+        op.finish_with_join_result(join_res)
+    }
+
+    pub(crate) fn apply_pause_transition_outcome(&self, paused: bool, outcome: PauseApplyOutcome) {
+        match (paused, outcome) {
+            (true, PauseApplyOutcome::Applied) => {
+                if let Some(mgr) = self.smart_order_manager() {
+                    mgr.on_halt();
                 }
             }
-        } else {
-            0
-        };
-        let (status, outcome) =
-            self.risk_gate
-                .finish_set_paused(transition, commit_seq, Some(&self.risk_engine));
-        if outcome == PauseApplyOutcome::Superseded && !self.complete_pending_resume_if_ready() {
-            self.complete_deferred_smart_order_recovery_if_ready();
+            (false, PauseApplyOutcome::Applied) => {
+                self.apply_resume_side_effects();
+            }
+            (
+                false,
+                PauseApplyOutcome::AppliedDeferred {
+                    issue_seq,
+                    commit_seq,
+                },
+            ) => match self.risk_gate.arm_pending_resume(issue_seq, commit_seq) {
+                PendingResumeArmOutcome::ReadyNow => {
+                    self.apply_resume_side_effects();
+                }
+                PendingResumeArmOutcome::Armed => {
+                    if let Some(mgr) = self.smart_order_manager() {
+                        if !self.risk_gate.is_paused_or_halting() && !self.is_nuke_in_progress() {
+                            mgr.on_resume_parked_only();
+                        }
+                        mgr.wake_driver_for_pending_resume();
+                    }
+                }
+                PendingResumeArmOutcome::Superseded => {}
+            },
+            (_, PauseApplyOutcome::Superseded) => {
+                if !self.complete_pending_resume_if_ready() {
+                    self.complete_deferred_smart_order_recovery_if_ready();
+                }
+            }
+            (true, PauseApplyOutcome::AppliedDeferred { .. }) => {}
         }
-        Ok((status, outcome))
     }
 
     pub(crate) fn complete_deferred_smart_order_recovery_if_ready(&self) {
